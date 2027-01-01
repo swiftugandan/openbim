@@ -137,11 +137,16 @@ def use(d, pid):
     need(lines and lines[-1] == pid, f"bim catalog use {pid} printed {out.strip()!r}, want the Product id {pid!r} (last line)")
 
 
+MATERIAL_PROPS = {"colour", "roughness", "metallic", "transmission", "density", "conductivity", "E", "G", "fy", "hatch_pattern", "cut_color"}
+
+
 def product_props(cat, sku):
     p = [q for q in cat["products"] if q["sku"] == sku][0]
     want = {"catalog": cat["catalog"], "catalog_version": cat["version"], "sku": sku, "category": p["category"],
             "name": p["name"], "manufacturer": p.get("manufacturer", cat["manufacturer"])}
     want.update(p["props"])
+    if any(k in MATERIAL_PROPS for k in p["props"]):
+        want["material"] = {"ref": f"{cat['catalog']}:{sku}:mat"}
     return want
 
 
@@ -165,6 +170,10 @@ def check_product(d, cat, sku):
     need(set(props) == set(want), f"{pid}: props {sorted(props)}, want exactly {sorted(want)}")
     for k, v in want.items():
         need(same_value(props[k], v), f"{pid}: prop {k} = {props[k]!r}, want {v!r}")
+    if "material" in want:
+        mid = want["material"]["ref"]
+        mdoc = as_json(run(["show", d, mid, "--json"]).stdout, f"bim show {mid}")
+        need(mdoc.get("id") == mid and mdoc.get("kind") == "Material", f"{pid}: linked Material {mid!r} invalid: {mdoc!r}")
 
 
 # ---------------------------------------------------------------- 1. catalogue validation
