@@ -19,6 +19,7 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(not(target_arch = "wasm32"))]
 pub mod wasm;
 
 use std::collections::{BTreeMap, HashMap};
@@ -28,6 +29,7 @@ use std::sync::OnceLock;
 use bim_doc::{Document, Entity, EntityId, Value};
 use bim_model::Model;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub use wasm::WasmRuleSet;
 
 /// One rule broken by one entity (spec/plugins.md).

@@ -10,6 +10,8 @@ publish.workspace = true
 bim-doc = { path = "../bim-doc" }
 bim-model = { path = "../bim-model" }
 serde_json = { version = "=1.0.140", features = ["preserve_order"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 anyhow = "=1.0.104"
 wasmtime = { version = "=38.0.0", default-features = false, features = ["cranelift", "component-model", "runtime", "std", "parallel-compilation", "call-hook"] }
 wasmtime-wasi = { version = "=38.0.0", default-features = false, features = ["p2"] }
