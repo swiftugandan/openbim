@@ -456,7 +456,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
 
 ## M8 Web viewport and Studio UI/UX
 
-- [ ] T8.1: web-viewport: WebGPU renderer with WebGL2 fallback, picking, section box, Three.js adapter
+- [x] T8.1: web-viewport: WebGPU renderer with WebGL2 fallback, picking, section box, Three.js adapter
   - Files: package.json, package-lock.json, packages/web-viewport/
   - Opens: T7.1
   - Needs: .oracles/node/node_modules/playwright-core
