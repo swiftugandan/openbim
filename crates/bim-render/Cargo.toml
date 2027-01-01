@@ -1,0 +1,12 @@
+[package]
+name = "bim-render"
+description = "Render core: tessellation, proper-rigid family instancing, BVH frustum culling, and incremental dirty ranges"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bim-doc = { path = "../bim-doc" }
+bim-geom = { path = "../bim-geom" }
+bim-spatial = { path = "../bim-spatial" }

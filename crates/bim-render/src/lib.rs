@@ -1,0 +1,824 @@
+//! `bim-render`: CPU render core for OpenBIM.
+//!
+//! * Tessellates [`bim_geom::Solid`] values into flat-shaded triangle soups with outward normals
+//!   and per-triangle entity indices.
+//! * Deduplicates solids congruent under a proper rigid motion (`R` orthogonal, `det(R) = +1`,
+//!   within relative tolerance `1e-6`) into shared family meshes with column-major rigid instance
+//!   transforms; mirror reflections do not share a family mesh.
+//! * Tracks minimal [`DirtyRange`] slices on every [`RenderScene::flush`], keeping entity indices
+//!   stable and reusing each entity's own buffer slots on updates.
+//! * Accelerates [`RenderScene::cull`] against a 6-plane [`Frustum`] with a flat SAH BVH built
+//!   over [`bim_spatial::Aabb`] instance bounds and maintained with `O(log N)` refits.
+
+mod bvh;
+mod congruence;
+
+use std::collections::{BTreeMap, HashMap};
+
+use bim_doc::EntityId;
+use bim_geom::Solid;
+use bim_spatial::Aabb;
+
+pub use bvh::Frustum;
+use bvh::InstanceBvh;
+use congruence::{mul_mat3_vec, pack_transform_f32, FamilyRegistry, PreparedSolid};
+
+/// Identifies which render buffer slice a [`DirtyRange`] indexes into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BufferKind {
+    Positions,
+    Normals,
+    Indices,
+    TriangleEntity,
+    Instances,
+    InstanceMesh,
+    InstanceEntity,
+}
+
+const ALL_KINDS: [BufferKind; 7] = [
+    BufferKind::Positions,
+    BufferKind::Normals,
+    BufferKind::Indices,
+    BufferKind::TriangleEntity,
+    BufferKind::Instances,
+    BufferKind::InstanceMesh,
+    BufferKind::InstanceEntity,
+];
+
+#[inline]
+fn kind_slot(kind: BufferKind) -> usize {
+    match kind {
+        BufferKind::Positions => 0,
+        BufferKind::Normals => 1,
+        BufferKind::Indices => 2,
+        BufferKind::TriangleEntity => 3,
+        BufferKind::Instances => 4,
+        BufferKind::InstanceMesh => 5,
+        BufferKind::InstanceEntity => 6,
+    }
+}
+
+/// Half-open element range `[start, end)` within the slice returned by the corresponding accessor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirtyRange {
+    pub kind: BufferKind,
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Debug, Clone)]
+struct EntitySlot {
+    id: EntityId,
+    instance: usize,
+    /// Owned contiguous vertex index runs (`(start_vert, end_vert)`).
+    vert_runs: Vec<(usize, usize)>,
+    /// Owned contiguous triangle index runs (`(start_tri, end_tri)`).
+    tri_runs: Vec<(usize, usize)>,
+    /// Number of triangles currently populated (active + zeroed excess kept on shrink).
+    allocated_tris_written: usize,
+}
+
+impl EntitySlot {
+    fn new(id: EntityId, instance: usize) -> Self {
+        Self {
+            id,
+            instance,
+            vert_runs: Vec::new(),
+            tri_runs: Vec::new(),
+            allocated_tris_written: 0,
+        }
+    }
+
+    fn append_vert_run(&mut self, start: usize, end: usize) {
+        if let Some(last) = self.vert_runs.last_mut() {
+            if last.1 == start {
+                last.1 = end;
+                return;
+            }
+        }
+        self.vert_runs.push((start, end));
+    }
+
+    fn append_tri_run(&mut self, start: usize, end: usize) {
+        if let Some(last) = self.tri_runs.last_mut() {
+            if last.1 == start {
+                last.1 = end;
+                return;
+            }
+        }
+        self.tri_runs.push((start, end));
+    }
+}
+
+#[derive(Default)]
+struct DirtyCollector {
+    runs: [Vec<(usize, usize)>; 7],
+}
+
+impl DirtyCollector {
+    #[inline]
+    fn push(&mut self, kind: BufferKind, start: usize, end: usize) {
+        if start < end {
+            self.runs[kind_slot(kind)].push((start, end));
+        }
+    }
+
+    fn finish(self) -> Vec<DirtyRange> {
+        let mut out = Vec::new();
+        for (slot_idx, mut runs) in self.runs.into_iter().enumerate() {
+            if runs.is_empty() {
+                continue;
+            }
+            let kind = ALL_KINDS[slot_idx];
+            runs.sort_unstable_by_key(|&(s, e)| (s, e));
+            let (mut cs, mut ce) = runs[0];
+            for (s, e) in runs.into_iter().skip(1) {
+                if s <= ce {
+                    if e > ce {
+                        ce = e;
+                    }
+                } else {
+                    out.push(DirtyRange { kind, start: cs, end: ce });
+                    cs = s;
+                    ce = e;
+                }
+            }
+            out.push(DirtyRange { kind, start: cs, end: ce });
+        }
+        out
+    }
+}
+
+/// CPU scene holding tessellated world buffers, proper-rigid family instancing buffers, and a
+/// BVH over per-instance world AABBs.
+#[derive(Debug, Clone, Default)]
+pub struct RenderScene {
+    id_to_index: HashMap<EntityId, u32>,
+    entities: Vec<EntitySlot>,
+    pending: BTreeMap<u32, PreparedSolid>,
+    families: FamilyRegistry,
+
+    positions: Vec<f32>,
+    normals: Vec<f32>,
+    indices: Vec<u32>,
+    triangle_entity: Vec<u32>,
+
+    instances: Vec<f32>,
+    instance_mesh: Vec<u32>,
+    instance_entity: Vec<u32>,
+    instance_bounds: Vec<Aabb>,
+
+    bvh: InstanceBvh,
+}
+
+impl RenderScene {
+    /// Creates an empty render scene.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts a new entity (appending the next stable entity index) or stages a replacement for
+    /// an existing entity. Call [`RenderScene::flush`] to apply staged updates to the buffers.
+    pub fn set_entity(&mut self, id: EntityId, solid: &Solid) {
+        let idx = match self.id_to_index.get(&id) {
+            Some(&i) => i,
+            None => {
+                let i = self.entities.len() as u32;
+                self.id_to_index.insert(id, i);
+                self.entities.push(EntitySlot::new(id, i as usize));
+                i
+            }
+        };
+        let prepared = PreparedSolid::from_solid(solid);
+        self.pending.insert(idx, prepared);
+    }
+
+    /// Applies all staged entity changes, updates the BVH, and returns minimal dirty ranges
+    /// covering every modified element (and no elements belonging to unchanged entities).
+    pub fn flush(&mut self) -> Vec<DirtyRange> {
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
+        let pending = std::mem::take(&mut self.pending);
+        let mut dirty = DirtyCollector::default();
+        let mut changed_instances = Vec::with_capacity(pending.len());
+        let mut vert_map: Vec<u32> = Vec::new();
+        let mut tri_slots: Vec<usize> = Vec::new();
+
+        for (ent_idx, prepared) in pending {
+            let (fam_id, rot, trans) = self.families.find_or_insert(prepared);
+            let mesh = self.families.get_mesh(fam_id);
+            let nv = mesh.positions_f64.len();
+            let nt = mesh.indices.len() / 3;
+
+            let slot = &mut self.entities[ent_idx as usize];
+            let inst = slot.instance;
+
+            // Gather existing owned vertex slots up to `nv`.
+            vert_map.clear();
+            for &(s, e) in &slot.vert_runs {
+                if vert_map.len() >= nv {
+                    break;
+                }
+                let take = (e - s).min(nv - vert_map.len());
+                vert_map.extend((s..s + take).map(|v| v as u32));
+            }
+            let reused_verts = vert_map.len();
+            let old_vcount = self.positions.len() / 3;
+            if nv > reused_verts {
+                let extra = nv - reused_verts;
+                let new_vcount = old_vcount + extra;
+                slot.append_vert_run(old_vcount, new_vcount);
+                vert_map.extend((old_vcount..new_vcount).map(|v| v as u32));
+                self.positions.resize(new_vcount * 3, 0.0);
+                self.normals.resize(new_vcount * 3, 0.0);
+                dirty.push(BufferKind::Positions, old_vcount * 3, new_vcount * 3);
+                dirty.push(BufferKind::Normals, old_vcount * 3, new_vcount * 3);
+            }
+
+            // Write world positions and outward normals, diffing reused slots bit-for-bit.
+            let mut bounds = Aabb::EMPTY;
+            for lv in 0..nv {
+                let wp = mul_mat3_vec(rot, mesh.positions_f64[lv]) + trans;
+                let wn = mul_mat3_vec(rot, mesh.normals_f64[lv]);
+                let p_f32 = [wp.x as f32, wp.y as f32, wp.z as f32];
+                let n_f32 = [wn.x as f32, wn.y as f32, wn.z as f32];
+                bounds.add_point([p_f32[0] as f64, p_f32[1] as f64, p_f32[2] as f64]);
+
+                let v = vert_map[lv] as usize;
+                let base = v * 3;
+                if lv < reused_verts {
+                    for c in 0..3 {
+                        if self.positions[base + c].to_bits() != p_f32[c].to_bits() {
+                            self.positions[base + c] = p_f32[c];
+                            dirty.push(BufferKind::Positions, base + c, base + c + 1);
+                        }
+                        if self.normals[base + c].to_bits() != n_f32[c].to_bits() {
+                            self.normals[base + c] = n_f32[c];
+                            dirty.push(BufferKind::Normals, base + c, base + c + 1);
+                        }
+                    }
+                } else {
+                    self.positions[base] = p_f32[0];
+                    self.positions[base + 1] = p_f32[1];
+                    self.positions[base + 2] = p_f32[2];
+                    self.normals[base] = n_f32[0];
+                    self.normals[base + 1] = n_f32[1];
+                    self.normals[base + 2] = n_f32[2];
+                }
+            }
+
+            // Gather existing owned triangle slots for active + any previously written excess slots.
+            let need_tris = nt.max(slot.allocated_tris_written);
+            tri_slots.clear();
+            for &(s, e) in &slot.tri_runs {
+                if tri_slots.len() >= need_tris {
+                    break;
+                }
+                let take = (e - s).min(need_tris - tri_slots.len());
+                tri_slots.extend(s..s + take);
+            }
+            let reused_tris = tri_slots.len();
+            let old_tcount = self.triangle_entity.len();
+            if nt > reused_tris {
+                let extra = nt - reused_tris;
+                let new_tcount = old_tcount + extra;
+                slot.append_tri_run(old_tcount, new_tcount);
+                tri_slots.extend(old_tcount..new_tcount);
+                self.indices.resize(new_tcount * 3, 0);
+                self.triangle_entity.resize(new_tcount, ent_idx);
+                dirty.push(BufferKind::Indices, old_tcount * 3, new_tcount * 3);
+                dirty.push(BufferKind::TriangleEntity, old_tcount, new_tcount);
+            }
+
+            // Write active triangles.
+            for lt in 0..nt {
+                let t = tri_slots[lt];
+                let base = t * 3;
+                let idx = [
+                    vert_map[mesh.indices[lt * 3] as usize],
+                    vert_map[mesh.indices[lt * 3 + 1] as usize],
+                    vert_map[mesh.indices[lt * 3 + 2] as usize],
+                ];
+                if lt < reused_tris {
+                    for c in 0..3 {
+                        if self.indices[base + c] != idx[c] {
+                            self.indices[base + c] = idx[c];
+                            dirty.push(BufferKind::Indices, base + c, base + c + 1);
+                        }
+                    }
+                    if self.triangle_entity[t] != ent_idx {
+                        self.triangle_entity[t] = ent_idx;
+                        dirty.push(BufferKind::TriangleEntity, t, t + 1);
+                    }
+                } else {
+                    self.indices[base] = idx[0];
+                    self.indices[base + 1] = idx[1];
+                    self.indices[base + 2] = idx[2];
+                }
+            }
+
+            // On shrink, collapse leftover owned triangles to a degenerate triangle on one of the
+            // entity's own vertices so buffer lengths never shrink and no other entity shifts.
+            if nt < slot.allocated_tris_written {
+                let deg = if nv > 0 {
+                    vert_map[0]
+                } else {
+                    slot.vert_runs.first().map_or(0, |&(s, _)| s as u32)
+                };
+                for &t in &tri_slots[nt..slot.allocated_tris_written] {
+                    let base = t * 3;
+                    for c in 0..3 {
+                        if self.indices[base + c] != deg {
+                            self.indices[base + c] = deg;
+                            dirty.push(BufferKind::Indices, base + c, base + c + 1);
+                        }
+                    }
+                    if self.triangle_entity[t] != ent_idx {
+                        self.triangle_entity[t] = ent_idx;
+                        dirty.push(BufferKind::TriangleEntity, t, t + 1);
+                    }
+                }
+            }
+            if nt > slot.allocated_tris_written {
+                slot.allocated_tris_written = nt;
+            }
+
+            // Update instance buffers.
+            let mat = pack_transform_f32(rot, trans);
+            if inst == self.instance_mesh.len() {
+                let mbase = inst * 16;
+                self.instances.extend_from_slice(&mat);
+                self.instance_mesh.push(fam_id);
+                self.instance_entity.push(ent_idx);
+                self.instance_bounds.push(bounds);
+                dirty.push(BufferKind::Instances, mbase, mbase + 16);
+                dirty.push(BufferKind::InstanceMesh, inst, inst + 1);
+                dirty.push(BufferKind::InstanceEntity, inst, inst + 1);
+                changed_instances.push(inst);
+            } else {
+                let mbase = inst * 16;
+                for (k, &val) in mat.iter().enumerate() {
+                    if self.instances[mbase + k].to_bits() != val.to_bits() {
+                        self.instances[mbase + k] = val;
+                        dirty.push(BufferKind::Instances, mbase + k, mbase + k + 1);
+                    }
+                }
+                if self.instance_mesh[inst] != fam_id {
+                    self.instance_mesh[inst] = fam_id;
+                    dirty.push(BufferKind::InstanceMesh, inst, inst + 1);
+                }
+                if self.instance_entity[inst] != ent_idx {
+                    self.instance_entity[inst] = ent_idx;
+                    dirty.push(BufferKind::InstanceEntity, inst, inst + 1);
+                }
+                if self.instance_bounds[inst] != bounds {
+                    self.instance_bounds[inst] = bounds;
+                    changed_instances.push(inst);
+                }
+            }
+        }
+
+        self.bvh.sync(&self.instance_bounds, &changed_instances);
+        dirty.finish()
+    }
+
+    /// World-space vertex positions (`xyz` triples).
+    pub fn positions(&self) -> &[f32] {
+        &self.positions
+    }
+
+    /// World-space outward unit vertex normals (`xyz` triples, aligned with `positions`).
+    pub fn normals(&self) -> &[f32] {
+        &self.normals
+    }
+
+    /// Triangle vertex indices into `positions()` / `normals()`.
+    pub fn indices(&self) -> &[u32] {
+        &self.indices
+    }
+
+    /// Entity index owning each triangle (`len() == indices().len() / 3`).
+    pub fn triangle_entity(&self) -> &[u32] {
+        &self.triangle_entity
+    }
+
+    /// Returns the `EntityId` corresponding to a stable entity index.
+    pub fn entity_id(&self, index: u32) -> EntityId {
+        self.entities[index as usize].id
+    }
+
+    /// Column-major 4x4 proper-rigid transforms (`16` floats per instance).
+    pub fn instances(&self) -> &[f32] {
+        &self.instances
+    }
+
+    /// Family mesh index for each instance.
+    pub fn instance_mesh(&self) -> &[u32] {
+        &self.instance_mesh
+    }
+
+    /// Entity index for each instance.
+    pub fn instance_entity(&self) -> &[u32] {
+        &self.instance_entity
+    }
+
+    /// Canonical local-space vertex positions (`xyz` triples) for family `mesh`.
+    pub fn mesh_positions(&self, mesh: u32) -> &[f32] {
+        &self.families.get_mesh(mesh).positions_f32
+    }
+
+    /// Triangle indices into `mesh_positions(mesh)` for family `mesh`.
+    pub fn mesh_indices(&self, mesh: u32) -> &[u32] {
+        &self.families.get_mesh(mesh).indices
+    }
+
+    /// Returns sorted instance indices whose world AABB is not completely outside any plane of
+    /// `frustum`, accelerated via the internal SAH BVH.
+    pub fn cull(&self, frustum: &Frustum) -> Vec<u32> {
+        self.bvh.cull(frustum)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bim_geom::{Point2, Point3, Polygon, Vec3};
+    use std::collections::BTreeSet;
+
+    fn make_box(w: f64, d: f64, h: f64, dx: f64, dy: f64, dz: f64, angle: f64) -> Solid {
+        let (s, c) = angle.sin_cos();
+        let rot = |x: f64, y: f64| Point2::new(c * x - s * y + dx, s * x + c * y + dy);
+        let poly = Polygon::new(vec![rot(0.0, 0.0), rot(w, 0.0), rot(w, d), rot(0.0, d)]);
+        Solid::extrude(&poly, dz, h)
+    }
+
+    fn rotate_solid_3d(solid: &Solid, axis: Vec3, angle: f64, offset: Vec3) -> Solid {
+        let u = axis.normalized().unwrap();
+        let (s, c) = angle.sin_cos();
+        let rot = |p: Point3| {
+            let v = p.to_vec();
+            let rv = v * c + u.cross(v) * s + u * (u.dot(v) * (1.0 - c));
+            (rv + offset).to_point()
+        };
+        let pts: Vec<Point3> = solid.vertices.iter().map(|v| rot(v.point)).collect();
+        let faces: Vec<Vec<Vec<usize>>> = solid
+            .faces
+            .iter()
+            .map(|f| f.loops.iter().map(|&h| solid.loop_vertices(h)).collect())
+            .collect();
+        Solid::from_faces(pts, faces)
+    }
+
+    fn reflect_x_outward(solid: &Solid) -> Solid {
+        let pts: Vec<Point3> = solid
+            .vertices
+            .iter()
+            .map(|v| Point3::new(-v.point.x, v.point.y, v.point.z))
+            .collect();
+        let faces: Vec<Vec<Vec<usize>>> = solid
+            .faces
+            .iter()
+            .map(|f| {
+                f.loops
+                    .iter()
+                    .map(|&h| {
+                        let mut lv = solid.loop_vertices(h);
+                        lv.reverse();
+                        lv
+                    })
+                    .collect()
+            })
+            .collect();
+        Solid::from_faces(pts, faces)
+    }
+
+    fn assert_proper_rigid(mat: &[f32]) {
+        let col = |c: usize| {
+            Vec3::new(
+                mat[4 * c] as f64,
+                mat[4 * c + 1] as f64,
+                mat[4 * c + 2] as f64,
+            )
+        };
+        let (c0, c1, c2) = (col(0), col(1), col(2));
+        for (a, va) in [c0, c1, c2].iter().enumerate() {
+            for (b, vb) in [c0, c1, c2].iter().enumerate() {
+                let want = if a == b { 1.0 } else { 0.0 };
+                assert!((va.dot(*vb) - want).abs() < 1e-5, "non-orthonormal: {mat:?}");
+            }
+        }
+        let det = c0.dot(c1.cross(c2));
+        assert!((det - 1.0).abs() < 1e-5, "expected det +1, got {det}");
+        assert_eq!(mat[3], 0.0);
+        assert_eq!(mat[7], 0.0);
+        assert_eq!(mat[11], 0.0);
+        assert_eq!(mat[15], 1.0);
+    }
+
+    #[test]
+    fn reflection_of_chiral_solid_does_not_share_family() {
+        // Asymmetric tetrahedron is chiral in 3D.
+        let pts = vec![
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(0.0, 2.0, 0.0),
+            Point3::new(0.0, 0.0, 3.0),
+        ];
+        let faces = vec![
+            vec![vec![0, 2, 1]],
+            vec![vec![0, 1, 3]],
+            vec![vec![1, 2, 3]],
+            vec![vec![0, 3, 2]],
+        ];
+        let a = Solid::from_faces(pts, faces);
+        assert!(a.volume() > 0.0);
+        let b = reflect_x_outward(&a);
+        assert!(b.volume() > 0.0);
+        let c = rotate_solid_3d(&a, Vec3::new(1.0, 2.0, 3.0), 1.1, Vec3::new(4.0, -2.0, 7.0));
+        let d = rotate_solid_3d(&b, Vec3::new(-2.0, 1.0, 0.5), 2.3, Vec3::new(-5.0, 3.0, 1.0));
+
+        let mut sc = RenderScene::new();
+        sc.set_entity(EntityId::derive("a"), &a);
+        sc.set_entity(EntityId::derive("b"), &b);
+        sc.set_entity(EntityId::derive("c"), &c);
+        sc.set_entity(EntityId::derive("d"), &d);
+        sc.flush();
+
+        let meshes = sc.instance_mesh();
+        assert_eq!(meshes[0], meshes[2], "proper 3D rotation of A must share A's family");
+        assert_eq!(meshes[1], meshes[3], "proper 3D rotation of B must share B's family");
+        assert_ne!(meshes[0], meshes[1], "chiral reflection must NOT share a family mesh");
+        for i in 0..4 {
+            assert_proper_rigid(&sc.instances()[16 * i..16 * i + 16]);
+        }
+    }
+
+    #[test]
+    fn congruence_3d_rotation_and_tolerance_boundary() {
+        let base = make_box(0.4, 0.6, 3.0, 0.0, 0.0, 0.0, 0.0);
+        let rot3d = rotate_solid_3d(&base, Vec3::new(1.0, -1.0, 2.0), 0.77, Vec3::new(12.0, -8.0, 5.0));
+        // Inside 1e-6 relative tolerance (box scale ~ 1.54, half delta = 2.5e-7).
+        let near = make_box(0.4, 0.6, 3.0 + 5e-7, 2.0, 0.0, 0.0, 0.0);
+        // Outside 1e-6 relative tolerance (half delta = 2.5e-5).
+        let far = make_box(0.4, 0.6, 3.0 + 5e-5, 4.0, 0.0, 0.0, 0.0);
+
+        let mut sc = RenderScene::new();
+        sc.set_entity(EntityId::derive("base"), &base);
+        sc.set_entity(EntityId::derive("rot3d"), &rot3d);
+        sc.set_entity(EntityId::derive("near"), &near);
+        sc.set_entity(EntityId::derive("far"), &far);
+        sc.flush();
+
+        let m = sc.instance_mesh();
+        assert_eq!(m[0], m[1], "arbitrary 3D rotation must match");
+        assert_eq!(m[0], m[2], "perturbation within 1e-6 must match");
+        assert_ne!(m[0], m[3], "perturbation beyond 1e-6 must NOT match");
+    }
+
+    #[test]
+    fn normals_are_unit_and_outward() {
+        let s = make_box(2.0, 3.0, 4.0, 5.0, -1.0, 2.0, 0.4);
+        let mut sc = RenderScene::new();
+        sc.set_entity(EntityId::derive("b"), &s);
+        sc.flush();
+
+        let p = sc.positions();
+        let n = sc.normals();
+        let idx = sc.indices();
+        assert_eq!(p.len(), n.len());
+        for v in 0..(p.len() / 3) {
+            let nv = Vec3::new(n[3 * v] as f64, n[3 * v + 1] as f64, n[3 * v + 2] as f64);
+            assert!((nv.norm() - 1.0).abs() < 1e-5, "non-unit normal: {nv:?}");
+        }
+        for tri in idx.chunks_exact(3) {
+            let pt = |k: u32| {
+                let i = k as usize;
+                Vec3::new(p[3 * i] as f64, p[3 * i + 1] as f64, p[3 * i + 2] as f64)
+            };
+            let nrm = |k: u32| {
+                let i = k as usize;
+                Vec3::new(n[3 * i] as f64, n[3 * i + 1] as f64, n[3 * i + 2] as f64)
+            };
+            let face_n = (pt(tri[1]) - pt(tri[0])).cross(pt(tri[2]) - pt(tri[0]));
+            assert!(face_n.norm() > 0.0);
+            for &v in tri {
+                assert!(face_n.normalized().unwrap().dot(nrm(v)) > 0.9999);
+            }
+        }
+    }
+
+    #[test]
+    fn replace_entity_growing_and_shrinking_keeps_dirty_ranges_minimal() {
+        let rect_box = make_box(1.0, 1.0, 2.0, 0.0, 0.0, 0.0, 0.0);
+        let other_box = make_box(1.0, 1.0, 2.0, 5.0, 0.0, 0.0, 0.0);
+        let ell_poly = Polygon::new(vec![
+            Point2::new(0.0, 0.0),
+            Point2::new(2.0, 0.0),
+            Point2::new(2.0, 0.5),
+            Point2::new(0.5, 0.5),
+            Point2::new(0.5, 2.0),
+            Point2::new(0.0, 2.0),
+        ]);
+        let ell = Solid::extrude(&ell_poly, 0.0, 2.0);
+
+        let mut sc = RenderScene::new();
+        sc.set_entity(EntityId::derive("e0"), &rect_box);
+        sc.set_entity(EntityId::derive("e1"), &other_box);
+        sc.flush();
+        assert!(sc.flush().is_empty());
+
+        let snapshot = |sc: &RenderScene| {
+            (
+                sc.positions().iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                sc.normals().iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                sc.indices().to_vec(),
+                sc.triangle_entity().to_vec(),
+                sc.instances().iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                sc.instance_mesh().to_vec(),
+                sc.instance_entity().to_vec(),
+            )
+        };
+        let check_only = |before: &(Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>), sc: &RenderScene, ranges: &[DirtyRange], ent: u32| {
+            let after = snapshot(sc);
+            let tris: Vec<usize> = sc.triangle_entity().iter().enumerate().filter(|(_, &e)| e == ent).map(|(t, _)| t).collect();
+            let allowed = |k: BufferKind| -> BTreeSet<usize> {
+                match k {
+                    BufferKind::Positions | BufferKind::Normals => tris
+                        .iter()
+                        .flat_map(|&t| [3 * t, 3 * t + 1, 3 * t + 2])
+                        .flat_map(|idx| {
+                            let v = sc.indices()[idx] as usize;
+                            [3 * v, 3 * v + 1, 3 * v + 2]
+                        })
+                        .collect(),
+                    BufferKind::Indices => tris.iter().flat_map(|&t| [3 * t, 3 * t + 1, 3 * t + 2]).collect(),
+                    BufferKind::TriangleEntity => tris.iter().copied().collect(),
+                    BufferKind::Instances => (16 * ent as usize..16 * ent as usize + 16).collect(),
+                    BufferKind::InstanceMesh | BufferKind::InstanceEntity => [ent as usize].into_iter().collect(),
+                }
+            };
+            let pairs = [
+                (BufferKind::Positions, &before.0, &after.0),
+                (BufferKind::Normals, &before.1, &after.1),
+                (BufferKind::Indices, &before.2, &after.2),
+                (BufferKind::TriangleEntity, &before.3, &after.3),
+                (BufferKind::Instances, &before.4, &after.4),
+                (BufferKind::InstanceMesh, &before.5, &after.5),
+                (BufferKind::InstanceEntity, &before.6, &after.6),
+            ];
+            for (kind, old, new) in pairs {
+                let mine: Vec<&DirtyRange> = ranges.iter().filter(|r| r.kind == kind).collect();
+                let ok = allowed(kind);
+                for r in &mine {
+                    assert!(r.start < r.end && r.end <= new.len());
+                    for i in r.start..r.end {
+                        assert!(ok.contains(&i), "{kind:?} dirty index {i} outside entity {ent}");
+                    }
+                }
+                for i in 0..old.len().max(new.len()) {
+                    if old.get(i) != new.get(i) {
+                        assert!(i < new.len(), "{kind:?} shrank");
+                        assert!(mine.iter().any(|r| r.start <= i && i < r.end), "{kind:?} index {i} changed without dirty range");
+                    }
+                }
+            }
+        };
+
+        // Grow e0 from box (12 tris) to L-shape (20 tris).
+        let before = snapshot(&sc);
+        sc.set_entity(EntityId::derive("e0"), &ell);
+        let ranges = sc.flush();
+        check_only(&before, &sc, &ranges, 0);
+
+        // Shrink e0 back to a box (12 tris).
+        let before = snapshot(&sc);
+        sc.set_entity(EntityId::derive("e0"), &rect_box);
+        let ranges = sc.flush();
+        check_only(&before, &sc, &ranges, 0);
+        // Volume of e0's triangles must still equal 2.0 (degenerate excess contributes 0).
+        let vol: f64 = sc
+            .triangle_entity()
+            .iter()
+            .enumerate()
+            .filter(|(_, &e)| e == 0)
+            .map(|(t, _)| {
+                let p = |c: usize| {
+                    let v = sc.indices()[3 * t + c] as usize;
+                    Vec3::new(sc.positions()[3 * v] as f64, sc.positions()[3 * v + 1] as f64, sc.positions()[3 * v + 2] as f64)
+                };
+                p(0).dot(p(1).cross(p(2))) / 6.0
+            })
+            .sum();
+        assert!((vol - 2.0).abs() < 1e-5, "got vol {vol}");
+
+        // No-op re-set produces empty dirty ranges.
+        sc.set_entity(EntityId::derive("e0"), &rect_box);
+        assert!(sc.flush().is_empty());
+
+        // Bvh refit still finds e0 after moving far away.
+        let far_box = make_box(1.0, 1.0, 2.0, 50.0, 0.0, 0.0, 0.0);
+        sc.set_entity(EntityId::derive("e0"), &far_box);
+        sc.flush();
+        let frustum = Frustum::new([
+            [1.0, 0.0, 0.0, -40.0],
+            [-1.0, 0.0, 0.0, 60.0],
+            [0.0, 1.0, 0.0, 10.0],
+            [0.0, -1.0, 0.0, 10.0],
+            [0.0, 0.0, 1.0, 10.0],
+            [0.0, 0.0, -1.0, 10.0],
+        ]);
+        assert_eq!(sc.cull(&frustum), vec![0]);
+    }
+
+    #[test]
+    fn empty_scene_and_empty_solid_handled() {
+        let mut sc = RenderScene::new();
+        assert!(sc.flush().is_empty());
+        let frustum = Frustum::new([
+            [1.0, 0.0, 0.0, 100.0],
+            [-1.0, 0.0, 0.0, 100.0],
+            [0.0, 1.0, 0.0, 100.0],
+            [0.0, -1.0, 0.0, 100.0],
+            [0.0, 0.0, 1.0, 100.0],
+            [0.0, 0.0, -1.0, 100.0],
+        ]);
+        assert!(sc.cull(&frustum).is_empty());
+
+        sc.set_entity(EntityId::derive("empty"), &Solid::new());
+        let ranges = sc.flush();
+        assert!(!ranges.is_empty());
+        assert_eq!(sc.instance_mesh().len(), 1);
+        assert!(sc.positions().is_empty());
+        assert!(sc.cull(&frustum).is_empty());
+
+        // Transition empty -> solid -> empty -> solid alongside another entity.
+        let b0 = make_box(1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0);
+        let b1 = make_box(1.0, 1.0, 1.0, 10.0, 0.0, 0.0, 0.0);
+        sc.set_entity(EntityId::derive("other"), &b0);
+        sc.flush();
+        assert_eq!(sc.cull(&frustum), vec![1]);
+
+        sc.set_entity(EntityId::derive("empty"), &b1);
+        sc.flush();
+        assert_eq!(sc.cull(&frustum), vec![0, 1]);
+
+        sc.set_entity(EntityId::derive("empty"), &Solid::new());
+        sc.flush();
+        assert_eq!(sc.cull(&frustum), vec![1]);
+        // Degenerate triangles owned by entity 0 must not reference entity 1's vertices.
+        let e0_verts: BTreeSet<u32> = sc
+            .triangle_entity()
+            .iter()
+            .enumerate()
+            .filter(|(_, &e)| e == 0)
+            .flat_map(|(t, _)| [sc.indices()[3 * t], sc.indices()[3 * t + 1], sc.indices()[3 * t + 2]])
+            .collect();
+        let e1_verts: BTreeSet<u32> = sc
+            .triangle_entity()
+            .iter()
+            .enumerate()
+            .filter(|(_, &e)| e == 1)
+            .flat_map(|(t, _)| [sc.indices()[3 * t], sc.indices()[3 * t + 1], sc.indices()[3 * t + 2]])
+            .collect();
+        assert!(e0_verts.is_disjoint(&e1_verts));
+
+        sc.set_entity(EntityId::derive("empty"), &b1);
+        sc.flush();
+        assert_eq!(sc.cull(&frustum), vec![0, 1]);
+    }
+
+    #[test]
+    fn symmetric_cubes_and_chiral_stepped_solids() {
+        let c0 = make_box(1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0);
+        let c1 = rotate_solid_3d(&c0, Vec3::new(1.0, 1.0, 1.0), 0.9, Vec3::new(5.0, -3.0, 2.0));
+        let c2 = rotate_solid_3d(&c0, Vec3::new(0.0, 1.0, 0.0), std::f64::consts::FRAC_PI_4, Vec3::new(-4.0, 6.0, 0.0));
+        let mut sc = RenderScene::new();
+        sc.set_entity(EntityId::derive("c0"), &c0);
+        sc.set_entity(EntityId::derive("c1"), &c1);
+        sc.set_entity(EntityId::derive("c2"), &c2);
+        sc.flush();
+        assert_eq!(sc.instance_mesh()[0], sc.instance_mesh()[1]);
+        assert_eq!(sc.instance_mesh()[0], sc.instance_mesh()[2]);
+        for i in 0..3 {
+            assert_proper_rigid(&sc.instances()[16 * i..16 * i + 16]);
+        }
+    }
+
+    #[test]
+    fn perturbed_solid_within_tolerance_uses_horn_refinement() {
+        let base = make_box(1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0);
+        // Rotate by 37 deg and nudge one vertex by 3e-7 (well within 1e-6).
+        let mut moved = rotate_solid_3d(&base, Vec3::new(0.2, 0.5, 0.8), 0.65, Vec3::new(3.0, 4.0, 5.0));
+        moved.vertices[0].point.x += 3e-7;
+        moved.vertices[1].point.y -= 2e-7;
+
+        let mut sc = RenderScene::new();
+        sc.set_entity(EntityId::derive("a"), &base);
+        sc.set_entity(EntityId::derive("b"), &moved);
+        sc.flush();
+        assert_eq!(sc.instance_mesh()[0], sc.instance_mesh()[1]);
+        assert_proper_rigid(&sc.instances()[0..16]);
+        assert_proper_rigid(&sc.instances()[16..32]);
+    }
+}
