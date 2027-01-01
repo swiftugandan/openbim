@@ -1,0 +1,27 @@
+[package]
+name = "bim-mcp"
+description = "Model Context Protocol (MCP) server over stdio for openbim projects"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "bim_mcp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bim-mcp"
+path = "src/main.rs"
+
+[dependencies]
+bim-arch = { path = "../engines/arch" }
+bim-cli = { path = "../bim-cli" }
+bim-codes = { path = "../standards/codes" }
+bim-draw = { path = "../bim-draw" }
+bim-mep = { path = "../engines/mep" }
+bim-model = { path = "../bim-model" }
+bim-plugin = { path = "../bim-plugin" }
+bim-query = { path = "../bim-query" }
+bim-struct = { path = "../engines/structural", features = ["engine"] }
+serde_json = { version = "=1.0.140", features = ["preserve_order"] }

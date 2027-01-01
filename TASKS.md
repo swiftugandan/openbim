@@ -396,7 +396,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Crate `bim-query`: parser for the language in spec/mcp.md, stratification (reject unstratifiable negation with an error), semi-naive bottom-up evaluation, the built-in relations derived from the document and engines. `bim query <dir> <program-file> <atom> --json` prints `{"rows": …}`. Judge compares with networkx (transitive closure, adjacency, reachability) on generated buildings and checks semi-naive and naive evaluation agree.
   - Details: `bim query --json` rows are sorted and deduplicated exactly as the MCP `query` tool's. `bim query … --naive` evaluates by naive bottom-up iteration (reference mode) and prints identical rows. Rows hold the query atom's arguments in order; strings and ids (`_name`) are JSON strings, numbers JSON numbers; numeric constants match Num values by numeric equality (`3` matches `3.0`). A program that fails to parse or cannot be stratified exits 2. `bears_on`: Slab→Beam for each beam receiving tributary area from the slab; Beam→Column for each column whose `top` level is the beam's level and whose axis meets the beam at a node; Column→Column for the column directly below (same x, y, its `top` = this one's `base`); Column→Support for a Support at the column base. `bounds(Wall, Room)` holds only for walls with a centreline segment on the room's boundary (dangling walls bound nothing). `feeds` uses the solved flow sign.
 
-- [ ] T6.2: MCP server over stdio
+- [x] T6.2: MCP server over stdio
   - Files: Cargo.toml, Cargo.lock, crates/bim-mcp/
   - Opens: T6.1, T4.7, T5.7, T2.8
   - Needs: .oracles/node/node_modules/@modelcontextprotocol/sdk
