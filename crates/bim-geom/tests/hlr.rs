@@ -1259,3 +1259,157 @@ fn degenerate_inputs() {
     let q = v.project(p3(2.0, 5.0, 3.0)).unwrap();
     assert!((q.x - 2.0).abs() < 1e-15 && (q.y - 3.0).abs() < 1e-15, "{q:?}");
 }
+
+#[test]
+fn unwelded_closed_and_degenerate_face_solids_match_manifold_cube() {
+    let base = cube();
+    let v = view(-0.31, -0.52, -0.79);
+    let want = hlr(&[base.clone()], &v);
+
+    // Duplicate vertices per face so every half-edge has twin = None, yet ∂S = 0 geometrically.
+    let mut pts = Vec::new();
+    let mut faces = Vec::new();
+    for f in &base.faces {
+        let lp = base.loop_vertices(f.loops[0]);
+        let start = pts.len();
+        for vi in lp {
+            pts.push(base.vertices[vi].point);
+        }
+        faces.push(vec![(start..pts.len()).collect()]);
+    }
+    let unwelded = Solid::from_faces(pts, faces);
+    assert!(!unwelded.is_closed_manifold());
+    assert!(unwelded.half_edges.iter().all(|he| he.twin.is_none()));
+    let got_unwelded = hlr(&[unwelded], &v);
+    assert_eq!(got_unwelded, want);
+
+    // Add a zero-area degenerate face (collinear triangle) to a closed cube.
+    let mut dpts: Vec<Point3> = base.vertices.iter().map(|vx| vx.point).collect();
+    let mut dfaces: Vec<Vec<Vec<usize>>> = base
+        .faces
+        .iter()
+        .map(|f| f.loops.iter().map(|&h| base.loop_vertices(h)).collect())
+        .collect();
+    let i0 = dpts.len();
+    dpts.extend([p3(0.0, 0.0, 0.0), p3(0.5, 0.0, 0.0), p3(1.0, 0.0, 0.0)]);
+    dfaces.push(vec![vec![i0, i0 + 1, i0 + 2]]);
+    let with_degen = Solid::from_faces(dpts, dfaces);
+    assert!(!with_degen.is_closed_manifold());
+    let got_degen = hlr(&[with_degen], &v);
+    assert_eq!(got_degen.visible.len(), want.visible.len());
+    // The degenerate triangle's vertex at (0.5, 0, 0) is a feature-edge endpoint that splits the
+    // cube's hidden (0, 0, 0)-(1, 0, 0) edge, preserving the exact visible and hidden lengths.
+    assert!(got_degen.hidden.len() >= want.hidden.len());
+    assert!(close(total(&got_degen.visible), total(&want.visible)));
+    assert!(close(total(&got_degen.hidden), total(&want.hidden)));
+}
+
+#[test]
+fn open_shell_virtual_cap_matches_ray_oracle() {
+    // Open unit cube missing its bottom face (z = 0), with a small probe box below it so rays
+    // pass both inside the open cavity (winding > 0.5) and outside/below the missing face
+    // (winding < 0.5), exercising the Stokes virtual-cap path.
+    let base = cube();
+    let pts: Vec<Point3> = base.vertices.iter().map(|vx| vx.point).collect();
+    let faces: Vec<Vec<Vec<usize>>> = base
+        .faces
+        .iter()
+        .filter(|f| {
+            let lp = base.loop_vertices(f.loops[0]);
+            !lp.iter().all(|&vi| base.vertices[vi].point.z.abs() < 1e-12)
+        })
+        .map(|f| f.loops.iter().map(|&h| base.loop_vertices(h)).collect())
+        .collect();
+    assert_eq!(faces.len(), 5);
+    let open = Solid::from_faces(pts, faces);
+    assert!(!open.is_closed_manifold());
+
+    let probe = prism(rect(0.2, 0.2, 0.8, 0.8), vec![], -1.0, 0.5);
+    let solids = vec![open, probe];
+    let mut raw_edges: Vec<(Point3, Vec3, f64, f64)> = Vec::new();
+    for s in &solids {
+        for (h, he) in s.half_edges.iter().enumerate() {
+            if matches!(he.twin, Some(t) if t < h) {
+                continue;
+            }
+            let a = s.vertices[he.origin].point;
+            let b = s.vertices[s.half_edges[he.next].origin].point;
+            let t = (b - a).normalized().unwrap();
+            raw_edges.push((a, t, 0.0, (b - a).norm()));
+        }
+    }
+    let mut rng = Rng(4242);
+    for _ in 0..8 {
+        let v = random_view(&mut rng);
+        let res = hlr(&solids, &v);
+        all_finite(&res);
+        let [d, _, _] = v.frame().unwrap();
+        let g2: Vec<(Point2, Point2)> = raw_edges
+            .iter()
+            .map(|&(o, t, _, _)| {
+                let o2 = v.project(o).unwrap();
+                let p2 = v.project(o + t).unwrap();
+                (o2, Point2::new(p2.x - o2.x, p2.y - o2.y))
+            })
+            .collect();
+        for (hidden, segs) in [(false, &res.visible), (true, &res.hidden)] {
+            for seg in segs {
+                let dir = Point2::new(seg.b.x - seg.a.x, seg.b.y - seg.a.y);
+                let (gi, s0, s1, _) = g2
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(gi, &(o2, t2))| {
+                        let (s0, s1) = on_line(seg, o2, t2)?;
+                        let (_, _, u0, u1) = raw_edges[gi];
+                        if s0 < u0 - 1e-7 || s1 > u1 + 1e-7 {
+                            return None;
+                        }
+                        let skew = (dir.x * t2.y - dir.y * t2.x).abs() / (len(seg) * t2.x.hypot(t2.y));
+                        Some((gi, s0, s1, skew))
+                    })
+                    .min_by(|a, b| a.3.total_cmp(&b.3))
+                    .unwrap();
+                let (o, t, _, _) = raw_edges[gi];
+                let p = o + t * (0.5 * (s0 + s1));
+                assert_eq!(occluded(&solids, p, -d), hidden, "{seg:?} wrong at midpoint {p:?}");
+            }
+        }
+    }
+    // Also test looking straight up (+z) through the missing bottom face.
+    let v = OrthoView::new(Vec3::new(0.0, 0.0, -1.0), Vec3::Y);
+    let res = hlr(&solids, &v);
+    all_finite(&res);
+    assert!(!res.visible.is_empty());
+}
+
+#[test]
+fn shallow_angle_face_matches_ray_oracle() {
+    // A cube viewed almost edge-on (|n·w| ~ 1e-6 > 1e-9).
+    let base = cube();
+    let probe = prism(rect(0.2, 0.2, 0.8, 0.8), vec![], -2.0, 0.5);
+    let solids = vec![base, probe];
+    let v = OrthoView::new(Vec3::new(1.0, 1e-6, 0.0), Vec3::Z);
+    let res = hlr(&solids, &v);
+    all_finite(&res);
+    let [d, _, _] = v.frame().unwrap();
+    let groups = line_groups(&solids);
+    let g2: Vec<(Point2, Point2)> = groups
+        .iter()
+        .map(|g| {
+            let o2 = v.project(g.o).unwrap();
+            let p2 = v.project(g.o + g.t).unwrap();
+            (o2, Point2::new(p2.x - o2.x, p2.y - o2.y))
+        })
+        .collect();
+    for (hidden, segs) in [(false, &res.visible), (true, &res.hidden)] {
+        for seg in segs {
+            let matched = g2.iter().enumerate().any(|(gi, &(o2, t2))| {
+                let Some((s0, s1)) = on_line(seg, o2, t2) else { return false };
+                let g = &groups[gi];
+                g.union.iter().any(|&(u0, u1)| s0 >= u0 - 1e-7 && s1 <= u1 + 1e-7)
+                    && occluded(&solids, g.o + g.t * (0.5 * (s0 + s1)), -d) == hidden
+            });
+            assert!(matched, "{seg:?} (hidden={hidden}) disagrees with oracle");
+        }
+    }
+}
