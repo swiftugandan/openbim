@@ -356,6 +356,7 @@ fn snap(sc: &RenderScene) -> Snap {
             (BufferKind::Normals, f(sc.normals())),
             (BufferKind::Indices, sc.indices().to_vec()),
             (BufferKind::TriangleEntity, sc.triangle_entity().to_vec()),
+            (BufferKind::TriangleMaterial, sc.triangle_material().to_vec()),
             (BufferKind::Instances, f(sc.instances())),
             (BufferKind::InstanceMesh, sc.instance_mesh().to_vec()),
             (BufferKind::InstanceEntity, sc.instance_entity().to_vec()),
@@ -369,7 +370,7 @@ fn slots_of(sc: &RenderScene, e: u32, kind: BufferKind) -> BTreeSet<usize> {
     match kind {
         BufferKind::Positions | BufferKind::Normals => tris.iter().flat_map(|&t| (0..3).map(move |k| t * 3 + k)).flat_map(|k| { let v = sc.indices()[k] as usize; [3 * v, 3 * v + 1, 3 * v + 2] }).collect(),
         BufferKind::Indices => tris.iter().flat_map(|&t| [3 * t, 3 * t + 1, 3 * t + 2]).collect(),
-        BufferKind::TriangleEntity => tris.into_iter().collect(),
+        BufferKind::TriangleEntity | BufferKind::TriangleMaterial => tris.into_iter().collect(),
         BufferKind::Instances => (16 * i..16 * i + 16).collect(),
         BufferKind::InstanceMesh | BufferKind::InstanceEntity => [i].into_iter().collect(),
     }

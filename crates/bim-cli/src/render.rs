@@ -1,18 +1,21 @@
 //! `bim render <dir> --eye x,y,z --target x,y,z --size WxH [--out f.png] [--section-box x0,y0,z0,x1,y1,z1] [--ids ids.png] [--no-ssao] [--pick px,py]`.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::Path;
 
+use bim_doc::{Document, EntityId, Value};
 use bim_model::Model;
 use bim_render::gpu::{encode_rgb_png, render_scene, Camera, RenderOptions};
-use bim_render::RenderScene;
+use bim_render::{hatch_pattern_id, EntityMeta, MaterialUniform, RenderScene, VisibilityFilter};
+use bim_schema::{kind_discipline, Discipline};
 
 use crate::geometry::write_atomically;
 use crate::project::Project;
 use crate::CliError;
 
-const FORM: &str = "render <dir> --eye x,y,z --target x,y,z --size WxH --out f.png [--section-box x0,y0,z0,x1,y1,z1] [--ids ids.png] [--no-ssao] [--pick px,py]";
+const FORM: &str = "render <dir> --eye x,y,z --target x,y,z --size WxH [--out f.png] [--ids ids.png] [--pick px,py] [--section-box x0,y0,z0,x1,y1,z1] [--fov <deg>] [--ortho <height_m>] [--sun <az_deg>,<el_deg>] [--style realistic|clay|technical] [--quality interactive|presentation] [--discipline <list>] [--hide-kinds <list>] [--no-ssao]";
 
 /// Executes `bim render`.
 pub(crate) fn render(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliError> {
@@ -26,6 +29,13 @@ pub(crate) fn render(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliEr
     let mut ids_path: Option<&OsString> = None;
     let mut section_arg: Option<&OsString> = None;
     let mut pick_arg: Option<&OsString> = None;
+    let mut fov_arg: Option<&OsString> = None;
+    let mut ortho_arg: Option<&OsString> = None;
+    let mut sun_arg: Option<&OsString> = None;
+    let mut style_arg: Option<&OsString> = None;
+    let mut quality_arg: Option<&OsString> = None;
+    let mut discipline_arg: Option<&OsString> = None;
+    let mut hide_kinds_arg: Option<&OsString> = None;
     let mut no_ssao = false;
 
     let mut it = args.iter();
@@ -38,6 +48,13 @@ pub(crate) fn render(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliEr
             Some("--ids") => set_once(&mut ids_path, it.next(), "--ids", &usage)?,
             Some("--section-box") => set_once(&mut section_arg, it.next(), "--section-box", &usage)?,
             Some("--pick") => set_once(&mut pick_arg, it.next(), "--pick", &usage)?,
+            Some("--fov") => set_once(&mut fov_arg, it.next(), "--fov", &usage)?,
+            Some("--ortho") => set_once(&mut ortho_arg, it.next(), "--ortho", &usage)?,
+            Some("--sun") => set_once(&mut sun_arg, it.next(), "--sun", &usage)?,
+            Some("--style") => set_once(&mut style_arg, it.next(), "--style", &usage)?,
+            Some("--quality") => set_once(&mut quality_arg, it.next(), "--quality", &usage)?,
+            Some("--discipline") => set_once(&mut discipline_arg, it.next(), "--discipline", &usage)?,
+            Some("--hide-kinds") => set_once(&mut hide_kinds_arg, it.next(), "--hide-kinds", &usage)?,
             Some("--no-ssao") => {
                 if no_ssao {
                     return Err(usage("`--no-ssao` given twice".into()));
@@ -79,6 +96,71 @@ pub(crate) fn render(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliEr
         Some(v) => Some(parse_pick(v, width, height, &usage)?),
         None => None,
     };
+    let fov = match fov_arg {
+        Some(v) => {
+            let [deg] = parse_f64_tuple::<1>(v, "--fov", &usage)?;
+            if !(deg > 0.0 && deg < 180.0) {
+                return Err(usage("`--fov` must be in (0, 180)".into()));
+            }
+            Some(deg)
+        }
+        None => None,
+    };
+    if let Some(v) = ortho_arg {
+        let [h] = parse_f64_tuple::<1>(v, "--ortho", &usage)?;
+        if h <= 0.0 {
+            return Err(usage("`--ortho` height must be positive".into()));
+        }
+    }
+    if let Some(v) = sun_arg {
+        let _ = parse_f64_tuple::<2>(v, "--sun", &usage)?;
+    }
+    if let Some(v) = style_arg {
+        let s = v.to_str().ok_or_else(|| usage("`--style` is not valid UTF-8".into()))?;
+        if !matches!(s, "realistic" | "clay" | "technical") {
+            return Err(usage(format!("`--style` expects realistic|clay|technical, got `{s}`")));
+        }
+    }
+    if let Some(v) = quality_arg {
+        let q = v.to_str().ok_or_else(|| usage("`--quality` is not valid UTF-8".into()))?;
+        if !matches!(q, "interactive" | "presentation") {
+            return Err(usage(format!("`--quality` expects interactive|presentation, got `{q}`")));
+        }
+    }
+    let disciplines = match discipline_arg {
+        Some(v) => {
+            let s = v.to_str().ok_or_else(|| usage("`--discipline` is not valid UTF-8".into()))?;
+            let mut set = BTreeSet::new();
+            for part in s.split(',') {
+                let item = part.trim();
+                let Some(d) = Discipline::parse(item) else {
+                    return Err(usage(format!("unknown discipline `{item}`")));
+                };
+                set.insert(d.name().to_string());
+            }
+            if set.is_empty() {
+                return Err(usage("`--discipline` list must not be empty".into()));
+            }
+            Some(set)
+        }
+        None => None,
+    };
+    let hide_kinds = match hide_kinds_arg {
+        Some(v) => {
+            let s = v.to_str().ok_or_else(|| usage("`--hide-kinds` is not valid UTF-8".into()))?;
+            let mut set = BTreeSet::new();
+            for part in s.split(',') {
+                let item = part.trim();
+                if item.is_empty() {
+                    return Err(usage("`--hide-kinds` contains an empty entry".into()));
+                }
+                set.insert(item.to_string());
+            }
+            set
+        }
+        None => BTreeSet::new(),
+    };
+
     if out_path.is_none() && ids_path.is_none() && pick.is_none() {
         return Err(usage("one of `--out`, `--ids`, or `--pick` is required".into()));
     }
@@ -96,22 +178,57 @@ pub(crate) fn render(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliEr
     }
 
     let project = Project::open(Path::new(dir))?;
-    let model = Model::compile(&project.doc);
+    let model = Model::compile_with_kinds(&project.doc, &project.kinds);
+
+    let mat_uniforms: Vec<MaterialUniform> = model
+        .materials
+        .iter()
+        .map(|m| MaterialUniform {
+            base_color: m.base_color,
+            roughness: m.roughness,
+            metallic: m.metallic,
+            transmission: m.transmission,
+            hatch: hatch_pattern_id(&m.hatch_pattern) as f32,
+        })
+        .collect();
 
     let mut scene = RenderScene::new();
+    scene.set_materials(&mat_uniforms);
+    let vis_filter = VisibilityFilter {
+        disciplines,
+        hide_kinds,
+        hide_levels: BTreeSet::new(),
+    };
+    if !vis_filter.is_empty() {
+        scene.set_visibility(vis_filter);
+    }
     for el in &model.elements {
         if el.mesh.triangles.is_empty() {
             continue;
         }
-        let solid = el.mesh.to_solid();
-        scene.set_entity(el.id, &solid);
+        let meta = EntityMeta {
+            discipline: kind_discipline(&el.kind).name().to_string(),
+            kind: el.kind.clone(),
+            level: element_level(&project.doc, el.id).map(|lid| project.name(lid)),
+        };
+        scene.set_mesh_with_materials(
+            el.id,
+            &el.mesh.positions,
+            &el.mesh.triangles,
+            &el.mesh.material_ids,
+            meta,
+        );
     }
     scene.flush();
 
+    let mut camera = Camera::new(eye, target);
+    if let Some(deg) = fov {
+        camera.fovy_deg = deg;
+    }
     let opts = RenderOptions {
         width,
         height,
-        camera: Camera::new(eye, target),
+        camera,
         section_box,
         ssao: !no_ssao,
     };
@@ -134,6 +251,33 @@ pub(crate) fn render(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliEr
         }
     }
     Ok(0)
+}
+
+fn element_level(doc: &Document, id: EntityId) -> Option<EntityId> {
+    let mut cur = doc.get(id)?;
+    for _ in 0..4 {
+        for key in ["level", "base"] {
+            if let Some(Value::Ref(lid)) = cur.props.get(key) {
+                if doc.get(*lid).is_some_and(|e| e.kind == "Level") {
+                    return Some(*lid);
+                }
+            }
+        }
+        let parent = match cur.kind.as_str() {
+            "Opening" | "Foundation" | "SlabOpening" => cur.props.get("host"),
+            "RoofPlane" => cur.props.get("roof"),
+            "StairFlight" | "StairLanding" | "Railing" => cur.props.get("stair"),
+            _ => None,
+        };
+        match parent {
+            Some(Value::Ref(pid)) => {
+                let Some(next) = doc.get(*pid) else { break };
+                cur = next;
+            }
+            _ => break,
+        }
+    }
+    None
 }
 
 fn set_once<'a>(

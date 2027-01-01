@@ -544,7 +544,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
 
 ## M10 Physically-based rendering and binary GLB
 
-- [ ] T10.1: Material-indexed `RenderScene`, zero-copy `bim-wasm` material views & `bim render` plugin fix
+- [x] T10.1: Material-indexed `RenderScene`, zero-copy `bim-wasm` material views & `bim render` plugin fix
   - Files: spec/web.md, Cargo.lock, crates/bim-render/src/lib.rs, crates/bim-render/src/congruence.rs, crates/bim-wasm/, packages/bim-wasm/, crates/bim-cli/src/render.rs
   - Opens: T9.1, T7.5
   - Verification: bash judges/T10.1.sh

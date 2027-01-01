@@ -65,7 +65,12 @@ webJs = replaceOnce(
 webJs = replaceOnce(
   webJs,
   "export { initSync, __wbg_init as default };\n",
-  "export { initSync, memory, __wbg_init as default };\n",
+  "if (typeof process !== \"undefined\" && process.versions?.node && typeof process.getBuiltinModule === \"function\") {\n" +
+    "  const __fs = process.getBuiltinModule(\"node:fs\");\n" +
+    "  const __url = process.getBuiltinModule(\"node:url\");\n" +
+    "  initSync({ module: __fs.readFileSync(__url.fileURLToPath(new URL(\"bim_wasm_bg.wasm\", import.meta.url))) });\n" +
+    "}\n" +
+    "export { initSync, memory, __wbg_init as default };\n",
   webJsPath
 );
 fs.writeFileSync(webJsPath, webJs);

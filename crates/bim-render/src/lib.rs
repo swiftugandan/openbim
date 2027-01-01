@@ -14,15 +14,118 @@ mod bvh;
 mod congruence;
 pub mod gpu;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
 
 use bim_doc::EntityId;
 use bim_geom::{Point3, Solid, Vec3};
 use bim_spatial::Aabb;
+use bytemuck::{Pod, Zeroable};
 
 pub use bvh::Frustum;
 use bvh::InstanceBvh;
 use congruence::{mul_mat3_vec, pack_transform_f32, FamilyRegistry, Mat3, PreparedSolid};
+
+/// Allowed drafting hatch pattern names (`spec/schema.md`), ordered identically to `bim-model`.
+pub const HATCH_PATTERNS: [&str; 8] = [
+    "ansi31",
+    "brick",
+    "concrete",
+    "insulation",
+    "wood",
+    "glass",
+    "steel",
+    "solid",
+];
+
+/// Maps a hatch pattern name to its compact numeric ID (`0..8`, defaulting to `0` for `ansi31`).
+#[inline]
+pub fn hatch_pattern_id(name: &str) -> u32 {
+    HATCH_PATTERNS
+        .iter()
+        .position(|&h| h == name)
+        .unwrap_or(0) as u32
+}
+
+/// Packed GPU/WASM PBR material record (`8` `f32`s = `32` bytes: `base_color` linear RGBA,
+/// `roughness`, `metallic`, `transmission`, `hatch` pattern index).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct MaterialUniform {
+    pub base_color: [f32; 4],
+    pub roughness: f32,
+    pub metallic: f32,
+    pub transmission: f32,
+    pub hatch: f32,
+}
+
+impl MaterialUniform {
+    /// Number of `f32` scalars per packed material entry (`spec/web.md`).
+    pub const STRIDE: usize = 8;
+
+    /// Whether triangles using this material belong to the transmissive/alpha pass.
+    #[inline]
+    pub fn is_transmissive(&self) -> bool {
+        self.transmission > 0.0 || self.base_color[3] < 1.0
+    }
+}
+
+impl Default for MaterialUniform {
+    fn default() -> Self {
+        Self {
+            base_color: [0.8, 0.8, 0.8, 1.0],
+            roughness: 0.75,
+            metallic: 0.0,
+            transmission: 0.0,
+            hatch: 0.0,
+        }
+    }
+}
+
+/// Metadata associated with an entity in [`RenderScene`] for visibility filtering.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EntityMeta {
+    pub discipline: String,
+    pub kind: String,
+    pub level: Option<String>,
+}
+
+/// Visibility filter (`disciplines`, `hideKinds`, `hideLevels`) masking entities in [`RenderScene`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VisibilityFilter {
+    /// When `Some`, only entities whose `discipline` is contained in this allowlist remain visible.
+    pub disciplines: Option<BTreeSet<String>>,
+    /// Entity kinds (`"Opening"`, `"Column"`, `"oracle:Block"`, …) to hide.
+    pub hide_kinds: BTreeSet<String>,
+    /// Level names/identifiers (`"L2"`, …) whose hosted/contained entities are hidden.
+    pub hide_levels: BTreeSet<String>,
+}
+
+impl VisibilityFilter {
+    /// True when no discipline, kind, or level filter is active.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.disciplines.is_none() && self.hide_kinds.is_empty() && self.hide_levels.is_empty()
+    }
+
+    /// Evaluates whether an entity with `meta` passes this visibility mask.
+    pub fn is_visible(&self, meta: &EntityMeta) -> bool {
+        if let Some(allowed) = &self.disciplines {
+            if !allowed.contains(&meta.discipline) {
+                return false;
+            }
+        }
+        if !meta.kind.is_empty() && self.hide_kinds.contains(&meta.kind) {
+            return false;
+        }
+        if let Some(lvl) = &meta.level {
+            if self.hide_levels.contains(lvl) {
+                return false;
+            }
+        }
+        true
+    }
+}
 
 /// Identifies which render buffer slice a [`DirtyRange`] indexes into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -31,16 +134,18 @@ pub enum BufferKind {
     Normals,
     Indices,
     TriangleEntity,
+    TriangleMaterial,
     Instances,
     InstanceMesh,
     InstanceEntity,
 }
 
-const ALL_KINDS: [BufferKind; 7] = [
+const ALL_KINDS: [BufferKind; 8] = [
     BufferKind::Positions,
     BufferKind::Normals,
     BufferKind::Indices,
     BufferKind::TriangleEntity,
+    BufferKind::TriangleMaterial,
     BufferKind::Instances,
     BufferKind::InstanceMesh,
     BufferKind::InstanceEntity,
@@ -53,9 +158,10 @@ fn kind_slot(kind: BufferKind) -> usize {
         BufferKind::Normals => 1,
         BufferKind::Indices => 2,
         BufferKind::TriangleEntity => 3,
-        BufferKind::Instances => 4,
-        BufferKind::InstanceMesh => 5,
-        BufferKind::InstanceEntity => 6,
+        BufferKind::TriangleMaterial => 4,
+        BufferKind::Instances => 5,
+        BufferKind::InstanceMesh => 6,
+        BufferKind::InstanceEntity => 7,
     }
 }
 
@@ -71,6 +177,9 @@ pub struct DirtyRange {
 struct EntitySlot {
     id: EntityId,
     instance: usize,
+    meta: EntityMeta,
+    visible: bool,
+    geom_state: Option<(u32, Mat3, Vec3)>,
     /// Owned contiguous vertex index runs (`(start_vert, end_vert)`).
     vert_runs: Vec<(usize, usize)>,
     /// Owned contiguous triangle index runs (`(start_tri, end_tri)`).
@@ -84,6 +193,9 @@ impl EntitySlot {
         Self {
             id,
             instance,
+            meta: EntityMeta::default(),
+            visible: true,
+            geom_state: None,
             vert_runs: Vec::new(),
             tri_runs: Vec::new(),
             allocated_tris_written: 0,
@@ -113,7 +225,7 @@ impl EntitySlot {
 
 #[derive(Default)]
 struct DirtyCollector {
-    runs: [Vec<(usize, usize)>; 7],
+    runs: [Vec<(usize, usize)>; 8],
 }
 
 impl DirtyCollector {
@@ -153,22 +265,31 @@ impl DirtyCollector {
 #[derive(Debug, Clone)]
 enum PendingGeom {
     Prepared(PreparedSolid),
-    Mesh { positions: Vec<Point3>, triangles: Vec<[u32; 3]> },
+    Mesh {
+        positions: Vec<Point3>,
+        triangles: Vec<[u32; 3]>,
+        material_ids: Vec<u32>,
+    },
 }
 
-/// CPU scene holding tessellated world buffers, proper-rigid family instancing buffers, and a
-/// BVH over per-instance world AABBs.
-#[derive(Debug, Clone, Default)]
+/// CPU scene holding tessellated world buffers, per-triangle material indices, PBR material
+/// uniform table, visibility masking, proper-rigid family instancing buffers, and a BVH over
+/// per-instance world AABBs.
+#[derive(Debug, Clone)]
 pub struct RenderScene {
     id_to_index: HashMap<EntityId, u32>,
     entities: Vec<EntitySlot>,
     pending: BTreeMap<u32, PendingGeom>,
+    pending_vis: BTreeSet<u32>,
+    visibility: VisibilityFilter,
+    materials: Vec<MaterialUniform>,
     families: FamilyRegistry,
 
     positions: Vec<f32>,
     normals: Vec<f32>,
     indices: Vec<u32>,
     triangle_entity: Vec<u32>,
+    triangle_material: Vec<u32>,
 
     instances: Vec<f32>,
     instance_mesh: Vec<u32>,
@@ -178,8 +299,32 @@ pub struct RenderScene {
     bvh: InstanceBvh,
 }
 
+impl Default for RenderScene {
+    fn default() -> Self {
+        Self {
+            id_to_index: HashMap::new(),
+            entities: Vec::new(),
+            pending: BTreeMap::new(),
+            pending_vis: BTreeSet::new(),
+            visibility: VisibilityFilter::default(),
+            materials: vec![MaterialUniform::default()],
+            families: FamilyRegistry::default(),
+            positions: Vec::new(),
+            normals: Vec::new(),
+            indices: Vec::new(),
+            triangle_entity: Vec::new(),
+            triangle_material: Vec::new(),
+            instances: Vec::new(),
+            instance_mesh: Vec::new(),
+            instance_entity: Vec::new(),
+            instance_bounds: Vec::new(),
+            bvh: InstanceBvh::default(),
+        }
+    }
+}
+
 impl RenderScene {
-    /// Creates an empty render scene.
+    /// Creates an empty render scene initialized with the default material at index `0`.
     pub fn new() -> Self {
         Self::default()
     }
@@ -192,16 +337,60 @@ impl RenderScene {
         self.normals.reserve(verts * 3);
         self.indices.reserve(tris * 3);
         self.triangle_entity.reserve(tris);
+        self.triangle_material.reserve(tris);
         self.instances.reserve(entities * 16);
         self.instance_mesh.reserve(entities);
         self.instance_entity.reserve(entities);
         self.instance_bounds.reserve(entities);
     }
 
-    /// Inserts a new entity (appending the next stable entity index) or stages a replacement for
-    /// an existing entity. Call [`RenderScene::flush`] to apply staged updates to the buffers.
-    pub fn set_entity(&mut self, id: EntityId, solid: &Solid) {
-        let idx = match self.id_to_index.get(&id) {
+    /// Replaces the scene's PBR material uniform table (keeping `[MaterialUniform::default()]` if
+    /// `materials` is empty so material index `0` is always valid).
+    pub fn set_materials(&mut self, materials: &[MaterialUniform]) {
+        if materials.is_empty() {
+            self.materials.clear();
+            self.materials.push(MaterialUniform::default());
+        } else {
+            self.materials.clear();
+            self.materials.extend_from_slice(materials);
+        }
+    }
+
+    /// Returns the typed PBR material uniform table (`len() >= 1`).
+    pub fn material_uniforms(&self) -> &[MaterialUniform] {
+        &self.materials
+    }
+
+    /// Returns the packed PBR material float slice (`8` floats per material: `base_color` RGBA,
+    /// `roughness`, `metallic`, `transmission`, `hatch`).
+    pub fn materials(&self) -> &[f32] {
+        bytemuck::cast_slice(&self.materials)
+    }
+
+    /// Updates the active visibility filter, staging minimal buffer updates for any entity whose
+    /// effective visibility changes on the next [`RenderScene::flush`].
+    pub fn set_visibility(&mut self, filter: VisibilityFilter) {
+        if self.visibility == filter {
+            return;
+        }
+        self.visibility = filter;
+        for (idx, slot) in self.entities.iter().enumerate() {
+            let want = self.visibility.is_visible(&slot.meta);
+            if want != slot.visible || slot.geom_state.is_none() {
+                self.pending_vis.insert(idx as u32);
+            } else {
+                self.pending_vis.remove(&(idx as u32));
+            }
+        }
+    }
+
+    /// Returns the currently active visibility filter.
+    pub fn visibility(&self) -> &VisibilityFilter {
+        &self.visibility
+    }
+
+    fn ensure_slot(&mut self, id: EntityId) -> u32 {
+        match self.id_to_index.get(&id) {
             Some(&i) => i,
             None => {
                 let i = self.entities.len() as u32;
@@ -209,72 +398,187 @@ impl RenderScene {
                 self.entities.push(EntitySlot::new(id, i as usize));
                 i
             }
-        };
-        let prepared = PreparedSolid::from_solid(solid);
+        }
+    }
+
+    /// Updates visibility metadata (`discipline`, `kind`, `level`) for `id`.
+    pub fn set_entity_meta(&mut self, id: EntityId, meta: EntityMeta) {
+        let idx = self.ensure_slot(id);
+        let slot = &mut self.entities[idx as usize];
+        if slot.meta != meta {
+            slot.meta = meta;
+            let want = self.visibility.is_visible(&slot.meta);
+            if want != slot.visible {
+                self.pending_vis.insert(idx);
+            }
+        }
+    }
+
+    /// Inserts a new entity (appending the next stable entity index) or stages a replacement for
+    /// an existing entity with default material `0`. Call [`RenderScene::flush`] to apply staged
+    /// updates to the buffers.
+    pub fn set_entity(&mut self, id: EntityId, solid: &Solid) {
+        self.set_entity_with_material(id, solid, 0, EntityMeta::default());
+    }
+
+    /// Inserts or replaces an entity from a [`Solid`] with uniform `material_id` and visibility `meta`.
+    pub fn set_entity_with_material(
+        &mut self,
+        id: EntityId,
+        solid: &Solid,
+        material_id: u32,
+        meta: EntityMeta,
+    ) {
+        let idx = self.ensure_slot(id);
+        self.entities[idx as usize].meta = meta;
+        let is_trans = self
+            .materials
+            .get(material_id as usize)
+            .is_some_and(|m| m.is_transmissive());
+        let prepared = PreparedSolid::from_solid_with_material(solid, material_id, is_trans);
         self.pending.insert(idx, PendingGeom::Prepared(prepared));
     }
 
     /// Fast path inserting or replacing an entity directly from an indexed triangle mesh without
     /// constructing an intermediate half-edge [`Solid`].
     pub fn set_mesh(&mut self, id: EntityId, positions: &[Point3], triangles: &[[u32; 3]]) {
-        let idx = match self.id_to_index.get(&id) {
-            Some(&i) => i,
-            None => {
-                let i = self.entities.len() as u32;
-                self.id_to_index.insert(id, i);
-                self.entities.push(EntitySlot::new(id, i as usize));
-                i
-            }
-        };
+        let idx = self.ensure_slot(id);
         self.pending.insert(
             idx,
             PendingGeom::Mesh {
                 positions: positions.to_vec(),
                 triangles: triangles.to_vec(),
+                material_ids: Vec::new(),
             },
         );
     }
 
-    /// Applies all staged entity changes, updates the BVH, and returns minimal dirty ranges
-    /// covering every modified element (and no elements belonging to unchanged entities).
+    /// Fast path inserting or replacing a multi-material entity directly from an indexed triangle
+    /// mesh, per-triangle `material_ids`, and visibility `meta`.
+    pub fn set_mesh_with_materials(
+        &mut self,
+        id: EntityId,
+        positions: &[Point3],
+        triangles: &[[u32; 3]],
+        material_ids: &[u32],
+        meta: EntityMeta,
+    ) {
+        let idx = self.ensure_slot(id);
+        self.entities[idx as usize].meta = meta;
+        self.pending.insert(
+            idx,
+            PendingGeom::Mesh {
+                positions: positions.to_vec(),
+                triangles: triangles.to_vec(),
+                material_ids: material_ids.to_vec(),
+            },
+        );
+    }
+
+    /// Applies all staged entity and visibility changes, updates the BVH, and returns minimal
+    /// dirty ranges covering every modified element (and no elements belonging to unchanged entities).
     pub fn flush(&mut self) -> Vec<DirtyRange> {
-        if self.pending.is_empty() {
+        if self.pending.is_empty() && self.pending_vis.is_empty() {
             return Vec::new();
         }
-        let pending = std::mem::take(&mut self.pending);
+        let mut pending = std::mem::take(&mut self.pending);
+        let pending_vis = std::mem::take(&mut self.pending_vis);
+
+        let mut work_ids: Vec<u32> = pending.keys().copied().collect();
+        if !pending_vis.is_empty() {
+            for idx in pending_vis {
+                if !pending.contains_key(&idx) {
+                    work_ids.push(idx);
+                }
+            }
+            work_ids.sort_unstable();
+        }
+
         let mut dirty = DirtyCollector::default();
-        let mut changed_instances = Vec::with_capacity(pending.len());
+        let mut changed_instances = Vec::with_capacity(work_ids.len());
         let mut vert_map: Vec<u32> = Vec::new();
         let mut tri_slots: Vec<usize> = Vec::new();
 
-        for (ent_idx, geom) in pending {
+        for ent_idx in work_ids {
+            let geom_opt = pending.remove(&ent_idx);
             let inst_existing = self.entities[ent_idx as usize].instance;
-            let (fam_id, rot, trans): (u32, Mat3, Vec3) = match geom {
-                PendingGeom::Prepared(prepared) => self.families.find_or_insert(prepared),
-                PendingGeom::Mesh { positions, triangles } => {
-                    let fast = if inst_existing < self.instance_mesh.len() {
-                        let old_fam = self.instance_mesh[inst_existing];
-                        let mb = inst_existing * 16;
-                        let m = &self.instances[mb..mb + 16];
-                        let rot = [
-                            [m[0] as f64, m[4] as f64, m[8] as f64],
-                            [m[1] as f64, m[5] as f64, m[9] as f64],
-                            [m[2] as f64, m[6] as f64, m[10] as f64],
-                        ];
-                        self.families
-                            .try_match_translation(old_fam, rot, &positions, &triangles)
-                            .map(|t| (old_fam, rot, t))
-                    } else {
-                        None
-                    };
-                    fast.unwrap_or_else(|| self.families.find_or_insert_mesh(&positions, &triangles))
+
+            let resolved = if let Some(geom) = geom_opt {
+                let state: (u32, Mat3, Vec3) = match geom {
+                    PendingGeom::Prepared(prepared) => self.families.find_or_insert(prepared),
+                    PendingGeom::Mesh {
+                        positions,
+                        triangles,
+                        material_ids,
+                    } => {
+                        let fast = if inst_existing < self.instance_mesh.len() {
+                            let old_fam = self.instance_mesh[inst_existing];
+                            let (rot_opt, _) = self.entities[ent_idx as usize]
+                                .geom_state
+                                .filter(|&(f, _, _)| f == old_fam)
+                                .map(|(_, r, t)| (Some(r), t))
+                                .unwrap_or_else(|| {
+                                    let mb = inst_existing * 16;
+                                    let m = &self.instances[mb..mb + 16];
+                                    (
+                                        Some([
+                                            [m[0] as f64, m[4] as f64, m[8] as f64],
+                                            [m[1] as f64, m[5] as f64, m[9] as f64],
+                                            [m[2] as f64, m[6] as f64, m[10] as f64],
+                                        ]),
+                                        Vec3::ZERO,
+                                    )
+                                });
+                            rot_opt.and_then(|rot| {
+                                self.families
+                                    .try_match_translation(
+                                        old_fam,
+                                        rot,
+                                        &positions,
+                                        &triangles,
+                                        &material_ids,
+                                    )
+                                    .map(|t| (old_fam, rot, t))
+                            })
+                        } else {
+                            None
+                        };
+                        fast.unwrap_or_else(|| {
+                            self.families.find_or_insert_mesh_with_materials(
+                                &positions,
+                                &triangles,
+                                &material_ids,
+                                &self.materials,
+                            )
+                        })
+                    }
+                };
+                self.entities[ent_idx as usize].geom_state = Some(state);
+                Some(state)
+            } else {
+                let slot = &self.entities[ent_idx as usize];
+                let want = self.visibility.is_visible(&slot.meta);
+                if want == slot.visible {
+                    continue;
                 }
+                slot.geom_state
             };
+
+            let Some((fam_id, rot, trans)) = resolved else {
+                continue;
+            };
+            let want_vis = self
+                .visibility
+                .is_visible(&self.entities[ent_idx as usize].meta);
             let mesh = self.families.get_mesh(fam_id);
-            let nv = mesh.positions_f64.len();
-            let nt = mesh.indices.len() / 3;
+            let (nv, nt) = if want_vis {
+                (mesh.positions_f64.len(), mesh.indices.len() / 3)
+            } else {
+                (0, 0)
+            };
 
             let slot = &mut self.entities[ent_idx as usize];
+            slot.visible = want_vis;
             let inst = slot.instance;
 
             // Gather existing owned vertex slots up to `nv`.
@@ -350,11 +654,13 @@ impl RenderScene {
                 tri_slots.extend(old_tcount..new_tcount);
                 self.indices.resize(new_tcount * 3, 0);
                 self.triangle_entity.resize(new_tcount, ent_idx);
+                self.triangle_material.resize(new_tcount, 0);
                 dirty.push(BufferKind::Indices, old_tcount * 3, new_tcount * 3);
                 dirty.push(BufferKind::TriangleEntity, old_tcount, new_tcount);
+                dirty.push(BufferKind::TriangleMaterial, old_tcount, new_tcount);
             }
 
-            // Write active triangles.
+            // Write active triangles and per-triangle materials.
             for lt in 0..nt {
                 let t = tri_slots[lt];
                 let base = t * 3;
@@ -363,6 +669,7 @@ impl RenderScene {
                     vert_map[mesh.indices[lt * 3 + 1] as usize],
                     vert_map[mesh.indices[lt * 3 + 2] as usize],
                 ];
+                let mat_id = mesh.triangle_materials[lt];
                 if lt < reused_tris {
                     for c in 0..3 {
                         if self.indices[base + c] != idx[c] {
@@ -374,15 +681,20 @@ impl RenderScene {
                         self.triangle_entity[t] = ent_idx;
                         dirty.push(BufferKind::TriangleEntity, t, t + 1);
                     }
+                    if self.triangle_material[t] != mat_id {
+                        self.triangle_material[t] = mat_id;
+                        dirty.push(BufferKind::TriangleMaterial, t, t + 1);
+                    }
                 } else {
                     self.indices[base] = idx[0];
                     self.indices[base + 1] = idx[1];
                     self.indices[base + 2] = idx[2];
+                    self.triangle_material[t] = mat_id;
                 }
             }
 
-            // On shrink, collapse leftover owned triangles to a degenerate triangle on one of the
-            // entity's own vertices so buffer lengths never shrink and no other entity shifts.
+            // On shrink or hide, collapse leftover owned triangles to a degenerate triangle on one
+            // of the entity's own vertices so buffer lengths never shrink and no other entity shifts.
             if nt < slot.allocated_tris_written {
                 let deg = if nv > 0 {
                     vert_map[0]
@@ -407,8 +719,12 @@ impl RenderScene {
                 slot.allocated_tris_written = nt;
             }
 
-            // Update instance buffers.
-            let mat = pack_transform_f32(rot, trans);
+            // Update instance buffers (`[0.0; 16]` + `Aabb::EMPTY` when hidden).
+            let mat = if want_vis {
+                pack_transform_f32(rot, trans)
+            } else {
+                [0.0f32; 16]
+            };
             if inst == self.instance_mesh.len() {
                 let mbase = inst * 16;
                 self.instances.extend_from_slice(&mat);
@@ -466,12 +782,17 @@ impl RenderScene {
         &self.triangle_entity
     }
 
+    /// Material index (`0..material_uniforms().len()`) for each triangle (`len() == indices().len() / 3`).
+    pub fn triangle_material(&self) -> &[u32] {
+        &self.triangle_material
+    }
+
     /// Returns the `EntityId` corresponding to a stable entity index.
     pub fn entity_id(&self, index: u32) -> EntityId {
         self.entities[index as usize].id
     }
 
-    /// Column-major 4x4 proper-rigid transforms (`16` floats per instance).
+    /// Column-major 4x4 proper-rigid transforms (`16` floats per instance; zeroed when hidden).
     pub fn instances(&self) -> &[f32] {
         &self.instances
     }
@@ -486,6 +807,13 @@ impl RenderScene {
         &self.instance_entity
     }
 
+    /// Whether instance `inst` is currently visible and non-empty.
+    pub fn is_instance_visible(&self, inst: usize) -> bool {
+        self.instance_bounds
+            .get(inst)
+            .is_some_and(|b| !b.is_empty())
+    }
+
     /// Canonical local-space vertex positions (`xyz` triples) for family `mesh`.
     pub fn mesh_positions(&self, mesh: u32) -> &[f32] {
         &self.families.get_mesh(mesh).positions_f32
@@ -496,12 +824,35 @@ impl RenderScene {
         &self.families.get_mesh(mesh).indices
     }
 
+    /// Per-triangle material indices into `material_uniforms()` for family `mesh`.
+    pub fn mesh_triangle_materials(&self, mesh: u32) -> &[u32] {
+        &self.families.get_mesh(mesh).triangle_materials
+    }
+
+    /// Contiguous index sub-range `0..opaque_end` in `mesh_indices(mesh)` belonging to opaque materials.
+    pub fn mesh_opaque_index_range(&self, mesh: u32) -> Range<u32> {
+        0..(self.families.get_mesh(mesh).opaque_tris * 3)
+    }
+
+    /// Optional contiguous index sub-range `start..end` in `mesh_indices(mesh)` belonging to
+    /// transmissive/alpha materials (`transmission > 0` or `alpha < 1`).
+    pub fn mesh_transparent_index_range(&self, mesh: u32) -> Option<Range<u32>> {
+        let m = self.families.get_mesh(mesh);
+        let start = m.opaque_tris * 3;
+        let end = m.indices.len() as u32;
+        if start < end {
+            Some(start..end)
+        } else {
+            None
+        }
+    }
+
     /// Number of unique proper-rigid family meshes currently stored.
     pub fn family_count(&self) -> usize {
         self.instance_mesh.iter().copied().max().map_or(0, |m| (m as usize) + 1)
     }
 
-    /// Root world bounding box across all non-empty instances, or `None` if empty.
+    /// Root world bounding box across all non-empty visible instances, or `None` if empty.
     pub fn bounds(&self) -> Option<Aabb> {
         self.bvh.bounds()
     }
@@ -712,12 +1063,13 @@ mod tests {
                 sc.normals().iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
                 sc.indices().to_vec(),
                 sc.triangle_entity().to_vec(),
+                sc.triangle_material().to_vec(),
                 sc.instances().iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
                 sc.instance_mesh().to_vec(),
                 sc.instance_entity().to_vec(),
             )
         };
-        let check_only = |before: &(Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>), sc: &RenderScene, ranges: &[DirtyRange], ent: u32| {
+        let check_only = |before: &(Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>), sc: &RenderScene, ranges: &[DirtyRange], ent: u32| {
             let after = snapshot(sc);
             let tris: Vec<usize> = sc.triangle_entity().iter().enumerate().filter(|(_, &e)| e == ent).map(|(t, _)| t).collect();
             let allowed = |k: BufferKind| -> BTreeSet<usize> {
@@ -731,7 +1083,7 @@ mod tests {
                         })
                         .collect(),
                     BufferKind::Indices => tris.iter().flat_map(|&t| [3 * t, 3 * t + 1, 3 * t + 2]).collect(),
-                    BufferKind::TriangleEntity => tris.iter().copied().collect(),
+                    BufferKind::TriangleEntity | BufferKind::TriangleMaterial => tris.iter().copied().collect(),
                     BufferKind::Instances => (16 * ent as usize..16 * ent as usize + 16).collect(),
                     BufferKind::InstanceMesh | BufferKind::InstanceEntity => [ent as usize].into_iter().collect(),
                 }
@@ -741,9 +1093,10 @@ mod tests {
                 (BufferKind::Normals, &before.1, &after.1),
                 (BufferKind::Indices, &before.2, &after.2),
                 (BufferKind::TriangleEntity, &before.3, &after.3),
-                (BufferKind::Instances, &before.4, &after.4),
-                (BufferKind::InstanceMesh, &before.5, &after.5),
-                (BufferKind::InstanceEntity, &before.6, &after.6),
+                (BufferKind::TriangleMaterial, &before.4, &after.4),
+                (BufferKind::Instances, &before.5, &after.5),
+                (BufferKind::InstanceMesh, &before.6, &after.6),
+                (BufferKind::InstanceEntity, &before.7, &after.7),
             ];
             for (kind, old, new) in pairs {
                 let mine: Vec<&DirtyRange> = ranges.iter().filter(|r| r.kind == kind).collect();
@@ -898,5 +1251,151 @@ mod tests {
         assert_eq!(sc.instance_mesh()[0], sc.instance_mesh()[1]);
         assert_proper_rigid(&sc.instances()[0..16]);
         assert_proper_rigid(&sc.instances()[16..32]);
+    }
+
+    fn solid_to_indexed(s: &Solid) -> (Vec<Point3>, Vec<[u32; 3]>) {
+        let pts: Vec<Point3> = s.vertices.iter().map(|v| v.point).collect();
+        let mut tris = Vec::new();
+        for f in &s.faces {
+            for t in &f.triangles {
+                tris.push([t[0] as u32, t[1] as u32, t[2] as u32]);
+            }
+        }
+        (pts, tris)
+    }
+
+    #[test]
+    fn material_palettes_separate_cleanly_with_one_instance_and_transparent_ranges() {
+        let mut sc = RenderScene::new();
+        let mats = vec![
+            MaterialUniform::default(),
+            MaterialUniform {
+                base_color: [0.8, 0.2, 0.1, 1.0],
+                roughness: 0.85,
+                metallic: 0.0,
+                transmission: 0.0,
+                hatch: hatch_pattern_id("brick") as f32,
+            },
+            MaterialUniform {
+                base_color: [0.6, 0.8, 1.0, 1.0],
+                roughness: 0.05,
+                metallic: 0.0,
+                transmission: 0.75,
+                hatch: hatch_pattern_id("glass") as f32,
+            },
+            MaterialUniform {
+                base_color: [0.5, 0.55, 0.6, 1.0],
+                roughness: 0.3,
+                metallic: 1.0,
+                transmission: 0.0,
+                hatch: hatch_pattern_id("steel") as f32,
+            },
+        ];
+        sc.set_materials(&mats);
+        assert_eq!(sc.materials().len(), 4 * MaterialUniform::STRIDE);
+
+        let b0 = make_box(1.0, 0.2, 1.5, 0.0, 0.0, 0.0, 0.0);
+        let b1 = make_box(1.0, 0.2, 1.5, 4.0, 0.0, 0.0, std::f64::consts::FRAC_PI_2);
+        let b2 = make_box(1.0, 0.2, 1.5, 8.0, 0.0, 0.0, 0.0);
+        let (p0, t0) = solid_to_indexed(&b0);
+        let (p1, t1) = solid_to_indexed(&b1);
+        let (p2, t2) = solid_to_indexed(&b2);
+
+        // First half glass (2, transmissive), second half steel frame (3, opaque).
+        let mut win_mats: Vec<u32> = vec![2; t0.len()];
+        for m in &mut win_mats[t0.len() / 2..] {
+            *m = 3;
+        }
+        let brick_mats: Vec<u32> = vec![1; t2.len()];
+
+        sc.set_mesh_with_materials(EntityId::derive("win0"), &p0, &t0, &win_mats, EntityMeta::default());
+        sc.set_mesh_with_materials(EntityId::derive("win1"), &p1, &t1, &win_mats, EntityMeta::default());
+        sc.set_mesh_with_materials(EntityId::derive("brick"), &p2, &t2, &brick_mats, EntityMeta::default());
+        let ranges = sc.flush();
+        assert!(ranges.iter().any(|r| r.kind == BufferKind::TriangleMaterial));
+
+        // 1 opaque GPU instance per element; win0 & rotated win1 share one family, brick has its own.
+        assert_eq!(sc.instance_mesh().len(), 3);
+        assert_eq!(sc.instance_mesh()[0], sc.instance_mesh()[1]);
+        assert_ne!(sc.instance_mesh()[0], sc.instance_mesh()[2]);
+
+        let win_fam = sc.instance_mesh()[0];
+        let brick_fam = sc.instance_mesh()[2];
+        assert_eq!(sc.mesh_opaque_index_range(win_fam), 0..((t0.len() / 2) * 3) as u32);
+        assert_eq!(
+            sc.mesh_transparent_index_range(win_fam),
+            Some(((t0.len() / 2) * 3) as u32..(t0.len() * 3) as u32)
+        );
+        assert_eq!(sc.mesh_transparent_index_range(brick_fam), None);
+    }
+
+    #[test]
+    fn visibility_filtering_emits_minimal_dirty_ranges_and_restores_cleanly() {
+        let mut sc = RenderScene::new();
+        let w1 = make_box(4.0, 0.2, 3.0, 0.0, 0.0, 0.0, 0.0);
+        let w2 = make_box(4.0, 0.2, 3.0, 0.0, 0.0, 3.0, 0.0);
+        let c1 = make_box(0.4, 0.4, 3.0, 2.0, 2.0, 0.0, 0.0);
+        sc.set_entity_with_material(
+            EntityId::derive("W1"),
+            &w1,
+            0,
+            EntityMeta { discipline: "arch".into(), kind: "Wall".into(), level: Some("L1".into()) },
+        );
+        sc.set_entity_with_material(
+            EntityId::derive("W2"),
+            &w2,
+            0,
+            EntityMeta { discipline: "arch".into(), kind: "Wall".into(), level: Some("L2".into()) },
+        );
+        sc.set_entity_with_material(
+            EntityId::derive("C1"),
+            &c1,
+            0,
+            EntityMeta { discipline: "struct".into(), kind: "Column".into(), level: Some("L1".into()) },
+        );
+        sc.flush();
+
+        let all_frustum = Frustum::new([
+            [1.0, 0.0, 0.0, 100.0],
+            [-1.0, 0.0, 0.0, 100.0],
+            [0.0, 1.0, 0.0, 100.0],
+            [0.0, -1.0, 0.0, 100.0],
+            [0.0, 0.0, 1.0, 100.0],
+            [0.0, 0.0, -1.0, 100.0],
+        ]);
+        assert_eq!(sc.cull(&all_frustum), vec![0, 1, 2]);
+
+        // Hide level L2 -> only entity 1 (W2) should be dirtied.
+        sc.set_visibility(VisibilityFilter {
+            hide_levels: ["L2".to_string()].into_iter().collect(),
+            ..Default::default()
+        });
+        let dirty = sc.flush();
+        assert!(!dirty.is_empty());
+        for r in &dirty {
+            match r.kind {
+                BufferKind::Instances => assert!(r.start >= 16 && r.end <= 32, "touched non-W2 instance: {r:?}"),
+                BufferKind::Indices => {
+                    for idx in r.start..r.end {
+                        assert_eq!(sc.triangle_entity()[idx / 3], 1, "touched non-W2 triangle");
+                    }
+                }
+                _ => panic!("unexpected dirty buffer kind on visibility toggle: {r:?}"),
+            }
+        }
+        assert_eq!(sc.cull(&all_frustum), vec![0, 2]);
+
+        // Filter to struct discipline -> only C1 remains visible.
+        sc.set_visibility(VisibilityFilter {
+            disciplines: Some(["struct".to_string()].into_iter().collect()),
+            ..Default::default()
+        });
+        sc.flush();
+        assert_eq!(sc.cull(&all_frustum), vec![2]);
+
+        // Restore all -> W1, W2, C1 visible again.
+        sc.set_visibility(VisibilityFilter::default());
+        sc.flush();
+        assert_eq!(sc.cull(&all_frustum), vec![0, 1, 2]);
     }
 }
