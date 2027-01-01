@@ -7,7 +7,9 @@ use std::path::Path;
 
 use bim_doc::{Document, EntityId, Value};
 use bim_model::Model;
-use bim_render::gpu::{encode_rgb_png, render_scene, Camera, RenderOptions};
+use bim_render::gpu::{
+    encode_rgb_png, render_scene, Camera, RenderOptions, RenderQuality, RenderStyle,
+};
 use bim_render::{hatch_pattern_id, EntityMeta, MaterialUniform, RenderScene, VisibilityFilter};
 use bim_schema::{kind_discipline, Discipline};
 
@@ -106,27 +108,43 @@ pub(crate) fn render(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliEr
         }
         None => None,
     };
-    if let Some(v) = ortho_arg {
-        let [h] = parse_f64_tuple::<1>(v, "--ortho", &usage)?;
-        if h <= 0.0 {
-            return Err(usage("`--ortho` height must be positive".into()));
+    let ortho_height = match ortho_arg {
+        Some(v) => {
+            let [h] = parse_f64_tuple::<1>(v, "--ortho", &usage)?;
+            if h <= 0.0 {
+                return Err(usage("`--ortho` height must be positive".into()));
+            }
+            Some(h)
         }
-    }
-    if let Some(v) = sun_arg {
-        let _ = parse_f64_tuple::<2>(v, "--sun", &usage)?;
-    }
-    if let Some(v) = style_arg {
-        let s = v.to_str().ok_or_else(|| usage("`--style` is not valid UTF-8".into()))?;
-        if !matches!(s, "realistic" | "clay" | "technical") {
-            return Err(usage(format!("`--style` expects realistic|clay|technical, got `{s}`")));
+        None => None,
+    };
+    let sun = match sun_arg {
+        Some(v) => parse_f64_tuple::<2>(v, "--sun", &usage)?,
+        None => [35.0, 45.0],
+    };
+    let style = match style_arg {
+        Some(v) => {
+            let s = v.to_str().ok_or_else(|| usage("`--style` is not valid UTF-8".into()))?;
+            match s {
+                "realistic" => RenderStyle::Realistic,
+                "clay" => RenderStyle::Clay,
+                "technical" => RenderStyle::Technical,
+                _ => return Err(usage(format!("`--style` expects realistic|clay|technical, got `{s}`"))),
+            }
         }
-    }
-    if let Some(v) = quality_arg {
-        let q = v.to_str().ok_or_else(|| usage("`--quality` is not valid UTF-8".into()))?;
-        if !matches!(q, "interactive" | "presentation") {
-            return Err(usage(format!("`--quality` expects interactive|presentation, got `{q}`")));
+        None => RenderStyle::Realistic,
+    };
+    let quality = match quality_arg {
+        Some(v) => {
+            let q = v.to_str().ok_or_else(|| usage("`--quality` is not valid UTF-8".into()))?;
+            match q {
+                "interactive" => RenderQuality::Interactive,
+                "presentation" => RenderQuality::Presentation,
+                _ => return Err(usage(format!("`--quality` expects interactive|presentation, got `{q}`"))),
+            }
         }
-    }
+        None => RenderQuality::Presentation,
+    };
     let disciplines = match discipline_arg {
         Some(v) => {
             let s = v.to_str().ok_or_else(|| usage("`--discipline` is not valid UTF-8".into()))?;
@@ -221,16 +239,26 @@ pub(crate) fn render(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliEr
     }
     scene.flush();
 
+    let has_site_terrain = model
+        .elements
+        .iter()
+        .any(|el| el.kind == "Site" && !el.mesh.triangles.is_empty());
+
     let mut camera = Camera::new(eye, target);
     if let Some(deg) = fov {
         camera.fovy_deg = deg;
     }
+    camera.ortho_height = ortho_height;
     let opts = RenderOptions {
         width,
         height,
         camera,
         section_box,
         ssao: !no_ssao,
+        sun,
+        style,
+        quality,
+        has_site_terrain,
     };
     let rendered = render_scene(&scene, &opts).map_err(|e| CliError::Input(e.to_string()))?;
 

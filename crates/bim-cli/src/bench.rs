@@ -8,7 +8,7 @@ use std::time::Instant;
 use bim_bench::{build_triangle_bvh, generate, orbit_camera_and_section_box};
 use bim_doc::{EntityId, Op, Value};
 use bim_model::Session;
-use bim_render::gpu::{GpuRenderer, RenderOptions};
+use bim_render::gpu::{GpuRenderer, RenderOptions, RenderQuality, RenderStyle};
 use bim_render::RenderScene;
 
 use crate::CliError;
@@ -121,7 +121,11 @@ pub(crate) fn bench(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliErr
                 height: RENDER_HEIGHT,
                 camera: warm_cam,
                 section_box: warm_box,
-                ssao: true,
+                ssao: false,
+                sun: [35.0, 45.0],
+                style: RenderStyle::Realistic,
+                quality: RenderQuality::Interactive,
+                has_site_terrain: false,
             },
             false,
         )
@@ -135,7 +139,11 @@ pub(crate) fn bench(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliErr
             height: RENDER_HEIGHT,
             camera,
             section_box,
-            ssao: true,
+            ssao: false,
+            sun: [35.0, 45.0],
+            style: RenderStyle::Realistic,
+            quality: RenderQuality::Interactive,
+            has_site_terrain: false,
         };
         let t_frame = Instant::now();
         renderer
