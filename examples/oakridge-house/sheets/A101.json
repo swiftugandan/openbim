@@ -1,0 +1,29 @@
+{
+  "size": "A3",
+  "viewports": [
+    {
+      "view": "plan:L0_GROUND@1.2",
+      "scale": "auto",
+      "x": 14,
+      "y": 90,
+      "w": 190,
+      "h": 190,
+      "title": "Ground Floor Plan"
+    },
+    {
+      "view": "plan:L1_FIRST@1.2",
+      "scale": "auto",
+      "x": 216,
+      "y": 90,
+      "w": 190,
+      "h": 190,
+      "title": "First Floor Plan"
+    }
+  ],
+  "title": {
+    "project": "Oakridge House",
+    "drawing": "Ground & First Floor Plans (182 m² GIA)",
+    "number": "A101",
+    "scale": "AUTO"
+  }
+}
