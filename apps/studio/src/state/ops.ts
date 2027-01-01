@@ -343,6 +343,42 @@ export function computeBounds(entities: ReadonlyMap<string, Entity>): ModelBound
         include(boundary[i]!, boundary[i + 1]!, base);
         include(boundary[i]!, boundary[i + 1]!, top);
       }
+    } else if (entity.kind === "Column") {
+      const x = asNum(entity.props.x);
+      const y = asNum(entity.props.y);
+      const b = asNum(entity.props.section_b, 0.3) * 0.5;
+      const h = asNum(entity.props.section_h, 0.3) * 0.5;
+      const baseRef = asRef(entity.props.base);
+      const topRef = asRef(entity.props.top);
+      const z0 = baseRef ? asNum(entities.get(baseRef)?.props.elevation, 0) : 0;
+      const z1 = topRef ? asNum(entities.get(topRef)?.props.elevation, z0 + 3) : z0 + 3;
+      include(x - b, y - h, z0);
+      include(x + b, y + h, z1);
+    } else if (entity.kind === "Beam") {
+      const level = asRef(entity.props.level);
+      const top = (level ? asNum(entities.get(level)?.props.elevation, 0) : 0) - asNum(entity.props.z_offset, 0);
+      const base = top - asNum(entity.props.section_h, 0.3);
+      const b = asNum(entity.props.section_b, 0.2) * 0.5;
+      const x1 = asNum(entity.props.x1);
+      const y1 = asNum(entity.props.y1);
+      const x2 = asNum(entity.props.x2);
+      const y2 = asNum(entity.props.y2);
+      include(Math.min(x1, x2) - b, Math.min(y1, y2) - b, base);
+      include(Math.max(x1, x2) + b, Math.max(y1, y2) + b, top);
+    } else if (entity.kind === "Stair") {
+      const x = asNum(entity.props.x);
+      const y = asNum(entity.props.y);
+      const baseRef = asRef(entity.props.base);
+      const topRef = asRef(entity.props.top);
+      const z0 = baseRef ? asNum(entities.get(baseRef)?.props.elevation, 0) : 0;
+      const z1 = topRef ? asNum(entities.get(topRef)?.props.elevation, z0 + 3) : z0 + 3;
+      const len = asNum(entity.props.riser_count, 1) * asNum(entity.props.tread, 0.28);
+      const w = asNum(entity.props.width, 1.0) * 0.5;
+      const ang = asNum(entity.props.angle, 0);
+      const dx = Math.cos(ang) * len;
+      const dy = Math.sin(ang) * len;
+      include(Math.min(x, x + dx) - w, Math.min(y, y + dy) - w, z0);
+      include(Math.max(x, x + dx) + w, Math.max(y, y + dy) + w, z1);
     }
   }
 

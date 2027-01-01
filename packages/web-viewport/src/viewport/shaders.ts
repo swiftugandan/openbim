@@ -53,6 +53,72 @@ void main() {
 }
 `;
 
+export const GLSL_VERT_FAST_SHADED = `#version 300 es
+precision highp float;
+
+layout(location = 0) in vec3 a_position;
+layout(location = 1) in vec3 a_normal;
+
+uniform mat4 u_viewProj;
+
+out vec3 v_worldPos;
+out vec3 v_normal;
+flat out uint v_entity;
+
+void main() {
+  v_entity = 0u;
+  v_worldPos = a_position;
+  v_normal = a_normal;
+  gl_Position = u_viewProj * vec4(a_position, 1.0);
+}
+`;
+
+export const GLSL_VERT_INSTANCED = `#version 300 es
+precision highp float;
+precision highp int;
+
+layout(location = 0) in vec3 a_position;
+layout(location = 1) in vec3 a_normal;
+layout(location = 2) in vec3 a_offset;
+layout(location = 3) in uint a_entity;
+
+uniform mat4 u_viewProj;
+
+out vec3 v_worldPos;
+out vec3 v_normal;
+flat out uint v_entity;
+
+void main() {
+  vec3 pos = a_position + a_offset;
+  v_worldPos = pos;
+  v_normal = a_normal;
+  v_entity = a_entity;
+  gl_Position = u_viewProj * vec4(pos, 1.0);
+}
+`;
+
+export const GLSL_VERT_INSTANCED_SHADED = `#version 300 es
+precision highp float;
+
+layout(location = 0) in vec3 a_position;
+layout(location = 1) in vec3 a_normal;
+layout(location = 2) in vec3 a_offset;
+
+uniform mat4 u_viewProj;
+
+out vec3 v_worldPos;
+out vec3 v_normal;
+flat out uint v_entity;
+
+void main() {
+  vec3 pos = a_position + a_offset;
+  v_worldPos = pos;
+  v_normal = a_normal;
+  v_entity = 0u;
+  gl_Position = u_viewProj * vec4(pos, 1.0);
+}
+`;
+
 export const GLSL_VERT_INDEXED = `#version 300 es
 precision highp float;
 precision highp int;

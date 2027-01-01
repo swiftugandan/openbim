@@ -7,6 +7,7 @@ export class StatusBarPanel {
   private readonly store: StudioStore;
   private readonly backendEl: HTMLSpanElement;
   private readonly fpsEl: HTMLSpanElement;
+  private readonly p95El: HTMLSpanElement;
   private readonly countEl: HTMLSpanElement;
   private readonly hintEl: HTMLSpanElement;
   private readonly cursorEl: HTMLSpanElement;
@@ -43,11 +44,15 @@ export class StatusBarPanel {
     this.fpsEl.className = "status-metric";
     this.fpsEl.textContent = "-- fps";
 
+    this.p95El = document.createElement("span");
+    this.p95El.className = "status-metric";
+    this.p95El.hidden = true;
+
     this.countEl = document.createElement("span");
     this.countEl.className = "status-metric status-count";
     this.countEl.textContent = "0 elements";
 
-    left.append(backendWrap, this.fpsEl, this.countEl);
+    left.append(backendWrap, this.fpsEl, this.p95El, this.countEl);
 
     this.hintEl = document.createElement("span");
     this.hintEl.className = "status-hint";
@@ -69,6 +74,16 @@ export class StatusBarPanel {
     this.backend = backend;
     this.backendEl.textContent = backend;
     this.startFpsLoop();
+  }
+
+  setBenchP95(p95Ms: number | null): void {
+    if (p95Ms === null) {
+      this.p95El.hidden = true;
+      this.p95El.textContent = "";
+      return;
+    }
+    this.p95El.hidden = false;
+    this.p95El.textContent = `p95 ${p95Ms.toFixed(2)} ms`;
   }
 
   setCursor(point: Point2 | null): void {

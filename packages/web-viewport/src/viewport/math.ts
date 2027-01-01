@@ -175,3 +175,69 @@ export class FrameTimer {
     return { p50, p95, frames: this.total };
   }
 }
+
+/**
+ * Extracts 6 normalized inward-pointing clip frustum planes (Gribb-Hartmann) from a column-major
+ * OpenGL NDC [-1, 1] view-projection matrix into `out` (24 floats: nx, ny, nz, d per plane).
+ */
+export function extractFrustumPlanes(vp: Float32Array, out: Float32Array): void {
+  const m0 = vp[0]!, m1 = vp[1]!, m2 = vp[2]!, m3 = vp[3]!;
+  const m4 = vp[4]!, m5 = vp[5]!, m6 = vp[6]!, m7 = vp[7]!;
+  const m8 = vp[8]!, m9 = vp[9]!, m10 = vp[10]!, m11 = vp[11]!;
+  const m12 = vp[12]!, m13 = vp[13]!, m14 = vp[14]!, m15 = vp[15]!;
+
+  // Left: row3 + row0
+  writePlane(out, 0, m3 + m0, m7 + m4, m11 + m8, m15 + m12);
+  // Right: row3 - row0
+  writePlane(out, 4, m3 - m0, m7 - m4, m11 - m8, m15 - m12);
+  // Bottom: row3 + row1
+  writePlane(out, 8, m3 + m1, m7 + m5, m11 + m9, m15 + m13);
+  // Top: row3 - row1
+  writePlane(out, 12, m3 - m1, m7 - m5, m11 - m9, m15 - m13);
+  // Near: row3 + row2
+  writePlane(out, 16, m3 + m2, m7 + m6, m11 + m10, m15 + m14);
+  // Far: row3 - row2
+  writePlane(out, 20, m3 - m2, m7 - m6, m11 - m10, m15 - m14);
+}
+
+function writePlane(out: Float32Array, off: number, nx: number, ny: number, nz: number, d: number): void {
+  const len = Math.hypot(nx, ny, nz);
+  if (len > 1e-12) {
+    const inv = 1 / len;
+    out[off] = nx * inv;
+    out[off + 1] = ny * inv;
+    out[off + 2] = nz * inv;
+    out[off + 3] = d * inv;
+  } else {
+    out[off] = 0;
+    out[off + 1] = 0;
+    out[off + 2] = 0;
+    out[off + 3] = 1;
+  }
+}
+
+/** Returns false if the axis-aligned bounding box lies completely outside any frustum plane. */
+export function isAabbInFrustum(
+  planes: Float32Array,
+  minX: number,
+  minY: number,
+  minZ: number,
+  maxX: number,
+  maxY: number,
+  maxZ: number,
+): boolean {
+  for (let i = 0; i < 24; i += 4) {
+    const nx = planes[i]!;
+    const ny = planes[i + 1]!;
+    const nz = planes[i + 2]!;
+    const d = planes[i + 3]!;
+    const px = nx >= 0 ? maxX : minX;
+    const py = ny >= 0 ? maxY : minY;
+    const pz = nz >= 0 ? maxZ : minZ;
+    if (nx * px + ny * py + nz * pz + d < 0) {
+      return false;
+    }
+  }
+  return true;
+}
+

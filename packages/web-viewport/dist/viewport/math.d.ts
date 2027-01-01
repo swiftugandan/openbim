@@ -21,3 +21,10 @@ export declare class FrameTimer {
     record(ms: number): void;
     stats(): FrameStats;
 }
+/**
+ * Extracts 6 normalized inward-pointing clip frustum planes (Gribb-Hartmann) from a column-major
+ * OpenGL NDC [-1, 1] view-projection matrix into `out` (24 floats: nx, ny, nz, d per plane).
+ */
+export declare function extractFrustumPlanes(vp: Float32Array, out: Float32Array): void;
+/** Returns false if the axis-aligned bounding box lies completely outside any frustum plane. */
+export declare function isAabbInFrustum(planes: Float32Array, minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number): boolean;

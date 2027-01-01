@@ -18,15 +18,19 @@ import {
   serializeEntitiesSnapshot,
   serializeOps,
 } from "./ops";
+import type { PresencePeer } from "../sync/protocol";
 import {
   type DocOp,
   type Entity,
   type HistoryEntry,
+  type IssueEntry,
   type ModelBounds,
   type PersistedState,
   type Point2,
   type SectionBoxState,
+  type SyncStatus,
   type ToolId,
+  type ValidationResult,
   type Value,
   type ViewMode2D,
   asNum,
@@ -58,13 +62,56 @@ export class StudioStore {
   private listeners = new Set<StoreListener>();
   private onCommitHook: ((ops: readonly DocOp[]) => void) | null = null;
   private lastError: string | null = null;
+  private presence: PresencePeer[] = [];
+  private syncStatus: SyncStatus = "off";
+  private validationStandard = "ibc";
+  private validationResult: ValidationResult | null = null;
+  private validationError: string | null = null;
+  private issuesCache: IssueEntry[] = [];
+  private issuesCacheGen = -1;
+  private issuesCacheHash = "";
+  private persistEnabled = true;
+  private deferSeed = false;
+  private idTag: string | null = null;
+  private idCounter = 0;
 
-  constructor(modelCtor: WasmModelCtor) {
+  constructor(modelCtor: WasmModelCtor, opts?: { persist?: boolean; deferSeed?: boolean }) {
     this.modelCtor = modelCtor;
+    this.persistEnabled = opts?.persist ?? true;
+    this.deferSeed = opts?.deferSeed ?? false;
+  }
+
+  setIdTag(tag: string | null): void {
+    this.idTag = tag;
+  }
+
+  private allocateId(prefix: string): string {
+    if (!this.idTag) {
+      return nextEntityId(this.entities, prefix);
+    }
+    let candidate: string;
+    do {
+      this.idCounter++;
+      candidate = `${prefix}_${this.idTag}_${this.idCounter}`;
+    } while (this.entities.has(candidate));
+    return candidate;
   }
 
   async init(): Promise<void> {
-    const persisted = await loadPersistedState();
+    if (this.deferSeed) {
+      this.baseOps = [];
+      this.entities = new Map();
+      this.history = [];
+      this.historyIndex = -1;
+      this.nextHistoryId = 1;
+      this.activeLevelId = DEFAULT_LEVEL_ID;
+      this.model = this.modelCtor.fromOps(serializeOps([]));
+      this.selection = null;
+      this.activeTool = "select";
+      return;
+    }
+
+    const persisted = this.persistEnabled ? await loadPersistedState() : null;
     if (persisted && persisted.entities.length > 0) {
       this.baseOps = [...persisted.baseOps];
       this.entities = new Map();
@@ -328,7 +375,7 @@ export class StudioStore {
   addLevel(): Entity | null {
     const levels = this.getLevels();
     const maxElev = levels.reduce((m, l) => Math.max(m, asNum(l.props.elevation, 0)), 0);
-    const id = nextEntityId(this.entities, "L");
+    const id = this.allocateId("L");
     const ops = buildLevelOps(id, roundCoord(maxElev + 3.0));
     if (this.commit(`Create Level ${id}`, ops)) {
       this.activeLevelId = id;
@@ -339,12 +386,115 @@ export class StudioStore {
     return null;
   }
 
+  getPresence(): readonly PresencePeer[] {
+    return this.presence;
+  }
+
+  setPresence(peers: readonly PresencePeer[]): void {
+    const same =
+      peers.length === this.presence.length &&
+      peers.every(
+        (p, i) =>
+          p.peer === this.presence[i]!.peer &&
+          p.label === this.presence[i]!.label &&
+          p.colorIndex === this.presence[i]!.colorIndex,
+      );
+    if (same) return;
+    this.presence = [...peers];
+    this.emit();
+  }
+
+  getSyncStatus(): SyncStatus {
+    return this.syncStatus;
+  }
+
+  setSyncStatus(status: SyncStatus, error?: string | null): void {
+    const changed = status !== this.syncStatus || (error !== undefined && error !== this.lastError);
+    this.syncStatus = status;
+    if (error !== undefined) {
+      this.lastError = error;
+    } else if (status === "synced" && this.lastError?.startsWith("Sync error:")) {
+      this.lastError = null;
+    }
+    if (changed) this.emit();
+  }
+
+  getValidationStandard(): string {
+    return this.validationStandard;
+  }
+
+  setValidationStandard(standard: string): void {
+    if (this.validationStandard === standard) return;
+    this.validationStandard = standard;
+    this.emit();
+  }
+
+  getValidationResult(): ValidationResult | null {
+    return this.validationResult;
+  }
+
+  getValidationError(): string | null {
+    return this.validationError;
+  }
+
+  runValidation(standard = this.validationStandard): ValidationResult | null {
+    this.validationStandard = standard;
+    const model = this.getModel();
+    try {
+      const parsed = JSON.parse(model.validate(standard)) as ValidationResult;
+      this.validationResult = parsed;
+      this.validationError = null;
+      this.emit();
+      return parsed;
+    } catch (err) {
+      this.validationResult = null;
+      this.validationError = err instanceof Error ? err.message : String(err);
+      this.emit();
+      return null;
+    }
+  }
+
+  getIssues(): readonly IssueEntry[] {
+    const model = this.getModel();
+    const gen = model.generation();
+    const hash = model.hash();
+    if (gen === this.issuesCacheGen && hash === this.issuesCacheHash) {
+      return this.issuesCache;
+    }
+    try {
+      const parsed = JSON.parse(model.issues()) as IssueEntry[];
+      this.issuesCache = Array.isArray(parsed) ? parsed : [];
+    } catch {
+      this.issuesCache = [];
+    }
+    this.issuesCacheGen = gen;
+    this.issuesCacheHash = hash;
+    return this.issuesCache;
+  }
+
   createWall(start: Point2, end: Point2): Entity | null {
     const len = Math.hypot(end.x - start.x, end.y - start.y);
     if (len < 0.05) return null;
-    const wallTypeId = this.getWallTypes()[0]?.id ?? DEFAULT_WALL_TYPE_ID;
-    const id = nextEntityId(this.entities, "W");
-    const ops = buildWallOps(id, this.activeLevelId, wallTypeId, start, end);
+    const existingTypes = this.getWallTypes();
+    const ops: DocOp[] = [];
+    let wallTypeId = existingTypes[0]?.id ?? DEFAULT_WALL_TYPE_ID;
+    if (existingTypes.length === 0) {
+      wallTypeId = this.entities.has(DEFAULT_WALL_TYPE_ID)
+        ? nextEntityId(this.entities, "WT")
+        : DEFAULT_WALL_TYPE_ID;
+      ops.push({
+        op: "create",
+        id: wallTypeId,
+        kind: "WallType",
+        props: {
+          layer_thickness: [0.2],
+          layer_material: ["concrete"],
+          layer_conductivity: [1.4],
+        },
+      });
+    }
+    const id = this.allocateId("W");
+    ops.push(...buildWallOps(id, this.activeLevelId, wallTypeId, start, end));
     if (this.commit(`Create Wall ${id} (${len.toFixed(2)} m)`, ops)) {
       return this.entities.get(id) ?? null;
     }
@@ -353,7 +503,7 @@ export class StudioStore {
 
   createSlab(points: readonly Point2[]): Entity | null {
     if (points.length < 3) return null;
-    const id = nextEntityId(this.entities, "S");
+    const id = this.allocateId("S");
     const ops = buildSlabOps(id, this.activeLevelId, points);
     if (this.commit(`Create Slab ${id}`, ops)) {
       return this.entities.get(id) ?? null;
@@ -364,7 +514,7 @@ export class StudioStore {
   createDoor(wallId: string, clickAlongWall: number, wallLength: number): Entity | null {
     const wall = this.entities.get(wallId);
     if (!wall || wall.kind !== "Wall") return null;
-    const id = nextEntityId(this.entities, "D");
+    const id = this.allocateId("D");
     const ops = buildDoorOps(id, wall, clickAlongWall, wallLength);
     if (this.commit(`Add Door ${id} in ${wallId}`, ops)) {
       return this.entities.get(id) ?? null;
@@ -427,6 +577,57 @@ export class StudioStore {
     return ok;
   }
 
+  /**
+   * Atomically replaces the document with a full snapshot (e.g. initial ?sync= load) in one
+   * wasm compile and one render notification.
+   */
+  replaceFromSnapshot(entities: ReadonlyMap<string, Entity>, shouldPersist = true): boolean {
+    const nextMap = new Map<string, Entity>();
+    const applyBatch: DocOp[] = [];
+    for (const id of this.entities.keys()) {
+      applyBatch.push({ op: "delete", id });
+    }
+    const baseOps: DocOp[] = [];
+    for (const [id, entity] of entities) {
+      const cloned = cloneEntity(entity);
+      nextMap.set(id, cloned);
+      const createOp: DocOp = { op: "create", id, kind: cloned.kind, props: cloned.props };
+      applyBatch.push(createOp);
+      baseOps.push(createOp);
+    }
+    try {
+      if (applyBatch.length > 0) {
+        this.getModel().apply(serializeOps(applyBatch));
+      }
+      this.baseOps = baseOps;
+      this.entities = nextMap;
+      this.history = [];
+      this.historyIndex = -1;
+      this.nextHistoryId = 1;
+      this.issuesCacheGen = -1;
+      this.issuesCacheHash = "";
+      this.activeLevelId = this.entities.has(this.activeLevelId)
+        ? this.activeLevelId
+        : this.getLevels()[0]?.id ?? DEFAULT_LEVEL_ID;
+      if (this.selection && !this.entities.has(this.selection)) {
+        this.selection = null;
+      }
+      if (this.sectionBoxEnabled) {
+        this.recomputeSectionBox();
+      }
+      this.lastError = null;
+      if (shouldPersist) {
+        this.persist();
+      }
+      this.emit();
+      return true;
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : String(err);
+      this.emit();
+      return false;
+    }
+  }
+
   commit(label: string, forwardOps: readonly DocOp[]): boolean {
     if (forwardOps.length === 0) return true;
     const model = this.getModel();
@@ -447,6 +648,7 @@ export class StudioStore {
         inverseOps,
       });
       this.historyIndex = this.history.length - 1;
+      this.issuesCacheGen = -1;
       this.lastError = null;
       if (this.sectionBoxEnabled) {
         this.recomputeSectionBox();
@@ -480,6 +682,7 @@ export class StudioStore {
         inverseOps,
       });
       this.historyIndex = this.history.length - 1;
+      this.issuesCacheGen = -1;
       if (this.selection && !this.entities.has(this.selection)) {
         this.selection = null;
       }
@@ -505,6 +708,7 @@ export class StudioStore {
       model.apply(serializeOps(entry.inverseOps));
       applyOpsToMap(this.entities, entry.inverseOps);
       this.historyIndex--;
+      this.issuesCacheGen = -1;
       if (this.selection && !this.entities.has(this.selection)) {
         this.selection = null;
       }
@@ -514,6 +718,7 @@ export class StudioStore {
       this.lastError = null;
       this.persist();
       this.emit();
+      this.onCommitHook?.(entry.inverseOps);
       return true;
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : String(err);
@@ -530,6 +735,7 @@ export class StudioStore {
       model.apply(serializeOps(entry.forwardOps));
       applyOpsToMap(this.entities, entry.forwardOps);
       this.historyIndex++;
+      this.issuesCacheGen = -1;
       if (this.selection && !this.entities.has(this.selection)) {
         this.selection = null;
       }
@@ -539,6 +745,7 @@ export class StudioStore {
       this.lastError = null;
       this.persist();
       this.emit();
+      this.onCommitHook?.(entry.forwardOps);
       return true;
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : String(err);
@@ -565,6 +772,7 @@ export class StudioStore {
       model.apply(serializeOps(batch));
       applyOpsToMap(this.entities, batch);
       this.historyIndex = clamped;
+      this.issuesCacheGen = -1;
       if (this.selection && !this.entities.has(this.selection)) {
         this.selection = null;
       }
@@ -574,6 +782,7 @@ export class StudioStore {
       this.lastError = null;
       this.persist();
       this.emit();
+      this.onCommitHook?.(batch);
       return true;
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : String(err);
@@ -583,6 +792,7 @@ export class StudioStore {
   }
 
   private persist(): void {
+    if (!this.persistEnabled) return;
     const entities: Entity[] = [];
     for (const entity of this.entities.values()) {
       entities.push(cloneEntity(entity));

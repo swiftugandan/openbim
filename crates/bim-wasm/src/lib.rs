@@ -10,7 +10,7 @@ mod ops;
 use std::collections::HashMap;
 
 use bim_arch::ArchEngine;
-use bim_doc::EntityId;
+use bim_doc::{EntityId, Value};
 use bim_mep::MepEngine;
 use bim_model::Session;
 use bim_plugin::{EngineContext, Registry};
@@ -27,6 +27,9 @@ fn trade_registry() -> Registry {
     registry.register_engine(Box::new(ArchEngine::new()));
     registry.register_engine(Box::new(StructEngine::new()));
     registry.register_engine(Box::new(MepEngine::new()));
+    for rule_set in bim_codes::shipped() {
+        registry.register_rule_set(rule_set);
+    }
     registry
 }
 
@@ -139,6 +142,112 @@ impl Model {
         serde_json::to_string(&result).map_err(|e| js_err(format!("JSON serialization failed: {e}")))
     }
 
+    /// Runs a built-in standard rule set (`ibc`, `eurocode`, `accessibility`) and returns JSON
+    /// matching `bim validate --standard <s> --json`.
+    pub fn validate(&self, standard: &str) -> Result<String, JsValue> {
+        let registry = trade_registry();
+        let doc = self.session.document();
+        let ctx = EngineContext::new(doc).with_names(self.names.clone());
+        let violations = if standard.is_empty() {
+            Vec::new()
+        } else {
+            let rule_set = registry
+                .rule_set(standard)
+                .ok_or_else(|| js_err(format!("unknown standard `{standard}`")))?;
+            rule_set.try_check(&ctx).map_err(|e| js_err(e.to_string()))?
+        };
+
+        let violation_json: Vec<serde_json::Value> = violations
+            .into_iter()
+            .map(|v| {
+                serde_json::json!({
+                    "rule": v.rule,
+                    "entity": v.entity,
+                    "message": v.message,
+                    "measured": v.measured,
+                    "limit": v.limit,
+                })
+            })
+            .collect();
+
+        let mut dangling = Vec::new();
+        for (source, key) in doc.dangling_refs() {
+            let Some(value) = doc.get(source).and_then(|e| e.props.get(&key)) else {
+                continue;
+            };
+            let mut targets: Vec<EntityId> = Vec::new();
+            value.for_each_ref(&mut |t| {
+                if doc.get(t).is_none() && !targets.contains(&t) {
+                    targets.push(t);
+                }
+            });
+            let src_name = self.name_of(source);
+            for target in targets {
+                dangling.push(serde_json::json!({
+                    "source": src_name,
+                    "key": key,
+                    "target": self.name_of(target),
+                }));
+            }
+        }
+
+        let mut conflicts = Vec::new();
+        for (name, entity) in ctx.entities() {
+            if entity.kind != "ConflictDiagnostic" {
+                continue;
+            }
+            let mut obj = serde_json::Map::new();
+            obj.insert("id".to_string(), serde_json::Value::String(name));
+            for key in ["entity", "key", "target", "reason"] {
+                let value = entity
+                    .props
+                    .get(key)
+                    .map_or(serde_json::Value::Null, |v| ctx.value_json(v));
+                obj.insert(key.to_string(), value);
+            }
+            conflicts.push(serde_json::Value::Object(obj));
+        }
+
+        let out = serde_json::json!({
+            "violations": violation_json,
+            "dangling": dangling,
+            "conflicts": conflicts,
+        });
+        serde_json::to_string(&out).map_err(|e| js_err(format!("JSON serialization failed: {e}")))
+    }
+
+    /// Returns JSON array `[{id, title, status, entities: [id strings]}]` of all `Issue` entities.
+    pub fn issues(&self) -> Result<String, JsValue> {
+        let doc = self.session.document();
+        let mut out = Vec::new();
+        for entity in doc.entities() {
+            if entity.kind != "Issue" {
+                continue;
+            }
+            let title = match entity.props.get("title") {
+                Some(Value::Text(s)) => s.clone(),
+                _ => String::new(),
+            };
+            let status = match entity.props.get("status") {
+                Some(Value::Text(s)) => s.clone(),
+                _ => String::new(),
+            };
+            let mut entities = Vec::new();
+            if let Some(val) = entity.props.get("entities") {
+                val.for_each_ref(&mut |tid| {
+                    entities.push(self.name_of(tid));
+                });
+            }
+            out.push(serde_json::json!({
+                "id": self.name_of(entity.id),
+                "title": title,
+                "status": status,
+                "entities": entities,
+            }));
+        }
+        serde_json::to_string(&out).map_err(|e| js_err(format!("JSON serialization failed: {e}")))
+    }
+
     /// Exports a 2D view (`plan:...`, `section:...`, `elevation:...`) as SVG or DXF.
     #[wasm_bindgen(js_name = exportView)]
     pub fn export_view(&self, view: &str, format: &str) -> Result<String, JsValue> {
@@ -158,6 +267,21 @@ impl Model {
 }
 
 impl Model {
+    fn name_of(&self, id: EntityId) -> String {
+        if let Some(Value::Text(name)) = self
+            .session
+            .document()
+            .get(id)
+            .and_then(|e| e.props.get("_name"))
+        {
+            return name.clone();
+        }
+        self.names
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| id.to_ulid_string())
+    }
+
     fn commit(&mut self, doc_ops: Vec<bim_doc::Op>, names: Vec<(EntityId, String)>, bump: bool) {
         self.session.apply(doc_ops);
         for (id, name) in names {
@@ -179,6 +303,15 @@ impl Model {
         self.instance_mesh.clear();
 
         let model = self.session.model();
+        let total_tris: usize = model.elements.iter().map(|el| el.mesh.triangles.len()).sum();
+        self.positions.reserve(total_tris * 9);
+        self.normals.reserve(total_tris * 9);
+        self.indices.reserve(total_tris * 3);
+        self.triangle_entity.reserve(total_tris);
+        self.entity_names.reserve(model.elements.len());
+        self.instances.reserve(model.elements.len() * 16);
+        self.instance_mesh.reserve(model.elements.len());
+
         for el in &model.elements {
             if el.mesh.bounds().is_none() || el.mesh.triangles.is_empty() {
                 continue;

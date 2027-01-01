@@ -133,6 +133,63 @@ export class Viewport3DController {
     this.viewport.refresh();
   }
 
+  async runBenchOrbit(): Promise<{ p50: number; p95: number; rafP95: number; frames: number } | null> {
+    if (!this.viewport || this.disposed) return null;
+    const bounds = this.store.getModelBounds();
+    if (bounds) {
+      // Frame a rich 3/4 view across the loaded model so geometry fills the viewport clearly.
+      const cx = (bounds.min[0] + bounds.max[0]) * 0.5;
+      const cy = (bounds.min[1] + bounds.max[1]) * 0.5;
+      const cz = (bounds.min[2] + bounds.max[2]) * 0.5;
+      const sx = bounds.max[0] - bounds.min[0];
+      const sy = bounds.max[1] - bounds.min[1];
+      const sz = bounds.max[2] - bounds.min[2];
+      const radius = Math.max(8, Math.hypot(sx, sy, sz) * 0.42);
+      this.setCamera(
+        [cx + radius * 0.72, cy - radius * 0.72, cz + Math.max(12, radius * 0.45)],
+        [cx, cy, cz],
+        this.camera.fov,
+      );
+    }
+
+    const nextRaf = (): Promise<number> =>
+      new Promise((resolve) => {
+        requestAnimationFrame(resolve);
+      });
+
+    // Warm up upload + pipeline compilation before measuring.
+    for (let i = 0; i < 4; i++) {
+      await nextRaf();
+    }
+
+    const target: [number, number, number] = [...this.camera.target];
+    const offset = sub3(this.camera.eye, target);
+    const horiz = Math.max(1, Math.hypot(offset[0], offset[1]));
+    const baseYaw = Math.atan2(offset[1], offset[0]);
+    const elev = offset[2];
+    const totalFrames = 60;
+    const rafDeltas = new Float64Array(totalFrames);
+
+    let prev = await nextRaf();
+    for (let i = 0; i < totalFrames; i++) {
+      if (this.disposed || !this.viewport) return null;
+      const yaw = baseYaw + ((i + 1) * Math.PI * 2) / totalFrames;
+      this.setCamera(
+        [target[0] + horiz * Math.cos(yaw), target[1] + horiz * Math.sin(yaw), target[2] + elev],
+        target,
+        this.camera.fov,
+      );
+      const now = await nextRaf();
+      rafDeltas[i] = now - prev;
+      prev = now;
+    }
+
+    rafDeltas.sort();
+    const rafP95 = rafDeltas[Math.floor(0.95 * (totalFrames - 1))] ?? 0;
+    const stats = this.viewport.frameStats();
+    return { p50: stats.p50, p95: stats.p95, rafP95, frames: stats.frames };
+  }
+
   private syncSectionBox(): void {
     if (!this.viewport) return;
     const box = this.store.getSectionBox();

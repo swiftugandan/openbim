@@ -1,9 +1,12 @@
 import initWasm, { Model } from "bim-wasm";
 import { HistoryPanel } from "./panels/historyPanel";
+import { IssuesPanel } from "./panels/issuesPanel";
 import { PropsPanel } from "./panels/propsPanel";
 import { StatusBarPanel } from "./panels/statusBar";
 import { ToolbarPanel } from "./panels/toolbar";
+import { ValidatePanel } from "./panels/validatePanel";
 import { StudioStore } from "./state/store";
+import { SyncClient } from "./sync/client";
 import { Sheet2DController } from "./views/sheet2d";
 import { Viewport3DController } from "./views/viewport3d";
 import "./styles.css";
@@ -25,8 +28,15 @@ async function bootstrap(): Promise<void> {
     throw new Error("Missing #app container");
   }
 
+  const params = new URLSearchParams(window.location.search);
+  const syncUrl = params.get("sync");
+  const benchMode = params.get("bench") === "1";
+
   await initWasm();
-  const store = new StudioStore(Model);
+  const store = new StudioStore(Model, {
+    persist: !benchMode && !syncUrl,
+    deferSeed: Boolean(syncUrl),
+  });
   await store.init();
 
   const shell = document.createElement("div");
@@ -34,6 +44,8 @@ async function bootstrap(): Promise<void> {
 
   const toolbar = new ToolbarPanel(store);
   const propsPanel = new PropsPanel(store);
+  const issuesPanel = new IssuesPanel(store);
+  const validatePanel = new ValidatePanel(store);
   const historyPanel = new HistoryPanel(store);
   const statusBar = new StatusBarPanel(store);
 
@@ -140,7 +152,12 @@ async function bootstrap(): Promise<void> {
   const inspector = document.createElement("aside");
   inspector.className = "studio-inspector";
   inspector.setAttribute("aria-label", "Inspector");
-  inspector.append(propsPanel.element, historyPanel.element);
+  inspector.append(
+    propsPanel.element,
+    issuesPanel.element,
+    validatePanel.element,
+    historyPanel.element,
+  );
 
   workspace.append(pane3D, pane2D, inspector);
   shell.append(toolbar.element, workspace, statusBar.element);
@@ -153,6 +170,24 @@ async function bootstrap(): Promise<void> {
 
   fitBtn.addEventListener("click", () => viewport3D.zoomExtents(store.getModelBounds()));
   reset2DBtn.addEventListener("click", () => sheet2D.resetView());
+
+  let viewportReady = false;
+  let benchStarted = false;
+  let benchCompleted = false;
+
+  const maybeStartBench = (): void => {
+    if (!benchMode || benchStarted || benchCompleted || !viewportReady) return;
+    if (store.getElementCount() === 0) return;
+    benchStarted = true;
+    void viewport3D.runBenchOrbit().then((res) => {
+      benchCompleted = true;
+      if (!res) return;
+      statusBar.setBenchP95(res.p95);
+      console.info(
+        `[openbim-bench] backend=${viewport3D.getBackend()} frames=${res.frames} renderP50=${res.p50.toFixed(2)}ms renderP95=${res.p95.toFixed(2)}ms rafP95=${res.rafP95.toFixed(2)}ms`,
+      );
+    });
+  };
 
   const syncAll = (): void => {
     const tool = store.getActiveTool();
@@ -168,10 +203,13 @@ async function bootstrap(): Promise<void> {
 
     toolbar.sync();
     propsPanel.sync();
+    issuesPanel.sync();
+    validatePanel.sync();
     historyPanel.sync();
     statusBar.sync();
     viewport3D.syncFromStore();
     sheet2D.syncFromStore();
+    maybeStartBench();
   };
 
   store.subscribe(syncAll);
@@ -179,7 +217,15 @@ async function bootstrap(): Promise<void> {
   syncAll();
 
   const backend = await viewport3D.init();
+  viewportReady = true;
   statusBar.setBackend(backend);
+
+  let syncClient: SyncClient | null = null;
+  if (syncUrl) {
+    syncClient = new SyncClient(syncUrl, store, benchMode);
+    syncClient.start();
+  }
+  maybeStartBench();
 
   // Keyboard shortcuts (spec/web.md): W wall, S select, Ctrl/Cmd+Z undo, Ctrl/Cmd+Shift+Z redo, Esc cancels tool.
   const onKeyDown = (ev: KeyboardEvent): void => {
@@ -238,6 +284,7 @@ async function bootstrap(): Promise<void> {
 
   window.addEventListener("beforeunload", () => {
     window.removeEventListener("keydown", onKeyDown);
+    syncClient?.dispose();
     statusBar.dispose();
     viewport3D.dispose();
     sheet2D.dispose();

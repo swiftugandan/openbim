@@ -260,19 +260,43 @@ export class Sheet2DController {
     const cutZ = levelElev + this.store.getCutHeight();
     const selection = this.store.getSelection();
 
+    const minWorld = this.cssToWorld(0, h);
+    const maxWorld = this.cssToWorld(w, 0);
+    const pad = 2.0;
+    const visMinX = minWorld.x - pad;
+    const visMinY = minWorld.y - pad;
+    const visMaxX = maxWorld.x + pad;
+    const visMaxY = maxWorld.y + pad;
+
     const slabs = this.store.getSlabsOnLevel(levelId);
     for (const slab of slabs) {
       this.drawSlab(ctx, pal, slab, slab.id === selection);
     }
 
     const walls = this.store.getWallsOnLevel(levelId);
-    const wallIds = new Set(walls.map((wl) => wl.id));
+    const visibleWalls: Entity[] = [];
+    for (const wall of walls) {
+      const x1 = asNum(wall.props.x1);
+      const y1 = asNum(wall.props.y1);
+      const x2 = asNum(wall.props.x2);
+      const y2 = asNum(wall.props.y2);
+      if (
+        Math.max(x1, x2) < visMinX ||
+        Math.min(x1, x2) > visMaxX ||
+        Math.max(y1, y2) < visMinY ||
+        Math.min(y1, y2) > visMaxY
+      ) {
+        continue;
+      }
+      visibleWalls.push(wall);
+    }
+    const wallIds = new Set(visibleWalls.map((wl) => wl.id));
     const openings = this.store.getOpeningsForWallIds(wallIds);
 
     // Draw projection walls first, then cut walls on top for clean drafting hierarchy.
     const projWalls: Entity[] = [];
     const cutWalls: Entity[] = [];
-    for (const wall of walls) {
+    for (const wall of visibleWalls) {
       const base = levelElev + asNum(wall.props.base_offset, 0);
       const top = base + asNum(wall.props.height, 3.0);
       if (base <= cutZ + 1e-6 && top >= cutZ - 1e-6) {
