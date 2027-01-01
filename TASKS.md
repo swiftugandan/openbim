@@ -464,7 +464,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: TypeScript package per spec/web.md, consuming zero-copy views from bim-wasm (no geometry copies: GPU uploads read directly from the wasm-memory views), instanced draws, section box with caps, ID-buffer picking, `frameStats`; `mountThree` returns a Group whose BufferAttribute arrays are the wasm views. Root `package.json` defines npm workspaces. Judge (Playwright + system Chrome, headless) loads its own test page: explicit `webgl2` renders and picks the expected id, `auto` chooses a working backend, section box hides geometry outside, `mountThree` attributes share `memory.buffer`.
   - Details: Build, camera, picking and section-box conventions are in spec/web.md.
 
-- [ ] T8.2: 2D sheet viewer: high-DPI Canvas2D with lineweights and linetypes
+- [x] T8.2: 2D sheet viewer: high-DPI Canvas2D with lineweights and linetypes
   - Files: package-lock.json, packages/web-viewport/
   - Opens: T8.1, T7.4
   - Needs: .oracles/node/node_modules/playwright-core

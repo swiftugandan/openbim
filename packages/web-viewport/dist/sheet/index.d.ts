@@ -2,6 +2,6 @@ export interface SheetViewOptions {
     dpr?: number;
 }
 export interface SheetView {
-    dispose?(): void;
+    dispose(): void;
 }
-export declare function createSheetView(_canvas: HTMLCanvasElement, _svgOrDrawing: string, _opts?: SheetViewOptions): SheetView;
+export declare function createSheetView(canvas: HTMLCanvasElement, svgOrDrawing: string, opts?: SheetViewOptions): SheetView;
