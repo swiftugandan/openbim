@@ -318,9 +318,77 @@ fn solve_circuits(ctx: &EngineContext<'_>, ents: &[(String, &Entity)]) -> Result
     Ok(out)
 }
 
+/// Standard 90° elbow minor-loss coefficient (matches WNTR / Ashrae / Crane TP-410).
+pub const K_ELBOW_90: f64 = 0.9;
+
+fn opt_text<'e>(name: &str, e: &'e Entity, key: &str) -> Result<Option<&'e str>, EngineError> {
+    match e.props.get(key) {
+        None => Ok(None),
+        Some(Value::Text(s)) => Ok(Some(s)),
+        Some(_) => Err(input(format!("{} `{name}`: `{key}` must be text", e.kind))),
+    }
+}
+
+fn opt_waypoints(name: &str, e: &Entity) -> Result<Vec<[f64; 3]>, EngineError> {
+    let Some(val) = e.props.get("waypoints") else {
+        return Ok(Vec::new());
+    };
+    let Value::List(items) = val else {
+        return Err(input(format!("{} `{name}`: `waypoints` must be a list of numbers", e.kind)));
+    };
+    if items.len() % 3 != 0 {
+        return Err(input(format!(
+            "{} `{name}`: `waypoints` length ({}) must be a multiple of 3",
+            e.kind,
+            items.len()
+        )));
+    }
+    let mut pts = Vec::with_capacity(items.len() / 3);
+    for chunk in items.chunks_exact(3) {
+        let (Value::Num(x), Value::Num(y), Value::Num(z)) = (&chunk[0], &chunk[1], &chunk[2]) else {
+            return Err(input(format!("{} `{name}`: `waypoints` must contain only finite numbers", e.kind)));
+        };
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+            return Err(input(format!("{} `{name}`: `waypoints` must contain only finite numbers", e.kind)));
+        }
+        pts.push([*x, *y, *z]);
+    }
+    Ok(pts)
+}
+
+/// Computes total polyline length (m) and accumulated elbow minor-loss coefficient `K`
+/// (`K_ELBOW_90 * (angle / (π/2))` per non-collinear interior bend).
+pub fn polyline_length_and_elbow_k(points: &[[f64; 3]]) -> (f64, f64) {
+    if points.len() < 2 {
+        return (0.0, 0.0);
+    }
+    let mut total_len = 0.0;
+    let mut dirs: Vec<[f64; 3]> = Vec::with_capacity(points.len() - 1);
+    for w in points.windows(2) {
+        let dx = w[1][0] - w[0][0];
+        let dy = w[1][1] - w[0][1];
+        let dz = w[1][2] - w[0][2];
+        let l = (dx * dx + dy * dy + dz * dz).sqrt();
+        total_len += l;
+        if l > 1e-9 {
+            dirs.push([dx / l, dy / l, dz / l]);
+        }
+    }
+    let mut elbow_k = 0.0;
+    for w in dirs.windows(2) {
+        let cos_a = (w[0][0] * w[1][0] + w[0][1] * w[1][1] + w[0][2] * w[1][2]).clamp(-1.0, 1.0);
+        let theta = cos_a.acos();
+        if theta > 1e-3 {
+            elbow_k += K_ELBOW_90 * (theta / std::f64::consts::FRAC_PI_2);
+        }
+    }
+    (total_len, elbow_k)
+}
+
 struct System {
     fluid: Fluid,
     medium: Medium,
+    service: Option<String>,
     /// Port indices (into `ports`) of this system, by name.
     ports: Vec<usize>,
     /// Segment indices (into `segments`) of this system, by name.
@@ -336,12 +404,13 @@ struct PortIn {
 
 struct SegmentIn {
     name: String,
+    service: Option<String>,
     from: usize,
     to: usize,
     shape: Shape,
     roughness: f64,
     k: f64,
-    /// Distance between the two ports (m).
+    /// Total routed length along the segment polyline (m).
     length: f64,
 }
 
@@ -364,9 +433,10 @@ fn solve_document(ctx: &EngineContext<'_>, method: Method) -> Result<Json, Engin
             "air" => Medium::Air,
             other => return Err(input(format!("MepSystem `{name}`: unknown medium `{other}` (water, air)"))),
         };
+        let service = opt_text(name, e, "service")?.map(str::to_string);
         let fluid = Fluid { density: positive(name, e, "density")?, viscosity: positive(name, e, "viscosity")? };
         system_index.insert(e.id, systems.len());
-        systems.push(System { fluid, medium, ports: Vec::new(), segments: Vec::new() });
+        systems.push(System { fluid, medium, service, ports: Vec::new(), segments: Vec::new() });
     }
     // Segments reference ports: a port without `system` is only an error if a segment uses it.
     let used: HashSet<EntityId> = ents
@@ -418,17 +488,26 @@ fn solve_document(ctx: &EngineContext<'_>, method: Method) -> Result<Json, Engin
             other => return Err(input(format!("Segment `{name}`: unknown shape `{other}` (round, rect)"))),
         };
         let roughness = req_num(name, e, "roughness")?;
-        let k = opt_num(name, e, "minor_k")?.unwrap_or(0.0);
-        if roughness < 0.0 || k < 0.0 {
+        let base_k = opt_num(name, e, "minor_k")?.unwrap_or(0.0);
+        if roughness < 0.0 || base_k < 0.0 {
             return Err(input(format!("Segment `{name}`: roughness and minor_k must not be negative")));
         }
+        let service = opt_text(name, e, "service")?
+            .map(str::to_string)
+            .or_else(|| systems[sys_a].service.clone());
+        let waypoints = opt_waypoints(name, e)?;
         let (pa, pb) = (ports[from].xyz, ports[to].xyz);
-        let length = ((pa[0] - pb[0]).powi(2) + (pa[1] - pb[1]).powi(2) + (pa[2] - pb[2]).powi(2)).sqrt();
+        let mut pts = Vec::with_capacity(waypoints.len() + 2);
+        pts.push(pa);
+        pts.extend(waypoints);
+        pts.push(pb);
+        let (length, elbow_k) = polyline_length_and_elbow_k(&pts);
+        let k = base_k + elbow_k;
         if length == 0.0 && k == 0.0 {
             return Err(input(format!("Segment `{name}`: zero length and no minor loss (no resistance)")));
         }
         systems[sys_a].segments.push(segments.len());
-        segments.push(SegmentIn { name: name.clone(), from, to, shape, roughness, k, length });
+        segments.push(SegmentIn { name: name.clone(), service, from, to, shape, roughness, k, length });
     }
 
     // Solve every system.
@@ -482,16 +561,18 @@ fn solve_document(ctx: &EngineContext<'_>, method: Method) -> Result<Json, Engin
 
     let mut seg_json = Vec::with_capacity(segments.len());
     for (s, seg) in segments.iter().enumerate() {
-        let System { fluid, medium, .. } = systems[system_of[s]];
-        let st = seg.pipe(seg.from, seg.to).state(&fluid, flow[s]);
+        let System { fluid, medium, .. } = &systems[system_of[s]];
+        let st = seg.pipe(seg.from, seg.to).state(fluid, flow[s]);
         seg_json.push(json!({
             "id": seg.name,
+            "service": seg.service,
             "flow": num(flow[s]),
             "velocity": num(st.velocity),
             "dp": num(st.dp),
             "reynolds": num(st.reynolds),
             "friction_factor": num(st.friction_factor),
-            "size": recommend_size(seg.shape, flow[s], seg.roughness, &fluid, medium),
+            "size": recommend_size(seg.shape, flow[s], seg.roughness, fluid, *medium),
+            "length": num(seg.length),
         }));
     }
     let port_json: Vec<Json> = ports.iter().zip(&pressure).map(|(p, &pr)| json!({"id": p.name, "pressure": num(pr)})).collect();

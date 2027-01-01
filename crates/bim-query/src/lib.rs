@@ -48,6 +48,9 @@ pub const BUILTINS: &[(&str, usize)] = &[
     ("room", 2),
     ("adjacent", 2),
     ("bounds", 2),
+    ("material", 2),
+    ("grid", 2),
+    ("foundation", 2),
     ("bears_on", 2),
     ("feeds", 2),
 ];

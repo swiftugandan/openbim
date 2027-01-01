@@ -97,6 +97,9 @@ impl Edb for DocumentEdb<'_, '_> {
             "room" => self.rooms().room.clone(),
             "bounds" => self.rooms().bounds.clone(),
             "adjacent" => self.rooms().adjacent.clone(),
+            "material" => materials(self.ctx),
+            "grid" => grids(self.ctx),
+            "foundation" => foundations(self.ctx),
             "bears_on" => bears_on(self.ctx),
             "feeds" => feeds(self.ctx)?,
             _ => Vec::new(),
@@ -328,6 +331,118 @@ fn bears_on(ctx: &EngineContext<'_>) -> Vec<Row> {
             let d = ((x - c.xy[0]).powi(2) + (y - c.xy[1]).powi(2) + (z - c.base_z).powi(2)).sqrt();
             if d <= TOL {
                 out.push(vec![c.name.clone(), Val::str(name)]);
+            }
+        }
+    }
+    // Column → Foundation, Wall → Foundation, and Foundation → Support.
+    for (fnd_name, fnd) in of_kind("Foundation") {
+        let Some(host_id) = reference(fnd, "host") else { continue };
+        let Some(host) = doc.get(host_id) else { continue };
+        if host.kind == "Column" || host.kind == "Wall" {
+            out.push(vec![Val::str(&ctx.name(host_id)), Val::str(fnd_name)]);
+            if host.kind == "Column" {
+                if let Some(c) = columns.iter().find(|c| c.name == Val::str(&ctx.name(host_id))) {
+                    for (sname, s) in of_kind("Support") {
+                        let (Some(x), Some(y), Some(z)) = (num(s, "x"), num(s, "y"), num(s, "z")) else { continue };
+                        let d = ((x - c.xy[0]).powi(2) + (y - c.xy[1]).powi(2) + (z - c.base_z).powi(2)).sqrt();
+                        if d <= TOL {
+                            out.push(vec![Val::str(fnd_name), Val::str(sname)]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- material, grid, foundation
+
+/// `material(Id, Mat)`: every entity (including walls via `WallType.layer_material`, shapes via
+/// `face_materials`, and entities via `Product.material`) that uses a live `Material` entity.
+fn materials(ctx: &EngineContext<'_>) -> Vec<Row> {
+    let doc = ctx.document();
+    let mut pairs: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut record = |ent_id: EntityId, mat_id: EntityId| {
+        if doc.get(mat_id).is_some_and(|m| m.kind == "Material") {
+            pairs.insert((ctx.name(ent_id), ctx.name(mat_id)));
+        }
+    };
+
+    for e in doc.entities() {
+        if e.kind == "Material" {
+            continue;
+        }
+        // 1. Any direct Ref or Ref-in-List pointing to a live Material.
+        for v in e.props.values() {
+            v.for_each_ref(&mut |target| record(e.id, target));
+        }
+        // 2. Wall -> WallType.layer_material.
+        if e.kind == "Wall" {
+            if let Some(wt_id) = reference(e, "type") {
+                if let Some(wt) = doc.get(wt_id).filter(|t| t.kind == "WallType") {
+                    if let Some(layers) = wt.props.get("layer_material") {
+                        layers.for_each_ref(&mut |target| record(e.id, target));
+                    }
+                }
+            }
+        }
+        // 3. Linked Product -> Product.material.
+        for key in ["product", "finish_left", "finish_right", "finish_top", "finish_bottom", "covering"] {
+            if let Some(prod_id) = reference(e, key) {
+                if let Some(prod) = doc.get(prod_id).filter(|p| p.kind == "Product") {
+                    if let Some(mat_id) = reference(prod, "material") {
+                        record(e.id, mat_id);
+                    }
+                }
+            }
+        }
+    }
+
+    pairs.into_iter().map(|(e, m)| vec![Val::str(&e), Val::str(&m)]).collect()
+}
+
+/// `grid(Label, Axis)`: every `Grid` entity's label and axis orientation (`x`, `y`, or `diagonal`).
+fn grids(ctx: &EngineContext<'_>) -> Vec<Row> {
+    let mut out = Vec::new();
+    for (name, e) in ctx.entities() {
+        if e.kind != "Grid" {
+            continue;
+        }
+        let label = match e.props.get("label") {
+            Some(Value::Text(s)) => s.clone(),
+            _ => name,
+        };
+        let axis = match (num(e, "x1"), num(e, "y1"), num(e, "x2"), num(e, "y2")) {
+            (Some(x1), Some(y1), Some(x2), Some(y2)) => {
+                let dx = (x2 - x1).abs();
+                let dy = (y2 - y1).abs();
+                if dx <= TOL && dy > TOL {
+                    "y"
+                } else if dy <= TOL && dx > TOL {
+                    "x"
+                } else {
+                    "diagonal"
+                }
+            }
+            _ => "x",
+        };
+        out.push(vec![Val::str(&label), Val::str(axis)]);
+    }
+    out
+}
+
+/// `foundation(Fnd, Host)`: every `Foundation` entity supporting a live `Wall` or `Column` host.
+fn foundations(ctx: &EngineContext<'_>) -> Vec<Row> {
+    let doc = ctx.document();
+    let mut out = Vec::new();
+    for (name, e) in ctx.entities() {
+        if e.kind != "Foundation" {
+            continue;
+        }
+        if let Some(host_id) = reference(e, "host") {
+            if doc.get(host_id).is_some_and(|h| h.kind == "Wall" || h.kind == "Column") {
+                out.push(vec![Val::str(&name), Val::str(&ctx.name(host_id))]);
             }
         }
     }

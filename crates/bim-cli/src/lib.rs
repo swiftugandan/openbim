@@ -61,7 +61,8 @@ pub mod json;
 pub mod ops;
 pub mod project;
 mod query;
-mod render;
+pub mod render;
+pub mod route;
 mod sheet;
 pub mod store;
 mod sync;
@@ -86,6 +87,7 @@ pub const USAGE: &str = "usage:
   bim sync serve <dir> --port <p>
   bim sync <dir> <ws-url>
   bim solve <dir> --trade <trade> [--method newton|hardy-cross] --json
+  bim route <dir> --system <id> [--chase x,y] [--riser x,y] [--dry-run] [--json]
   bim clash <dir> [--clearance <m>] --json
   bim export <dir> --format gltf|ifc|ifcjson --out <file>
   bim export <dir> --format svg|dxf|pdf --view <view> --out <file>
@@ -179,6 +181,7 @@ fn dispatch(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> Resu
         Some("plugin") => commands::plugin(operands, out),
         Some("sync") => commands::sync(operands, out),
         Some("solve") => engines::solve(operands, out, err),
+        Some("route") => route::route_command(operands, out),
         Some("clash") => clash::clash_command(operands, out),
         Some("export") => geometry::export(operands, out, err),
         Some("sheet") => sheet::sheet(operands, out),

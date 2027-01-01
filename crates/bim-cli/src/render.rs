@@ -281,6 +281,163 @@ pub(crate) fn render(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliEr
     Ok(0)
 }
 
+/// Parameters for programmatic 3D PNG rendering (used by `bim-mcp` `render_view` with `format: "png"`).
+#[derive(Debug, Clone)]
+pub struct PngRenderParams {
+    pub view: String,
+    pub eye: Option<[f64; 3]>,
+    pub target: Option<[f64; 3]>,
+    pub width: u32,
+    pub height: u32,
+    pub fov: Option<f64>,
+    pub ortho_height: Option<f64>,
+    pub sun: [f64; 2],
+    pub style: String,
+    pub quality: String,
+    pub section_box: Option<[f64; 6]>,
+    pub disciplines: Option<BTreeSet<String>>,
+    pub hide_kinds: BTreeSet<String>,
+    pub ssao: bool,
+}
+
+/// Renders `project` to an RGB8 PNG byte buffer using the `wgpu` renderer (`bim-render`).
+pub fn render_png(project: &Project, params: PngRenderParams) -> Result<(Vec<u8>, u32, u32), String> {
+    if params.width == 0 || params.height == 0 || params.width > 8192 || params.height > 8192 {
+        return Err(format!("dimensions must be in 1..=8192, got {}x{}", params.width, params.height));
+    }
+    let style = match params.style.as_str() {
+        "realistic" => RenderStyle::Realistic,
+        "clay" => RenderStyle::Clay,
+        "technical" => RenderStyle::Technical,
+        other => return Err(format!("unknown style `{other}` (expected realistic|clay|technical)")),
+    };
+    let quality = match params.quality.as_str() {
+        "interactive" => RenderQuality::Interactive,
+        "presentation" => RenderQuality::Presentation,
+        other => return Err(format!("unknown quality `{other}` (expected interactive|presentation)")),
+    };
+
+    let model = Model::compile_with_kinds(&project.doc, &project.kinds);
+
+    // Compute scene bounding box for automatic camera placement when eye/target are omitted.
+    let mut bmin = [f64::INFINITY; 3];
+    let mut bmax = [f64::NEG_INFINITY; 3];
+    for el in &model.elements {
+        if el.mesh.triangles.is_empty() {
+            continue;
+        }
+        for p in &el.mesh.positions {
+            bmin[0] = bmin[0].min(p.x);
+            bmin[1] = bmin[1].min(p.y);
+            bmin[2] = bmin[2].min(p.z);
+            bmax[0] = bmax[0].max(p.x);
+            bmax[1] = bmax[1].max(p.y);
+            bmax[2] = bmax[2].max(p.z);
+        }
+    }
+    if !bmin[0].is_finite() {
+        bmin = [0.0, 0.0, 0.0];
+        bmax = [6.0, 6.0, 3.0];
+    }
+    let center = [
+        0.5 * (bmin[0] + bmax[0]),
+        0.5 * (bmin[1] + bmax[1]),
+        0.5 * (bmin[2] + bmax[2]),
+    ];
+    let extent = ((bmax[0] - bmin[0]).powi(2) + (bmax[1] - bmin[1]).powi(2) + (bmax[2] - bmin[2]).powi(2))
+        .sqrt()
+        .max(2.0);
+    let dist = extent * 1.35;
+
+    let target = params.target.unwrap_or(center);
+    let eye = params.eye.unwrap_or_else(|| match params.view.to_ascii_lowercase().as_str() {
+        "elevation:n" | "north" => [target[0], target[1] + dist, target[2]],
+        "elevation:s" | "south" => [target[0], target[1] - dist, target[2]],
+        "elevation:e" | "east" => [target[0] + dist, target[1], target[2]],
+        "elevation:w" | "west" => [target[0] - dist, target[1], target[2]],
+        "top" => [target[0], target[1] - 0.05 * dist, target[2] + dist],
+        _ => [target[0] + 0.75 * dist, target[1] - 0.75 * dist, target[2] + 0.65 * dist],
+    });
+
+    let dx = target[0] - eye[0];
+    let dy = target[1] - eye[1];
+    let dz = target[2] - eye[2];
+    let d = (dx * dx + dy * dy + dz * dz).sqrt();
+    if !d.is_finite() || d < 1e-9 {
+        return Err("`eye` and `target` must be distinct points".to_string());
+    }
+    if (dx * dx + dy * dy).sqrt() <= d * 1e-9 {
+        return Err("view direction must not be parallel to +z".to_string());
+    }
+
+    let mat_uniforms: Vec<MaterialUniform> = model
+        .materials
+        .iter()
+        .map(|m| MaterialUniform {
+            base_color: m.base_color,
+            roughness: m.roughness,
+            metallic: m.metallic,
+            transmission: m.transmission,
+            hatch: hatch_pattern_id(&m.hatch_pattern) as f32,
+        })
+        .collect();
+
+    let mut scene = RenderScene::new();
+    scene.set_materials(&mat_uniforms);
+    let vis_filter = VisibilityFilter {
+        disciplines: params.disciplines,
+        hide_kinds: params.hide_kinds,
+        hide_levels: BTreeSet::new(),
+    };
+    if !vis_filter.is_empty() {
+        scene.set_visibility(vis_filter);
+    }
+    for el in &model.elements {
+        if el.mesh.triangles.is_empty() {
+            continue;
+        }
+        let meta = EntityMeta {
+            discipline: kind_discipline(&el.kind).name().to_string(),
+            kind: el.kind.clone(),
+            level: element_level(&project.doc, el.id).map(|lid| project.name(lid)),
+        };
+        scene.set_mesh_with_materials(
+            el.id,
+            &el.mesh.positions,
+            &el.mesh.triangles,
+            &el.mesh.material_ids,
+            meta,
+        );
+    }
+    scene.flush();
+
+    let has_site_terrain = model
+        .elements
+        .iter()
+        .any(|el| el.kind == "Site" && !el.mesh.triangles.is_empty());
+
+    let mut camera = Camera::new(eye, target);
+    if let Some(deg) = params.fov {
+        camera.fovy_deg = deg;
+    }
+    camera.ortho_height = params.ortho_height;
+    let opts = RenderOptions {
+        width: params.width,
+        height: params.height,
+        camera,
+        section_box: params.section_box,
+        ssao: params.ssao,
+        sun: params.sun,
+        style,
+        quality,
+        has_site_terrain,
+    };
+    let rendered = render_scene(&scene, &opts).map_err(|e| e.to_string())?;
+    let png = encode_rgb_png(rendered.width, rendered.height, &rendered.color_rgb)
+        .map_err(|e| e.to_string())?;
+    Ok((png, rendered.width, rendered.height))
+}
+
 fn element_level(doc: &Document, id: EntityId) -> Option<EntityId> {
     let mut cur = doc.get(id)?;
     for _ in 0..4 {
