@@ -2,8 +2,7 @@
 
 An open, deterministic BIM and spatial-engineering platform in Rust, for the native CLI and WebAssembly.
 
-**Status: under construction.** Project page: https://swiftugandan.github.io/openbim/ The plan, the frozen contracts and the judges exist; the product code is
-being built task by task. See `TASKS.md` for progress (`[x]` done, `[ ]` to do, `[!]` blocked).
+**Status: 55/56 tasks complete** (all code implemented and merged on `main`; `T7.5`'s `frame_ms_p95 < 16.6 ms` gate on 100k elements / 3M triangles awaits a hardware GPU runner). Project page: https://swiftugandan.github.io/openbim/ See `TASKS.md` for task status (`[x]` done, `[ ]` to do, `[!]` blocked).
 
 ## What it will be
 
