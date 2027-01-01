@@ -6,7 +6,7 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
-use bim_draw::sheet::{compose_sheet, to_dxf, to_pdf, to_svg, SheetSize, SheetSpec, ViewportSpec};
+use bim_draw::sheet::{compose_sheet, to_dxf, to_pdf, to_svg, SheetError, SheetSize, SheetSpec, ViewportScale, ViewportSpec};
 use bim_model::Model;
 
 use crate::geometry::write_atomically;
@@ -17,7 +17,7 @@ use crate::CliError;
 type Outcome = Result<u8, CliError>;
 
 /// Runs `bim sheet <dir> <sheet.json> --format svg|pdf|dxf --out <file>`.
-pub(crate) fn sheet(args: &[OsString], _out: &mut dyn Write) -> Outcome {
+pub(crate) fn sheet(args: &[OsString], _out: &mut dyn Write, err: &mut dyn Write) -> Outcome {
     let form = "sheet <dir> <sheet.json> --format svg|pdf|dxf --out <file>";
     let usage = |what: String| CliError::Usage(format!("`bim {form}`: {what}"));
 
@@ -60,7 +60,14 @@ pub(crate) fn sheet(args: &[OsString], _out: &mut dyn Write) -> Outcome {
     let spec = parse_sheet_spec(&raw).map_err(|e| CliError::Input(format!("{}: {e}", spec_path.display())))?;
 
     let model = Model::compile_with_kinds(&project.doc, &project.kinds);
-    let composed = compose_sheet(&project.doc, &model, &spec).map_err(|e| CliError::Usage(e.to_string()))?;
+    let composed = match compose_sheet(&project.doc, &model, &spec) {
+        Ok(s) => s,
+        Err(SheetError::Overlap(msg)) => {
+            let _ = writeln!(err, "bim: sheet overlap: {msg}");
+            return Ok(1);
+        }
+        Err(SheetError::View(e)) => return Err(CliError::Usage(e.to_string())),
+    };
     let bytes = match format {
         "dxf" => to_dxf(&composed).into_bytes(),
         "pdf" => to_pdf(&composed),
@@ -139,12 +146,21 @@ fn parse_viewport(v: &Json) -> Result<ViewportSpec, String> {
         Json::Str(s) => s.clone(),
         other => return Err(format!("`view` must be a string, got {}", other.type_name())),
     };
-    let scale = as_positive_num(find_unique(entries, "scale")?.ok_or("missing `scale`")?, "scale")?;
+    let scale = match find_unique(entries, "scale")?.ok_or("missing `scale`")? {
+        Json::Str(s) if s.eq_ignore_ascii_case("auto") => ViewportScale::Auto,
+        Json::Str(s) => return Err(format!("unknown `scale` string `{s}` (expected positive number or \"auto\")")),
+        other => ViewportScale::Fixed(as_positive_num(other, "scale")?),
+    };
+    let title = match find_unique(entries, "title")? {
+        None => None,
+        Some(Json::Str(s)) => Some(s.clone()),
+        Some(other) => return Err(format!("`title` must be a string, got {}", other.type_name())),
+    };
     let x = as_num(find_unique(entries, "x")?.ok_or("missing `x`")?, "x")?;
     let y = as_num(find_unique(entries, "y")?.ok_or("missing `y`")?, "y")?;
     let w = as_positive_num(find_unique(entries, "w")?.ok_or("missing `w`")?, "w")?;
     let h = as_positive_num(find_unique(entries, "h")?.ok_or("missing `h`")?, "h")?;
-    Ok(ViewportSpec { view, scale, x, y, w, h })
+    Ok(ViewportSpec { view, scale, title, x, y, w, h })
 }
 
 fn as_num(v: &Json, field: &str) -> Result<f64, String> {

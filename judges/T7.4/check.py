@@ -26,7 +26,7 @@ from sheetgeom import LAYERS, SheetError, parse_pdf, parse_svg  # noqa: E402
 BIM = sys.argv[1]
 TMP = tempfile.mkdtemp(prefix="judge-t74-")
 atexit.register(shutil.rmtree, TMP, True)
-PEN = {"CUT": 0.50, "PROJECTION": 0.25, "HIDDEN": 0.18, "HATCH": 0.13, "DIMENSION": 0.18, "ANNOTATION": 0.18}
+PEN = {"CUT": 0.50, "PROJECTION": 0.25, "HIDDEN": 0.18, "HATCH": 0.13, "DIMENSION": 0.18, "ANNOTATION": 0.18, "GRID": 0.13, "SYMBOL": 0.18}
 DRAWING = ("CUT", "PROJECTION", "HIDDEN", "HATCH", "DIMENSION")
 
 
@@ -94,7 +94,7 @@ F2 = (15.0, 15.0, 150.0, 100.0)    # south elevation at 1:50 -> content 200 x 60
 SHEETS = {
     "a3": {"size": "A3", "viewports": [
         {"view": PLAN, "scale": 100, "x": F1[0], "y": F1[1], "w": F1[2], "h": F1[3]},
-        {"view": "elevation:s", "scale": 50, "x": F2[0], "y": F2[1], "w": F2[2], "h": F2[3]}],
+        {"view": "elevation:s;hidden=on", "scale": 50, "x": F2[0], "y": F2[1], "w": F2[2], "h": F2[3]}],
         "title": TITLE},
     "a1": {"size": "A1", "viewports": [
         {"view": PLAN, "scale": 100, "x": 50.0, "y": 50.0, "w": 200.0, "h": 150.0}], "title": TITLE},
@@ -201,6 +201,10 @@ def check_common(sheet, fmt, prims, text, clipped_ok):
     for v in TITLE.values():
         if v not in text:
             fail(f"{tag}: title block text '{v}' not found")
+    if "1:100" not in text:
+        fail(f"{tag}: viewport scale chrome '1:100' not found")
+    if sheet == "a3" and "1:50" not in text:
+        fail(f"{tag}: viewport scale chrome '1:50' not found")
     fr = frames(sheet)
     draw = [p for p in prims if p["layer"] in DRAWING]
     if not draw:

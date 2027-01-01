@@ -67,12 +67,49 @@ impl SheetSize {
     }
 }
 
+/// Scale specification for a viewport in `sheet.json`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ViewportScale {
+    /// Fixed denominator `n` of scale `1:n` (positive finite number).
+    Fixed(f64),
+    /// Automatically pick a standard scale that fits the view content inside the viewport frame.
+    Auto,
+}
+
+/// Errors returned by [`compose_sheet`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum SheetError {
+    /// Invalid view specification.
+    View(ViewError),
+    /// Viewport collision with another viewport, the title block, or sheet bounds.
+    Overlap(String),
+}
+
+impl std::fmt::Display for SheetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SheetError::View(e) => write!(f, "{e}"),
+            SheetError::Overlap(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for SheetError {}
+
+impl From<ViewError> for SheetError {
+    fn from(e: ViewError) -> Self {
+        SheetError::View(e)
+    }
+}
+
 /// One viewport entry from `sheet.json`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ViewportSpec {
     pub view: String,
-    /// Denominator `n` of scale `1:n` (positive finite number).
-    pub scale: f64,
+    /// Fixed denominator `n` of scale `1:n`, or [`ViewportScale::Auto`].
+    pub scale: ViewportScale,
+    /// Optional title shown in the viewport title bar (defaults to `view`).
+    pub title: Option<String>,
     /// Lower-left corner x in sheet mm.
     pub x: f64,
     /// Lower-left corner y in sheet mm (y up).
@@ -162,6 +199,7 @@ pub struct ClippedDimension {
 pub struct ComposedViewport {
     pub index: usize,
     pub view: String,
+    pub title: String,
     pub scale: f64,
     pub x: f64,
     pub y: f64,
@@ -183,11 +221,101 @@ pub struct Sheet {
     pub paper_name: &'static str,
     pub viewports: Vec<ComposedViewport>,
     pub title: Vec<(String, String)>,
+    /// True North angle in radians CCW from +y (from `Site.true_north_angle`, default 0).
+    pub true_north_angle: f64,
+}
+
+const STANDARD_SCALES: &[f64] = &[
+    1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 75.0, 100.0, 125.0, 150.0, 200.0, 250.0, 500.0, 1000.0, 1250.0, 2000.0,
+    2500.0, 5000.0, 10000.0,
+];
+
+fn title_block_rect(width: f64, height: f64, title_len: usize) -> Option<[f64; 4]> {
+    if title_len == 0 {
+        return None;
+    }
+    let m = if width > 30.0 && height > 30.0 { 10.0 } else { 0.0 };
+    let inner_w = width - 2.0 * m;
+    let inner_h = height - 2.0 * m;
+    let tb_w = 160.0_f64.min(inner_w);
+    let row_h = 8.0_f64.min(inner_h / title_len as f64);
+    let tb_h = row_h * title_len as f64;
+    let x0 = width - m - tb_w;
+    let y0 = m;
+    Some([x0, y0, x0 + tb_w, y0 + tb_h])
+}
+
+fn rects_overlap(a: [f64; 4], b: [f64; 4]) -> bool {
+    const EPS: f64 = 1e-6;
+    a[0] < b[2] - EPS && a[2] > b[0] + EPS && a[1] < b[3] - EPS && a[3] > b[1] + EPS
+}
+
+fn validate_layout(width: f64, height: f64, spec: &SheetSpec) -> Result<(), SheetError> {
+    const EPS: f64 = 1e-6;
+    for (i, vp) in spec.viewports.iter().enumerate() {
+        if vp.x < -EPS || vp.y < -EPS || vp.x + vp.w > width + EPS || vp.y + vp.h > height + EPS {
+            return Err(SheetError::Overlap(format!(
+                "viewport {i} ({}) extends outside sheet bounds ({width:.1} x {height:.1} mm)",
+                vp.view
+            )));
+        }
+    }
+    for i in 0..spec.viewports.len() {
+        let a = &spec.viewports[i];
+        let ra = [a.x, a.y, a.x + a.w, a.y + a.h];
+        for j in (i + 1)..spec.viewports.len() {
+            let b = &spec.viewports[j];
+            let rb = [b.x, b.y, b.x + b.w, b.y + b.h];
+            if rects_overlap(ra, rb) {
+                return Err(SheetError::Overlap(format!(
+                    "viewport {i} ({}) overlaps viewport {j} ({})",
+                    a.view, b.view
+                )));
+            }
+        }
+        if let Some(tb) = title_block_rect(width, height, spec.title.len()) {
+            if rects_overlap(ra, tb) {
+                return Err(SheetError::Overlap(format!(
+                    "viewport {i} ({}) overlaps title block [{:.1}, {:.1}, {:.1}, {:.1}]",
+                    a.view, tb[0], tb[1], tb[2], tb[3]
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn site_true_north_angle(doc: &Document) -> f64 {
+    doc.entities()
+        .find(|e| e.kind == "Site")
+        .and_then(|e| match e.props.get("true_north_angle") {
+            Some(Value::Num(x)) if x.is_finite() => Some(*x),
+            _ => None,
+        })
+        .unwrap_or(0.0)
+}
+
+fn title_bar_height(vp_h: f64) -> f64 {
+    9.0_f64.min(vp_h * 0.25)
+}
+
+fn fit_auto_scale(lo: P2, hi: P2, vp_w: f64, vp_h: f64) -> f64 {
+    let model_w = (hi[0] - lo[0]).max(1e-6);
+    let model_h = (hi[1] - lo[1]).max(1e-6);
+    let pad_x = 6.0_f64.min(vp_w * 0.1);
+    let bar_h = title_bar_height(vp_h);
+    let pad_top = 4.0_f64.min(vp_h * 0.1);
+    let avail_w = (vp_w - 2.0 * pad_x).max(1.0);
+    let avail_h = (vp_h - bar_h - pad_top).max(1.0);
+    let raw_denom = (model_w * 1000.0 / avail_w).max(model_h * 1000.0 / avail_h);
+    STANDARD_SCALES.iter().copied().find(|&s| s >= raw_denom).unwrap_or_else(|| raw_denom.ceil().max(1.0))
 }
 
 /// Composes `spec` from `doc` and its compiled `model`.
-pub fn compose_sheet(doc: &Document, model: &Model, spec: &SheetSpec) -> Result<Sheet, ViewError> {
+pub fn compose_sheet(doc: &Document, model: &Model, spec: &SheetSpec) -> Result<Sheet, SheetError> {
     let (width, height) = spec.size.dimensions_mm();
+    validate_layout(width, height, spec)?;
+    let true_north_angle = site_true_north_angle(doc);
     let by_name: HashMap<String, &Entity> = doc.entities().map(|e| (entity_name(e), e)).collect();
     let walls = parse_walls(doc);
     let joins = find_joins(&walls);
@@ -199,12 +327,26 @@ pub fn compose_sheet(doc: &Document, model: &Model, spec: &SheetSpec) -> Result<
     for (index, vp) in spec.viewports.iter().enumerate() {
         let view = View::parse(doc, &vp.view)?;
         let drawing = draw(doc, model, &view);
-        let mm_per_m = 1000.0 / vp.scale;
         let (lo, hi) = drawing_bounds(&drawing);
+        let (scale, dy) = match vp.scale {
+            ViewportScale::Fixed(s) => {
+                let mm_per_m = 1000.0 / s;
+                let content_h = (hi[1] - lo[1]) * mm_per_m;
+                (s, vp.y + (vp.h - content_h) / 2.0 - lo[1] * mm_per_m)
+            }
+            ViewportScale::Auto => {
+                let s = fit_auto_scale(lo, hi, vp.w, vp.h);
+                let mm_per_m = 1000.0 / s;
+                let bar_h = title_bar_height(vp.h);
+                let pad_top = 4.0_f64.min(vp.h * 0.1);
+                let avail_h = (vp.h - bar_h - pad_top).max(1.0);
+                let content_h = (hi[1] - lo[1]) * mm_per_m;
+                (s, vp.y + bar_h + (avail_h - content_h) / 2.0 - lo[1] * mm_per_m)
+            }
+        };
+        let mm_per_m = 1000.0 / scale;
         let content_w = (hi[0] - lo[0]) * mm_per_m;
-        let content_h = (hi[1] - lo[1]) * mm_per_m;
         let dx = vp.x + (vp.w - content_w) / 2.0 - lo[0] * mm_per_m;
-        let dy = vp.y + (vp.h - content_h) / 2.0 - lo[1] * mm_per_m;
         let to_sheet = |p: P2| -> P2 { [p[0] * mm_per_m + dx, p[1] * mm_per_m + dy] };
         let rect = ClipRect { x0: vp.x, y0: vp.y, x1: vp.x + vp.w, y1: vp.y + vp.h };
 
@@ -347,7 +489,8 @@ pub fn compose_sheet(doc: &Document, model: &Model, spec: &SheetSpec) -> Result<
         viewports.push(ComposedViewport {
             index,
             view: vp.view.clone(),
-            scale: vp.scale,
+            title: vp.title.clone().unwrap_or_else(|| vp.view.clone()),
+            scale,
             x: vp.x,
             y: vp.y,
             w: vp.w,
@@ -361,7 +504,7 @@ pub fn compose_sheet(doc: &Document, model: &Model, spec: &SheetSpec) -> Result<
         });
     }
 
-    Ok(Sheet { width, height, paper_name: spec.size.dxf_name(), viewports, title: spec.title.clone() })
+    Ok(Sheet { width, height, paper_name: spec.size.dxf_name(), viewports, title: spec.title.clone(), true_north_angle })
 }
 
 fn drawing_bounds(drawing: &Drawing) -> (P2, P2) {
@@ -1031,6 +1174,134 @@ fn title_layout(sheet: &Sheet) -> TitleLayout {
     TitleLayout { border, lines, labels, values }
 }
 
+fn format_scale_denom(denom: f64) -> String {
+    if (denom - denom.round()).abs() < 1e-6 {
+        format!("{:.0}", denom.round())
+    } else {
+        let s = format!("{denom:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn nice_scale_bar_m(max_m: f64) -> f64 {
+    const NICE: &[f64] = &[0.5, 1.0, 2.0, 4.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 500.0, 1000.0];
+    if let Some(&v) = NICE.iter().rev().find(|&&v| v <= max_m) {
+        return v;
+    }
+    if max_m <= 0.0 || !max_m.is_finite() {
+        return 1.0;
+    }
+    let exp = max_m.log10().floor();
+    10.0_f64.powf(exp)
+}
+
+fn format_bar_len(val: f64) -> String {
+    if (val - val.round()).abs() < 1e-6 {
+        format!("{:.0}", val.round())
+    } else {
+        let s = format!("{val:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+struct ViewportChrome {
+    divider: [P2; 2],
+    title_pos: P2,
+    title_fs: f64,
+    title_text: String,
+    scale_pos: P2,
+    scale_fs: f64,
+    scale_text: String,
+    /// `(rect [x, y, w, h], filled)` segments in sheet mm (y up).
+    bar_rects: Vec<([f64; 4], bool)>,
+    bar_labels: Vec<(P2, f64, String)>,
+}
+
+fn viewport_chrome(vp: &ComposedViewport) -> ViewportChrome {
+    let bar_h = title_bar_height(vp.h);
+    let pad = 2.5_f64.min(vp.w * 0.04);
+    let divider = [[vp.x, vp.y + bar_h], [vp.x + vp.w, vp.y + bar_h]];
+
+    let title_fs = 2.8_f64.min(bar_h * 0.36);
+    let scale_fs = 2.1_f64.min(bar_h * 0.28);
+    let title_pos = [vp.x + pad, vp.y + bar_h - title_fs * 1.25];
+    let scale_pos = [vp.x + pad, vp.y + (bar_h - title_fs * 1.25 - scale_fs).max(0.5) * 0.45 + 0.5];
+    let scale_text = format!("1:{}", format_scale_denom(vp.scale));
+
+    let max_bar_mm = (vp.w * 0.35).clamp(12.0, 50.0).min((vp.w - 2.0 * pad).max(4.0));
+    let total_m = nice_scale_bar_m(max_bar_mm * vp.scale / 1000.0);
+    let bar_w = (total_m * 1000.0 / vp.scale).clamp(4.0, max_bar_mm);
+    let seg_w = bar_w / 4.0;
+    let bar_t = 1.6_f64.min(bar_h * 0.22);
+    let bx0 = vp.x + vp.w - pad - bar_w;
+    let by0 = vp.y + (bar_h - bar_t) * 0.62;
+    let bar_rects = (0..4)
+        .map(|i| ([bx0 + i as f64 * seg_w, by0, seg_w, bar_t], i % 2 == 0))
+        .collect();
+    let label_fs = 1.6_f64.min(bar_h * 0.22);
+    let ly = (by0 - label_fs * 1.15).max(vp.y + 0.6);
+    let bar_labels = vec![
+        ([bx0, ly], label_fs, "0".into()),
+        ([bx0 + bar_w * 0.5, ly], label_fs, format_bar_len(total_m * 0.5)),
+        ([bx0 + bar_w, ly], label_fs, format!("{} m", format_bar_len(total_m))),
+    ];
+
+    ViewportChrome {
+        divider,
+        title_pos,
+        title_fs,
+        title_text: vp.title.clone(),
+        scale_pos,
+        scale_fs,
+        scale_text,
+        bar_rects,
+        bar_labels,
+    }
+}
+
+struct NorthArrow {
+    center: P2,
+    radius: f64,
+    arrow_left: [P2; 3],
+    arrow_right: [P2; 3],
+    axis: [P2; 2],
+    label_pos: P2,
+    label_fs: f64,
+}
+
+fn north_arrow(sheet: &Sheet) -> Option<NorthArrow> {
+    if sheet.width < 60.0 || sheet.height < 60.0 {
+        return None;
+    }
+    let m = if sheet.width > 30.0 && sheet.height > 30.0 { 10.0 } else { 0.0 };
+    let r = 7.5_f64;
+    let tb_top = title_block_rect(sheet.width, sheet.height, sheet.title.len()).map(|tb| tb[3]).unwrap_or(m);
+    let cx = sheet.width - m - r - 4.0;
+    let cy = tb_top + r + 8.0;
+    if cy + r + 5.0 > sheet.height - m {
+        return None;
+    }
+    // 0 rad = +y north, rotated CCW by `true_north_angle`.
+    let theta = sheet.true_north_angle;
+    let n = [-theta.sin(), theta.cos()];
+    let e = [theta.cos(), theta.sin()];
+    let pt = |dn: f64, de: f64| -> P2 { [cx + n[0] * dn + e[0] * de, cy + n[1] * dn + e[1] * de] };
+    let tip = pt(r, 0.0);
+    let notch = pt(-r * 0.25, 0.0);
+    let left = pt(-r * 0.58, -r * 0.44);
+    let right = pt(-r * 0.58, r * 0.44);
+    let label_pos = pt(r + 2.6, 0.0);
+    Some(NorthArrow {
+        center: [cx, cy],
+        radius: r,
+        arrow_left: [tip, left, notch],
+        arrow_right: [tip, right, notch],
+        axis: [pt(-r, 0.0), pt(r, 0.0)],
+        label_pos,
+        label_fs: 2.6,
+    })
+}
+
 // ------------------------------------------------------------------ SVG output
 
 /// Renders `sheet` as an SVG document with absolute `mm` dimensions, unique per-viewport layer
@@ -1180,6 +1451,54 @@ pub fn to_svg(sheet: &Sheet) -> String {
             num(vp.w),
             num(vp.h),
         );
+        let ch = viewport_chrome(vp);
+        let _ = writeln!(
+            s,
+            "<path stroke-width=\"{ann_sw}\" d=\"{}\"/>",
+            svg_segs(&[ch.divider], h),
+        );
+        let _ = writeln!(
+            s,
+            "<text x=\"{}\" y=\"{}\" font-size=\"{}\" font-family=\"sans-serif\" fill=\"#000\" stroke=\"none\">{}</text>",
+            num(ch.title_pos[0]),
+            num(h - ch.title_pos[1]),
+            num(ch.title_fs),
+            escape_xml(&ch.title_text),
+        );
+        let _ = writeln!(
+            s,
+            "<text x=\"{}\" y=\"{}\" font-size=\"{}\" font-family=\"sans-serif\" fill=\"#000\" stroke=\"none\">{}</text>",
+            num(ch.scale_pos[0]),
+            num(h - ch.scale_pos[1]),
+            num(ch.scale_fs),
+            escape_xml(&ch.scale_text),
+        );
+        for ([bx, by, bw, bh], filled) in &ch.bar_rects {
+            let fill = if *filled { "#000" } else { "none" };
+            let _ = writeln!(
+                s,
+                "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"{fill}\" stroke-width=\"{ann_sw}\"/>",
+                num(*bx),
+                num(h - (*by + *bh)),
+                num(*bw),
+                num(*bh),
+            );
+        }
+        for (i, (p, fs, txt)) in ch.bar_labels.iter().enumerate() {
+            let anchor = match i {
+                0 => "start",
+                1 => "middle",
+                _ => "end",
+            };
+            let _ = writeln!(
+                s,
+                "<text x=\"{}\" y=\"{}\" font-size=\"{}\" font-family=\"sans-serif\" text-anchor=\"{anchor}\" fill=\"#000\" stroke=\"none\">{}</text>",
+                num(p[0]),
+                num(h - p[1]),
+                num(*fs),
+                escape_xml(txt),
+            );
+        }
     }
     if !tl.lines.is_empty() {
         let _ = writeln!(s, "<path stroke-width=\"{ann_sw}\" d=\"{}\"/>", svg_segs(&tl.lines, h));
@@ -1204,7 +1523,36 @@ pub fn to_svg(sheet: &Sheet) -> String {
             escape_xml(txt),
         );
     }
-    s.push_str("</g>\n</svg>\n");
+    s.push_str("</g>\n");
+    if let Some(na) = north_arrow(sheet) {
+        let sym_sw = num(Layer::Symbol.width());
+        let _ = writeln!(
+            s,
+            "<g id=\"sheet-SYMBOL\" data-layer=\"SYMBOL\" class=\"layer-SYMBOL\" data-north-angle=\"{}\" fill=\"none\" stroke=\"#000\" stroke-linecap=\"round\" stroke-linejoin=\"round\">",
+            num(sheet.true_north_angle),
+        );
+        let _ = writeln!(
+            s,
+            "<circle cx=\"{}\" cy=\"{}\" r=\"{}\" stroke-width=\"{sym_sw}\"/>",
+            num(na.center[0]),
+            num(h - na.center[1]),
+            num(na.radius),
+        );
+        let _ = writeln!(s, "<path stroke-width=\"{sym_sw}\" d=\"{}\"/>", svg_segs(&[na.axis], h));
+        let pts_l: String = na.arrow_left.iter().map(|p| format!("{},{}", num(p[0]), num(h - p[1]))).collect::<Vec<_>>().join(" ");
+        let pts_r: String = na.arrow_right.iter().map(|p| format!("{},{}", num(p[0]), num(h - p[1]))).collect::<Vec<_>>().join(" ");
+        let _ = writeln!(s, "<polygon points=\"{pts_l}\" fill=\"#000\" stroke-width=\"{sym_sw}\"/>");
+        let _ = writeln!(s, "<polygon points=\"{pts_r}\" fill=\"none\" stroke-width=\"{sym_sw}\"/>");
+        let _ = writeln!(
+            s,
+            "<text x=\"{}\" y=\"{}\" font-size=\"{}\" font-family=\"sans-serif\" text-anchor=\"middle\" dominant-baseline=\"central\" fill=\"#000\" stroke=\"none\">N</text>",
+            num(na.label_pos[0]),
+            num(h - na.label_pos[1]),
+            num(na.label_fs),
+        );
+        s.push_str("</g>\n");
+    }
+    s.push_str("</svg>\n");
     s
 }
 
@@ -1319,6 +1667,38 @@ pub fn to_pdf(sheet: &Sheet) -> Vec<u8> {
     }
     for vp in &sheet.viewports {
         let _ = writeln!(c, "{} {} {} {} re S", num(vp.x * PT), num(vp.y * PT), num(vp.w * PT), num(vp.h * PT));
+        let ch = viewport_chrome(vp);
+        pdf_segs(&mut c, &[ch.divider]);
+        let _ = writeln!(
+            c,
+            "BT /F1 {} Tf {} {} Td ({}) Tj ET",
+            num(ch.title_fs * PT),
+            num(ch.title_pos[0] * PT),
+            num(ch.title_pos[1] * PT),
+            pdf_string(&ch.title_text),
+        );
+        let _ = writeln!(
+            c,
+            "BT /F1 {} Tf {} {} Td ({}) Tj ET",
+            num(ch.scale_fs * PT),
+            num(ch.scale_pos[0] * PT),
+            num(ch.scale_pos[1] * PT),
+            pdf_string(&ch.scale_text),
+        );
+        for ([bx, by, bw, bh], filled) in &ch.bar_rects {
+            let op = if *filled { "B" } else { "S" };
+            let _ = writeln!(c, "{} {} {} {} re {op}", num(*bx * PT), num(*by * PT), num(*bw * PT), num(*bh * PT));
+        }
+        for (i, (p, fs, txt)) in ch.bar_labels.iter().enumerate() {
+            let sz = *fs * PT;
+            let tw = text_width(txt) * sz;
+            let x = match i {
+                0 => p[0] * PT,
+                1 => p[0] * PT - tw * 0.5,
+                _ => p[0] * PT - tw,
+            };
+            let _ = writeln!(c, "BT /F1 {} Tf {} {} Td ({}) Tj ET", num(sz), num(x), num(p[1] * PT), pdf_string(txt));
+        }
     }
     pdf_segs(&mut c, &tl.lines);
     for (p, fs, txt) in &tl.labels {
@@ -1328,6 +1708,35 @@ pub fn to_pdf(sheet: &Sheet) -> Vec<u8> {
         let _ = writeln!(c, "BT /F1 {} Tf {} {} Td ({}) Tj ET", num(*fs * PT), num(p[0] * PT), num(p[1] * PT), pdf_string(txt));
     }
     c.push_str("Q\nEMC\n");
+
+    if let Some(na) = north_arrow(sheet) {
+        let _ = writeln!(c, "/OC /SYMBOL BDC\nq 0 G 0 g 1 J 1 j {} w", num(Layer::Symbol.width() * PT));
+        // Approximate circle with 48 segments.
+        const N_SEG: usize = 48;
+        for i in 0..N_SEG {
+            let a = (i as f64 / N_SEG as f64) * std::f64::consts::TAU;
+            let x = (na.center[0] + na.radius * a.cos()) * PT;
+            let y = (na.center[1] + na.radius * a.sin()) * PT;
+            let _ = writeln!(c, "{} {} {}", num(x), num(y), if i == 0 { "m" } else { "l" });
+        }
+        c.push_str("h S\n");
+        pdf_segs(&mut c, &[na.axis]);
+        // Filled left half of arrow.
+        for (i, p) in na.arrow_left.iter().enumerate() {
+            let _ = writeln!(c, "{} {} {}", num(p[0] * PT), num(p[1] * PT), if i == 0 { "m" } else { "l" });
+        }
+        c.push_str("h B\n");
+        // Stroked right half of arrow.
+        for (i, p) in na.arrow_right.iter().enumerate() {
+            let _ = writeln!(c, "{} {} {}", num(p[0] * PT), num(p[1] * PT), if i == 0 { "m" } else { "l" });
+        }
+        c.push_str("h S\n");
+        let sz = na.label_fs * PT;
+        let x = na.label_pos[0] * PT - text_width("N") * sz * 0.5;
+        let y = na.label_pos[1] * PT - sz * 0.35;
+        let _ = writeln!(c, "BT /F1 {} Tf {} {} Td (N) Tj ET", num(sz), num(x), num(y));
+        c.push_str("Q\nEMC\n");
+    }
 
     build_pdf(sheet.width, sheet.height, &c)
 }
@@ -1403,6 +1812,46 @@ pub fn to_dxf(sheet: &Sheet) -> String {
             for i in 0..4 {
                 line_plain(body, fx, Layer::Annotation, pts[i], pts[(i + 1) % 4]);
             }
+            let ch = viewport_chrome(vp);
+            line_plain(body, fx, Layer::Annotation, ch.divider[0], ch.divider[1]);
+            for (p, fs, txt) in [(&ch.title_pos, ch.title_fs, &ch.title_text), (&ch.scale_pos, ch.scale_fs, &ch.scale_text)] {
+                entity_head(body, fx, "MTEXT", Layer::Annotation, "AcDbMText");
+                body.point(10, *p);
+                body.f(40, fs);
+                body.f(41, 0.0);
+                body.g(71, 7); // bottom left
+                body.g(72, 1);
+                body.g(1, mtext(txt));
+                body.g(7, "Standard");
+            }
+            for ([bx, by, bw, bh], filled) in &ch.bar_rects {
+                let rpts = [[*bx, *by], [*bx + *bw, *by], [*bx + *bw, *by + *bh], [*bx, *by + *bh]];
+                for i in 0..4 {
+                    line_plain(body, fx, Layer::Annotation, rpts[i], rpts[(i + 1) % 4]);
+                }
+                if *filled {
+                    entity_head(body, fx, "SOLID", Layer::Annotation, "AcDbTrace");
+                    body.point(10, rpts[0]);
+                    body.point(11, rpts[1]);
+                    body.point(12, rpts[3]);
+                    body.point(13, rpts[2]);
+                }
+            }
+            for (i, (p, fs, txt)) in ch.bar_labels.iter().enumerate() {
+                let attach = match i {
+                    0 => 7, // bottom left
+                    1 => 8, // bottom center
+                    _ => 9, // bottom right
+                };
+                entity_head(body, fx, "MTEXT", Layer::Annotation, "AcDbMText");
+                body.point(10, *p);
+                body.f(40, *fs);
+                body.f(41, 0.0);
+                body.g(71, attach);
+                body.g(72, 1);
+                body.g(1, mtext(txt));
+                body.g(7, "Standard");
+            }
         }
         for [a, b] in &tl.lines {
             line_plain(body, fx, Layer::Annotation, *a, *b);
@@ -1415,6 +1864,30 @@ pub fn to_dxf(sheet: &Sheet) -> String {
             body.g(71, 7); // bottom left
             body.g(72, 1);
             body.g(1, mtext(txt));
+            body.g(7, "Standard");
+        }
+        if let Some(na) = north_arrow(sheet) {
+            entity_head(body, fx, "CIRCLE", Layer::Symbol, "AcDbCircle");
+            body.point(10, na.center);
+            body.f(40, na.radius);
+            line_plain(body, fx, Layer::Symbol, na.axis[0], na.axis[1]);
+            for tri in [na.arrow_left, na.arrow_right] {
+                for i in 0..3 {
+                    line_plain(body, fx, Layer::Symbol, tri[i], tri[(i + 1) % 3]);
+                }
+            }
+            entity_head(body, fx, "SOLID", Layer::Symbol, "AcDbTrace");
+            body.point(10, na.arrow_left[0]);
+            body.point(11, na.arrow_left[1]);
+            body.point(12, na.arrow_left[2]);
+            body.point(13, na.arrow_left[2]);
+            entity_head(body, fx, "MTEXT", Layer::Symbol, "AcDbMText");
+            body.point(10, na.label_pos);
+            body.f(40, na.label_fs);
+            body.f(41, 0.0);
+            body.g(71, 5); // middle center
+            body.g(72, 1);
+            body.g(1, mtext("N"));
             body.g(7, "Standard");
         }
     })
@@ -1540,8 +2013,24 @@ mod tests {
         let spec = SheetSpec {
             size: SheetSize::A3,
             viewports: vec![
-                ViewportSpec { view: "plan:L0@1.2".into(), scale: 100.0, x: 15.0, y: 150.0, w: 180.0, h: 120.0 },
-                ViewportSpec { view: "elevation:s".into(), scale: 50.0, x: 15.0, y: 15.0, w: 150.0, h: 100.0 },
+                ViewportSpec {
+                    view: "plan:L0@1.2".into(),
+                    scale: ViewportScale::Fixed(100.0),
+                    title: Some("Plan".into()),
+                    x: 15.0,
+                    y: 150.0,
+                    w: 180.0,
+                    h: 120.0,
+                },
+                ViewportSpec {
+                    view: "elevation:s".into(),
+                    scale: ViewportScale::Fixed(50.0),
+                    title: None,
+                    x: 15.0,
+                    y: 15.0,
+                    w: 150.0,
+                    h: 100.0,
+                },
             ],
             title: vec![("project".into(), "Test <A&B>".into())],
         };
@@ -1551,9 +2040,98 @@ mod tests {
         assert!(svg.contains("width=\"420mm\" height=\"297mm\""));
         assert!(svg.contains("id=\"vp0-CUT\"") && svg.contains("id=\"vp1-PROJECTION\""));
         assert!(svg.contains("Test &lt;A&amp;B&gt;"));
+        assert!(svg.contains("1:100") && svg.contains("1:50") && svg.contains("id=\"sheet-SYMBOL\""));
         let pdf = String::from_utf8_lossy(&to_pdf(&sheet)).into_owned();
-        assert!(pdf.contains("/OC /CUT BDC") && pdf.contains("Test <A&B>"));
+        assert!(pdf.contains("/OC /CUT BDC") && pdf.contains("Test <A&B>") && pdf.contains("/OC /SYMBOL BDC"));
         let dxf = to_dxf(&sheet);
-        assert!(dxf.contains("CONC_PRECAST") && dxf.contains("INSUL") && dxf.contains("Test <A&B>"));
+        assert!(dxf.contains("CONC_PRECAST") && dxf.contains("INSUL") && dxf.contains("Test <A&B>") && dxf.contains("1:100"));
+    }
+
+    #[test]
+    fn auto_scale_north_arrow_and_overlap_validation() {
+        let mut ops = Vec::new();
+        create(&mut ops, "S0", "Site", &[("name", Value::Text("Site".into())), ("true_north_angle", n(0.0))]);
+        create(&mut ops, "L0", "Level", &[("elevation", n(0.0))]);
+        create(&mut ops, "M_CONC", "Material", &[("name", Value::Text("concrete".into()))]);
+        create(&mut ops, "WT1", "WallType", &[("layer_thickness", Value::List(vec![n(0.2)])), ("layer_material", Value::List(vec![r("M_CONC")]))]);
+        create(
+            &mut ops,
+            "W1",
+            "Wall",
+            &[("level", r("L0")), ("x1", n(0.0)), ("y1", n(0.0)), ("x2", n(8.0)), ("y2", n(0.0)), ("height", n(3.0)), ("type", r("WT1"))],
+        );
+        let mut doc = Document::new();
+        for op in ops {
+            doc.apply(op).unwrap();
+        }
+        let model = Model::compile(&doc);
+
+        // Auto-scale picks a standard scale that fits content inside the viewport.
+        let spec = SheetSpec {
+            size: SheetSize::A3,
+            viewports: vec![ViewportSpec {
+                view: "plan:L0@1.2".into(),
+                scale: ViewportScale::Auto,
+                title: Some("Ground Floor".into()),
+                x: 15.0,
+                y: 145.0,
+                w: 170.0,
+                h: 130.0,
+            }],
+            title: vec![("project".into(), "Demo".into())],
+        };
+        let s0 = compose_sheet(&doc, &model, &spec).unwrap();
+        assert!(STANDARD_SCALES.contains(&s0.viewports[0].scale));
+        assert!(s0.viewports[0].scale <= 100.0);
+        let svg0 = to_svg(&s0);
+
+        // Rotating Site.true_north_angle updates the North arrow in SVG.
+        doc.apply(Op::Set { id: EntityId::derive("S0"), key: "true_north_angle".into(), value: n(std::f64::consts::FRAC_PI_6) }).unwrap();
+        let s1 = compose_sheet(&doc, &model, &spec).unwrap();
+        let svg1 = to_svg(&s1);
+        assert_ne!(svg0, svg1);
+
+        // Viewport-to-viewport overlap is rejected.
+        let vp_overlap = SheetSpec {
+            size: SheetSize::A3,
+            viewports: vec![
+                ViewportSpec { view: "plan:L0@1.2".into(), scale: ViewportScale::Fixed(100.0), title: None, x: 20.0, y: 20.0, w: 150.0, h: 120.0 },
+                ViewportSpec { view: "elevation:s".into(), scale: ViewportScale::Fixed(100.0), title: None, x: 50.0, y: 30.0, w: 150.0, h: 120.0 },
+            ],
+            title: vec![],
+        };
+        assert!(matches!(compose_sheet(&doc, &model, &vp_overlap), Err(SheetError::Overlap(m)) if m.contains("overlaps viewport")));
+
+        // Viewport-to-title-block overlap is rejected.
+        let tb_overlap = SheetSpec {
+            size: SheetSize::A3,
+            viewports: vec![ViewportSpec {
+                view: "plan:L0@1.2".into(),
+                scale: ViewportScale::Fixed(100.0),
+                title: None,
+                x: 240.0,
+                y: 12.0,
+                w: 160.0,
+                h: 100.0,
+            }],
+            title: vec![("project".into(), "Demo".into())],
+        };
+        assert!(matches!(compose_sheet(&doc, &model, &tb_overlap), Err(SheetError::Overlap(m)) if m.contains("title block")));
+
+        // Out-of-bounds viewport is rejected.
+        let oob = SheetSpec {
+            size: SheetSize::A3,
+            viewports: vec![ViewportSpec {
+                view: "plan:L0@1.2".into(),
+                scale: ViewportScale::Fixed(100.0),
+                title: None,
+                x: 350.0,
+                y: 200.0,
+                w: 100.0,
+                h: 80.0,
+            }],
+            title: vec![],
+        };
+        assert!(matches!(compose_sheet(&doc, &model, &oob), Err(SheetError::Overlap(m)) if m.contains("outside sheet bounds")));
     }
 }
