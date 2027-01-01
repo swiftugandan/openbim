@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use bim_sync::client::{exchange, exchange_with};
-use bim_sync::proto::{decode, encode, Message};
+use bim_sync::proto::{decode, encode, Message, SessionMode};
 use bim_sync::server::{serve_with, Backend};
 use bim_sync::{same_state, Limits, OpLog, Stamp, StampedOp, SyncError, SyncOp, SyncValue};
 
@@ -164,7 +164,7 @@ fn a_late_client_gets_everything_and_an_early_one_only_what_it_lacks() {
     assert_eq!(late.log.len(), 50);
     // The delta is only what is missing: a raw look at the Delta for an up-to-date vv.
     let mut ws = raw_client(&server);
-    send(&mut ws, &Message::Hello { peer: 9, summary: a.log.summary() });
+    send(&mut ws, &Message::Hello { mode: SessionMode::OneShot, peer: 9, summary: a.log.summary() });
     match recv(&mut ws) {
         Some(Message::Delta { summary, ops }) => {
             assert_eq!(summary, a.log.summary());
@@ -233,7 +233,7 @@ fn edits_that_arrive_between_the_snapshot_and_the_merge_are_acknowledged_back() 
     let mut slow = raw_client(&server);
     let mut slow_log = OpLog::new();
     slow_log.insert(stamped(1, 1, create("from-slow"))).unwrap();
-    send(&mut slow, &Message::Hello { peer: 1, summary: slow_log.summary() });
+    send(&mut slow, &Message::Hello { mode: SessionMode::OneShot, peer: 1, summary: slow_log.summary() });
     let Some(Message::Delta { summary, ops }) = recv(&mut slow) else { panic!("expected a Delta") };
     assert!(summary.vv.is_empty() && ops.is_empty());
     // A second client gets all the way through meanwhile.
@@ -253,7 +253,7 @@ fn edits_that_arrive_between_the_snapshot_and_the_merge_are_acknowledged_back() 
     assert_eq!(server.log.lock().unwrap().len(), 2);
     // A push that was not announced in the Hello is still not echoed back.
     let mut sloppy = raw_client(&server);
-    send(&mut sloppy, &Message::Hello { peer: 4, summary: Default::default() });
+    send(&mut sloppy, &Message::Hello { mode: SessionMode::OneShot, peer: 4, summary: Default::default() });
     let _ = recv(&mut sloppy);
     send(&mut sloppy, &Message::Push { ops: vec![stamped(1, 4, create("unannounced"))] });
     match recv(&mut sloppy) {
@@ -338,7 +338,7 @@ fn a_client_that_connects_and_leaves_in_silence_is_harmless() {
     drop(raw_client(&server));
     // And one that leaves after Hello without pushing.
     let mut ws = raw_client(&server);
-    send(&mut ws, &Message::Hello { peer: 5, summary: Default::default() });
+    send(&mut ws, &Message::Hello { mode: SessionMode::OneShot, peer: 5, summary: Default::default() });
     let _ = recv(&mut ws);
     drop(ws);
     assert_eq!(server.log.lock().unwrap().len(), 0);
@@ -370,7 +370,7 @@ fn raw_garbage_instead_of_a_websocket_does_not_hurt_the_server() {
 #[test]
 fn malformed_frames_after_the_handshake_do_not_hurt_the_server() {
     let server = start();
-    let ok_hello = encode(&Message::Hello { peer: 1, summary: Default::default() });
+    let ok_hello = encode(&Message::Hello { mode: SessionMode::OneShot, peer: 1, summary: Default::default() });
     let mut bad_frames: Vec<Vec<u8>> = vec![
         vec![],
         b"BIMS".to_vec(),
@@ -424,9 +424,9 @@ fn malformed_frames_after_the_handshake_do_not_hurt_the_server() {
     }
     // Hello, then something that is not Push.
     let mut ws = raw_client(&server);
-    send(&mut ws, &Message::Hello { peer: 1, summary: Default::default() });
+    send(&mut ws, &Message::Hello { mode: SessionMode::OneShot, peer: 1, summary: Default::default() });
     assert!(matches!(recv(&mut ws), Some(Message::Delta { .. })));
-    send(&mut ws, &Message::Hello { peer: 1, summary: Default::default() });
+    send(&mut ws, &Message::Hello { mode: SessionMode::OneShot, peer: 1, summary: Default::default() });
     assert!(matches!(recv(&mut ws), Some(Message::Error { .. })));
     // Ping floods and unsolicited pongs are skipped, not fatal.
     let mut ws = raw_client(&server);
@@ -434,7 +434,7 @@ fn malformed_frames_after_the_handshake_do_not_hurt_the_server() {
         ws.send(tungstenite::Message::Ping(vec![1, 2, 3])).unwrap();
         ws.send(tungstenite::Message::Pong(vec![])).unwrap();
     }
-    send(&mut ws, &Message::Hello { peer: 1, summary: Default::default() });
+    send(&mut ws, &Message::Hello { mode: SessionMode::OneShot, peer: 1, summary: Default::default() });
     assert!(matches!(recv(&mut ws), Some(Message::Delta { .. })));
     assert_still_serving(&server);
 }
@@ -474,7 +474,7 @@ fn a_client_that_forges_a_conflicting_edit_is_refused_and_changes_nothing() {
     assert_eq!(behind.log.to_vec(), server.log.lock().unwrap().to_vec());
     // Invalid edits (an empty kind, a NaN) cannot even be encoded into a frame the server takes.
     let mut ws = raw_client(&server);
-    send(&mut ws, &Message::Hello { peer: 3, summary: Default::default() });
+    send(&mut ws, &Message::Hello { mode: SessionMode::OneShot, peer: 3, summary: Default::default() });
     let _ = recv(&mut ws);
     let bad = StampedOp { stamp: Stamp { counter: 9, peer: 3 }, op: SyncOp::Create { name: "k".into(), kind: String::new() } };
     send(&mut ws, &Message::Push { ops: vec![bad] });
@@ -587,3 +587,117 @@ fn a_client_that_trickles_bytes_cannot_hold_a_connection_past_the_deadline() {
     assert!(started.elapsed() < Duration::from_secs(4), "took {:?}", started.elapsed());
     assert_still_serving(&server);
 }
+
+#[test]
+fn live_sessions_broadcast_ops_ephemeral_presence_and_catalogs() {
+    struct CatalogBackend {
+        log: Arc<Mutex<OpLog>>,
+    }
+    impl Backend for CatalogBackend {
+        fn snapshot(&mut self) -> Result<OpLog, String> {
+            Ok(self.log.lock().unwrap().clone())
+        }
+        fn merge(&mut self, ops: Vec<StampedOp>) -> Result<OpLog, String> {
+            let mut log = self.log.lock().unwrap();
+            log.insert_all(ops).map_err(|e| e.to_string())?;
+            Ok(log.clone())
+        }
+        fn catalogs(&mut self) -> Result<Vec<(String, Vec<u8>)>, String> {
+            Ok(vec![("acme".to_string(), br#"{"catalog":"acme","products":[]}"#.to_vec())])
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let log = Arc::new(Mutex::new(OpLog::new()));
+    let backend = CatalogBackend { log: Arc::clone(&log) };
+    let limits = Limits { message: Duration::from_secs(5), close: Duration::from_secs(1) };
+    thread::spawn(move || {
+        let _ = serve_with(listener, backend, limits);
+    });
+    let url = format!("ws://127.0.0.1:{port}");
+
+    let connect_live = |peer: u32| {
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (mut ws, _) = tungstenite::client::client(&url, stream).unwrap();
+        send(&mut ws, &Message::Hello { peer, mode: SessionMode::Live, summary: Default::default() });
+        assert!(matches!(recv(&mut ws), Some(Message::Delta { .. })));
+        send(&mut ws, &Message::Push { ops: vec![] });
+        assert!(matches!(recv(&mut ws), Some(Message::Ack { .. })));
+        // Automatic CatalogManifest + CatalogBlob + initial PresenceUpdate:
+        match recv(&mut ws) {
+            Some(Message::CatalogManifest { entries }) => {
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].name, "acme");
+            }
+            other => panic!("expected CatalogManifest, got {other:?}"),
+        }
+        match recv(&mut ws) {
+            Some(Message::CatalogBlob { name, data }) => {
+                assert_eq!(name, "acme");
+                assert!(std::str::from_utf8(&data).unwrap().contains("acme"));
+            }
+            other => panic!("expected CatalogBlob, got {other:?}"),
+        }
+        assert!(matches!(recv(&mut ws), Some(Message::PresenceUpdate { .. })));
+        ws
+    };
+
+    let mut ws_a = connect_live(10);
+    let mut ws_b = connect_live(20);
+
+    // Advertise ephemeral presence from A and B:
+    let alice = bim_sync::PresenceEntry { peer: 10, label: "alice".into(), color_index: 1 };
+    let bob = bim_sync::PresenceEntry { peer: 20, label: "bob".into(), color_index: 2 };
+    send(&mut ws_a, &Message::PresenceUpdate { peers: vec![alice.clone()] });
+    send(&mut ws_b, &Message::PresenceUpdate { peers: vec![bob.clone()] });
+
+    // Wait until A sees both alice and bob:
+    let mut saw_both = false;
+    for _ in 0..8 {
+        if let Some(Message::PresenceUpdate { peers }) = recv(&mut ws_a) {
+            if peers.len() == 2 && peers[0].label == "alice" && peers[1].label == "bob" {
+                saw_both = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_both, "peer A did not receive both presence entries");
+
+    // Push an op from A and verify B receives OpsBroadcast in real time:
+    let op = stamped(1, 10, create("W1"));
+    send(&mut ws_a, &Message::Push { ops: vec![op.clone()] });
+    assert!(matches!(recv(&mut ws_a), Some(Message::Ack { .. })));
+    let mut saw_broadcast = false;
+    for _ in 0..8 {
+        match recv(&mut ws_b) {
+            Some(Message::OpsBroadcast { ops }) => {
+                assert_eq!(ops, vec![op.clone()]);
+                saw_broadcast = true;
+                break;
+            }
+            Some(Message::PresenceUpdate { .. }) => continue,
+            other => panic!("unexpected message on B: {other:?}"),
+        }
+    }
+    assert!(saw_broadcast, "peer B did not receive OpsBroadcast");
+
+    // Disconnect B and verify instant avatar removal on A:
+    let _ = ws_b.close(None);
+    drop(ws_b);
+    let mut saw_removed = false;
+    for _ in 0..8 {
+        if let Some(Message::PresenceUpdate { peers }) = recv(&mut ws_a) {
+            if peers.len() == 1 && peers[0].label == "alice" {
+                saw_removed = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_removed, "peer A did not receive instant presence removal after B disconnected");
+
+    // OpLog must contain ONLY W1 (zero presence tombstones):
+    assert_eq!(log.lock().unwrap().len(), 1);
+}
+

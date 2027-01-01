@@ -4,7 +4,7 @@ use crate::error::SyncError;
 use crate::log::OpLog;
 use crate::net::{self, Deadlined, Limits};
 use crate::op::StampedOp;
-use crate::proto::{self, Message, Socket};
+use crate::proto::{self, Message, SessionMode, Socket};
 
 /// Runs one full exchange with the server at `url` (`ws://host[:port][/path]`) and returns every
 /// edit the server sent that this client may lack: its `Delta` and its `Ack`. **Writes nothing
@@ -35,7 +35,7 @@ pub fn exchange_with(url: &str, peer: u32, local: &OpLog, limits: Limits) -> Res
         .map_err(|e| SyncError::Net(format!("WebSocket handshake with {url} failed: {e}")))?;
 
     ws.get_mut().set_limit(limits.message);
-    proto::send(&mut ws, &Message::Hello { peer, summary: local.summary() })?;
+    proto::send(&mut ws, &Message::Hello { peer, mode: SessionMode::OneShot, summary: local.summary() })?;
     ws.get_mut().set_limit(limits.message);
     let (server, mut received) = match proto::recv(&mut ws)? {
         Some(Message::Delta { summary, ops }) => (summary, ops),

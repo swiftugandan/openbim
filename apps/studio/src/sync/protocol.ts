@@ -7,13 +7,20 @@ export const MAGIC_0 = 0x42; // 'B'
 export const MAGIC_1 = 0x49; // 'I'
 export const MAGIC_2 = 0x4d; // 'M'
 export const MAGIC_3 = 0x53; // 'S'
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 
 const TAG_HELLO = 1;
 const TAG_DELTA = 2;
 const TAG_PUSH = 3;
 const TAG_ACK = 4;
 const TAG_ERROR = 5;
+const TAG_OPS_BROADCAST = 6;
+const TAG_PRESENCE_UPDATE = 7;
+const TAG_CATALOG_MANIFEST = 8;
+const TAG_CATALOG_BLOB = 9;
+
+const MODE_ONE_SHOT = 0;
+const MODE_LIVE = 1;
 
 const VAL_NUM = 0;
 const VAL_TEXT = 1;
@@ -37,6 +44,8 @@ export const PRESENCE_PREFIX = "__presence__:";
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
+
+export type SessionMode = "one-shot" | "live";
 
 export interface Stamp {
   readonly counter: bigint;
@@ -65,18 +74,28 @@ export interface Summary {
   readonly digests: Map<number, bigint>;
 }
 
-export type SyncMessage =
-  | { readonly type: "hello"; readonly peer: number; readonly summary: Summary }
-  | { readonly type: "delta"; readonly summary: Summary; readonly ops: StampedOp[] }
-  | { readonly type: "push"; readonly ops: StampedOp[] }
-  | { readonly type: "ack"; readonly ops: StampedOp[] }
-  | { readonly type: "error"; readonly message: string };
-
 export interface PresencePeer {
   readonly peer: number;
   readonly label: string;
   readonly colorIndex: number;
 }
+
+export interface CatalogEntry {
+  readonly name: string;
+  readonly hash: bigint;
+  readonly size: bigint;
+}
+
+export type SyncMessage =
+  | { readonly type: "hello"; readonly peer: number; readonly mode: SessionMode; readonly summary: Summary }
+  | { readonly type: "delta"; readonly summary: Summary; readonly ops: StampedOp[] }
+  | { readonly type: "push"; readonly ops: StampedOp[] }
+  | { readonly type: "ack"; readonly ops: StampedOp[] }
+  | { readonly type: "error"; readonly message: string }
+  | { readonly type: "opsBroadcast"; readonly ops: StampedOp[] }
+  | { readonly type: "presenceUpdate"; readonly peers: PresencePeer[] }
+  | { readonly type: "catalogManifest"; readonly entries: CatalogEntry[] }
+  | { readonly type: "catalogBlob"; readonly name: string; readonly data: Uint8Array };
 
 class ByteWriter {
   private buf = new Uint8Array(256);
@@ -186,6 +205,11 @@ class ByteReader {
     const len = this.u32();
     const raw = this.take(len);
     return textDecoder.decode(raw);
+  }
+
+  bytes(): Uint8Array {
+    const len = this.u32();
+    return this.take(len).slice();
   }
 
   count(minBytes: number): number {
@@ -383,6 +407,7 @@ export function encodeMessage(msg: SyncMessage): Uint8Array {
     case "hello":
       w.u8(TAG_HELLO);
       w.u32(msg.peer);
+      w.u8(msg.mode === "live" ? MODE_LIVE : MODE_ONE_SHOT);
       writeSummary(w, msg.summary);
       break;
     case "delta":
@@ -402,6 +427,34 @@ export function encodeMessage(msg: SyncMessage): Uint8Array {
       w.u8(TAG_ERROR);
       w.str(msg.message);
       break;
+    case "opsBroadcast":
+      w.u8(TAG_OPS_BROADCAST);
+      writeOps(w, msg.ops);
+      break;
+    case "presenceUpdate":
+      w.u8(TAG_PRESENCE_UPDATE);
+      w.u32(msg.peers.length);
+      for (const p of msg.peers) {
+        w.u32(p.peer);
+        w.str(p.label);
+        w.u8(p.colorIndex & 0xff);
+      }
+      break;
+    case "catalogManifest":
+      w.u8(TAG_CATALOG_MANIFEST);
+      w.u32(msg.entries.length);
+      for (const e of msg.entries) {
+        w.str(e.name);
+        w.u64(e.hash);
+        w.u64(e.size);
+      }
+      break;
+    case "catalogBlob":
+      w.u8(TAG_CATALOG_BLOB);
+      w.str(msg.name);
+      w.u32(msg.data.length);
+      w.bytes(msg.data);
+      break;
   }
   return w.finish();
 }
@@ -419,9 +472,15 @@ export function decodeMessage(frame: Uint8Array): SyncMessage {
   const tag = r.u8();
   let msg: SyncMessage;
   switch (tag) {
-    case TAG_HELLO:
-      msg = { type: "hello", peer: r.u32(), summary: r.summary() };
+    case TAG_HELLO: {
+      const peer = r.u32();
+      const modeByte = r.u8();
+      if (modeByte !== MODE_ONE_SHOT && modeByte !== MODE_LIVE) {
+        throw new Error(`unknown session mode ${modeByte}`);
+      }
+      msg = { type: "hello", peer, mode: modeByte === MODE_LIVE ? "live" : "one-shot", summary: r.summary() };
       break;
+    }
     case TAG_DELTA:
       msg = { type: "delta", summary: r.summary(), ops: r.ops() };
       break;
@@ -433,6 +492,36 @@ export function decodeMessage(frame: Uint8Array): SyncMessage {
       break;
     case TAG_ERROR:
       msg = { type: "error", message: r.str() };
+      break;
+    case TAG_OPS_BROADCAST:
+      msg = { type: "opsBroadcast", ops: r.ops() };
+      break;
+    case TAG_PRESENCE_UPDATE: {
+      const n = r.count(9);
+      const peers: PresencePeer[] = new Array(n);
+      for (let i = 0; i < n; i++) {
+        const peer = r.u32();
+        const label = r.str();
+        const colorIndex = r.u8();
+        peers[i] = { peer, label, colorIndex };
+      }
+      msg = { type: "presenceUpdate", peers };
+      break;
+    }
+    case TAG_CATALOG_MANIFEST: {
+      const n = r.count(20);
+      const entries: CatalogEntry[] = new Array(n);
+      for (let i = 0; i < n; i++) {
+        const name = r.str();
+        const hash = r.u64();
+        const size = r.u64();
+        entries[i] = { name, hash, size };
+      }
+      msg = { type: "catalogManifest", entries };
+      break;
+    }
+    case TAG_CATALOG_BLOB:
+      msg = { type: "catalogBlob", name: r.str(), data: r.bytes() };
       break;
     default:
       throw new Error(`unknown sync message tag ${tag}`);

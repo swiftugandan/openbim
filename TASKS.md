@@ -646,7 +646,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
 
 ## M14 Production Studio and pro reference showcase
 
-- [ ] T14.1: `bim-sync` v2 `Live` sessions: push broadcasts, ephemeral presence & catalogue sync
+- [x] T14.1: `bim-sync` v2 `Live` sessions: push broadcasts, ephemeral presence & catalogue sync
   - Files: crates/bim-sync/, crates/bim-cli/src/sync.rs, apps/studio/src/sync/
   - Opens: T10.1
   - Needs: .oracles/node/node_modules/playwright-core
