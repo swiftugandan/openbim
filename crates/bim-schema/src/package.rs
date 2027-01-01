@@ -414,7 +414,7 @@ mod tests {
         let mep = r#"{"package": "mep", "version": "1", "abi": "openbim:trade@0.1.0", "kinds": {"mep:H": {}}}"#;
         assert!(defect("fire2", &doc("{}")).contains("does not match its directory name `fire2`"));
         assert!(defect("mep", mep).contains("reserved"));
-        for name in ["arch", "struct", "mep", "ibc", "eurocode", "accessibility"] {
+        for name in ["arch", "struct", "mep", "ibc", "eurocode", "uk-regs", "accessibility"] {
             let text = format!(r#"{{"package": "{name}", "version": "1", "abi": "openbim:trade@0.1.0", "kinds": {{}}}}"#);
             assert!(defect(name, &text).contains("reserved"), "{name}");
         }

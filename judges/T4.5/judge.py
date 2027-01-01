@@ -70,7 +70,7 @@ def solve(entities):
         r = run("init", proj)
         if r.returncode != 0:
             raise SystemExit(f"JUDGE FAIL: bim init exited {r.returncode}: {r.stderr.strip()}")
-        ops = {"schema": 1, "ops": [{"op": "create", "id": i, "kind": k, "props": p} for i, k, p in entities]}
+        ops = {"schema": 2, "ops": [{"op": "create", "id": i, "kind": k, "props": p} for i, k, p in entities]}
         f = os.path.join(d, "ops.json")
         with open(f, "w") as fh:
             json.dump(ops, fh)
@@ -499,7 +499,7 @@ def solve_expect_exit(entities, code, what):
         r = run("init", proj)
         if r.returncode != 0:
             raise SystemExit(f"JUDGE FAIL: bim init exited {r.returncode}: {r.stderr.strip()}")
-        ops = {"schema": 1, "ops": [{"op": "create", "id": i, "kind": k, "props": p} for i, k, p in entities]}
+        ops = {"schema": 2, "ops": [{"op": "create", "id": i, "kind": k, "props": p} for i, k, p in entities]}
         f = os.path.join(d, "ops.json")
         with open(f, "w") as fh:
             json.dump(ops, fh)

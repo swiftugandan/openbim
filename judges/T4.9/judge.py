@@ -121,7 +121,7 @@ def new_project(name):
 def apply(d, ops, name):
     f = os.path.join(TMP, name + ".ops.json")
     with open(f, "w") as fh:
-        json.dump({"schema": 1, "ops": ops}, fh)
+        json.dump({"schema": 2, "ops": ops}, fh)
     run(["apply", d, f])
 
 
@@ -418,8 +418,9 @@ def R(i):
 
 def main_ops():
     ops = [{"op": "create", "id": k, "kind": "Level", "props": {"elevation": v}} for k, v in LEV.items()]
+    ops.append({"op": "create", "id": "MAT_Block", "kind": "Material", "props": {"name": "Block", "conductivity": 1.0}})
     ops.append({"op": "create", "id": "T20", "kind": "WallType",
-                "props": {"layer_thickness": [T], "layer_material": ["Block"], "layer_conductivity": [1.0]}})
+                "props": {"layer_thickness": [T], "layer_material": [R("MAT_Block")]}})
     ops.append({"op": "create", "id": "W1", "kind": "Wall", "props": {
         "level": R("L0"), "x1": 0.0, "y1": 0.0, "x2": 6.0, "y2": 0.0, "height": 3.0, "type": R("T20"),
         "finish_left": R("acme:EM-WHT"), "finish_right": R("acme:EM-WHT")}})
@@ -586,8 +587,9 @@ def clash_model():
     write_catalog(d, "acme", ACME)
     use(d, "acme:SOFA-3")
     ops = [{"op": "create", "id": "G", "kind": "Level", "props": {"elevation": 0.0}},
+           {"op": "create", "id": "MAT_Block", "kind": "Material", "props": {"name": "Block", "conductivity": 1.0}},
            {"op": "create", "id": "T20", "kind": "WallType",
-            "props": {"layer_thickness": [T], "layer_material": ["Block"], "layer_conductivity": [1.0]}}]
+            "props": {"layer_thickness": [T], "layer_material": [R("MAT_Block")]}}]
 
     def wall(i, a, b, h):
         ops.append({"op": "create", "id": i, "kind": "Wall", "props": {

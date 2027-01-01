@@ -298,7 +298,12 @@ pub const HATCH_SPACING: f64 = 0.15;
 
 /// Builds the drawing of `view` from `doc` and its compiled `model` (see the module docs).
 pub fn draw(doc: &Document, model: &Model, view: &View) -> Drawing {
-    let parts: Vec<Rc<Cut>> = model.elements.iter().filter_map(|e| element_cut(view, &e.name, &e.mesh, &e.mesh.to_solid()).map(Rc::new)).collect();
+    let parts: Vec<Rc<Cut>> = model
+        .elements
+        .iter()
+        .filter(|e| e.kind != "Opening" && e.kind != "Site")
+        .filter_map(|e| element_cut(view, &e.name, &e.mesh, &e.mesh.to_solid()).map(Rc::new))
+        .collect();
     let mut dims: Vec<(String, EntityId)> = doc
         .entities()
         .filter(|e| e.kind == "Dimension" && matches!(e.props.get("view"), Some(Value::Text(t)) if *t == view.text))

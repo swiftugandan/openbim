@@ -17,13 +17,14 @@ const wall = (id, x1, y1, x2, y2, h = 3) => ({ op: "create", id, kind: "Wall", p
   level: ref("L0"), x1, y1, x2, y2, height: h, type: ref("WT") } });
 const ops = [
   { op: "create", id: "L0", kind: "Level", props: { elevation: 0 } },
-  { op: "create", id: "WT", kind: "WallType", props: { layer_thickness: [0.2], layer_material: ["concrete"], layer_conductivity: [1.7] } },
+  { op: "create", id: "MAT_concrete", kind: "Material", props: { name: "concrete", conductivity: 1.7 } },
+  { op: "create", id: "WT", kind: "WallType", props: { layer_thickness: [0.2], layer_material: [ref("MAT_concrete")] } },
   wall("A", -6, 0, -0.5, 0), wall("B", 0.5, 0, 6, 0), wall("C", -1, 5, 1, 5),
 ];
 // 120 walls of distinct lengths far behind the camera: lots of distinct (non-instanced) geometry,
 // so a copied upload of positions/normals is easy to tell from a wasm-memory view.
 for (let i = 0; i < 120; i++) ops.push(wall(`X${i}`, 0, -80 - i, 1 + 0.05 * i, -80 - i));
-const OPS = JSON.stringify({ schema: 1, ops });
+const OPS = JSON.stringify({ schema: 2, ops });
 
 // Camera: perspective, up = +z, fovY in radians, aspect = canvas aspect (spec/schema.md: SI, radians).
 const W = 400, H = 300, EYE = [0, -20, 1.5], TARGET = [0, 0, 1.5], FOV = 0.8;
@@ -205,7 +206,7 @@ try {
 
   // ---------------- 4. refresh() after model.apply: views are re-fetched
   const ap = await page.evaluate(() => {
-    try { window.__models.a.apply(JSON.stringify({ schema: 1, ops: [{ op: "set", id: "A", key: "height", value: 0.5 }] }));
+    try { window.__models.a.apply(JSON.stringify({ schema: 2, ops: [{ op: "set", id: "A", key: "height", value: 0.5 }] }));
           window.__vps.a.refresh(); return null; } catch (e) { return String(e && e.stack || e); }
   });
   check(ap === null, `model.apply + refresh threw: ${ap}`);

@@ -127,7 +127,7 @@ FINISHES = {  # element -> finish products (one IfcCovering each)
 
 def fixture():
     rng = random.Random(58)
-    names = ["L0", "L1", "WT", "W1", "W2", "D1", "N1", "S1", "R1", "R2", "F1", "F2", "F3", "SPR1", "SPR2", "PUMP"]
+    names = ["L0", "L1", "WT", "W1", "W2", "D1", "N1", "S1", "R1", "R2", "F1", "F2", "F3", "SPR1", "SPR2", "PUMP", "MAT"]
     ids = {n: ulid(rng.getrandbits(128)) for n in names}
     R = lambda n: {"ref": ids[n]}       # noqa: E731
     P = lambda pid: {"ref": pid}        # noqa: E731  (Product ids are the `<catalog>:<sku>` seeds)
@@ -137,7 +137,8 @@ def fixture():
         ops.append({"op": "create", "id": ids[n], "kind": kind, "props": props})
     for k, v in LEV.items():
         create(k, "Level", {"elevation": v})
-    create("WT", "WallType", {"layer_thickness": [T], "layer_material": ["Concrete"], "layer_conductivity": [2.0]})
+    create("MAT", "Material", {"name": "Concrete", "conductivity": 2.0})
+    create("WT", "WallType", {"layer_thickness": [T], "layer_material": [R("MAT")]})
     create("W1", "Wall", {"level": R("L0"), "x1": 0.0, "y1": 0.0, "x2": 6.0, "y2": 0.0, "height": 3.0, "type": R("WT"),
                           "finish_left": P("acme:EM-WHT"), "finish_right": P("acme:EM-WHT")})
     create("W2", "Wall", {"level": R("L0"), "x1": 0.0, "y1": 5.0, "x2": 4.0, "y2": 8.0, "height": 2.7, "type": R("WT"),
@@ -180,7 +181,7 @@ def build():
         need(out == pid, f"bim catalog use {pid} printed {out!r}")
     ids, ops = fixture()
     ops_path = os.path.join(TMP, "ops.json")
-    json.dump({"schema": 1, "ops": ops}, open(ops_path, "w"))
+    json.dump({"schema": 2, "ops": ops}, open(ops_path, "w"))
     run(["apply", d, ops_path])
     ifc = os.path.join(TMP, "out.ifc")
     run(["export", d, "--format", "ifc", "--out", ifc])

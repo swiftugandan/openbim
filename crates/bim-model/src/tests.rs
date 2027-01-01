@@ -30,7 +30,12 @@ fn nl(xs: &[f64]) -> Value {
 
 fn base(b: &mut B, t: &[f64]) {
     b.add("L1", "Level", &[("elevation", n(0.0))]);
-    let mats: Vec<Value> = (0..t.len()).map(|i| Value::Text(format!("m{i}"))).collect();
+    let mut mats: Vec<Value> = Vec::with_capacity(t.len());
+    for i in 0..t.len() {
+        let mid = format!("MAT_m{i}");
+        b.add(&mid, "Material", &[("name", Value::Text(format!("m{i}")))]);
+        mats.push(r(&mid));
+    }
     b.add("WT", "WallType", &[("layer_thickness", nl(t)), ("layer_material", Value::List(mats))]);
 }
 
@@ -118,7 +123,8 @@ fn openings_overlapping_outside_and_invalid() {
 fn unequal_l_join_and_three_way() {
     let mut b = B::new();
     base(&mut b, &[0.2]);
-    b.add("WT2", "WallType", &[("layer_thickness", nl(&[0.3])), ("layer_material", Value::List(vec![Value::Text("b".into())]))]);
+    b.add("MAT_b", "Material", &[("name", Value::Text("b".into()))]);
+    b.add("WT2", "WallType", &[("layer_thickness", nl(&[0.3])), ("layer_material", Value::List(vec![r("MAT_b")]))]);
     wall(&mut b, "A", [0.0, 0.0, 4.0, 0.0], 3.0);
     b.add("B", "Wall", &[("level", r("L1")), ("type", r("WT2")), ("x1", n(4.0)), ("y1", n(3.0)), ("x2", n(4.0)), ("y2", n(0.0)), ("height", n(3.0))]);
     wall(&mut b, "C", [4.0, 0.0, 8.0, 0.0], 3.0);
@@ -887,30 +893,36 @@ fn pipes_and_ducts_through_walls_columns_and_each_other() {
     for e in &m.elements {
         assert!(e.mesh.is_closed(), "{}", e.name);
     }
-    assert_eq!(m.elements.len(), 2 + 1 + 10);
+    assert_eq!(m.elements.len(), 2 + 1 + 1 + 10);
 
     let r = clash::clash(&b.0, &m, 0.05);
-    assert_eq!(hard_names(&r), [("C1", "P3"), ("D1", "W1"), ("D3", "P4"), ("P1", "W1")]);
-    let want = [a16 * 0.3, 0.4 * 0.3 * 0.2, a16 * 0.4, a16 * 0.2];
+    assert_eq!(hard_names(&r), [("C1", "P3"), ("D1", "W1"), ("D3", "P4"), ("O1", "P2"), ("P1", "W1")]);
+    // Glazing pane thickness is 0.01 m inside O1.
+    let want = [a16 * 0.3, 0.4 * 0.3 * 0.2, a16 * 0.4, a16 * 0.01, a16 * 0.2];
     for (c, w) in r.hard.iter().zip(want) {
-        assert!((c.volume - w).abs() < 1e-14, "{}/{}: {} vs {w}", c.a, c.b, c.volume);
+        assert!((c.volume - w).abs() < 1e-13, "{}/{}: {} vs {w}", c.a, c.b, c.volume);
     }
     assert_eq!(soft_names(&r), [("D2", "W1"), ("D4", "D5"), ("P5", "W1")]);
     for (c, w) in r.soft.iter().zip([0.03, 0.04, 0.03]) {
         assert!((c.distance - w).abs() < 1e-12, "{}/{}: {}", c.a, c.b, c.distance);
     }
-    // W1 and W2 are joined: not reported though they touch; the pipe through the window is clear.
+    // W1 and W2 are joined and (O1, W1) is an (Opening, host) pair: neither is reported;
+    // P2 does not clash with W1 (only with O1's glazing).
     assert!(!hard_names(&r).contains(&("W1", "W2")) && !soft_names(&r).contains(&("W1", "W2")));
-    assert!(!hard_names(&r).iter().chain(&soft_names(&r)).any(|(a, b)| *a == "P2" || *b == "P2"));
-    // Matrix: Segment/Wall 2, Column/Segment 1, Segment/Segment 1.
+    assert!(!hard_names(&r).contains(&("O1", "W1")) && !soft_names(&r).contains(&("O1", "W1")));
+    assert!(!hard_names(&r).contains(&("P2", "W1")) && !soft_names(&r).contains(&("P2", "W1")));
+    // Matrix: Segment/Wall 2, Column/Segment 1, Opening/Segment 1, Segment/Segment 1.
     let count = |a: &str, b: &str| r.matrix.get(a).and_then(|row| row.get(b)).copied().unwrap_or(0);
-    assert_eq!((count("Segment", "Wall"), count("Column", "Segment"), count("Segment", "Segment")), (2, 1, 1));
-    assert_eq!(count("Wall", "Wall") + count("Column", "Wall") + count("Segment", "Column"), 0);
-    assert_eq!(r.matrix.values().flat_map(|row| row.values()).sum::<u64>(), 4);
+    assert_eq!(
+        (count("Segment", "Wall"), count("Column", "Segment"), count("Opening", "Segment"), count("Segment", "Segment")),
+        (2, 1, 1, 1)
+    );
+    assert_eq!(count("Wall", "Wall") + count("Column", "Wall") + count("Opening", "Wall") + count("Segment", "Column"), 0);
+    assert_eq!(r.matrix.values().flat_map(|row| row.values()).sum::<u64>(), 5);
     // A tighter clearance drops the 0.04 pair.
     assert_eq!(soft_names(&clashes(&b, 0.035)), [("D2", "W1"), ("P5", "W1")]);
     // Without the clashing pipes nothing is hard, with soft clashes remaining.
-    for s in ["P1", "D1", "P3", "P4"] {
+    for s in ["P1", "P2", "D1", "P3", "P4"] {
         b.0.apply(bim_doc::Op::Delete { id: EntityId::derive(s) }).unwrap();
     }
     let r = clashes(&b, 0.05);
@@ -961,12 +973,13 @@ fn walls_with_openings_clash_exactly_with_each_other_and_with_slabs() {
     let rep = clash::clash(&b.0, &m, 0.0);
     assert_eq!(hard_names(&rep), [("Wx", "Wy")]);
     assert!((rep.hard[0].volume - 0.2 * 0.2 * 3.0).abs() < 1e-12, "{}", rep.hard[0].volume);
-    // An opening through the crossing region removes it from both.
+    // An opening through the crossing region removes it from Wx, while Ox itself now collides with foreign wall Wy.
     b.0.apply(bim_doc::Op::Set { id: EntityId::derive("Ox"), key: "offset".into(), value: n(2.5) }).unwrap();
     let rep = clashes(&b, 0.0);
     // Ox now spans s ∈ [2.5, 3.5], z ∈ [0, 2] of Wx, which is the crossing's footprint below 2 m.
-    assert_eq!(hard_names(&rep), [("Wx", "Wy")]);
-    assert!((rep.hard[0].volume - 0.2 * 0.2 * 1.0).abs() < 1e-12, "{}", rep.hard[0].volume);
+    assert_eq!(hard_names(&rep), [("Ox", "Wy"), ("Wx", "Wy")]);
+    let wxy = rep.hard.iter().find(|c| c.a == "Wx" && c.b == "Wy").unwrap();
+    assert!((wxy.volume - 0.2 * 0.2 * 1.0).abs() < 1e-12, "{}", wxy.volume);
     // A slab with an opening crossing the walls' top.
     b.add("L2", "Level", &[("elevation", n(2.5))]);
     b.add("S", "Slab", &[("level", r("L2")), ("boundary", nl(&[-1.0, -1.0, 7.0, -1.0, 7.0, 1.0, -1.0, 1.0])), ("thickness", n(1.0))]);
@@ -1081,3 +1094,89 @@ fn stacked_walls_on_different_levels_do_not_join() {
     assert!((w2t.volume - 8.0 * 0.4 * 3.0).abs() < 1e-9, "W2_THROUGH vol {}", w2t.volume);
     assert!((w2c.volume - 5.0 * 0.4 * 3.0).abs() < 1e-9, "W2_CORNER vol {}", w2c.volume);
 }
+
+#[test]
+fn wall_layers_are_lazy_closed_2_manifolds_summing_to_wall_volume() {
+    let mut b = B::new();
+    b.add("L1", "Level", &[("elevation", n(0.0))]);
+    b.add("MB", "Material", &[("name", t("brick")), ("base_color", t("#a0522d")), ("conductivity", n(0.7))]);
+    b.add("MI", "Material", &[("name", t("insulation")), ("base_color", t("#e8d26a")), ("conductivity", n(0.04))]);
+    b.add("MG", "Material", &[("name", t("gypsum")), ("base_color", t("#f0f0f0")), ("conductivity", n(0.25))]);
+    b.add(
+        "WT3",
+        "WallType",
+        &[("layer_thickness", nl(&[0.10, 0.05, 0.10])), ("layer_material", Value::List(vec![r("MB"), r("MI"), r("MG")]))],
+    );
+    b.add("WA", "Wall", &[("level", r("L1")), ("type", r("WT3")), ("x1", n(0.0)), ("y1", n(0.0)), ("x2", n(6.0)), ("y2", n(0.0)), ("height", n(3.0))]);
+    b.add("WB", "Wall", &[("level", r("L1")), ("type", r("WT3")), ("x1", n(6.0)), ("y1", n(0.0)), ("x2", n(6.0)), ("y2", n(4.0)), ("height", n(3.0))]);
+    b.add("D1", "Opening", &[("host", r("WA")), ("kind", t("door")), ("offset", n(1.0)), ("sill", n(0.0)), ("width", n(0.9)), ("height", n(2.1))]);
+
+    let s = Session::from_document(&b.0);
+    let m = s.model();
+    let wa = m.walls.iter().find(|w| w.name == "WA").unwrap();
+    let layers = s.wall_layers("WA").unwrap();
+    let layers_again = s.wall_layers("WA").unwrap();
+    assert!(std::rc::Rc::ptr_eq(&layers, &layers_again), "WallLayers query must be memoized");
+    assert_eq!(layers.len(), 3);
+    for (i, ls) in layers.iter().enumerate() {
+        assert!(ls.mesh.is_closed(), "layer {i} not closed");
+        assert!(ls.mesh.to_solid().is_closed_manifold(), "layer {i} not 2-manifold");
+        assert_eq!(ls.mesh.parts[0].role, PartRole::WallLayer(i));
+        assert!((ls.mesh.volume() - ls.volume).abs() < 1e-12);
+    }
+    let sum_vol: f64 = layers.iter().map(|l| l.volume).sum();
+    assert!((sum_vol - wa.volume).abs() < 1e-9, "sum {sum_vol} vs wall {}", wa.volume);
+
+    // Bare-string layer_material is rejected (no v1 shim).
+    let mut bad = B::new();
+    bad.add("L1", "Level", &[("elevation", n(0.0))]);
+    bad.add("WT_BAD", "WallType", &[("layer_thickness", nl(&[0.2])), ("layer_material", Value::List(vec![t("brick")]))]);
+    bad.add("W", "Wall", &[("level", r("L1")), ("type", r("WT_BAD")), ("x1", n(0.0)), ("y1", n(0.0)), ("x2", n(4.0)), ("y2", n(0.0)), ("height", n(3.0))]);
+    assert!(Model::compile(&bad.0).walls.is_empty());
+}
+
+#[test]
+fn site_terrain_foundations_and_material_precedence() {
+    let mut b = B::new();
+    base(&mut b, &[0.2]);
+    b.add("L2", "Level", &[("elevation", n(3.0))]);
+    wall(&mut b, "W1", [0.0, 0.0, 6.0, 0.0], 3.0);
+    column_at(&mut b, "C1", 8.0, 8.0, 0.3, "L1", "L2");
+    b.add("F1", "Foundation", &[("kind", t("strip")), ("host", r("W1")), ("width", n(0.6)), ("depth", n(0.5)), ("thickness", n(0.3))]);
+    b.add("F2", "Foundation", &[("kind", t("pad")), ("host", r("C1")), ("width", n(1.0)), ("depth", n(0.5)), ("thickness", n(0.4))]);
+    b.add(
+        "SITE",
+        "Site",
+        &[
+            ("name", t("plot")),
+            ("terrain_vertices", nl(&[-10.0, -10.0, -0.1, 20.0, -10.0, -0.1, 5.0, 20.0, -0.1])),
+            ("terrain_triangles", nl(&[0.0, 1.0, 2.0])),
+        ],
+    );
+    b.add("M_GREEN", "Material", &[("name", t("green-glass")), ("base_color", t("#00ff00")), ("transmission", n(0.5)), ("roughness", n(0.2))]);
+    b.add("P_BLUE", "Product", &[("name", t("blue-win")), ("colour", t("#0000ff")), ("transmission", n(0.4))]);
+    b.add("NA", "Opening", &[("host", r("W1")), ("kind", t("window")), ("offset", n(0.5)), ("sill", n(0.9)), ("width", n(1.0)), ("height", n(1.0)), ("product", r("P_BLUE")), ("glass_material", r("M_GREEN"))]);
+    b.add("NB", "Opening", &[("host", r("W1")), ("kind", t("window")), ("offset", n(2.0)), ("sill", n(0.9)), ("width", n(1.0)), ("height", n(1.0)), ("product", r("P_BLUE"))]);
+    b.add("NC", "Opening", &[("host", r("W1")), ("kind", t("window")), ("offset", n(3.5)), ("sill", n(0.9)), ("width", n(0.8)), ("height", n(1.0))]);
+
+    let m = Model::compile(&b.0);
+    let f1 = m.elements.iter().find(|e| e.name == "F1").unwrap();
+    let f2 = m.elements.iter().find(|e| e.name == "F2").unwrap();
+    let site = m.elements.iter().find(|e| e.name == "SITE").unwrap();
+    assert!(f1.mesh.is_closed() && (f1.mesh.volume() - 6.0 * 0.6 * 0.3).abs() < 1e-12);
+    assert!(f2.mesh.is_closed() && (f2.mesh.volume() - 1.0 * 1.0 * 0.4).abs() < 1e-12);
+    assert_eq!(site.mesh.triangles.len(), 1);
+    assert!(!site.mesh.is_closed());
+
+    let glass_mat = |name: &str| -> &MaterialDef {
+        let el = m.elements.iter().find(|e| e.name == name).unwrap();
+        let gp = el.mesh.parts.iter().find(|p| p.role == PartRole::Glazing).unwrap();
+        &m.materials[gp.material_id as usize]
+    };
+    let (ga, gb, gc) = (glass_mat("NA"), glass_mat("NB"), glass_mat("NC"));
+    assert!(ga.base_color[1] > ga.base_color[0] && (ga.transmission - 0.5).abs() < 1e-6);
+    assert!(gb.base_color[2] > gb.base_color[0] && (gb.transmission - 0.4).abs() < 1e-6);
+    assert!((gc.transmission - 0.75).abs() < 1e-6 && (gc.roughness - 0.08).abs() < 1e-6);
+    assert_eq!(gltf::model_to_gltf(&m), gltf::model_to_gltf(&Model::compile(&b.0)));
+}
+

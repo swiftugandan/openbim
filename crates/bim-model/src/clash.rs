@@ -13,10 +13,10 @@
 //!   solids are at distance 0 and so are soft for any clearance above 0. With no clearance (the
 //!   default, [`DEFAULT_CLEARANCE`] = 0) there are no soft clashes.
 //!
-//! Joined walls (an L-join or a T-join, spec/schema.md) are excluded from both lists, whatever
-//! their openings. An opening's host needs no exclusion: openings are not solids of their own, they
-//! are already cut out of the wall. Nothing else is excluded: two segments meeting at a port, or a
-//! slab resting on a wall, are reported like any other touching or overlapping pair.
+//! Joined walls (an L-join or a T-join, spec/schema.md) and `(Opening, Opening.host)` pairs are
+//! excluded from both lists, and intra-element `PartRole` ranges live on a single [`crate::Element`]
+//! so they are never paired against each other. Foreign clashes against opening frames, leaves or
+//! glazing (e.g. a pipe intersecting window glass or a door frame) are reported normally.
 //!
 //! **Using the BVH.** The element boxes go in an R*-tree; a pair is looked at when the boxes are
 //! within the clearance of each other. Each element has a [`bim_spatial::Bvh`] over its triangles'
@@ -31,9 +31,9 @@ mod distance;
 mod volume;
 
 use std::cell::OnceCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
-use bim_doc::Document;
+use bim_doc::{Document, EntityId, Value};
 use bim_spatial::{Aabb as Box3, Bvh, RStarTree};
 
 use crate::{joined_wall_pairs, Mesh, Model};
@@ -127,12 +127,24 @@ fn shared_volume(a: &Prepared, b: &Prepared, pairs: &[(usize, usize)]) -> f64 {
     intersection_volume(a.mesh, b.mesh)
 }
 
+/// Every unordered `(Opening, Opening.host)` pair in `doc`, as `(min, max)`.
+fn opening_host_pairs(doc: &Document) -> HashSet<(EntityId, EntityId)> {
+    doc.entities()
+        .filter(|e| e.kind == "Opening")
+        .filter_map(|e| match e.props.get("host") {
+            Some(Value::Ref(host)) if *host != e.id => Some((e.id.min(*host), e.id.max(*host))),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The hard and soft clashes of the elements of `model` (compiled from `doc`) at `clearance` metres
 /// (see the module docs); a clearance that is not a positive number means none.
 pub fn clash(doc: &Document, model: &Model, clearance: f64) -> ClashReport {
     let clearance = if clearance.is_finite() && clearance > 0.0 { clearance } else { 0.0 };
     let elements = &model.elements;
-    let joined = joined_wall_pairs(doc);
+    let mut excluded = joined_wall_pairs(doc);
+    excluded.extend(opening_host_pairs(doc));
     let bounds: Vec<Option<Box3>> = elements.iter().map(|e| mesh_box(&e.mesh)).collect();
     let tree = RStarTree::bulk_load(bounds.iter().enumerate().filter_map(|(i, b)| b.map(|b| (b, i))).collect());
     let prepared: Vec<OnceCell<Prepared>> = elements.iter().map(|_| OnceCell::new()).collect();
@@ -148,7 +160,7 @@ pub fn clash(doc: &Document, model: &Model, clearance: f64) -> ClashReport {
         others.sort_unstable();
         for j in others {
             let (ea, eb) = (&elements[i], &elements[j]);
-            if joined.contains(&(ea.id.min(eb.id), ea.id.max(eb.id))) {
+            if excluded.contains(&(ea.id.min(eb.id), ea.id.max(eb.id))) {
                 continue;
             }
             let (pa, pb) = (prepare(i), prepare(j));

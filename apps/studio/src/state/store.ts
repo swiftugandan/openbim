@@ -13,6 +13,7 @@ import {
 import {
   DEFAULT_CUT_HEIGHT,
   DEFAULT_LEVEL_ID,
+  DEFAULT_MATERIAL_ID,
   DEFAULT_WALL_TYPE_ID,
   applyOpsToMap,
   buildDoorOps,
@@ -23,7 +24,9 @@ import {
   cloneEntity,
   computeBounds,
   computeInverseOps,
+  defaultMaterialOp,
   defaultProjectOps,
+  defaultWallTypeOp,
   nextEntityId,
   roundCoord,
   serializeEntitiesSnapshot,
@@ -393,7 +396,7 @@ export class StudioStore {
     const model = this.getModel();
     try {
       const raw = model.planSketch(JSON.stringify({ schema: 1, commands }));
-      const planned = JSON.parse(raw) as { schema: 1; ops: DocOp[] };
+      const planned = JSON.parse(raw) as { schema: 2; ops: DocOp[] };
       if (!this.commit(label, planned.ops)) return null;
       const entry = this.history[this.historyIndex];
       return entry ? { historyId: entry.id, historyIndex: this.historyIndex } : null;
@@ -431,7 +434,7 @@ export class StudioStore {
       model.apply(serializeOps(lastEntry.inverseOps));
       rolledBack = true;
       const raw = model.planSketch(JSON.stringify({ schema: 1, commands }));
-      const planned = JSON.parse(raw) as { schema: 1; ops: DocOp[] };
+      const planned = JSON.parse(raw) as { schema: 2; ops: DocOp[] };
 
       const preEntities = new Map<string, Entity>();
       for (const [id, ent] of this.entities) {
@@ -582,7 +585,7 @@ export class StudioStore {
       model.apply(serializeOps(prodOps));
       prodApplied = true;
       const raw = model.planSketch(JSON.stringify({ schema: 1, commands: [paintCmd] }));
-      const planned = JSON.parse(raw) as { schema: 1; ops: DocOp[] };
+      const planned = JSON.parse(raw) as { schema: 2; ops: DocOp[] };
       const forwardOps: DocOp[] = [...prodOps, ...planned.ops];
       const inverseOps = computeInverseOps(this.entities, forwardOps);
 
@@ -809,16 +812,15 @@ export class StudioStore {
       wallTypeId = this.entities.has(DEFAULT_WALL_TYPE_ID)
         ? nextEntityId(this.entities, "WT")
         : DEFAULT_WALL_TYPE_ID;
-      ops.push({
-        op: "create",
-        id: wallTypeId,
-        kind: "WallType",
-        props: {
-          layer_thickness: [0.2],
-          layer_material: ["concrete"],
-          layer_conductivity: [1.4],
-        },
-      });
+      let materialId = DEFAULT_MATERIAL_ID;
+      const existingMat = this.entities.get(DEFAULT_MATERIAL_ID);
+      if (!existingMat) {
+        ops.push(defaultMaterialOp(materialId));
+      } else if (existingMat.kind !== "Material") {
+        materialId = nextEntityId(this.entities, "MAT");
+        ops.push(defaultMaterialOp(materialId));
+      }
+      ops.push(defaultWallTypeOp(wallTypeId, materialId));
     }
     const id = this.allocateId("W");
     ops.push(...buildWallOps(id, this.activeLevelId, wallTypeId, start, end));
@@ -1264,7 +1266,7 @@ export class StudioStore {
       entities.push(cloneEntity(entity));
     }
     const payload: PersistedState = {
-      schema: 1,
+      schema: 2,
       baseOps: this.baseOps,
       entities,
       history: this.history,

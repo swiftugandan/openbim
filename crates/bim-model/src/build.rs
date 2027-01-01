@@ -1,8 +1,20 @@
-//! The per-element solid builders (walls with joins and openings, opening boxes, slabs, columns,
-//! beams; curtain walls, stairs and ramps in [`crate::arch`], Shapes in [`crate::shape`]). Every
-//! builder reads the document through a [`Cx`], which records what it reads as dependencies of the
-//! executing `bim-incr` query, so the same code serves [`crate::Model::compile`] and the
-//! incremental [`crate::Session`].
+//! The per-element solid builders and the one kind-dispatch table ([`element`]) that routes every
+//! kind to its builder module:
+//!
+//! | Kinds | Module |
+//! |---|---|
+//! | `Wall`, `Slab`, `Column`, `Beam`, `Ramp`, `Segment` | here ([`crate::arch`] ramps, [`crate::segment`]) |
+//! | `Opening`, `CurtainWall` | [`crate::fenestration`] |
+//! | `Roof`, `RoofPlane`, `Stair`, `StairFlight`, `StairLanding`, `Railing` | [`crate::roof_stair`] |
+//! | `Foundation`, `Site` | [`crate::struct_geom`] |
+//! | `Furniture` | [`crate::catalog_geom`] |
+//! | `Shape`, `ComponentInstance` | [`crate::shape`] |
+//! | extension kinds | [`crate::extension`] |
+//!
+//! Every builder reads the document through a [`Cx`], which records what it reads as dependencies
+//! of the executing `bim-incr` query, so the same code serves [`crate::Model::compile`] and the
+//! incremental [`crate::Session`]. A builder that assigns no materials gets its element's single
+//! resolved material ([`crate::material::element_material`]) on every triangle.
 
 use std::cell::OnceCell;
 use std::rc::Rc;
@@ -12,6 +24,7 @@ use bim_geom::{boolean, BoolOp, Point2, Point3, Polygon, Solid};
 use bim_incr::Db;
 use bim_spatial::{Aabb as SpatialAabb, RStarTree};
 
+use crate::material::{self, MaterialDef, PartRole};
 use crate::mesh::{self, cut_prism, Mesh, Slot};
 use crate::query::{Elevation, OpeningParams, OpeningsOfInput, Record, SlabOpeningsOfInput, WallJoinsOfInput};
 use crate::{entity_name, CurtainWallGeom, Join, LayerGeom, RoofGeom, SlabGeom, StairGeom, WallGeom, JOIN_TOL};
@@ -163,7 +176,10 @@ pub struct Built {
     /// The entity kind (`Wall`, `Opening`, `Slab`, …).
     pub kind: String,
     pub quantities: Quantities,
+    /// The combined mesh; `mesh.material_ids` / `mesh.parts` index [`Built::materials`].
     pub mesh: Mesh,
+    /// The element's local material palette.
+    pub materials: Vec<MaterialDef>,
     solid_cache: OnceCell<Solid>,
 }
 
@@ -179,6 +195,7 @@ impl Clone for Built {
             kind: self.kind.clone(),
             quantities: self.quantities.clone(),
             mesh: self.mesh.clone(),
+            materials: self.materials.clone(),
             solid_cache,
         }
     }
@@ -191,12 +208,19 @@ impl PartialEq for Built {
             && self.kind == other.kind
             && self.quantities == other.quantities
             && self.mesh == other.mesh
+            && self.materials == other.materials
     }
 }
 
 impl Built {
-    fn new(e: &Entity, quantities: Quantities, mesh: Mesh) -> Built {
-        Built { id: e.id, name: entity_name(e), kind: e.kind.clone(), quantities, mesh, solid_cache: OnceCell::new() }
+    /// A built element whose materials are assigned by the dispatch table (single material).
+    pub(crate) fn new(e: &Entity, quantities: Quantities, mesh: Mesh) -> Built {
+        Built::with_materials(e, quantities, mesh, Vec::new())
+    }
+
+    /// A built element with its own palette: `mesh.material_ids` and `mesh.parts` index `materials`.
+    pub(crate) fn with_materials(e: &Entity, quantities: Quantities, mesh: Mesh, materials: Vec<MaterialDef>) -> Built {
+        Built { id: e.id, name: entity_name(e), kind: e.kind.clone(), quantities, mesh, materials, solid_cache: OnceCell::new() }
     }
 
     /// The mesh as a lazily constructed half-edge [`Solid`].
@@ -206,12 +230,12 @@ impl Built {
 }
 
 /// Builds entity `id` (the body of the [`crate::query::ElementSolid`] query). `None` when the entity is
-/// missing, of a kind without a solid, or cannot be built from its props.
+/// missing, of a kind without a solid, or cannot be built from its props. The one kind-dispatch
+/// table of the crate (see the module docs).
 pub(crate) fn element(cx: &Cx, id: EntityId) -> Option<Built> {
     let e = cx.get(id)?;
-    match e.kind.as_str() {
+    let mut built = match e.kind.as_str() {
         "Wall" => wall(cx, &e),
-        "Opening" => opening(cx, &e),
         "Slab" => {
             let openings: Vec<Rc<Entity>> = cx
                 .db
@@ -222,17 +246,39 @@ pub(crate) fn element(cx: &Cx, id: EntityId) -> Option<Built> {
         }
         "Column" => column(cx, &e).map(|m| Built::new(&e, Quantities::None, m)),
         "Beam" => beam(cx, &e).map(|m| Built::new(&e, Quantities::None, m)),
-        "CurtainWall" => crate::arch::curtain_wall(cx, &e).map(|(geom, mesh)| Built::new(&e, Quantities::CurtainWall(geom), mesh)),
-        "Stair" => crate::arch::stair(cx, &e).map(|(geom, mesh)| Built::new(&e, Quantities::Stair(geom), mesh)),
         "Ramp" => crate::arch::ramp(cx, &e).map(|m| Built::new(&e, Quantities::None, m)),
-        "Roof" => crate::catalog_geom::roof(cx, &e).map(|(geom, mesh)| Built::new(&e, Quantities::Roof(geom), mesh)),
-        "Furniture" => crate::catalog_geom::furniture(cx, &e).map(|m| Built::new(&e, Quantities::None, m)),
         "Segment" => crate::segment::segment_element(cx, &e).map(|m| Built::new(&e, Quantities::None, m)),
+        "Opening" | "CurtainWall" => crate::fenestration::build(cx, &e),
+        "Roof" | "RoofPlane" | "Stair" | "StairFlight" | "StairLanding" | "Railing" => crate::roof_stair::build(cx, &e),
+        "Foundation" | "Site" => crate::struct_geom::build(cx, &e),
+        "Furniture" => crate::catalog_geom::furniture(cx, &e).map(|m| Built::new(&e, Quantities::None, m)),
         "Shape" | "ComponentInstance" => crate::shape::shape_element(cx, &e).map(|m| Built::new(&e, Quantities::None, m)),
         other => {
             let geom = cx.extension_geometry(other)?;
             crate::extension::extension_element(&e, &geom).map(|m| Built::new(&e, Quantities::None, m))
         }
+    }?;
+    finish_materials(cx, &e, &mut built);
+    Some(built)
+}
+
+/// Gives a built element without a palette its single resolved material, and makes sure every
+/// triangle has a material id and lies in exactly one part.
+fn finish_materials(cx: &Cx, e: &Entity, b: &mut Built) {
+    let n = b.mesh.triangles.len();
+    if b.materials.is_empty() {
+        b.materials.push(material::element_material(cx, e));
+        let role = match e.kind.as_str() {
+            "Site" => PartRole::Terrain,
+            "Foundation" => PartRole::Footing,
+            _ => PartRole::Solid,
+        };
+        b.mesh.set_single_part(role, 0);
+        return;
+    }
+    let covered = b.mesh.parts.iter().map(|p| (p.tri_end - p.tri_start) as usize).sum::<usize>();
+    if b.mesh.material_ids.len() != n || covered != n {
+        b.mesh.set_single_part(PartRole::Solid, 0);
     }
 }
 
@@ -248,7 +294,9 @@ pub struct WallIn {
     pub len: f64,
     pub u: [f64; 2],
     pub left: [f64; 2],
-    pub layers: Vec<(f64, String)>,
+    /// `(layer_thickness[i], layer_material[i])`: the thickness and the referenced `Material` id
+    /// (`None` when the entry is missing or not a Ref).
+    pub layers: Vec<(f64, Option<EntityId>)>,
     pub t: f64,
     pub z0: f64,
     pub h: f64,
@@ -276,7 +324,7 @@ impl WallIn {
         dot(v, self.left).abs() <= JOIN_TOL && s > JOIN_TOL && s < self.len - JOIN_TOL
     }
     /// The model point of local coordinates `(s along u from (x1,y1), l along left)`.
-    fn place(&self, s: f64, l: f64) -> [f64; 2] {
+    pub(crate) fn place(&self, s: f64, l: f64) -> [f64; 2] {
         add(self.a, add(scale(self.u, s), scale(self.left, l)))
     }
 }
@@ -316,9 +364,24 @@ pub(crate) fn wall_in(cx: &Cx, e: &Entity) -> Option<WallIn> {
     let z0 = elevation(cx, e, "level")? + num_or(cx, e, "base_offset", 0.0)?;
     let wt = target(cx, e, "type", "WallType")?;
     let thick = num_list(wt.props.get("layer_thickness"))?;
-    let mats: Vec<String> = match wt.props.get("layer_material") {
-        Some(Value::List(m)) => m.iter().map(|v| if let Value::Text(s) = v { s.clone() } else { String::new() }).collect(),
-        _ => Vec::new(),
+    // `layer_material` is strictly `List[Ref Material]` when present (spec/schema.md v2);
+    // bare strings or non-Ref items invalidate the WallType.
+    let mats: Vec<Option<EntityId>> = match wt.props.get("layer_material") {
+        None => Vec::new(),
+        Some(Value::List(m)) => {
+            let mut out = Vec::with_capacity(m.len());
+            for v in m {
+                let Value::Ref(id) = v else { return None };
+                if let Some(target_ent) = cx.get(*id) {
+                    if target_ent.kind != "Material" {
+                        return None;
+                    }
+                }
+                out.push(Some(*id));
+            }
+            out
+        }
+        Some(_) => return None,
     };
     if thick.iter().any(|&t| t < 0.0) {
         return None;
@@ -330,7 +393,7 @@ pub(crate) fn wall_in(cx: &Cx, e: &Entity) -> Option<WallIn> {
         return None;
     }
     let u = scale(sub(b, a), 1.0 / len);
-    let layers = thick.iter().enumerate().map(|(i, &lt)| (lt, mats.get(i).cloned().unwrap_or_default())).collect();
+    let layers = thick.iter().enumerate().map(|(i, &lt)| (lt, mats.get(i).copied().flatten())).collect();
     Some(WallIn { id: e.id, name: entity_name(e), a, b, len, u, left: perp(u), layers, t, z0, h })
 }
 
@@ -471,6 +534,20 @@ pub(crate) fn wall_plan_from_doc(doc: &bim_doc::Document, id: EntityId) -> Optio
     };
     let wt = doc.get(wt_id).filter(|t| t.kind == "WallType")?;
     let thick = num_list(wt.props.get("layer_thickness"))?;
+    match wt.props.get("layer_material") {
+        None => {}
+        Some(Value::List(m)) => {
+            for v in m {
+                let Value::Ref(mid) = v else { return None };
+                if let Some(target_ent) = doc.get(*mid) {
+                    if target_ent.kind != "Material" {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(_) => return None,
+    }
     if thick.iter().any(|&t| t < 0.0) {
         return None;
     }
@@ -633,7 +710,7 @@ pub(crate) fn opening_in(cx: &Cx, op: &Entity) -> Option<OpeningIn> {
 }
 
 impl OpeningIn {
-    fn slot(&self, w: &WallIn) -> Slot {
+    pub(crate) fn slot(&self, w: &WallIn) -> Slot {
         Slot { s0: self.offset, s1: self.offset + self.width, z0: w.z0 + self.sill, z1: w.z0 + self.sill + self.height }
     }
 }
@@ -672,7 +749,7 @@ impl WallJoins {
 }
 
 /// Moves a mesh built in the wall's local `(s, l, z)` frame into the model.
-fn place_wall_mesh(w: &WallIn, mut mesh: Mesh) -> Mesh {
+pub(crate) fn place_wall_mesh(w: &WallIn, mut mesh: Mesh) -> Mesh {
     for p in &mut mesh.positions {
         let g = w.place(p.x, p.y);
         *p = Point3::new(g[0], g[1], p.z);
@@ -680,10 +757,36 @@ fn place_wall_mesh(w: &WallIn, mut mesh: Mesh) -> Mesh {
     mesh
 }
 
-/// The wall's solid and quantities: its plan strip clipped by the end cuts of its joins, extruded,
-/// minus its openings. Reads the wall's inputs, its joins, the inputs of every joined wall (so an
-/// edit to a joined wall reaches it), the largest wall thickness and its openings' params.
-fn wall(cx: &Cx, e: &Entity) -> Option<Built> {
+/// Everything a wall's solids are cut from: its inputs, end cuts, strip extensions, opening slots
+/// and the joins it reports.
+pub(crate) struct WallFrame {
+    pub w: Rc<WallIn>,
+    cuts: Vec<Cut>,
+    ext: [f64; 2],
+    pub slots: Vec<Slot>,
+    joins: [Option<Join>; 2],
+}
+
+impl WallFrame {
+    /// The plan polygon of the strip between lateral offsets `lo..hi` (local `(s, l)`).
+    fn plan(&self, lo: f64, hi: f64) -> Vec<[f64; 2]> {
+        wall_plan(&self.w, lo, hi, self.ext, &self.cuts)
+    }
+
+    /// The lateral extent `(lo, hi)` of layer `i` (layer 0 on the left, at `+t/2`), accumulated
+    /// exactly as the quantities always were (top minus each thickness in turn).
+    fn layer_extent(&self, i: usize) -> (f64, f64) {
+        let mut top = self.w.t / 2.0;
+        for l in &self.w.layers[..i] {
+            top -= l.0;
+        }
+        (top - self.w.layers[i].0, top)
+    }
+}
+
+/// The frame of Wall `e`. Reads the wall's inputs, its joins, the inputs of every joined wall (so
+/// an edit to a joined wall reaches it) and its openings' params.
+pub(crate) fn wall_frame(cx: &Cx, e: &Entity) -> Option<WallFrame> {
     let db = cx.db;
     let w = db.get::<crate::query::WallInput>(&e.id).as_ref().clone()?;
     let joins = db.input::<WallJoinsOfInput>(&e.id).map(|j| (**j).clone()).unwrap_or_default();
@@ -729,36 +832,129 @@ fn wall(cx: &Cx, e: &Entity) -> Option<Built> {
                 .collect()
         })
         .unwrap_or_default();
-    let plan = wall_plan(&w, -w.t / 2.0, w.t / 2.0, ext, &cuts);
-    let (volume, local) = cut_prism(&plan, w.z0, w.h, &slots, true);
-    let mut layers = Vec::new();
-    let mut top = w.t / 2.0;
-    for (lt, mat) in &w.layers {
-        let lp = wall_plan(&w, top - lt, top, ext, &cuts);
-        let (v, _) = cut_prism(&lp, w.z0, w.h, &slots, false);
-        layers.push(LayerGeom { material: mat.clone(), thickness: *lt, volume: v });
-        top -= lt;
-    }
-    let geom = WallGeom { id: w.id, name: w.name.clone(), volume, thickness: w.t, side_area: volume / w.t, layers, joins: jout };
-    Some(Built::new(e, Quantities::Wall(geom), place_wall_mesh(&w, local)))
+    Some(WallFrame { w, cuts, ext, slots, joins: jout })
 }
 
-/// An opening's own solid: the box it cuts from its host, over `[offset, offset + width]` along
-/// the host centreline, through the full thickness, from the host base + `sill` up by `height`.
-/// Reads the opening's params and its host wall's inputs (not the host's solid).
-fn opening(cx: &Cx, e: &Entity) -> Option<Built> {
-    let p = cx.db.get::<OpeningParams>(&e.id).as_ref().clone()?;
-    let host = cx.get(p.host).filter(|h| h.kind == "Wall")?;
-    let w = cx.db.get::<crate::query::WallInput>(&host.id).as_ref().clone()?;
-    let slot = p.slot(&w);
-    let plan = [[slot.s0, -w.t / 2.0], [slot.s1, -w.t / 2.0], [slot.s1, w.t / 2.0], [slot.s0, w.t / 2.0]];
-    let (_, local) = cut_prism(&plan, slot.z0, slot.z1 - slot.z0, &[], true);
-    Some(Built::new(e, Quantities::None, place_wall_mesh(&w, local)))
+/// The resolved material of each layer of `w` (`layer_material[i]`, else the finish product on
+/// that face for the outermost layers, else the built-in layer default), with the `Material` id
+/// when `layer_material[i]` names a live `Material`.
+fn layer_materials(cx: &Cx, e: &Entity, w: &WallIn) -> Vec<(MaterialDef, Option<EntityId>)> {
+    let n = w.layers.len();
+    w.layers
+        .iter()
+        .enumerate()
+        .map(|(i, &(_, mat))| {
+            let explicit = mat.map(Value::Ref);
+            let mut finishes: Vec<&str> = Vec::new();
+            if i == 0 {
+                finishes.push("finish_left");
+            }
+            if i + 1 == n {
+                finishes.push("finish_right");
+            }
+            let def = material::resolve_value(cx, e, explicit.as_ref(), &finishes, PartRole::WallLayer(i));
+            let id = def.id.filter(|id| Some(*id) == mat);
+            (def, id)
+        })
+        .collect()
+}
+
+/// The wall's solid and quantities: its plan strip clipped by the end cuts of its joins, extruded,
+/// minus its openings — one combined outer-skin mesh whose triangles carry the material of the
+/// layer they lie in (parts [`PartRole::WallLayer`]). Per-layer solids are built lazily by
+/// [`crate::query::WallLayers`].
+fn wall(cx: &Cx, e: &Entity) -> Option<Built> {
+    let f = wall_frame(cx, e)?;
+    let w = &f.w;
+    let plan = f.plan(-w.t / 2.0, w.t / 2.0);
+    let (volume, mut local) = cut_prism(&plan, w.z0, w.h, &f.slots, true);
+    let mats = layer_materials(cx, e, w);
+    let mut layers = Vec::with_capacity(w.layers.len());
+    let palette: Vec<MaterialDef>;
+    if w.layers.len() == 1 {
+        let (def, material_id) = mats.into_iter().next().unwrap();
+        let name = if material_id.is_some() { def.name.clone() } else { String::new() };
+        layers.push(LayerGeom { material: name, material_id, thickness: w.layers[0].0, volume });
+        local.set_single_part(PartRole::WallLayer(0), 0);
+        palette = vec![def];
+    } else {
+        for (i, &(lt, _)) in w.layers.iter().enumerate() {
+            let (lo, hi) = f.layer_extent(i);
+            let (v, _) = cut_prism(&f.plan(lo, hi), w.z0, w.h, &f.slots, false);
+            let (def, material_id) = &mats[i];
+            let name = if material_id.is_some() { def.name.clone() } else { String::new() };
+            layers.push(LayerGeom { material: name, material_id: *material_id, thickness: lt, volume: v });
+        }
+        // Skin triangles by the layer their centroid lies in (local l; layer 0 at +t/2).
+        let extents: Vec<(f64, f64)> = (0..w.layers.len()).map(|i| f.layer_extent(i)).collect();
+        let layer_of = |l: f64| -> usize {
+            extents.iter().position(|&(lo, hi)| hi > lo && l >= lo && l <= hi).unwrap_or_else(|| {
+                if l > 0.0 {
+                    extents.iter().position(|&(lo, hi)| hi > lo).unwrap_or(0)
+                } else {
+                    extents.iter().rposition(|&(lo, hi)| hi > lo).unwrap_or(0)
+                }
+            })
+        };
+        let tri_layer: Vec<usize> = local
+            .triangles
+            .iter()
+            .map(|t| layer_of(t.iter().map(|&i| local.positions[i as usize].y).sum::<f64>() / 3.0))
+            .collect();
+        let mut pal: Vec<MaterialDef> = Vec::new();
+        let mut layer_mat: Vec<u32> = Vec::with_capacity(mats.len());
+        for (def, _) in &mats {
+            let k = pal.iter().position(|d| d == def).unwrap_or_else(|| {
+                pal.push(def.clone());
+                pal.len() - 1
+            });
+            layer_mat.push(k as u32);
+        }
+        local.assign_parts(|i| (PartRole::WallLayer(tri_layer[i]), layer_mat[tri_layer[i]]));
+        palette = pal;
+    }
+    let geom = WallGeom { id: w.id, name: w.name.clone(), volume, thickness: w.t, side_area: volume / w.t, layers, joins: f.joins };
+    Some(Built::with_materials(e, Quantities::Wall(geom), place_wall_mesh(w, local), palette))
+}
+
+/// One wall layer's own solid (an entry of [`crate::query::WallLayers`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayerSolid {
+    /// The layer index (WallType order, left first).
+    pub index: usize,
+    /// The resolved material.
+    pub material: MaterialDef,
+    /// The referenced `Material` entity (`layer_material[index]`), when it is a live one.
+    pub material_id: Option<EntityId>,
+    pub thickness: f64,
+    /// Exact volume after end cuts and openings.
+    pub volume: f64,
+    /// Closed outward-oriented mesh (single part [`PartRole::WallLayer`]`(index)`, material id 0),
+    /// empty for a zero-thickness layer.
+    pub mesh: Mesh,
+}
+
+/// The per-layer solids of Wall `id`: exact mitred prisms per layer minus the opening boxes, each
+/// a closed 2-manifold; their volumes sum to the wall volume.
+pub(crate) fn wall_layers(cx: &Cx, id: EntityId) -> Option<Vec<LayerSolid>> {
+    let e = cx.get(id).filter(|e| e.kind == "Wall")?;
+    let f = wall_frame(cx, &e)?;
+    let mats = layer_materials(cx, &e, &f.w);
+    let mut out = Vec::with_capacity(f.w.layers.len());
+    for (i, &(lt, _)) in f.w.layers.iter().enumerate() {
+        let (lo, hi) = f.layer_extent(i);
+        let (volume, local) = cut_prism(&f.plan(lo, hi), f.w.z0, f.w.h, &f.slots, true);
+        let mut mesh = place_wall_mesh(&f.w, local);
+        mesh.set_single_part(PartRole::WallLayer(i), 0);
+        let (material, material_id) = mats[i].clone();
+        out.push(LayerSolid { index: i, material, material_id, thickness: lt, volume, mesh });
+    }
+    Some(out)
 }
 
 // ------------------------------------------------------------------ columns and beams
 
-fn column(cx: &Cx, e: &Entity) -> Option<Mesh> {
+pub(crate) fn column(cx: &Cx, e: &Entity) -> Option<Mesh> {
     let (x, y) = (num(cx, e, "x")?, num(cx, e, "y")?);
     let (zb, zt) = (elevation(cx, e, "base")?, elevation(cx, e, "top")?);
     let (b, h) = (num(cx, e, "section_b")?, num(cx, e, "section_h")?);

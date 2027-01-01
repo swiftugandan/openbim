@@ -99,7 +99,9 @@ def fixture(out):
     ops = [
         ("L0", "Level", {"elevation": 0.0}),
         ("L1", "Level", {"elevation": 3.0}),
-        ("WT", "WallType", {"layer_thickness": [0.2], "layer_material": ["Concrete"], "layer_conductivity": [2.0]}),
+        # Schema v2 Material (plain id outside `names`, so the seeded ids/guids below are unchanged).
+        ("MAT_Concrete", "Material", {"name": "Concrete", "conductivity": 2.0}),
+        ("WT", "WallType", {"layer_thickness": [0.2], "layer_material": [{"ref": "MAT_Concrete"}]}),
         ("W1", "Wall", {"level": R("L0"), "x1": 0.0, "y1": 0.0, "x2": 5.0, "y2": 0.0, "height": 3.0, "type": R("WT")}),
         ("W2", "Wall", {"level": R("L0"), "x1": 5.0, "y1": 0.0, "x2": 5.0, "y2": 4.0, "height": 3.0, "type": R("WT")}),
         ("W3", "Wall", {"level": R("L0"), "x1": 9.0, "y1": 0.0, "x2": 12.0, "y2": 0.0, "height": 3.0, "type": R("WT")}),
@@ -107,7 +109,7 @@ def fixture(out):
         ("C1", "Column", {"x": 2.0, "y": 2.0, "base": R("L0"), "top": R("L1"), "section_b": 0.3, "section_h": 0.3,
                           "material": R("M1")}),
     ]
-    json.dump({"schema": 1, "ops": [{"op": "create", "id": ids[n], "kind": k, "props": p} for n, k, p in ops]},
+    json.dump({"schema": 2, "ops": [{"op": "create", "id": ids.get(n, n), "kind": k, "props": p} for n, k, p in ops]},
               open(f"{out}/ops.json", "w"), indent=1)
     U = lambda: str(uuid.UUID(int=rng.getrandbits(128), version=4))  # noqa: E731
     G = {n: ifc_guid(ids[n]) for n in names}

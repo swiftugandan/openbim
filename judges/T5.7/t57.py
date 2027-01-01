@@ -41,12 +41,25 @@ class Doc:
     def __init__(self):
         self.ops = []
         self.expect = {}  # (check-key, entity) -> measured, check-key like "Space.min_width"
+        self.materials = {}  # (name, conductivity) -> Material id
         self.add("L0", "Level", {"elevation": 0.0})
-        self.add("WT", "WallType", {"layer_thickness": [T], "layer_material": ["Block"], "layer_conductivity": [1.0]})
+        self.add("WT", "WallType", {"layer_thickness": [T], "layer_material": [self.material("Block", 1.0)]})
         self.levels = {}
 
     def add(self, i, kind, props):
         self.ops.append({"op": "create", "id": i, "kind": kind, "props": props})
+
+    def material(self, name, conductivity):
+        """Schema v2: a Material entity per distinct (name, conductivity); returns a Ref to it."""
+        key = (name, conductivity)
+        if key not in self.materials:
+            base = "MAT_" + "_".join(name.split())
+            mid, n = base, 2
+            while mid in self.materials.values():
+                mid, n = f"{base}_{n}", n + 1
+            self.materials[key] = mid
+            self.add(mid, "Material", {"name": name, "conductivity": conductivity})
+        return {"ref": self.materials[key]}
 
     def level(self, elev):
         key = repr(elev)
@@ -92,7 +105,7 @@ class Doc:
         return (rise - 0.0) / length
 
     def write(self, path):
-        json.dump({"schema": 1, "ops": self.ops}, open(path, "w"), indent=1)
+        json.dump({"schema": 2, "ops": self.ops}, open(path, "w"), indent=1)
 
 
 def corridor_width(inner_width):
@@ -188,8 +201,9 @@ def eurocode_doc(outside=True):
         # concrete 0.2 m (lambda 2.0) + insulation sized to hit U exactly
         t_ins = (1.0 / u - 0.17 - 0.2 / 2.0) * 0.035
         layers = [(0.2, 2.0), (t_ins, 0.035)]
-        d.add(f"{name}-type", "WallType", {"layer_thickness": [0.2, t_ins], "layer_material": ["Concrete", "Mineral wool"],
-                                           "layer_conductivity": [2.0, 0.035]})
+        d.add(f"{name}-type", "WallType", {"layer_thickness": [0.2, t_ins],
+                                           "layer_material": [d.material("Concrete", 2.0),
+                                                              d.material("Mineral wool", 0.035)]})
         y = 0.0 if name.endswith("in") else 10.0
         d.add(name, "Wall", {"level": {"ref": "L0"}, "x1": 100.0, "y1": y, "x2": 106.0, "y2": y, "height": 3.0,
                              "type": {"ref": f"{name}-type"}})
@@ -202,7 +216,7 @@ def eurocode_partition_doc():
     """Issue #50 regression: uninsulated rectangle with internal partition WP (plus a stepped wing
     sharing a partly-internal, partly-external wall WM). Only envelope walls are flagged."""
     d = Doc()
-    d.add("conc", "WallType", {"layer_thickness": [T], "layer_material": ["Concrete"], "layer_conductivity": [1.7]})
+    d.add("conc", "WallType", {"layer_thickness": [T], "layer_material": [d.material("Concrete", 1.7)]})
     u = u_value([(T, 1.7)])
     walls = [
         # Closed rectangle [0, 8] x [0, 6] + internal partition WP at x = 4.

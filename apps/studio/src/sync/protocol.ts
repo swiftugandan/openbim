@@ -712,7 +712,7 @@ export function docOpsToSyncOps(ops: readonly DocOp[]): SyncOp[] {
     if (op.op === "create") {
       out.push({ op: "create", name: op.id, kind: op.kind });
       out.push({ op: "set", name: op.id, key: "_name", value: { t: "text", v: op.id } });
-      out.push({ op: "set", name: op.id, key: "_schema", value: { t: "num", v: 1 } });
+      out.push({ op: "set", name: op.id, key: "_schema", value: { t: "num", v: 2 } });
       if (op.props) {
         for (const [k, v] of Object.entries(op.props)) {
           if (k.startsWith("_")) continue;

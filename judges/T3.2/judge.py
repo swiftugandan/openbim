@@ -77,7 +77,7 @@ def integrity(d):
 def write_ops(name, ops):
     path = os.path.join(TMP, name)
     with open(path, "w") as f:
-        json.dump({"schema": 1, "ops": ops}, f)
+        json.dump({"schema": 2, "ops": ops}, f)
     return path
 
 
@@ -93,8 +93,9 @@ def wall(i, level, y, h=3.0):
 BASE = [
     {"op": "create", "id": "L1", "kind": "Level", "props": {"elevation": 0}},
     {"op": "create", "id": "L2", "kind": "Level", "props": {"elevation": 3.0}},
+    {"op": "create", "id": "MAT_concrete", "kind": "Material", "props": {"name": "concrete", "conductivity": 1.6}},
     {"op": "create", "id": "WT", "kind": "WallType", "props": {
-        "layer_thickness": [0.2], "layer_material": ["concrete"], "layer_conductivity": [1.6]}},
+        "layer_thickness": [0.2], "layer_material": [{"ref": "MAT_concrete"}]}},
     wall("W1", "L1", 0.0),
     wall("W3", "L1", 4.0),
 ]

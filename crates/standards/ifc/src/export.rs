@@ -575,7 +575,7 @@ impl<'a> Exporter<'a> {
         // Wall materials: one layer set (and usage) per WallType.
         for (wt_id, ifcs) in &walls_by_type {
             let Some(wt) = doc.get(*wt_id) else { continue };
-            self.layer_set(wt, ifcs.clone());
+            self.layer_set(doc, wt, ifcs.clone());
         }
         for (m_id, ifcs) in &by_material {
             let Some(m) = doc.get(*m_id) else { continue };
@@ -1121,13 +1121,23 @@ impl<'a> Exporter<'a> {
     }
 
     /// The WallType's layer set (left layer first) and its usage, associated with its walls.
-    fn layer_set(&mut self, wt: &Entity, walls: Vec<u64>) {
+    /// Layer names are each referenced `Material`'s `name` (`layer_material` is `List[Ref Material]`).
+    fn layer_set(&mut self, doc: &Document, wt: &Entity, walls: Vec<u64>) {
         let thick: Vec<f64> = match wt.props.get("layer_thickness") {
             Some(Value::List(l)) => l.iter().map(|v| if let Value::Num(x) = v { *x } else { 0.0 }).collect(),
             _ => return,
         };
         let names: Vec<String> = match wt.props.get("layer_material") {
-            Some(Value::List(l)) => l.iter().map(|v| if let Value::Text(s) = v { s.clone() } else { String::new() }).collect(),
+            Some(Value::List(l)) => l
+                .iter()
+                .map(|v| match v {
+                    Value::Ref(id) => match doc.get(*id).filter(|m| m.kind == "Material") {
+                        Some(m) => text(doc, m, "name").map(str::to_string).unwrap_or_else(|| entity_name(m)),
+                        None => String::new(),
+                    },
+                    _ => String::new(),
+                })
+                .collect(),
             _ => Vec::new(),
         };
         let total: f64 = thick.iter().sum();
@@ -1457,7 +1467,9 @@ mod tests {
         vec![
             ("L0", "Level", vec![("elevation", n(0.0))]),
             ("L1", "Level", vec![("elevation", n(3.0))]),
-            ("WT", "WallType", vec![("layer_thickness", list(&[0.1, 0.2])), ("layer_material", Value::List(vec![t("Brick"), t("Block")]))]),
+            ("M_BRICK", "Material", vec![("name", t("Brick"))]),
+            ("M_BLOCK", "Material", vec![("name", t("Block"))]),
+            ("WT", "WallType", vec![("layer_thickness", list(&[0.1, 0.2])), ("layer_material", Value::List(vec![r("M_BRICK"), r("M_BLOCK")]))]),
             ("M", "Material", vec![("name", t("Steel"))]),
             ("W1", "Wall", vec![("level", r("L0")), ("type", r("WT")), ("x1", n(0.0)), ("y1", n(0.0)), ("x2", n(5.0)), ("y2", n(0.0)), ("height", n(3.0))]),
             ("W2", "Wall", vec![("level", r("L0")), ("type", r("WT")), ("x1", n(5.0)), ("y1", n(0.0)), ("x2", n(5.0)), ("y2", n(4.0)), ("height", n(3.0))]),
@@ -1602,7 +1614,8 @@ mod tests {
         let t = |s: &str| Value::Text(s.into());
         let ents = vec![
             ("L0", "Level", vec![("elevation", n(0.0))]),
-            ("WT", "WallType", vec![("layer_thickness", list(&[0.2])), ("layer_material", Value::List(vec![t("Concrete")]))]),
+            ("M_CONC", "Material", vec![("name", t("Concrete"))]),
+            ("WT", "WallType", vec![("layer_thickness", list(&[0.2])), ("layer_material", Value::List(vec![r("M_CONC")]))]),
             ("acme:D", "Product", vec![("catalog", t("acme")), ("catalog_version", t("1")), ("sku", t("D")), ("category", t("door")), ("name", t("Door")), ("manufacturer", t("Acme")), ("width", n(0.9)), ("height", n(2.0))]),
             ("acme:W", "Product", vec![("catalog", t("acme")), ("catalog_version", t("1")), ("sku", t("W")), ("category", t("window")), ("name", t("Win")), ("manufacturer", t("Acme")), ("width", n(1.2)), ("height", n(1.0))]),
             ("acme:F", "Product", vec![("catalog", t("acme")), ("catalog_version", t("1")), ("sku", t("F")), ("category", t("furniture")), ("name", t("Sofa")), ("manufacturer", t("Acme")), ("size", list(&[2.0, 0.9, 0.8]))]),

@@ -76,7 +76,7 @@ class Wall:
         self.left = np.array([-self.u[1], self.u[0]])
         wt = ents[ref(p["type"])]["props"]
         self.layers_t = [float(x) for x in wt["layer_thickness"]]
-        self.layers_m = list(wt["layer_material"])
+        self.layers_m = [ents[ref(m)]["props"]["name"] for m in wt["layer_material"]]  # v2: Ref Material
         self.t = sum(self.layers_t)
         lvl = ents[ref(p["level"])]["props"]
         self.z0 = float(lvl["elevation"]) + float(p.get("base_offset", 0.0))

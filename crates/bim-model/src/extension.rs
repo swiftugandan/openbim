@@ -58,7 +58,7 @@ pub fn box_mesh(centre: [f64; 3], size: [f64; 3]) -> Option<Mesh> {
         [1, 2, 6], [1, 6, 5], // +x
         [3, 0, 4], [3, 4, 7], // -x
     ];
-    Some(Mesh { positions, triangles })
+    Some(Mesh::new(positions, triangles))
 }
 
 /// Builds the solid of an extension entity from its declared [`Geometry`] template.

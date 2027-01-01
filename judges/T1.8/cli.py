@@ -21,6 +21,7 @@ CORE = sorted([
     "Product", "Space", "Point", "Material", "Column", "Beam", "Support", "PointLoad", "AreaLoad", "LoadCombination",
     "MepSystem", "Port", "Segment", "Circuit", "Constraint", "Dimension", "Issue", "Shape", "ComponentDefinition",
     "ComponentInstance", "Guide", "Scene", "ConflictDiagnostic",
+    "StairFlight", "StairLanding", "Railing", "RoofPlane", "Foundation", "LineLoad", "Site", "Grid",
 ])
 AUTHORED = [k for k in CORE if k != "ConflictDiagnostic"]  # "never authored": not created here
 
@@ -72,7 +73,7 @@ def write(path, content):
 
 
 def ops(*o):
-    return {"schema": 1, "ops": list(o)}
+    return {"schema": 2, "ops": list(o)}
 
 
 def create(i, kind, **props):
@@ -121,7 +122,8 @@ A = tmp / "A"
 ok("init", A)
 ok("apply", A, write(tmp / "core.json", ops(
     create("L1", "Level", elevation=0),
-    create("WT", "WallType", layer_thickness=[0.2], layer_material=["concrete"], layer_conductivity=[1.6]),
+    create("MAT_concrete", "Material", name="concrete", conductivity=1.6),
+    create("WT", "WallType", layer_thickness=[0.2], layer_material=[ref("MAT_concrete")]),
     create("W1", "Wall", level=ref("L1"), type=ref("WT"), x1=0, y1=0, x2=4, y2=0, height=3,
            exterior=True, note="free-form props on core kinds are not type-checked"),
     create("P1", "Product", catalog="acme", catalog_version="1", sku="T-1", category="roof_covering", name="tile",

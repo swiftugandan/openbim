@@ -42,6 +42,7 @@ class Doc:
         self.ops = []
         self.levels = {}      # id -> elevation
         self.types = {}       # id -> (thicknesses, materials)
+        self.materials = set()  # Material entity ids already created
         self.walls = []       # dicts
         self.slabs = []       # (level, boundary pts, thickness)
         self.spaces = []      # (id, level, x, y)
@@ -56,8 +57,13 @@ class Doc:
 
     def wall_type(self, id_, thicknesses, materials):
         self.types[id_] = (thicknesses, materials)
-        self.create(id_, "WallType", {"layer_thickness": thicknesses, "layer_material": materials,
-                                      "layer_conductivity": [1.0] * len(thicknesses)})
+        # Schema v2: layer_material is List[Ref Material]; conductivity lives on the Material.
+        for m in materials:
+            if f"MAT_{m}" not in self.materials:
+                self.materials.add(f"MAT_{m}")
+                self.create(f"MAT_{m}", "Material", {"name": m, "conductivity": 1.0})
+        self.create(id_, "WallType", {"layer_thickness": thicknesses,
+                                      "layer_material": [{"ref": f"MAT_{m}"} for m in materials]})
 
     def wall(self, id_, level, a, b, type_, height=2.7):
         self.walls.append({"id": id_, "level": level, "a": a, "b": b, "type": type_, "height": height})
@@ -247,7 +253,7 @@ def project(doc, tmp, name):
     run("init", path)
     ops = os.path.join(tmp, name + ".json")
     with open(ops, "w") as f:
-        json.dump({"schema": 1, "ops": doc.ops}, f)
+        json.dump({"schema": 2, "ops": doc.ops}, f)
     run("apply", path, ops)
     out = run("solve", path, "--trade", "arch", "--json")
     try:
@@ -337,7 +343,7 @@ def main():
         # Moving a partition moves the derived rooms (geometry is derived, not stored).
         edit = os.path.join(tmp, "edit.json")
         with open(edit, "w") as f:
-            json.dump({"schema": 1, "ops": [{"op": "set", "id": "a_part", "key": "x1", "value": 5.0},
+            json.dump({"schema": 2, "ops": [{"op": "set", "id": "a_part", "key": "x1", "value": 5.0},
                                             {"op": "set", "id": "a_part", "key": "x2", "value": 5.0}]}, f)
         run("apply", os.path.join(tmp, "main"), edit)
         for w in main_doc.walls:

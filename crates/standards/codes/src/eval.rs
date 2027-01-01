@@ -146,6 +146,20 @@ impl<'a> Run<'_, 'a> {
             .collect()
     }
 
+    /// The finite `conductivity` of each `Material` a WallType's `layer_material` references
+    /// (`List[Ref Material]`); `None` if the list is absent or any entry is not a live Material
+    /// with a finite `conductivity`.
+    fn layer_conductivities(&self, wall_type: &'a Entity) -> Option<Vec<f64>> {
+        let Some(Value::List(items)) = self.prop(wall_type, "layer_material") else { return None };
+        items
+            .iter()
+            .map(|v| match v {
+                Value::Ref(id) => self.doc.get(*id).filter(|m| m.kind == "Material").and_then(|m| self.num(m, "conductivity")),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The live entity of `kind` that the Ref prop `key` leads to.
     fn target(&self, e: &'a Entity, key: &str, kind: &str) -> Option<&'a Entity> {
         match self.prop(e, key) {
@@ -237,12 +251,12 @@ impl<'a> Run<'_, 'a> {
     }
 
     /// Wall: U = 1 / (0.13 + Σ tᵢ/λᵢ + 0.04) over the layers of its WallType (`layer_thickness`
-    /// tᵢ ≥ 0, `layer_conductivity` λᵢ > 0, equally many, at least one). `bim-model` ignores the
-    /// conductivities, so they are read here.
+    /// tᵢ ≥ 0, λᵢ > 0 the `conductivity` of the `Material` that `layer_material[i]` references,
+    /// equally many, at least one). `bim-model` ignores the conductivities, so they are read here.
     fn u_value(&self, wall: &'a Entity) -> Option<f64> {
         let wall_type = self.target(wall, "type", "WallType")?;
         let thickness = self.num_list(wall_type, "layer_thickness")?;
-        let conductivity = self.num_list(wall_type, "layer_conductivity")?;
+        let conductivity = self.layer_conductivities(wall_type)?;
         if thickness.is_empty()
             || thickness.len() != conductivity.len()
             || thickness.iter().any(|t| !(*t >= 0.0))
@@ -462,10 +476,18 @@ mod tests {
         assert!(check(&doc, all).is_empty());
     }
 
+    /// A WallType with `t` layers; with `lambda`, one `Material` per conductivity (`{name}-m{i}`)
+    /// referenced from `layer_material`.
     fn wall_type(doc: &mut Document, name: &str, t: &[f64], lambda: Option<&[f64]>) {
         let mut props = vec![("layer_thickness", nums(t))];
         if let Some(l) = lambda {
-            props.push(("layer_conductivity", nums(l)));
+            let mut refs = Vec::new();
+            for (i, &c) in l.iter().enumerate() {
+                let m = format!("{name}-m{i}");
+                create(doc, &m, "Material", vec![("name", text(&m)), ("conductivity", num(c))]);
+                refs.push(reference(&m));
+            }
+            props.push(("layer_material", Value::List(refs)));
         }
         create(doc, name, "WallType", props);
     }
@@ -723,7 +745,7 @@ mod tests {
             reference("gone"),
             reference("T"),
         ];
-        let kinds: [(&str, &[&str]); 8] = [
+        let kinds: [(&str, &[&str]); 9] = [
             ("Space", &["level", "x", "y", "use"]),
             ("Opening", &["host", "kind", "offset", "width"]),
             ("Stair", &["base", "top", "riser_count", "tread"]),
@@ -731,7 +753,8 @@ mod tests {
             ("Wall", &["level", "type", "x1", "y1", "x2", "y2", "height"]),
             ("Slab", &["level", "thickness", "boundary"]),
             ("Level", &["elevation"]),
-            ("WallType", &["layer_thickness", "layer_conductivity", "layer_material"]),
+            ("WallType", &["layer_thickness", "layer_material"]),
+            ("Material", &["conductivity", "name"]),
         ];
         for (kind, keys) in kinds {
             for (a, first) in junk.iter().enumerate() {

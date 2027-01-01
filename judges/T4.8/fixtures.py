@@ -36,7 +36,7 @@ def model(name, ops, trade, key, field):
     d = os.path.join(TMP, name)
     bim("init", d)
     f = os.path.join(TMP, name + ".ops.json")
-    json.dump({"schema": 1, "ops": ops}, open(f, "w"))
+    json.dump({"schema": 2, "ops": ops}, open(f, "w"))
     bim("apply", d, f)
     out = bim("solve", d, "--trade", trade, "--json")
     try:
@@ -52,7 +52,8 @@ def model(name, ops, trade, key, field):
 
 # arch: two closed rectangular rooms
 ops = [c("L1", "Level", elevation=0.0), c("L2", "Level", elevation=3.0),
-       c("WT", "WallType", layer_thickness=[0.2], layer_material=["concrete"], layer_conductivity=[1.6])]
+       c("MAT_concrete", "Material", name="concrete", conductivity=1.6),
+       c("WT", "WallType", layer_thickness=[0.2], layer_material=[ref("MAT_concrete")])]
 for tag, (x0, y0, x1, y1) in {"A": (0, 0, 4, 3), "B": (6, 0, 10, 5)}.items():
     pts = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
     for k in range(4):

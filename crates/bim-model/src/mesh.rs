@@ -13,16 +13,100 @@
 
 use bim_geom::{Point3, Solid};
 
-/// An indexed triangle mesh, triangles wound counter-clockwise seen from outside.
+pub use crate::material::{PartRange, PartRole};
+
+/// An indexed triangle mesh, triangles wound counter-clockwise seen from outside, optionally
+/// carrying one material id per triangle and the [`PartRange`]s of a multi-part element (one
+/// combined mesh per element, spec/schema.md "Single-instance multi-material meshes").
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Mesh {
     /// Vertex positions (model frame, metres, z up).
     pub positions: Vec<Point3>,
     /// Triangles as indices into `positions`.
     pub triangles: Vec<[u32; 3]>,
+    /// One material id per triangle (into the owning palette; [`crate::Model::materials`] for a
+    /// compiled element). Empty while a builder has not assigned materials.
+    pub material_ids: Vec<u32>,
+    /// Contiguous triangle ranges by part role, in triangle order, covering every triangle.
+    pub parts: Vec<PartRange>,
 }
 
 impl Mesh {
+    /// A mesh of `positions` and `triangles` with no materials assigned yet.
+    pub fn new(positions: Vec<Point3>, triangles: Vec<[u32; 3]>) -> Mesh {
+        Mesh { positions, triangles, ..Mesh::default() }
+    }
+
+    /// Assigns material `material_id` and role `role` to every triangle (one part).
+    pub fn set_single_part(&mut self, role: PartRole, material_id: u32) {
+        self.material_ids = vec![material_id; self.triangles.len()];
+        self.parts = if self.triangles.is_empty() {
+            Vec::new()
+        } else {
+            vec![PartRange { role, material_id, tri_start: 0, tri_end: self.triangles.len() as u32 }]
+        };
+    }
+
+    /// Reorders triangles so that each part is contiguous: `part_of(i)` gives triangle `i`'s
+    /// `(role, material_id)`; parts are ordered by first appearance (stable within a part).
+    pub fn assign_parts(&mut self, part_of: impl Fn(usize) -> (PartRole, u32)) {
+        let n = self.triangles.len();
+        let mut keys: Vec<(PartRole, u32)> = Vec::new();
+        let mut of: Vec<usize> = Vec::with_capacity(n);
+        for i in 0..n {
+            let k = part_of(i);
+            let pos = keys.iter().position(|q| *q == k).unwrap_or_else(|| {
+                keys.push(k);
+                keys.len() - 1
+            });
+            of.push(pos);
+        }
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|&i| of[i]);
+        self.triangles = order.iter().map(|&i| self.triangles[i]).collect();
+        self.material_ids = order.iter().map(|&i| keys[of[i]].1).collect();
+        self.parts.clear();
+        let mut start = 0usize;
+        while start < n {
+            let p = of[order[start]];
+            let mut end = start;
+            while end < n && of[order[end]] == p {
+                end += 1;
+            }
+            let (role, material_id) = keys[p];
+            self.parts.push(PartRange { role, material_id, tri_start: start as u32, tri_end: end as u32 });
+            start = end;
+        }
+    }
+
+    /// Appends `other` (positions re-indexed; material ids and parts carried over).
+    pub fn append(&mut self, other: &Mesh) {
+        let base = self.positions.len() as u32;
+        let tri_base = self.triangles.len() as u32;
+        self.positions.extend_from_slice(&other.positions);
+        self.triangles.extend(other.triangles.iter().map(|t| t.map(|i| i + base)));
+        self.material_ids.extend_from_slice(&other.material_ids);
+        self.parts.extend(other.parts.iter().map(|p| PartRange { tri_start: p.tri_start + tri_base, tri_end: p.tri_end + tri_base, ..*p }));
+    }
+
+    /// The triangles of part `k` as their own mesh (positions compacted).
+    pub fn part_mesh(&self, k: usize) -> Option<Mesh> {
+        let p = self.parts.get(k)?;
+        let mut remap: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+        let mut out = Mesh::default();
+        for t in &self.triangles[p.tri_start as usize..p.tri_end as usize] {
+            let t = t.map(|i| {
+                *remap.entry(i).or_insert_with(|| {
+                    out.positions.push(self.positions[i as usize]);
+                    (out.positions.len() - 1) as u32
+                })
+            });
+            out.triangles.push(t);
+        }
+        out.set_single_part(p.role, p.material_id);
+        Some(out)
+    }
+
     /// Signed volume enclosed by the mesh (positive for an outward-oriented closed mesh).
     pub fn volume(&self) -> f64 {
         let mut v = 0.0;

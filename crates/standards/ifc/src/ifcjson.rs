@@ -26,7 +26,7 @@
 //! * a file with `openbimEntity` members (an export of `bim`) *rebuilds the document*: one entity
 //!   per member, with the id of its GlobalId, the recorded kind, props and name. Doing `doc →
 //!   ifcJSON → doc` preserves `content_hash` (provenance props excepted, as everywhere) for every
-//!   document whose entities have a `_name` (as every entity `bim` makes) and `_schema` 1. The IFC
+//!   document whose entities have a `_name` (as every entity `bim` makes) and `_schema` 2. The IFC
 //!   content of those files is not read, objects without the member are ignored;
 //! * any other file is IFC content: it is turned into a [`StepFile`] ([`ifcjson_to_step`]) and
 //!   imported like the `.ifc` it stands for, [`import_ifc`], so ifcJSON made by other tools has
@@ -842,7 +842,9 @@ mod tests {
         vec![
             (s("L0"), "Level", vec![("elevation", n(0.0))]),
             (ulid(1), "Level", vec![("elevation", n(3.0))]),
-            (s("WT"), "WallType", vec![("layer_thickness", nums(&[0.1, 0.2])), ("layer_material", Value::List(vec![t("Brick"), t("Block")]))]),
+            (s("M_BRICK"), "Material", vec![("name", t("Brick"))]),
+            (s("M_BLOCK"), "Material", vec![("name", t("Block"))]),
+            (s("WT"), "WallType", vec![("layer_thickness", nums(&[0.1, 0.2])), ("layer_material", Value::List(vec![r("M_BRICK"), r("M_BLOCK")]))]),
             (s("M"), "Material", vec![("name", t("Steel")), ("E", n(2.1e11)), ("density", n(7850.0))]),
             (s("W1"), "Wall", wall("L0", 5.0, 0.0)),
             (ulid(2), "Wall", {
@@ -881,7 +883,7 @@ mod tests {
             let id = EntityId::parse(name);
             doc.apply(Op::Create { id, kind: kind.to_string() }).unwrap();
             doc.apply(Op::Set { id, key: "_name".into(), value: t(name) }).unwrap();
-            doc.apply(Op::Set { id, key: "_schema".into(), value: n(1.0) }).unwrap();
+            doc.apply(Op::Set { id, key: "_schema".into(), value: n(2.0) }).unwrap();
             for (key, value) in props {
                 doc.apply(Op::Set { id, key: key.to_string(), value: value.clone() }).unwrap();
             }
@@ -895,7 +897,7 @@ mod tests {
         for e in &imported.entities {
             doc.apply(Op::Create { id: e.id, kind: e.kind.clone() }).unwrap();
             doc.apply(Op::Set { id: e.id, key: "_name".into(), value: Value::Text(e.seed.clone()) }).unwrap();
-            doc.apply(Op::Set { id: e.id, key: "_schema".into(), value: n(1.0) }).unwrap();
+            doc.apply(Op::Set { id: e.id, key: "_schema".into(), value: n(2.0) }).unwrap();
             for (key, value) in &e.props {
                 doc.apply(Op::Set { id: e.id, key: key.clone(), value: value.clone() }).unwrap();
             }
@@ -951,7 +953,7 @@ mod tests {
             if let Some(name) = name {
                 doc.apply(Op::Set { id, key: "_name".into(), value: t(name) }).unwrap();
             }
-            doc.apply(Op::Set { id, key: "_schema".into(), value: n(1.0) }).unwrap();
+            doc.apply(Op::Set { id, key: "_schema".into(), value: n(2.0) }).unwrap();
             doc.apply(Op::Set { id, key: "elevation".into(), value: n(k as f64) }).unwrap();
         }
         let back = doc_from(&import_ifcjson(&export_ifcjson_string(&doc).unwrap()).unwrap());
@@ -1006,10 +1008,10 @@ mod tests {
             assert_eq!(carrier["type"], expected.as_str(), "{}", bim_model::entity_name(e));
         }
         // Counts of the IFC objects other tools look at; the wall without a level, the WallType, the
-        // Material, the SlabOpening and the extension entity are proxies.
+        // three Materials, the SlabOpening and the extension entity are proxies.
         let count = |name: &str| objects.iter().filter(|o| o["type"] == name).count();
         assert_eq!((count("IfcBuildingStorey"), count("IfcWall"), count("IfcDoor"), count("IfcWindow")), (2, 2, 1, 1));
-        assert_eq!((count("IfcSlab"), count("IfcColumn"), count("IfcBeam"), count("IfcSpace"), count("IfcProxy")), (1, 1, 1, 1, 5));
+        assert_eq!((count("IfcSlab"), count("IfcColumn"), count("IfcBeam"), count("IfcSpace"), count("IfcProxy")), (1, 1, 1, 1, 7));
         // The IFC objects are nested and referenced the ifcJSON way: roots by reference, relationships last.
         let rels = objects.iter().position(|o| o["type"] == "IfcRelAggregates").unwrap();
         assert!(objects[rels..].iter().all(|o| o["type"].as_str().unwrap().starts_with("IfcRel")));
@@ -1243,7 +1245,7 @@ END-ISO-10303-21;
         };
         rejected("", "not valid JSON");
         rejected("[]", "not an ifcJSON file");
-        rejected("{\"schema\":1,\"ops\":[]}", "not an ifcJSON file");
+        rejected("{\"schema\":2,\"ops\":[]}", "not an ifcJSON file");
         rejected("{\"type\":\"ifc\",\"data\":[]}", "not an ifcJSON file");
         rejected("{\"type\":\"ifcJSON\"}", "\"data\" is not a list");
         rejected("{\"type\":\"ifcJSON\",\"data\":{}}", "\"data\" is not a list");
@@ -1292,13 +1294,13 @@ END-ISO-10303-21;
             (json!({"kind": "Level", "props": {"a": {"ref": "nope"}}}), "is not a UUID, a GlobalId or a ULID"),
             (json!({"kind": "Level", "props": {"a": [1, {"ref": 3}]}}), "an object value must be"),
             (json!({"kind": "Level", "props": {"_stamp": 1, "_x": 1}}), "prop `_x` is reserved"),
-            (json!({"kind": "Level", "props": {"_schema": 2}}), "prop `_schema` is reserved"),
+            (json!({"kind": "Level", "props": {"_schema": 1}}), "prop `_schema` is reserved"),
         ] {
             let e = import_ifcjson(&carrier(payload.clone())).expect_err(&payload.to_string()).0;
             assert!(e.contains(why), "{payload}: {e}");
         }
         // Reserved props the import itself sets are accepted and not carried.
-        let ok = import_ifcjson(&carrier(json!({"kind": "Level", "props": {"_name": "x", "_schema": 1, "_stamp": 3, "_created_by": 4}}))).unwrap();
+        let ok = import_ifcjson(&carrier(json!({"kind": "Level", "props": {"_name": "x", "_schema": 2, "_stamp": 3, "_created_by": 4}}))).unwrap();
         assert!(ok.entities[0].props.is_empty());
         // A member needs a GlobalId, and two members cannot share one.
         let no_id = json!({"type": "ifcJSON", "data": [{"type": "IfcProxy", EXTENSION_KEY: {"kind": "Level"}}]}).to_string();

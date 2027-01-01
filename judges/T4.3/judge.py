@@ -248,7 +248,7 @@ def main():
         proj = os.path.join(tmp, "p")
         run("init", proj)
         with open(os.path.join(tmp, "ops.json"), "w") as f:
-            json.dump({"schema": 1, "ops": ops}, f)
+            json.dump({"schema": 2, "ops": ops}, f)
         run("apply", proj, os.path.join(tmp, "ops.json"))
         try:
             out = json.loads(run("solve", proj, "--trade", "arch", "--json"))

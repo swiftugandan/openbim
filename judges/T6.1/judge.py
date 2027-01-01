@@ -48,7 +48,7 @@ def project(name, entities):
         return d
     path = os.path.join(TMP, f"{name}.json")
     with open(path, "w") as f:
-        json.dump({"schema": 1, "ops": ops}, f)
+        json.dump({"schema": 2, "ops": ops}, f)
     p = run(["apply", d, path])
     if p.returncode != 0:
         fail(f"bim apply {name} exited {p.returncode}: {p.stderr}")
@@ -58,7 +58,7 @@ def project(name, entities):
 def apply_ops(d, ops, tag):
     path = os.path.join(TMP, f"{tag}.json")
     with open(path, "w") as f:
-        json.dump({"schema": 1, "ops": ops}, f)
+        json.dump({"schema": 2, "ops": ops}, f)
     p = run(["apply", d, path])
     if p.returncode != 0:
         fail(f"bim apply {tag} exited {p.returncode}: {p.stderr}")
@@ -228,9 +228,10 @@ expect_rows(docd, ref_reach + 'cold(X) :- entity(X, "Issue"), prop(X, "status", 
             "negation over document-derived closure")
 
 # ---------------------------------------------------------------- 3. rooms, adjacency, bounds
-WT = ("WT", "WallType", {"layer_thickness": [0.2], "layer_material": ["concrete"], "layer_conductivity": [1.0]})
+MAT = ("MAT_concrete", "Material", {"name": "concrete", "conductivity": 1.0})
+WT = ("WT", "WallType", {"layer_thickness": [0.2], "layer_material": [{"ref": "MAT_concrete"}]})
 ents = [("L1", "Level", {"elevation": 0.0}), ("L2", "Level", {"elevation": 3.0}),
-        ("L3", "Level", {"elevation": 6.0}), WT]
+        ("L3", "Level", {"elevation": 6.0}), MAT, WT]
 
 
 def wall(wid, lvl, x1, y1, x2, y2):

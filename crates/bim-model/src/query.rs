@@ -112,7 +112,49 @@ pub(crate) fn extension_geometries(kinds: &KindRegistry) -> BTreeMap<String, Geo
 }
 
 /// The core kinds compiled to drawable elements (everything [`crate::Model::compile`] lists).
-pub const ELEMENT_KINDS: [&str; 12] = ["Wall", "Slab", "Column", "Beam", "CurtainWall", "Stair", "Ramp", "Roof", "Furniture", "Segment", "Shape", "ComponentInstance"];
+pub const ELEMENT_KINDS: [&str; 19] = [
+    "Wall",
+    "Slab",
+    "Column",
+    "Beam",
+    "CurtainWall",
+    "Stair",
+    "StairFlight",
+    "StairLanding",
+    "Railing",
+    "Ramp",
+    "Roof",
+    "RoofPlane",
+    "Furniture",
+    "Foundation",
+    "Site",
+    "Segment",
+    "Shape",
+    "ComponentInstance",
+    "Opening",
+];
+
+/// The element kinds whose solids are drawn in 2D views: [`ELEMENT_KINDS`] minus `Opening` (an
+/// opening's void is already cut from its host; its own symbology is T11.2's) and `Site`.
+pub const DRAWN_KINDS: [&str; 17] = [
+    "Wall",
+    "Slab",
+    "Column",
+    "Beam",
+    "CurtainWall",
+    "Stair",
+    "StairFlight",
+    "StairLanding",
+    "Railing",
+    "Ramp",
+    "Roof",
+    "RoofPlane",
+    "Furniture",
+    "Foundation",
+    "Segment",
+    "Shape",
+    "ComponentInstance",
+];
 
 /// What one scan of every record yields.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -239,28 +281,25 @@ fn merged_kinds(db: &Db, kinds: &[&str]) -> Vec<(String, EntityId)> {
     out
 }
 
-/// `(name, id)` of every entity of a drawable element kind ([`ELEMENT_KINDS`] plus extension kinds
-/// with a geometry template), sorted by name then id: the order of [`crate::Model::elements`] and
-/// of the solids fed to a drawing.
+/// `(name, id)` of every entity of a drawn element kind ([`DRAWN_KINDS`] plus extension kinds with a
+/// geometry template), sorted by name then id: the order of the solids fed to a drawing.
 pub struct ElementIds;
 impl Query for ElementIds {
     type Key = ();
     type Value = Vec<(String, EntityId)>;
     fn execute(db: &Db, _: &()) -> Self::Value {
-        merged_kinds(db, &ELEMENT_KINDS)
+        merged_kinds(db, &DRAWN_KINDS)
     }
 }
 
-/// `(name, id)` of every entity with a solid query: the element kinds, extension kinds with a
-/// geometry template, and Openings.
+/// `(name, id)` of every entity with a solid query: the element kinds (Openings included) and
+/// extension kinds with a geometry template; the order of [`crate::Model::elements`].
 pub struct SolidIds;
 impl Query for SolidIds {
     type Key = ();
     type Value = Vec<(String, EntityId)>;
     fn execute(db: &Db, _: &()) -> Self::Value {
-        let mut kinds = ELEMENT_KINDS.to_vec();
-        kinds.push("Opening");
-        merged_kinds(db, &kinds)
+        merged_kinds(db, &ELEMENT_KINDS)
     }
 }
 
@@ -357,5 +396,17 @@ impl Query for ElementSolid {
     type Value = Option<Rc<Built>>;
     fn execute(db: &Db, id: &EntityId) -> Self::Value {
         build::element(&Cx { db }, *id).map(Rc::new)
+    }
+}
+
+/// The lazily built, memoized per-layer solids of a Wall ([`build::LayerSolid`]): `None` for an
+/// entity that is not a buildable wall. Demanded only by section cuts, BOQ volumes, IFC export and
+/// [`crate::Session::wall_layers`], never by interactive rendering.
+pub struct WallLayers;
+impl Query for WallLayers {
+    type Key = EntityId;
+    type Value = Option<Rc<Vec<build::LayerSolid>>>;
+    fn execute(db: &Db, id: &EntityId) -> Self::Value {
+        build::wall_layers(&Cx { db }, *id).map(Rc::new)
     }
 }

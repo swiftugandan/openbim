@@ -2290,15 +2290,24 @@ impl<'a> Importer<'a> {
         let seed = format!("ifc-walltype/{}", key.join("|"));
         let id = EntityId::derive(&seed);
         if !self.emitted.contains(&id) {
+            let mats: Vec<Value> = layers.iter().map(|l| Value::Ref(self.material(&l.1))).collect();
             let mut props = vec![
                 ("layer_thickness".into(), Value::List(layers.iter().map(|l| Value::Num(l.0)).collect())),
-                ("layer_material".into(), Value::List(layers.iter().map(|l| Value::Text(l.1.clone())).collect())),
+                ("layer_material".into(), Value::List(mats)),
             ];
             if !name.is_empty() {
                 props.insert(0, ("name".into(), Value::Text(name)));
             }
             self.emit(seed, id, "WallType", props);
         }
+        id
+    }
+
+    /// The `Material` entity for an IFC material name (one per distinct name), emitted on first use.
+    fn material(&mut self, name: &str) -> EntityId {
+        let seed = format!("ifc-material/{name}");
+        let id = EntityId::derive(&seed);
+        self.emit(seed, id, "Material", vec![("name".into(), Value::Text(name.to_string()))]);
         id
     }
 
@@ -2750,7 +2759,18 @@ mod tests {
         let wt = im.entities.iter().find(|e| e.id == *t).unwrap();
         assert_eq!(wt.kind, "WallType");
         assert_eq!(prop(wt, "layer_thickness"), &Value::List(vec![Value::Num(0.1), Value::Num(0.2)]));
-        assert_eq!(prop(wt, "layer_material"), &Value::List(vec![Value::Text("Brick".into()), Value::Text("Block".into())]));
+        // Each layer references one imported `Material` entity named after its IFC material.
+        let Value::List(mats) = prop(wt, "layer_material") else { panic!() };
+        let names: Vec<&Value> = mats
+            .iter()
+            .map(|m| {
+                let Value::Ref(mid) = m else { panic!("{m:?}") };
+                let me = im.entities.iter().find(|e| e.id == *mid).unwrap();
+                assert_eq!(me.kind, "Material");
+                prop(me, "name")
+            })
+            .collect();
+        assert_eq!(names, vec![&Value::Text("Brick".into()), &Value::Text("Block".into())]);
         // Property values by type; lengths in metres.
         assert!(close(num(w, "PS.Width"), 0.25));
         assert_eq!(prop(w, "PS.Load"), &Value::Bool(false));
@@ -2853,11 +2873,14 @@ mod tests {
         let t = |s: &str| Value::Text(s.into());
         let r = |s: &str| Value::Ref(EntityId::derive(s));
         let nl = |xs: &[f64]| Value::List(xs.iter().map(|&x| Value::Num(x)).collect());
-        let tl = |xs: &[&str]| Value::List(xs.iter().map(|&s| Value::Text(s.into())).collect());
+        let rl = |xs: &[&str]| Value::List(xs.iter().map(|&s| Value::Ref(EntityId::derive(s))).collect());
         let ents = vec![
             ("L0", "Level", vec![("elevation", n(0.0))]),
-            ("WT_EXT", "WallType", vec![("layer_thickness", nl(&[0.1, 0.2])), ("layer_material", tl(&["Brick", "Block"]))]),
-            ("WT_INT", "WallType", vec![("layer_thickness", nl(&[0.15])), ("layer_material", tl(&["Stud"]))]),
+            ("M_BRICK", "Material", vec![("name", t("Brick"))]),
+            ("M_BLOCK", "Material", vec![("name", t("Block"))]),
+            ("M_STUD", "Material", vec![("name", t("Stud"))]),
+            ("WT_EXT", "WallType", vec![("layer_thickness", nl(&[0.1, 0.2])), ("layer_material", rl(&["M_BRICK", "M_BLOCK"]))]),
+            ("WT_INT", "WallType", vec![("layer_thickness", nl(&[0.15])), ("layer_material", rl(&["M_STUD"]))]),
             ("WS", "Wall", vec![("level", r("L0")), ("type", r("WT_EXT")), ("x1", n(0.0)), ("y1", n(0.0)), ("x2", n(8.0)), ("y2", n(0.0)), ("height", n(3.0))]),
             ("WE", "Wall", vec![("level", r("L0")), ("type", r("WT_EXT")), ("x1", n(8.0)), ("y1", n(0.0)), ("x2", n(8.0)), ("y2", n(6.0)), ("height", n(3.0))]),
             ("WN", "Wall", vec![("level", r("L0")), ("type", r("WT_EXT")), ("x1", n(8.0)), ("y1", n(6.0)), ("x2", n(0.0)), ("y2", n(6.0)), ("height", n(3.0))]),

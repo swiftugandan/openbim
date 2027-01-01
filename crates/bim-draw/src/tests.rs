@@ -23,9 +23,10 @@ fn sample() -> Vec<Op> {
     let mut ops = Vec::new();
     create(&mut ops, "L1", "Level", &[("elevation", n(1.0))]);
     create(&mut ops, "L2", "Level", &[("elevation", n(4.0))]);
+    create(&mut ops, "M_BRICK", "Material", &[("name", Value::Text("brick".into()))]);
     create(&mut ops, "WT", "WallType", &[
         ("layer_thickness", Value::List(vec![n(0.2)])),
-        ("layer_material", Value::List(vec![Value::Text("brick".into())])),
+        ("layer_material", Value::List(vec![r("M_BRICK")])),
     ]);
     create(&mut ops, "W", "Wall", &[
         ("level", r("L1")), ("type", r("WT")),

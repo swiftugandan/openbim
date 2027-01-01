@@ -367,7 +367,7 @@ mod tests {
         let p = project("create wall Wall\n");
         let e = p.doc.get(id("wall")).unwrap();
         assert_eq!(e.props.get("_name"), Some(&Value::Text("wall".into())));
-        assert_eq!(e.props.get("_schema"), Some(&Value::Num(1.0)));
+        assert_eq!(e.props.get("_schema"), Some(&Value::Num(2.0)));
         assert_eq!(p.doc.log().len(), 3);
     }
 
@@ -376,7 +376,7 @@ mod tests {
         let reserved = |seed: &str| {
             [
                 Op::Set { id: id(seed), key: "_name".into(), value: Value::Text(seed.into()) },
-                Op::Set { id: id(seed), key: "_schema".into(), value: Value::Num(1.0) },
+                Op::Set { id: id(seed), key: "_schema".into(), value: Value::Num(2.0) },
             ]
         };
         let [w1, w2] = reserved("wall");

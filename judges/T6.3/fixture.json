@@ -1,8 +1,9 @@
-{"schema": 1, "ops": [
+{"schema": 2, "ops": [
   {"op": "create", "id": "L1", "kind": "Level", "props": {"elevation": 0}},
   {"op": "create", "id": "LT", "kind": "Level", "props": {"elevation": 2.6}},
   {"op": "create", "id": "L2", "kind": "Level", "props": {"elevation": 3}},
-  {"op": "create", "id": "WT", "kind": "WallType", "props": {"layer_thickness": [0.2], "layer_material": ["concrete"], "layer_conductivity": [1.7]}},
+  {"op": "create", "id": "MAT_concrete", "kind": "Material", "props": {"name": "concrete", "conductivity": 1.7}},
+  {"op": "create", "id": "WT", "kind": "WallType", "props": {"layer_thickness": [0.2], "layer_material": [{"ref": "MAT_concrete"}]}},
   {"op": "create", "id": "W1", "kind": "Wall", "props": {"level": {"ref": "L1"}, "x1": 0, "y1": 0, "x2": 6, "y2": 0, "height": 2.8, "type": {"ref": "WT"}}},
   {"op": "create", "id": "W2", "kind": "Wall", "props": {"level": {"ref": "L1"}, "x1": 6, "y1": 0, "x2": 6, "y2": 4, "height": 2.8, "type": {"ref": "WT"}}},
   {"op": "create", "id": "W3", "kind": "Wall", "props": {"level": {"ref": "L1"}, "x1": 6, "y1": 4, "x2": 0, "y2": 4, "height": 2.8, "type": {"ref": "WT"}}},

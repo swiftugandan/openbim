@@ -37,9 +37,10 @@ fn fixture() -> Vec<Op> {
     let mut o = Vec::new();
     create(&mut o, "L1", "Level", &[("elevation", n(0.0))]);
     create(&mut o, "L2", "Level", &[("elevation", n(3.0))]);
+    create(&mut o, "MAT_concrete", "Material", &[("name", Value::Text("concrete".into()))]);
     create(&mut o, "WT200", "WallType", &[
         ("layer_thickness", Value::List(vec![n(0.2)])),
-        ("layer_material", Value::List(vec![Value::Text("concrete".into())])),
+        ("layer_material", Value::List(vec![r("MAT_concrete")])),
     ]);
     wall(&mut o, "WA", [0.0, 0.0, 6.0, 0.0], 3.0);
     wall(&mut o, "WB", [6.0, 0.0, 6.0, 4.0], 3.0);

@@ -214,7 +214,7 @@ pub(crate) fn validate(args: &[OsString], out: &mut dyn Write) -> Outcome {
     let p = parse(args, &["--standard"], form)?;
     let project = Project::open(Path::new(p.positional[0]))?;
     let ctx = project.engine_context();
-    let violations = match p.value("--standard") {
+    let mut violations = match p.value("--standard") {
         None => Vec::new(),
         Some(pack) => {
             let mut registry = registry_for(&project.dir, &project.kinds);
@@ -223,6 +223,28 @@ pub(crate) fn validate(args: &[OsString], out: &mut dyn Write) -> Outcome {
             rule_set.try_check(&ctx).map_err(CliError::Engine)?
         }
     };
+    for (name, e) in ctx.entities() {
+        if e.kind == "WallType" {
+            if let Some(v) = e.props.get("layer_material") {
+                let valid = match v {
+                    bim_doc::Value::List(items) => items.iter().all(|item| match item {
+                        bim_doc::Value::Ref(id) => project.doc.get(*id).map_or(true, |t| t.kind == "Material"),
+                        _ => false,
+                    }),
+                    _ => false,
+                };
+                if !valid {
+                    violations.push(bim_plugin::Violation {
+                        rule: "schema.wall_type.layer_material".to_string(),
+                        entity: name,
+                        message: "WallType.layer_material must be List[Ref Material]".to_string(),
+                        measured: 0.0,
+                        limit: 0.0,
+                    });
+                }
+            }
+        }
+    }
     let dangling = project.dangling();
     let conflicts: Vec<_> = ctx.entities().into_iter().filter(|(_, e)| e.kind == "ConflictDiagnostic").collect();
 
@@ -415,9 +437,11 @@ mod tests {
         let d = dir.to_str().unwrap();
         assert_eq!(run(&["init", d]).0, 0);
         let ops = tmp.path().join("m.ops.json");
-        fs::write(&ops, r#"{"schema":1,"ops":[
+        fs::write(&ops, r#"{"schema":2,"ops":[
           {"op":"create","id":"L1","kind":"Level","props":{"elevation":0}},
-          {"op":"create","id":"T","kind":"WallType","props":{"layer_thickness":[0.1,0.1],"layer_material":["a","b"]}},
+          {"op":"create","id":"MA","kind":"Material","props":{"name":"a"}},
+          {"op":"create","id":"MB","kind":"Material","props":{"name":"b"}},
+          {"op":"create","id":"T","kind":"WallType","props":{"layer_thickness":[0.1,0.1],"layer_material":[{"ref":"MA"},{"ref":"MB"}]}},
           {"op":"create","id":"W","kind":"Wall","props":{"level":{"ref":"L1"},"type":{"ref":"T"},"x1":0,"y1":0,"x2":4,"y2":0,"height":3}},
           {"op":"create","id":"S","kind":"Slab","props":{"level":{"ref":"L1"},"boundary":[0,0,4,0,4,4,0,4],"thickness":0.2}}
         ]}"#).unwrap();
@@ -438,7 +462,7 @@ mod tests {
         let d = dir.to_str().unwrap();
         assert_eq!(run(&["init", d]).0, 0);
         let ops = tmp.path().join("m.json");
-        fs::write(&ops, r#"{"schema":1,"ops":[
+        fs::write(&ops, r#"{"schema":2,"ops":[
           {"op":"create","id":"W","kind":"MepSystem","props":{"name":"W","medium":"water","density":998.2,"viscosity":0.001002}},
           {"op":"create","id":"s","kind":"Port","props":{"system":{"ref":"W"},"x":0,"y":0,"z":0,"kind":"source","pressure":300000}},
           {"op":"create","id":"k","kind":"Port","props":{"system":{"ref":"W"},"x":30,"y":0,"z":0,"kind":"sink","flow":0.003}},
@@ -460,7 +484,7 @@ mod tests {
         assert_eq!(run(&["solve", d, "--trade", "arch", "--method", "newton", "--json"]).0, 2);
         assert_eq!(run(&["solve", d, "--trade", "mep", "--method"]).0, 2);
         // A sink with no source to feed it is invalid input.
-        fs::write(&ops, r#"{"schema":1,"ops":[{"op":"set","id":"s","key":"kind","value":"junction"}]}"#).unwrap();
+        fs::write(&ops, r#"{"schema":2,"ops":[{"op":"set","id":"s","key":"kind","value":"junction"}]}"#).unwrap();
         assert_eq!(run(&["apply", d, ops.to_str().unwrap()]).0, 0);
         assert_eq!(run(&["solve", d, "--trade", "mep", "--json"]).0, 2);
     }
@@ -481,7 +505,7 @@ mod tests {
         let (code, out, _) = run(&["validate", d, "--json"]);
         assert_eq!((code, out.as_str()), (0, "{\"violations\":[],\"dangling\":[],\"conflicts\":[]}\n"));
         let ops = tmp.path().join("m.json");
-        fs::write(&ops, r#"{"schema":1,"ops":[{"op":"create","id":"a","kind":"Wall","props":{"host":{"ref":"gone"}}}]}"#).unwrap();
+        fs::write(&ops, r#"{"schema":2,"ops":[{"op":"create","id":"a","kind":"Wall","props":{"host":{"ref":"gone"}}}]}"#).unwrap();
         assert_eq!(run(&["apply", d, ops.to_str().unwrap()]).0, 0);
         let (code, out, _) = run(&["validate", "--json", d]);
         assert_eq!(code, 1);
@@ -505,7 +529,7 @@ mod tests {
         let ops = tmp.path().join("door.ops.json");
         fs::write(
             &ops,
-            r#"{"schema":1,"ops":[
+            r#"{"schema":2,"ops":[
               {"op":"create","id":"L","kind":"Level","props":{"elevation":0}},
               {"op":"create","id":"T","kind":"WallType","props":{"layer_thickness":[0.2]}},
               {"op":"create","id":"W","kind":"Wall","props":{"level":{"ref":"L"},"type":{"ref":"T"},"x1":0,"y1":0,"x2":5,"y2":0,"height":3}},

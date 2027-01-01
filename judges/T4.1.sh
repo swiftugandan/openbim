@@ -44,20 +44,21 @@ wall() { # wall <id> <y> <height>
 A="$tmp/A"
 run 30 "$bim" init "$A"; expect_rc 0 "bim init"
 cat > "$tmp/a.json" <<JSON
-{"schema": 1, "ops": [
+{"schema": 2, "ops": [
   {"op":"create","id":"L1","kind":"Level","props":{"elevation":0}},
-  {"op":"create","id":"WT","kind":"WallType","props":{"layer_thickness":[0.2],"layer_material":["concrete"],"layer_conductivity":[1.6]}},
+  {"op":"create","id":"MAT_concrete","kind":"Material","props":{"name":"concrete","conductivity":1.6}},
+  {"op":"create","id":"WT","kind":"WallType","props":{"layer_thickness":[0.2],"layer_material":[{"ref":"MAT_concrete"}]}},
   $(wall W1 0 2.5), $(wall W2 5 3.2), $(wall W3 10 4.0), $(wall W4 15 5.0),
   {"op":"delete","id":"W4"}
 ]}
 JSON
 run 30 "$bim" apply "$A" "$tmp/a.json"; expect_rc 0 "bim apply (JSON ops)"
 
-# 1. Sample plugin: walls taller than 3.0 violate; the host passes all 5 live entities (W4 is deleted),
+# 1. Sample plugin: walls taller than 3.0 violate; the host passes all 6 live entities (W4 is deleted),
 #    ids as created, Refs as {"ref": id}, Lists as arrays (checked inside the plugin).
 run 60 "$bim" validate "$A" --standard "$tmp/wasm/sample.wasm" --json
 expect_rc 1 "validate with sample plugin (2 violations)"
-check '[["H-MAX","W2","n=5",3.2,3.0],["H-MAX","W3","n=5",4.0,3.0]]' "sample plugin"
+check '[["H-MAX","W2","n=6",3.2,3.0],["H-MAX","W3","n=6",4.0,3.0]]' "sample plugin"
 
 printf 'set W2 height num 3.0\nset W3 height num 2\n' > "$tmp/fix.ops"
 run 30 "$bim" apply "$A" "$tmp/fix.ops"; expect_rc 0 "bim apply (line ops)"
@@ -81,7 +82,7 @@ port=$(head -1 "$tmp/port"); [ -n "$port" ] || fail "judge TCP listener did not 
 echo "top secret" > "$tmp/secret.txt"
 P="$tmp/P"
 run 30 "$bim" init "$P"; expect_rc 0 "bim init (probe)"
-printf '{"schema":1,"ops":[{"op":"create","id":"I1","kind":"Issue","props":{"title":"%s","status":"%s","entities":[]}}]}' \
+printf '{"schema":2,"ops":[{"op":"create","id":"I1","kind":"Issue","props":{"title":"%s","status":"%s","entities":[]}}]}' \
   "$tmp/secret.txt" "$port" > "$tmp/p.json"
 run 30 "$bim" apply "$P" "$tmp/p.json"; expect_rc 0 "bim apply (probe)"
 cd "$tmp/cwd"

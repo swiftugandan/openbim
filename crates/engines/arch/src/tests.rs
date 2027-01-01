@@ -47,9 +47,12 @@ fn base() -> B {
     let mut b = B(Document::new());
     b.add("L0", "Level", &[("elevation", n(0.0))])
         .add("L1", "Level", &[("elevation", n(3.0))])
+        .add("M_BRICK", "Material", &[("name", Value::Text("brick".into()))])
+        .add("M_BLOCK", "Material", &[("name", Value::Text("block".into()))])
+        .add("M_STUD", "Material", &[("name", Value::Text("stud".into()))])
         .add("EXT", "WallType", &[("layer_thickness", nl(&[0.1, 0.2])), ("layer_material", Value::List(vec![
-            Value::Text("brick".into()), Value::Text("block".into())]))])
-        .add("INT", "WallType", &[("layer_thickness", nl(&[0.15])), ("layer_material", Value::List(vec![Value::Text("stud".into())]))]);
+            Value::Ref(EntityId::derive("M_BRICK")), Value::Ref(EntityId::derive("M_BLOCK"))]))])
+        .add("INT", "WallType", &[("layer_thickness", nl(&[0.15])), ("layer_material", Value::List(vec![Value::Ref(EntityId::derive("M_STUD"))]))]);
     b
 }
 

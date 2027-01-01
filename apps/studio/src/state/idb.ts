@@ -42,7 +42,7 @@ export async function loadPersistedState(): Promise<PersistedState | null> {
       const req = store.get(DOC_KEY);
       req.onsuccess = () => {
         const value = req.result;
-        if (value && typeof value === "object" && value.schema === 1 && Array.isArray(value.entities)) {
+        if (value && typeof value === "object" && value.schema === 2 && Array.isArray(value.entities)) {
           resolve(value as PersistedState);
         } else {
           resolve(null);
