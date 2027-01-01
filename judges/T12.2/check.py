@@ -173,7 +173,7 @@ def check_all(tmp_dir):
         "IfcDuctSegment",
         "IfcDistributionPort",
         "IfcRelConnectsPorts",
-        "IfcElectricalCircuit",
+        "IfcDistributionCircuit",
     ):
         if not model.by_type(cls):
             v2.fail(f"missing MEP IFC4 class: {cls}")

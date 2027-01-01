@@ -603,7 +603,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Extend IFC4 schema dictionary (incl. `IfcChimney`, `IfcFooting`, `IfcGrid`, `IfcRailing`, `IfcStair`, `IfcStairFlight`, `IfcPipeSegment`, `IfcDuctSegment`, `IfcDistributionSystem`, `IfcDistributionPort`, `IfcRelConnectsPorts`, `IfcElectricalCircuit`, `IfcMapConversion`). Export 3D multi-part `IfcDoor`/`IfcWindow` (`IfcFacetedBrep` + `IfcStyledItem` frame/glass), `IfcStair`+`IfcStairFlight`+`IfcStairLanding`+`IfcRailing`, `IfcRamp`, `IfcCurtainWall`, `IfcRoof`+`IfcRoofPlane`, `IfcFooting`, `IfcGrid`, `IfcSite` (`TrueNorth` + terrain), 3D `IfcSpace` (`IfcExtrudedAreaSolid` + `Qto_SpaceBaseQuantities`), `IfcCovering` geometry, and `IfcChimney`.
   - Details: Updates `judges/T5.2.sh` / `judges/T5.8.sh` where v1 expected geometry-less doors/windows/spaces/coverings. `judges/T12.1.sh` validates schema conformance and non-empty 3D representations & volumes on every exported class via `ifcopenshell`.
 
-- [ ] T12.2: Full IFC4 MEP export & symmetric parametric round-trip import
+- [x] T12.2: Full IFC4 MEP export & symmetric parametric round-trip import
   - Files: crates/standards/ifc/src/export.rs, crates/standards/ifc/src/import.rs, crates/standards/ifc/src/ifcjson.rs, crates/bim-cli/src/geometry.rs
   - Opens: T12.1, T13.3
   - Needs: .oracles/py/bin/python
