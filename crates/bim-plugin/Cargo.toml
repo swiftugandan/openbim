@@ -9,7 +9,8 @@ publish.workspace = true
 [dependencies]
 bim-doc = { path = "../bim-doc" }
 bim-model = { path = "../bim-model" }
-serde_json = { version = "=1.0.140", features = ["preserve_order"] }
+bim-schema = { path = "../bim-schema" }
+serde_json = { version = "1", features = ["preserve_order"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 anyhow = "=1.0.104"

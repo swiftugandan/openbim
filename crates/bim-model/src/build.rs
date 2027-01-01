@@ -30,6 +30,11 @@ impl Cx<'_> {
     pub fn elevation(&self, id: EntityId) -> Option<f64> {
         *self.db.get::<Elevation>(&id)
     }
+
+    /// The geometry template of extension kind `kind` (a dependency on [`crate::query::KindGeometry`]).
+    pub fn extension_geometry(&self, kind: &str) -> Option<bim_schema::Geometry> {
+        (*self.db.get::<crate::query::KindGeometry>(&kind.to_string())).clone()
+    }
 }
 
 // ------------------------------------------------------------------ prop access
@@ -184,7 +189,10 @@ pub(crate) fn element(cx: &Cx, id: EntityId) -> Option<Built> {
         "Ramp" => crate::arch::ramp(cx, &e).map(|m| Built::new(&e, Quantities::None, m)),
         "Segment" => crate::segment::segment_element(cx, &e).map(|m| Built::new(&e, Quantities::None, m)),
         "Shape" | "ComponentInstance" => crate::shape::shape_element(cx, &e).map(|m| Built::new(&e, Quantities::None, m)),
-        _ => None,
+        other => {
+            let geom = cx.extension_geometry(other)?;
+            crate::extension::extension_element(&e, &geom).map(|m| Built::new(&e, Quantities::None, m))
+        }
     }
 }
 

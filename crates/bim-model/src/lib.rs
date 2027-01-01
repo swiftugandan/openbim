@@ -65,6 +65,7 @@ mod arch;
 mod build;
 pub mod clash;
 pub mod drawing;
+pub mod extension;
 pub mod gltf;
 pub mod mesh;
 pub mod query;
@@ -225,6 +226,12 @@ impl Model {
     /// followed by [`Session::model`].
     pub fn compile(doc: &Document) -> Model {
         Session::from_document(doc).model()
+    }
+
+    /// Like [`Model::compile`], also compiling extension entities whose kind declares a geometry
+    /// template in `kinds` (spec/schema.md, "Extension kinds").
+    pub fn compile_with_kinds(doc: &Document, kinds: &bim_schema::KindRegistry) -> Model {
+        Session::from_document_with_kinds(doc, kinds).model()
     }
 
     /// The element of entity `id`, if it has a solid.

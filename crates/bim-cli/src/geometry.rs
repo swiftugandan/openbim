@@ -104,14 +104,14 @@ pub(crate) fn export(args: &[OsString], _out: &mut dyn Write) -> Outcome {
     } else if let Some(view) = view {
         let view = view.to_str().ok_or_else(|| CliError::Usage(format!("view `{}` is not valid UTF-8", view.to_string_lossy())))?;
         let view = bim_draw::View::parse(&project.doc, view).map_err(|e| CliError::Usage(e.to_string()))?;
-        let drawing = bim_draw::draw(&project.doc, &Model::compile(&project.doc), &view);
+        let drawing = bim_draw::draw(&project.doc, &Model::compile_with_kinds(&project.doc, &project.kinds), &view);
         match format {
             "dxf" => bim_draw::dxf::to_dxf(&drawing).into_bytes(),
             "pdf" => bim_draw::pdf::to_pdf(&drawing),
             _ => bim_draw::svg::to_svg(&drawing).into_bytes(),
         }
     } else {
-        bim_model::gltf::to_gltf(&Model::compile(&project.doc).elements).into_bytes()
+        bim_model::gltf::to_gltf(&Model::compile_with_kinds(&project.doc, &project.kinds).elements).into_bytes()
     };
     write_atomically(Path::new(file), &bytes)?;
     Ok(0)

@@ -242,6 +242,7 @@ pub(crate) fn plugin(args: &[OsString], out: &mut dyn Write) -> Outcome {
     let dir = Path::new(dir);
     project::check_dir(dir)?;
     let kinds = project::load_kinds(dir)?;
+    let reg = crate::engines::registry_for(dir, &kinds);
     let mut text = String::from("{\"packages\":[");
     for (i, package) in kinds.packages().iter().enumerate() {
         if i > 0 {
@@ -264,6 +265,8 @@ pub(crate) fn plugin(args: &[OsString], out: &mut dyn Write) -> Outcome {
     }
     text.push_str("],\"core_kinds\":");
     write_strings(&mut text, bim_schema::CORE_KINDS);
+    text.push_str(",\"trades\":");
+    write_strings(&mut text, reg.engine_names().iter().map(String::as_str));
     text.push('}');
     emit(out, &text)?;
     Ok(0)

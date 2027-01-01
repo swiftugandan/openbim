@@ -96,6 +96,17 @@ impl TradeEngine for MepEngine {
     fn solve(&self, ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
         solve_document(ctx, self.method)
     }
+
+    fn metrics(&self, result: &Json) -> Vec<bim_plugin::Metric> {
+        let max_dp = result
+            .get("segments")
+            .and_then(Json::as_array)
+            .and_then(|segments| {
+                segments.iter().filter_map(|s| s.get("dp").and_then(Json::as_f64).map(f64::abs)).reduce(f64::max)
+            })
+            .unwrap_or(0.0);
+        vec![bim_plugin::Metric { key: "max_dp".to_string(), value: max_dp }]
+    }
 }
 
 /// The medium of a system, for the sizing limits.

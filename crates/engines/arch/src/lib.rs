@@ -71,6 +71,15 @@ impl TradeEngine for ArchEngine {
         }).collect()));
         Ok(Json::Object(out))
     }
+
+    fn metrics(&self, result: &Json) -> Vec<bim_plugin::Metric> {
+        let total_area = result
+            .get("rooms")
+            .and_then(Json::as_array)
+            .map(|rooms| rooms.iter().filter_map(|r| r.get("area").and_then(Json::as_f64)).sum())
+            .unwrap_or(0.0);
+        vec![bim_plugin::Metric { key: "total_area".to_string(), value: total_area }]
+    }
 }
 
 /// A finite number as JSON, else null.

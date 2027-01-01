@@ -86,6 +86,15 @@ impl TradeEngine for StructEngine {
     fn solve(&self, ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
         solve(ctx)
     }
+
+    fn metrics(&self, result: &Json) -> Vec<bim_plugin::Metric> {
+        let max_utilization = result
+            .get("members")
+            .and_then(Json::as_array)
+            .and_then(|members| members.iter().filter_map(|m| m.get("utilization").and_then(Json::as_f64)).reduce(f64::max))
+            .unwrap_or(0.0);
+        vec![bim_plugin::Metric { key: "max_utilization".to_string(), value: max_utilization }]
+    }
 }
 
 fn input(msg: String) -> EngineError {

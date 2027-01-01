@@ -41,7 +41,7 @@ pub(crate) fn clash_command(args: &[OsString], out: &mut dyn Write) -> Outcome {
         })?,
     };
     let project = Project::open(Path::new(p.positional[0]))?;
-    let model = Model::compile(&project.doc);
+    let model = Model::compile_with_kinds(&project.doc, &project.kinds);
     let report = clash(&project.doc, &model, clearance);
     if p.json {
         emit(out, &report_json(&report))?;

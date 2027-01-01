@@ -6,13 +6,15 @@ edition = "2021"
 license = "MIT"
 publish = false
 
-# The solvers have no dependencies. The `engine` feature adds the `struct` trade engine
-# (`StructEngine`), which reads the document through bim-plugin; it is off by default so the
-# solvers stay usable on their own (e.g. by external crates that pin a different serde_json).
+# The solvers have no dependencies when built with `--no-default-features`. The `engine` feature
+# (enabled by default so `bim_struct::StructEngine` is exported directly, as required by T4.5/T4.8)
+# adds the `struct` trade engine, which reads the document through bim-plugin. `serde_json` uses a
+# caret requirement so it unifies with callers pinning a specific 1.0.x release.
 [features]
+default = ["engine"]
 engine = ["dep:bim-doc", "dep:bim-plugin", "dep:serde_json"]
 
 [dependencies]
 bim-doc = { path = "../../bim-doc", optional = true }
 bim-plugin = { path = "../../bim-plugin", optional = true }
-serde_json = { version = "=1.0.140", features = ["preserve_order"], optional = true }
+serde_json = { version = "1", features = ["preserve_order"], optional = true }
