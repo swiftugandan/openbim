@@ -621,7 +621,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Subtract `SlabOpening` polygons lying inside each room on the room's own level from `rooms[].area` and `rooms[].volume` (fixing stairwell void over-counting); populate `rooms[].space_name`, `rooms[].glazing_ratio`, `walls[].u_value` (from `Material.conductivity`), `openings[]` glazing/door schedule, and per-material `boq[]` take-offs per `spec/cli.md`.
   - Details: Updates `judges/T4.2.sh` / `judges/T4.3.sh` if v1 JSON shapes omitted new required fields. `judges/T13.1.sh` cross-checks landing net area (`17.26 − 5.25 = 12.01 m²`), glazing ratios, and BOQ quantities against `shapely`.
 
-- [ ] T13.2: Structural engine: load snapping, slab-to-wall/beam transfer & opening lintel checks
+- [x] T13.2: Structural engine: load snapping, slab-to-wall/beam transfer & opening lintel checks
   - Files: crates/engines/structural/, crates/bim-model/src/struct_geom.rs
   - Opens: T9.1, T9.3
   - Needs: .oracles/py/bin/python
