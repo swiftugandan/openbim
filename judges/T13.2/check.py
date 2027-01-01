@@ -14,7 +14,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "lib"))
 import v2  # noqa: E402
 
 
-def solve_oracle_beam(span=6.0, E=210e9, G=80.769e9, A=0.01, Iy=1e-4, Iz=2e-4, J=5e-5, w_udl=-10e3, p_mid=-20e3):
+def solve_oracle_beam(span=6.0, E=210e9, G=80.769e9, b=0.20, h_sec=0.40, w_udl=-10e3, p_mid=-20e3):
+    A = b * h_sec
+    Iy = b * h_sec**3 / 12.0
+    Iz = h_sec * b**3 / 12.0
+    J = min(b, h_sec) ** 3 * max(b, h_sec) / 3.0
     m = FEModel3D()
     m.add_node("N1", 0.0, 0.0, 0.0)
     m.add_node("N2", span, 0.0, 0.0)
@@ -42,36 +46,48 @@ def main():
 
     span = 6.0
     h = 3.0
-    E, G, A, Iy, Iz, J = 210e9, 80.769e9, 0.01, 1e-4, 2e-4, 5e-5
+    E, G = 210e9, 80.769e9
+    sec_b, sec_h = 0.20, 0.40
     w_udl = -10e3   # N/m
     p_mid = -20e3   # N
     fy_yield = 250e6
 
-    rx1, rx2, oracle_M, oracle_defl = solve_oracle_beam(span, E, G, A, Iy, Iz, J, w_udl, p_mid)
+    rx1, rx2, oracle_M, _oracle_defl = solve_oracle_beam(span, E, G, sec_b, sec_h, w_udl, p_mid)
     oracle_total_rz = rx1 + rx2
 
     ops = v2.ops_doc(
         v2.create("M_STEEL", "Material", {"name": "Steel", "E": E, "G": G, "density": 7850.0, "fy": fy_yield}),
         v2.create("M_MASONRY", "Material", {"name": "Brick", "E": 10e9, "G": 4e9, "density": 1800.0, "conductivity": 0.77}),
-        v2.create("SEC_BEAM", "Section", {"name": "HEB", "A": A, "Iy": Iy, "Iz": Iz, "J": J, "Zy": 1e-3, "Zz": 1e-3}),
-        v2.create("WT_MASONRY", "WallType", {"name": "Masonry200", "layers": [{"material": v2.ref("M_MASONRY"), "thickness": 0.2}]}),
+        v2.create("WT_MASONRY", "WallType", {
+            "layer_thickness": [0.2],
+            "layer_material": [v2.ref("M_MASONRY")],
+        }),
         v2.create("L1", "Level", {"elevation": 0.0}),
         v2.create("L2", "Level", {"elevation": h}),
-        v2.create("LC_D", "LoadCase", {"name": "Dead"}),
-        v2.create("LC_COMB", "LoadCombination", {"name": "ULS", "factors": {"LC_D": 1.0}}),
-        # Simply supported beam on L2
-        v2.create("B1", "Beam", {"level": v2.ref("L2"), "material": v2.ref("M_STEEL"), "section": v2.ref("SEC_BEAM"), "x0": 0.0, "y0": 0.0, "x1": span, "y1": 0.0}),
+        v2.create("LC_ULS", "LoadCombination", {"name": "ULS", "cases": ["dead"], "factors": [1.0]}),
+        # Simply supported beam on L2 (spec/schema.md: x1, y1, x2, y2, section_b, section_h, material)
+        v2.create("B1", "Beam", {
+            "level": v2.ref("L2"),
+            "x1": 0.0, "y1": 0.0, "x2": span, "y2": 0.0,
+            "section_b": sec_b, "section_h": sec_h,
+            "material": v2.ref("M_STEEL"),
+        }),
         v2.create("SUP_1", "Support", {"x": 0.0, "y": 0.0, "z": h, "ux": True, "uy": True, "uz": True, "rx": True, "ry": False, "rz": False}),
         v2.create("SUP_2", "Support", {"x": span, "y": 0.0, "z": h, "ux": False, "uy": True, "uz": True, "rx": False, "ry": False, "rz": False}),
-        # PointLoad snapped to B1 at midspan (t=0.5)
-        v2.create("PL_MID", "PointLoad", {"case": v2.ref("LC_D"), "snap_to": v2.ref("B1"), "t": 0.5, "fz": p_mid}),
-        # LineLoad distributed uniformly along B1
-        v2.create("LL_UDL", "LineLoad", {"case": v2.ref("LC_D"), "host": v2.ref("B1"), "fz": w_udl}),
-        # Slab + AreaLoad transferring onto supporting beam/wall
-        v2.create("S1", "Slab", {"level": v2.ref("L2"), "material": v2.ref("M_MASONRY"), "thickness": 0.2, "boundary": [[0.0, 0.0], [span, 0.0], [span, 4.0], [0.0, 4.0]]}),
-        v2.create("AL_1", "AreaLoad", {"case": v2.ref("LC_D"), "slab": v2.ref("S1"), "pressure": -2e3}),
+        # PointLoad snapped to B1 at midspan (t=0.5), case is Text
+        v2.create("PL_MID", "PointLoad", {"case": "dead", "snap_to": v2.ref("B1"), "t": 0.5, "fx": 0.0, "fy": 0.0, "fz": p_mid, "mx": 0.0, "my": 0.0, "mz": 0.0}),
+        # LineLoad distributed uniformly along B1, case is Text
+        v2.create("LL_UDL", "LineLoad", {"case": "dead", "host": v2.ref("B1"), "fx": 0.0, "fy": 0.0, "fz": w_udl}),
+        # Slab + AreaLoad transferring onto supporting beam/wall (host Ref Slab, flat boundary)
+        v2.create("S1", "Slab", {
+            "level": v2.ref("L2"),
+            "material": v2.ref("M_MASONRY"),
+            "thickness": 0.2,
+            "boundary": [0.0, 0.0, span, 0.0, span, 4.0, 0.0, 4.0],
+        }),
+        v2.create("AL_1", "AreaLoad", {"case": "dead", "host": v2.ref("S1"), "pressure": 2e3}),
         # Masonry wall with opening requiring lintel evaluation
-        v2.create("W_MAS", "Wall", {"level": v2.ref("L1"), "type": v2.ref("WT_MASONRY"), "x0": 0.0, "y0": 4.0, "x1": span, "y1": 4.0, "height": h, "load_bearing": True}),
+        v2.create("W_MAS", "Wall", {"level": v2.ref("L1"), "type": v2.ref("WT_MASONRY"), "x1": 0.0, "y1": 4.0, "x2": span, "y2": 4.0, "height": h}),
         v2.create("OP_WIN", "Opening", {"host": v2.ref("W_MAS"), "kind": "window", "offset": 2.0, "width": 1.8, "height": 1.2, "sill": 0.9}),
     )
     bim.apply(d, ops, "struct.json")

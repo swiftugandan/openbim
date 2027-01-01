@@ -24,11 +24,6 @@ def main():
     # Materials with known conductivity (W/mK) and density (kg/m3)
     lam_brick, lam_ins, lam_block = 0.77, 0.035, 0.51
     t_brick, t_ins, t_block = 0.10, 0.10, 0.10
-    wt_layers = [
-        {"material": v2.ref("M_BRICK"), "thickness": t_brick},
-        {"material": v2.ref("M_INS"), "thickness": t_ins},
-        {"material": v2.ref("M_BLOCK"), "thickness": t_block},
-    ]
 
     # Upper-level landing room: outer 6.0 x 5.0 = 30.0 m2, stairwell void 2.5 x 2.1 = 5.25 m2
     outer_poly = Polygon([(0.0, 0.0), (6.0, 0.0), (6.0, 5.0), (0.0, 5.0)])
@@ -47,18 +42,29 @@ def main():
         v2.create("M_INS", "Material", {"name": "MineralWool", "conductivity": lam_ins, "density": 40.0}),
         v2.create("M_BLOCK", "Material", {"name": "ConcreteBlock", "conductivity": lam_block, "density": 1400.0}),
         v2.create("M_CONC", "Material", {"name": "Concrete", "conductivity": 1.6, "density": 2400.0}),
-        v2.create("WT_EXT", "WallType", {"name": "ExtCavity", "layers": wt_layers}),
+        v2.create("WT_EXT", "WallType", {
+            "layer_thickness": [t_brick, t_ins, t_block],
+            "layer_material": [v2.ref("M_BRICK"), v2.ref("M_INS"), v2.ref("M_BLOCK")],
+        }),
         v2.create("L1", "Level", {"elevation": 0.0}),
         v2.create("L2", "Level", {"elevation": story_h}),
         v2.create("L3", "Level", {"elevation": 2 * story_h}),
-        # L2 perimeter walls
-        v2.create("W_S", "Wall", {"level": v2.ref("L2"), "type": v2.ref("WT_EXT"), "x0": 0.0, "y0": 0.0, "x1": 6.0, "y1": 0.0, "height": story_h, "external": True}),
-        v2.create("W_E", "Wall", {"level": v2.ref("L2"), "type": v2.ref("WT_EXT"), "x0": 6.0, "y0": 0.0, "x1": 6.0, "y1": 5.0, "height": story_h, "external": True}),
-        v2.create("W_N", "Wall", {"level": v2.ref("L2"), "type": v2.ref("WT_EXT"), "x0": 6.0, "y0": 5.0, "x1": 0.0, "y1": 5.0, "height": story_h, "external": True}),
-        v2.create("W_W", "Wall", {"level": v2.ref("L2"), "type": v2.ref("WT_EXT"), "x0": 0.0, "y0": 5.0, "x1": 0.0, "y1": 0.0, "height": story_h, "external": True}),
-        # L2 slab + stairwell SlabOpening
-        v2.create("S2", "Slab", {"level": v2.ref("L2"), "material": v2.ref("M_CONC"), "thickness": 0.2, "boundary": [[0.0, 0.0], [6.0, 0.0], [6.0, 5.0], [0.0, 5.0]]}),
-        v2.create("SO_STAIR", "SlabOpening", {"slab": v2.ref("S2"), "level": v2.ref("L2"), "boundary": [[1.0, 1.0], [3.5, 1.0], [3.5, 3.1], [1.0, 3.1]]}),
+        # L2 perimeter walls (x1, y1, x2, y2 per spec/schema.md)
+        v2.create("W_S", "Wall", {"level": v2.ref("L2"), "type": v2.ref("WT_EXT"), "x1": 0.0, "y1": 0.0, "x2": 6.0, "y2": 0.0, "height": story_h}),
+        v2.create("W_E", "Wall", {"level": v2.ref("L2"), "type": v2.ref("WT_EXT"), "x1": 6.0, "y1": 0.0, "x2": 6.0, "y2": 5.0, "height": story_h}),
+        v2.create("W_N", "Wall", {"level": v2.ref("L2"), "type": v2.ref("WT_EXT"), "x1": 6.0, "y1": 5.0, "x2": 0.0, "y2": 5.0, "height": story_h}),
+        v2.create("W_W", "Wall", {"level": v2.ref("L2"), "type": v2.ref("WT_EXT"), "x1": 0.0, "y1": 5.0, "x2": 0.0, "y2": 0.0, "height": story_h}),
+        # L2 slab + stairwell SlabOpening (flat List[Num] boundaries, SlabOpening.host)
+        v2.create("S2", "Slab", {
+            "level": v2.ref("L2"),
+            "material": v2.ref("M_CONC"),
+            "thickness": 0.2,
+            "boundary": [0.0, 0.0, 6.0, 0.0, 6.0, 5.0, 0.0, 5.0],
+        }),
+        v2.create("SO_STAIR", "SlabOpening", {
+            "host": v2.ref("S2"),
+            "boundary": [1.0, 1.0, 3.5, 1.0, 3.5, 3.1, 1.0, 3.1],
+        }),
         # Space metadata for the landing
         v2.create("SP_LANDING", "Space", {"level": v2.ref("L2"), "x": 5.0, "y": 4.0, "name": "Upper Landing", "use": "hall"}),
         # Window and door on L2

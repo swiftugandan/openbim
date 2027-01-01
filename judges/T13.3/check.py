@@ -79,8 +79,9 @@ def main():
     d = bim.project("t13_3")
 
     # 3D multi-bend routed polyline (4 points -> 2 elbows)
-    waypoints = [[0.0, 0.0, 0.2], [4.0, 0.0, 0.2], [4.0, 3.0, 0.2], [4.0, 3.0, 2.7]]
-    expected_len = polyline_length(waypoints)
+    pts = [(0.0, 0.0, 0.2), (4.0, 0.0, 0.2), (4.0, 3.0, 0.2), (4.0, 3.0, 2.7)]
+    flat_waypoints = [c for pt in pts[1:-1] for c in pt]
+    expected_len = polyline_length(pts)
     diam = 0.05
     flow = 0.002  # m3/s
 
@@ -91,21 +92,32 @@ def main():
         v2.create("M_CONC", "Material", {"name": "Concrete", "conductivity": 1.6, "density": 2400.0}),
         v2.create("L1", "Level", {"elevation": 0.0}),
         v2.create("L2", "Level", {"elevation": 3.0}),
-        v2.create("GRID_A", "Grid", {"label": "A", "axis": "x", "position": 0.0}),
-        v2.create("FND_1", "Foundation", {"kind": "pad", "host": v2.ref("WALL_1"), "width": 0.8, "depth": 0.5}),
-        v2.create("WT_1", "WallType", {"name": "ConcWall", "layers": [{"material": v2.ref("M_CONC"), "thickness": 0.2}]}),
-        v2.create("WALL_1", "Wall", {"level": v2.ref("L1"), "type": v2.ref("WT_1"), "x0": 0.0, "y0": 0.0, "x1": 6.0, "y1": 0.0, "height": 3.0}),
+        v2.create("GRID_A", "Grid", {"label": "A", "x1": 0.0, "y1": 0.0, "x2": 0.0, "y2": 6.0}),
+        v2.create("WT_1", "WallType", {
+            "layer_thickness": [0.2],
+            "layer_material": [v2.ref("M_CONC")],
+        }),
+        v2.create("WALL_1", "Wall", {"level": v2.ref("L1"), "type": v2.ref("WT_1"), "x1": 0.0, "y1": 0.0, "x2": 6.0, "y2": 0.0, "height": 3.0}),
+        v2.create("FND_1", "Foundation", {"kind": "strip", "host": v2.ref("WALL_1"), "width": 0.8, "depth": 0.5, "thickness": 0.3}),
         v2.create("OP_1", "Opening", {"host": v2.ref("WALL_1"), "kind": "window", "offset": 2.0, "width": 1.2, "height": 1.2, "sill": 0.9}),
-        v2.create("SYS_CW", "MepSystem", {"name": "ColdWater", "kind": "pipe", "service": "cold_water"}),
-        v2.create("P_IN", "Port", {"system": v2.ref("SYS_CW"), "x": 0.0, "y": 0.0, "z": 0.2, "pressure": 300000.0}),
-        v2.create("P_OUT", "Port", {"system": v2.ref("SYS_CW"), "x": 4.0, "y": 3.0, "z": 2.7, "demand": flow}),
+        v2.create("SYS_CW", "MepSystem", {
+            "name": "ColdWater",
+            "service": "cold_water",
+            "medium": "water",
+            "density": 998.2,
+            "viscosity": 0.001,
+        }),
+        v2.create("P_IN", "Port", {"system": v2.ref("SYS_CW"), "x": 0.0, "y": 0.0, "z": 0.2, "kind": "source", "pressure": 300000.0}),
+        v2.create("P_OUT", "Port", {"system": v2.ref("SYS_CW"), "x": 4.0, "y": 3.0, "z": 2.7, "kind": "sink", "flow": flow}),
         v2.create("SEG_1", "Segment", {
-            "system": v2.ref("SYS_CW"),
             "from": v2.ref("P_IN"),
             "to": v2.ref("P_OUT"),
+            "shape": "round",
             "diameter": diam,
+            "roughness": 0.000045,
+            "minor_k": 0.0,
             "material": v2.ref("M_COPPER"),
-            "waypoints": waypoints,
+            "waypoints": flat_waypoints,
         }),
     )
     bim.apply(d, ops, "mep.json")
@@ -120,7 +132,6 @@ def main():
     v2.close(s1.get("length"), expected_len, 0.02, "SEG_1 polyline length")
     if abs(res.get("continuity_residual", 1.0)) > 1e-4:
         v2.fail(f"continuity_residual too high: {res.get('continuity_residual')!r}")
-    # Pressure drop should be positive and in the same order of magnitude as WNTR (including minor losses)
     dp = abs(s1.get("dp", 0.0))
     if dp <= 0.0:
         v2.fail(f"SEG_1 dp must be positive, got {dp!r}")
