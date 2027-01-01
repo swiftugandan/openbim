@@ -11,8 +11,9 @@
 //!   local z: `A = b·h`, `Iy = b·h³/12`, `Iz = h·b³/12`, `Wy = b·h²/6`, `Wz = h·b²/6`,
 //!   `J = a·c³·(1/3 − 0.21·(c/a)·(1 − c⁴/(12·a⁴)))` with `a ≥ c` the sides; Euler–Bernoulli
 //!   (no shear areas); no self-weight.
-//! * Nodes: member ends, each merged into the first node created within 1e-6 (3D); ids `n1, n2,
-//!   …` in that order of first appearance (start before end).
+//! * Nodes: member ends, each merged into the first node created within 1e-6 (3D), followed by
+//!   any interior split nodes inserted for `PointLoad`s; ids `n1, n2, …` in that order of first
+//!   appearance (member starts before ends, then interior `PointLoad` nodes).
 //! * Splitting: a member is split at every node lying on its axis (within 1e-6, more than 1e-6
 //!   from both ends); the pieces are `<id>#1 … <id>#k` from its start. Members that merely cross
 //!   are not connected.
@@ -21,7 +22,12 @@
 //!   replaces that node's restraints with its six flags (several Supports on one node: a degree
 //!   of freedom is restrained if any of them restrains it; a missing flag counts as `false`). A
 //!   Support with no node within 1e-6 is an input error.
-//! * `PointLoad`: all six components at the node nearest to its point (ties: the first node).
+//! * `PointLoad`: all six components at the nearest node within 1e-6 of its point (ties: the
+//!   first node). If no node is within 1e-6, it must lie within 1e-6 of some physical member's
+//!   open interior axis (more than 1e-6 from both ends), in which case a node is inserted at its
+//!   orthogonal projection onto the nearest such axis (reusing an existing node if within 1e-6)
+//!   and the splitting pass splits that member there. A `PointLoad` more than 1e-6 from every
+//!   node and member axis is an input error.
 //! * `AreaLoad`: on its host slab's net plan region (boundary minus `SlabOpening`s), each point
 //!   goes to its nearest supporting beam, i.e. the nearest analytical piece of a Beam on the
 //!   slab's Level (see the `tributary` module). The load reaches the beam as the distributed
@@ -55,7 +61,7 @@ use crate::frame3d::{Frame3, LoadCombination, Section3, ENVELOPE_STATIONS};
 use crate::span;
 use crate::tributary::{self, Segment, P2};
 
-/// Node merge, split and Support matching tolerance (m).
+/// Node merge, split, Support and PointLoad matching tolerance (m).
 const TOL: f64 = 1e-6;
 
 type V3 = [f64; 3];
@@ -296,6 +302,33 @@ fn node_of(nodes: &mut Vec<V3>, p: V3) -> usize {
     nodes.len() - 1
 }
 
+/// Returns the index of the nearest node within `TOL` of `p` (ties go to the first node).
+fn nearest_node(nodes: &[V3], p: V3) -> Option<usize> {
+    nodes
+        .iter()
+        .enumerate()
+        .map(|(k, q)| (k, dist3(*q, p)))
+        .filter(|&(_, d)| d <= TOL)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(k, _)| k)
+}
+
+/// If `p` projects onto the open interior of segment `pi -> pj` (more than `TOL` from both ends)
+/// within perpendicular distance `TOL`, returns `(t, foot, dist)` where `t` is the distance from `pi`.
+fn interior_axis_projection(pi: V3, pj: V3, p: V3) -> Option<(f64, V3, f64)> {
+    let d = sub3(pj, pi);
+    let l = dot3(d, d).sqrt();
+    let t = dot3(sub3(p, pi), d) / l;
+    if t > TOL && t < l - TOL {
+        let foot = [pi[0] + d[0] * t / l, pi[1] + d[1] * t / l, pi[2] + d[2] * t / l];
+        let dist = dist3(foot, p);
+        if dist <= TOL {
+            return Some((t, foot, dist));
+        }
+    }
+    None
+}
+
 fn polygon(values: &[f64], what: &str) -> Result<Vec<P2>, String> {
     if values.len() % 2 != 0 || values.len() < 6 {
         return Err(format!("{what}: `boundary` must hold at least three x, y pairs"));
@@ -365,7 +398,7 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
         physical.push(Physical { id: name.clone(), start, end, b, h, e: em, g: gm, fy, reference, level, column });
     }
 
-    // ---------------------------------------------------------------- nodes and splitting
+    // ---------------------------------------------------------------- nodes, point loads and splitting
     let mut nodes: Vec<V3> = Vec::new();
     let ends: Vec<(usize, usize)> = physical
         .iter()
@@ -375,25 +408,51 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
             (i, j)
         })
         .collect();
-    let mut members: Vec<Member> = Vec::new();
     for (m, &(i, j)) in physical.iter().zip(&ends) {
         if i == j {
             return Err(input(format!("{} has zero length (its ends merge within {TOL})", m.id)));
         }
+    }
+    let mut point_loads: Vec<(usize, String, [f64; 6])> = Vec::new();
+    for (name, e) in of_kind("PointLoad") {
+        let p = Props { ctx, name, e };
+        let pt = [p.num("x")?, p.num("y")?, p.num("z")?];
+        let mut f = [0.0; 6];
+        for (v, key) in f.iter_mut().zip(["fx", "fy", "fz", "mx", "my", "mz"]) {
+            *v = p.num_or(key, 0.0)?;
+        }
+        let case = p.text("case")?;
+        let k = if let Some(k) = nearest_node(&nodes, pt) {
+            k
+        } else {
+            let best = ends
+                .iter()
+                .filter_map(|&(i, j)| interior_axis_projection(nodes[i], nodes[j], pt))
+                .min_by(|a, b| a.2.total_cmp(&b.2));
+            let Some((_, foot, _)) = best else {
+                return Err(input(format!(
+                    "PointLoad {name}: no analytical node or member axis within {TOL} of {pt:?}"
+                )));
+            };
+            if let Some(k) = nearest_node(&nodes, foot) {
+                k
+            } else {
+                nodes.push(foot);
+                nodes.len() - 1
+            }
+        };
+        point_loads.push((k, case, f));
+    }
+    let mut members: Vec<Member> = Vec::new();
+    for (m, &(i, j)) in physical.iter().zip(&ends) {
         let (pi, pj) = (nodes[i], nodes[j]);
-        let d = sub3(pj, pi);
-        let l = dot3(d, d).sqrt();
         let mut inner: Vec<(f64, usize)> = Vec::new();
         for (k, &p) in nodes.iter().enumerate() {
             if k == i || k == j {
                 continue;
             }
-            let t = dot3(sub3(p, pi), d) / l;
-            if t > TOL && t < l - TOL {
-                let foot = [pi[0] + d[0] * t / l, pi[1] + d[1] * t / l, pi[2] + d[2] * t / l];
-                if dist3(foot, p) <= TOL {
-                    inner.push((t, k));
-                }
+            if let Some((t, _, _)) = interior_axis_projection(pi, pj, p) {
+                inner.push((t, k));
             }
         }
         inner.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -454,13 +513,7 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
     for (name, e) in of_kind("Support") {
         let p = Props { ctx, name, e };
         let pt = [p.num("x")?, p.num("y")?, p.num("z")?];
-        let k = nodes
-            .iter()
-            .enumerate()
-            .map(|(k, q)| (k, dist3(*q, pt)))
-            .filter(|&(_, d)| d <= TOL)
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(k, _)| k)
+        let k = nearest_node(&nodes, pt)
             .ok_or_else(|| input(format!("Support {name}: no analytical node within {TOL} of {pt:?}")))?;
         let mut flags = [false; 6];
         for (f, key) in flags.iter_mut().zip(["ux", "uy", "uz", "rx", "ry", "rz"]) {
@@ -481,17 +534,7 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
     }
 
     // ---------------------------------------------------------------- point loads
-    for (name, e) in of_kind("PointLoad") {
-        let p = Props { ctx, name, e };
-        let pt = [p.num("x")?, p.num("y")?, p.num("z")?];
-        let mut f = [0.0; 6];
-        for (v, key) in f.iter_mut().zip(["fx", "fy", "fz", "mx", "my", "mz"]) {
-            *v = p.num_or(key, 0.0)?;
-        }
-        let case = p.text("case")?;
-        let k = (0..nodes.len())
-            .min_by(|&a, &b| dist3(nodes[a], pt).total_cmp(&dist3(nodes[b], pt)))
-            .ok_or_else(|| input(format!("PointLoad {name}: the model has no analytical node")))?;
+    for (k, case, f) in point_loads {
         frame.load(k, &case, f);
     }
 
@@ -740,5 +783,275 @@ fn all_finite(v: &Json) -> bool {
         Json::Array(a) => a.iter().all(all_finite),
         Json::Object(o) => o.values().all(all_finite),
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bim_doc::{Document, Op};
+
+    struct Builder {
+        doc: Document,
+        names: HashMap<EntityId, String>,
+        ids: HashMap<String, EntityId>,
+        next: u128,
+    }
+
+    impl Builder {
+        fn new() -> Self {
+            Self { doc: Document::new(), names: HashMap::new(), ids: HashMap::new(), next: 1 }
+        }
+
+        fn add(&mut self, name: &str, kind: &str, props: Vec<(&str, Value)>) -> EntityId {
+            let id = EntityId::new_ulid(1, self.next);
+            self.next += 1;
+            self.doc.apply(Op::Create { id, kind: kind.to_string() }).unwrap();
+            for (k, v) in props {
+                self.doc.apply(Op::Set { id, key: k.to_string(), value: v }).unwrap();
+            }
+            self.names.insert(id, name.to_string());
+            self.ids.insert(name.to_string(), id);
+            id
+        }
+
+        fn r(&self, name: &str) -> Value {
+            Value::Ref(self.ids[name])
+        }
+
+        fn solve(&self) -> Result<Json, EngineError> {
+            let ctx = EngineContext::new(&self.doc).with_names(self.names.clone());
+            StructEngine::new().solve(&ctx)
+        }
+    }
+
+    fn simply_supported_beam() -> Builder {
+        let mut b = Builder::new();
+        b.add(
+            "S200",
+            "Material",
+            vec![
+                ("name", Value::Text("S200".into())),
+                ("E", Value::Num(200e9)),
+                ("G", Value::Num(80e9)),
+                ("density", Value::Num(7850.0)),
+                ("fy", Value::Num(355e6)),
+            ],
+        );
+        b.add("L1", "Level", vec![("elevation", Value::Num(3.0))]);
+        let (mat, lvl) = (b.r("S200"), b.r("L1"));
+        b.add(
+            "B",
+            "Beam",
+            vec![
+                ("level", lvl),
+                ("x1", Value::Num(0.0)),
+                ("y1", Value::Num(0.0)),
+                ("x2", Value::Num(6.0)),
+                ("y2", Value::Num(0.0)),
+                ("section_b", Value::Num(0.3)),
+                ("section_h", Value::Num(0.5)),
+                ("material", mat),
+            ],
+        );
+        b.add(
+            "SA",
+            "Support",
+            vec![
+                ("x", Value::Num(0.0)),
+                ("y", Value::Num(0.0)),
+                ("z", Value::Num(2.75)),
+                ("ux", Value::Bool(true)),
+                ("uy", Value::Bool(true)),
+                ("uz", Value::Bool(true)),
+                ("rx", Value::Bool(true)),
+            ],
+        );
+        b.add(
+            "SB",
+            "Support",
+            vec![
+                ("x", Value::Num(6.0)),
+                ("y", Value::Num(0.0)),
+                ("z", Value::Num(2.75)),
+                ("uy", Value::Bool(true)),
+                ("uz", Value::Bool(true)),
+            ],
+        );
+        b.add(
+            "ULS",
+            "LoadCombination",
+            vec![
+                ("name", Value::Text("ULS".into())),
+                ("cases", Value::List(vec![Value::Text("D".into())])),
+                ("factors", Value::List(vec![Value::Num(1.0)])),
+            ],
+        );
+        b
+    }
+
+    fn add_point_load(b: &mut Builder, name: &str, x: f64, y: f64, z: f64, fz: f64) {
+        b.add(
+            name,
+            "PointLoad",
+            vec![
+                ("x", Value::Num(x)),
+                ("y", Value::Num(y)),
+                ("z", Value::Num(z)),
+                ("fz", Value::Num(fz)),
+                ("case", Value::Text("D".into())),
+            ],
+        );
+    }
+
+    fn member_ids(out: &Json) -> Vec<String> {
+        out["members"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect()
+    }
+
+    fn peak_abs_my(out: &Json) -> f64 {
+        out["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|m| m["My"].as_array().unwrap().iter())
+            .map(|v| v.as_f64().unwrap().abs())
+            .fold(0.0, f64::max)
+    }
+
+    #[test]
+    fn midspan_point_load_splits_unsplit_beam_and_matches_pl_over_4() {
+        let mut b = simply_supported_beam();
+        add_point_load(&mut b, "P1", 3.0, 0.0, 2.75, -10e3);
+        let out = b.solve().unwrap();
+        assert_eq!(out["nodes"].as_array().unwrap().len(), 3);
+        assert_eq!(member_ids(&out), vec!["B#1", "B#2"]);
+        let my = peak_abs_my(&out);
+        assert!((my - 15e3).abs() <= 1e-6, "expected 15 kN*m, got {my}");
+        let fzs: Vec<f64> =
+            out["reactions"].as_array().unwrap().iter().map(|r| r["fz"].as_f64().unwrap()).collect();
+        assert_eq!(fzs.len(), 2);
+        for fz in fzs {
+            assert!((fz - 5e3).abs() <= 1e-6, "expected 5 kN reaction, got {fz}");
+        }
+    }
+
+    #[test]
+    fn interior_point_loads_within_tol_merge_onto_one_projected_node() {
+        let mut b = simply_supported_beam();
+        // Opposite sides of the beam axis within TOL (1.6e-6 apart), plus a slightly shifted load
+        // whose projection onto the axis is within TOL of the first projected node.
+        add_point_load(&mut b, "P1", 3.0, 8e-7, 2.75, -5e3);
+        add_point_load(&mut b, "P2", 3.0, -8e-7, 2.75, -5e3);
+        add_point_load(&mut b, "P3", 3.0 + 5e-7, 9e-7, 2.75, -5e3);
+        let out = b.solve().unwrap();
+        let nodes = out["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 3);
+        assert!((nodes[2]["x"].as_f64().unwrap() - 3.0).abs() <= 1e-12);
+        assert!(nodes[2]["y"].as_f64().unwrap().abs() <= 1e-12);
+        assert_eq!(member_ids(&out), vec!["B#1", "B#2"]);
+        let my = peak_abs_my(&out);
+        assert!((my - 22.5e3).abs() <= 1e-6, "expected 22.5 kN*m, got {my}");
+    }
+
+    #[test]
+    fn point_load_within_tol_of_end_node_attaches_without_splitting() {
+        let mut b = simply_supported_beam();
+        add_point_load(&mut b, "P1", 5e-7, 0.0, 2.75, -10e3);
+        let out = b.solve().unwrap();
+        assert_eq!(out["nodes"].as_array().unwrap().len(), 2);
+        assert_eq!(member_ids(&out), vec!["B"]);
+    }
+
+    #[test]
+    fn point_load_off_axis_or_beyond_end_is_input_error() {
+        for (x, y, z) in [(3.0, 0.5, 2.75), (3.0, 2e-6, 2.75), (-2e-6, 0.0, 2.75), (6.0 + 2e-6, 0.0, 2.75)] {
+            let mut b = simply_supported_beam();
+            add_point_load(&mut b, "Pbad", x, y, z, -10e3);
+            let err = b.solve().unwrap_err();
+            assert!(matches!(err, EngineError::Input(_)), "expected Input error for ({x},{y},{z}), got {err:?}");
+            assert_eq!(err.exit_code(), 2);
+        }
+    }
+
+    #[test]
+    fn point_load_without_members_is_input_error() {
+        let mut b = Builder::new();
+        add_point_load(&mut b, "P1", 0.0, 0.0, 0.0, -10e3);
+        let err = b.solve().unwrap_err();
+        assert!(matches!(err, EngineError::Input(_)), "got {err:?}");
+        assert_eq!(err.exit_code(), 2);
+    }
+
+    #[test]
+    fn point_load_on_column_interior_splits_column() {
+        let mut b = Builder::new();
+        b.add(
+            "S200",
+            "Material",
+            vec![
+                ("name", Value::Text("S200".into())),
+                ("E", Value::Num(200e9)),
+                ("G", Value::Num(80e9)),
+                ("density", Value::Num(7850.0)),
+                ("fy", Value::Num(355e6)),
+            ],
+        );
+        b.add("L0", "Level", vec![("elevation", Value::Num(0.0))]);
+        b.add("L1", "Level", vec![("elevation", Value::Num(4.0))]);
+        let (mat, l0, l1) = (b.r("S200"), b.r("L0"), b.r("L1"));
+        b.add(
+            "C",
+            "Column",
+            vec![
+                ("x", Value::Num(0.0)),
+                ("y", Value::Num(0.0)),
+                ("base", l0),
+                ("top", l1),
+                ("section_b", Value::Num(0.3)),
+                ("section_h", Value::Num(0.3)),
+                ("material", mat),
+            ],
+        );
+        b.add(
+            "P1",
+            "PointLoad",
+            vec![
+                ("x", Value::Num(0.0)),
+                ("y", Value::Num(0.0)),
+                ("z", Value::Num(2.0)),
+                ("fx", Value::Num(10e3)),
+                ("case", Value::Text("W".into())),
+            ],
+        );
+        b.add(
+            "ULS",
+            "LoadCombination",
+            vec![
+                ("name", Value::Text("ULS".into())),
+                ("cases", Value::List(vec![Value::Text("W".into())])),
+                ("factors", Value::List(vec![Value::Num(1.0)])),
+            ],
+        );
+        let out = b.solve().unwrap();
+        assert_eq!(out["nodes"].as_array().unwrap().len(), 3);
+        assert_eq!(member_ids(&out), vec!["C#1", "C#2"]);
+        // Column local z is global +y, so local y is global +x: fx bends about local z (Mz).
+        let mz = out["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|m| m["Mz"].as_array().unwrap().iter())
+            .map(|v| v.as_f64().unwrap().abs())
+            .fold(0.0, f64::max);
+        assert!((mz - 20e3).abs() <= 1e-6, "expected 20 kN*m cantilever moment, got {mz}");
+    }
+
+    #[test]
+    fn point_load_with_non_finite_coord_is_input_error() {
+        let mut b = simply_supported_beam();
+        add_point_load(&mut b, "Pnan", f64::NAN, 0.0, 2.75, -10e3);
+        let err = b.solve().unwrap_err();
+        assert!(matches!(err, EngineError::Input(_)), "got {err:?}");
+        assert_eq!(err.exit_code(), 2);
     }
 }
