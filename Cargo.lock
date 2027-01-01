@@ -167,6 +167,22 @@ name = "bim-incr"
 version = "0.1.0"
 
 [[package]]
+name = "bim-mcp"
+version = "0.1.0"
+dependencies = [
+ "bim-arch",
+ "bim-cli",
+ "bim-codes",
+ "bim-draw",
+ "bim-mep",
+ "bim-model",
+ "bim-plugin",
+ "bim-query",
+ "bim-struct",
+ "serde_json",
+]
+
+[[package]]
 name = "bim-mep"
 version = "0.1.0"
 dependencies = [
