@@ -236,6 +236,7 @@ impl Session {
                 Quantities::Slab(g) => model.slabs.push(g.clone()),
                 Quantities::CurtainWall(g) => model.curtain_walls.push(g.clone()),
                 Quantities::Stair(g) => model.stairs.push(g.clone()),
+                Quantities::Roof(g) => model.roofs.push(g.clone()),
                 Quantities::None => {}
             }
             if b.kind != "Opening" && !b.mesh.triangles.is_empty() {

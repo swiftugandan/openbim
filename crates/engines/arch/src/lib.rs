@@ -69,6 +69,13 @@ impl TradeEngine for ArchEngine {
         out.insert("curtain_walls".into(), Json::Array(model.curtain_walls.iter().map(|c| {
             json!({"id": c.name, "panels": c.panels, "mullion_length": num(c.mullion_length)})
         }).collect()));
+        let has_products = ctx.entities().iter().any(|(_, e)| e.kind == "Product");
+        if has_products || !model.roofs.is_empty() {
+            out.insert("products".into(), Json::Array(products_json(ctx, model)));
+            out.insert("roofs".into(), Json::Array(model.roofs.iter().map(|r| {
+                json!({"id": r.name, "area": num(r.area), "volume": num(r.volume)})
+            }).collect()));
+        }
         Ok(Json::Object(out))
     }
 
@@ -219,6 +226,68 @@ fn room_json(ctx: &EngineContext<'_>, model: &Model) -> Vec<Json> {
         }
     }
     out
+}
+
+/// Referenced products take-off (spec/catalogs.md): one entry per referenced `Product` entity,
+/// sorted by id.
+fn products_json(ctx: &EngineContext<'_>, model: &Model) -> Vec<Json> {
+    use std::collections::BTreeMap;
+
+    let ents = ctx.entities();
+    let products: BTreeMap<EntityId, (&str, &str)> = ents
+        .iter()
+        .filter(|(_, e)| e.kind == "Product")
+        .map(|(name, e)| {
+            let category = match e.props.get("category") {
+                Some(Value::Text(s)) => s.as_str(),
+                _ => "",
+            };
+            (e.id, (name.as_str(), category))
+        })
+        .collect();
+    if products.is_empty() {
+        return Vec::new();
+    }
+
+    let wall_area: BTreeMap<EntityId, f64> = model.walls.iter().map(|w| (w.id, w.side_area)).collect();
+    let slab_area: BTreeMap<EntityId, f64> = model.slabs.iter().map(|s| (s.id, s.area)).collect();
+    let roof_area: BTreeMap<EntityId, f64> = model.roofs.iter().map(|r| (r.id, r.area)).collect();
+
+    let mut counts: BTreeMap<&str, (&str, u64, f64)> = BTreeMap::new();
+    for (_, e) in &ents {
+        let slots: &[(&str, f64)] = match e.kind.as_str() {
+            "Wall" => {
+                let sa = wall_area.get(&e.id).copied().unwrap_or(0.0);
+                &[("finish_left", sa), ("finish_right", sa)]
+            }
+            "Slab" => {
+                let a = slab_area.get(&e.id).copied().unwrap_or(0.0);
+                &[("finish_top", a), ("finish_bottom", a)]
+            }
+            "Roof" => {
+                let a = roof_area.get(&e.id).copied().unwrap_or(0.0);
+                &[("covering", a)]
+            }
+            "Opening" | "Furniture" => &[("product", 0.0)],
+            _ => continue,
+        };
+        for &(key, contrib) in slots {
+            if let Some(Value::Ref(target)) = e.props.get(key) {
+                if let Some(&(pid, cat)) = products.get(target) {
+                    let entry = counts.entry(pid).or_insert((cat, 0, 0.0));
+                    entry.1 += 1;
+                    entry.2 += contrib;
+                }
+            }
+        }
+    }
+
+    counts
+        .into_iter()
+        .map(|(id, (category, count, area))| {
+            json!({"id": id, "category": category, "count": count, "area": num(area)})
+        })
+        .collect()
 }
 
 /// Orders rooms by ascending centroid x; runs of centroids within 1e-6 of each other in x by

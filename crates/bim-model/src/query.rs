@@ -63,7 +63,7 @@ pub(crate) fn extension_geometries(kinds: &KindRegistry) -> BTreeMap<String, Geo
 }
 
 /// The core kinds compiled to drawable elements (everything [`crate::Model::compile`] lists).
-pub const ELEMENT_KINDS: [&str; 10] = ["Wall", "Slab", "Column", "Beam", "CurtainWall", "Stair", "Ramp", "Segment", "Shape", "ComponentInstance"];
+pub const ELEMENT_KINDS: [&str; 12] = ["Wall", "Slab", "Column", "Beam", "CurtainWall", "Stair", "Ramp", "Roof", "Furniture", "Segment", "Shape", "ComponentInstance"];
 
 /// What one scan of every record yields.
 #[derive(Debug, Clone, Default, PartialEq)]

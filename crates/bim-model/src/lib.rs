@@ -63,6 +63,7 @@
 
 mod arch;
 mod build;
+mod catalog_geom;
 pub mod clash;
 pub mod drawing;
 pub mod extension;
@@ -174,6 +175,17 @@ pub struct CurtainWallGeom {
     pub volume: f64,
 }
 
+/// One roof's quantities.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoofGeom {
+    pub id: EntityId,
+    pub name: String,
+    /// Sloped top area: `plan_area * sqrt(1 + slope^2)`.
+    pub area: f64,
+    /// Volume: `plan_area * thickness`.
+    pub volume: f64,
+}
+
 /// The compiled building.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Model {
@@ -187,6 +199,8 @@ pub struct Model {
     pub stairs: Vec<StairGeom>,
     /// Every valid curtain wall, sorted by name.
     pub curtain_walls: Vec<CurtainWallGeom>,
+    /// Every valid roof, sorted by name.
+    pub roofs: Vec<RoofGeom>,
 }
 
 // ------------------------------------------------------------------ prop access

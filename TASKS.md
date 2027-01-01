@@ -304,7 +304,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Trade packages per spec/plugins.md: a package's `engine` component (`openbim:trade@0.1.0`, world `trade-engine`) registers as a trade engine and as a rule set under the package name; `bim solve --trade <package>` and `bim validate --standard <package>` run it under the rule-set sandbox; `TradeEngine::metrics` and `Registry::engine_names` exist and the built-in engines report the metrics of spec/plugins.md; `bim plugin list` gains `trades`. Extension kinds with `box` or `segment` geometry compile to solids (spec/schema.md), so they appear in glTF export and in `bim clash`. The judge builds its own sample trade package from source.
   - Details: The host passes `rooms` exactly as `bim solve --trade arch` reports them and `solids` for every entity with a derived solid (core and extension), each list sorted by id; `min`/`max` are [x, y, z]. Clash `matrix` keys for extension kinds use the full kind name (e.g. `fire:Sprinkler`). Sandbox and exit codes as for `rule-set` components.
 
-- [ ] T4.9: product catalogues: Product, Furniture and Roof, effective props, finish take-off
+- [x] T4.9: product catalogues: Product, Furniture and Roof, effective props, finish take-off
   - Files: Cargo.toml, Cargo.lock, crates/bim-catalog/, crates/bim-model/, crates/engines/arch/, crates/bim-cli/
   - Opens: T1.8, T4.3, T4.7
   - Verification: bash judges/T4.9.sh
