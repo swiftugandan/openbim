@@ -789,6 +789,62 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
         });
     }
 
+    // Analytical beam-to-column face snapping: if a beam end terminates within a column's cross-
+    // section footprint (and is not already meeting another member axis), snap it to the column axis.
+    let col_boxes: Vec<(usize, f64, f64, f64, f64, f64, f64)> = physical
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.column)
+        .map(|(i, m)| {
+            let (zb, zt) = if m.start[2] <= m.end[2] { (m.start[2], m.end[2]) } else { (m.end[2], m.start[2]) };
+            (i, m.start[0], m.start[1], zb, zt, m.b, m.h)
+        })
+        .collect();
+    let orig_segs: Vec<(V3, V3)> = physical.iter().map(|m| (m.start, m.end)).collect();
+    let seg_dist = |p: V3, a: V3, b: V3| -> f64 {
+        let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let ap = [p[0] - a[0], p[1] - a[1], p[2] - a[2]];
+        let ab2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+        let t = if ab2 > 1e-18 {
+            ((ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / ab2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let dx = p[0] - (a[0] + t * ab[0]);
+        let dy = p[1] - (a[1] + t * ab[1]);
+        let dz = p[2] - (a[2] + t * ab[2]);
+        (dx * dx + dy * dy + dz * dz).sqrt()
+    };
+    for bi in 0..physical.len() {
+        if physical[bi].column {
+            continue;
+        }
+        let bh = physical[bi].h;
+        for end_idx in 0..2 {
+            let pt = if end_idx == 0 { physical[bi].start } else { physical[bi].end };
+            let near_other = orig_segs
+                .iter()
+                .enumerate()
+                .any(|(oi, &(a, b))| oi != bi && seg_dist(pt, a, b) <= TOL);
+            if near_other {
+                continue;
+            }
+            if let Some(&(_, cx, cy, zb, zt, _, _)) = col_boxes.iter().find(|&&(_, cx, cy, zb, zt, cb, ch)| {
+                (pt[0] - cx).abs() <= cb / 2.0 + TOL
+                    && (pt[1] - cy).abs() <= ch / 2.0 + TOL
+                    && pt[2] >= zb - TOL
+                    && pt[2] <= zt + bh / 2.0 + TOL
+            }) {
+                let snapped = [cx, cy, pt[2].clamp(zb, zt)];
+                if end_idx == 0 {
+                    physical[bi].start = snapped;
+                } else {
+                    physical[bi].end = snapped;
+                }
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- nodes, point loads and splitting
     let mut nodes: Vec<V3> = Vec::new();
     let ends: Vec<(usize, usize)> = physical
@@ -2068,5 +2124,93 @@ mod tests {
         assert!((l["moment"].as_f64().unwrap() - 7.5e3).abs() <= 1e-3, "l={l}");
         let metrics = StructEngine::new().metrics(&out);
         assert!((metrics[0].value - l["utilization"].as_f64().unwrap()).abs() <= 1e-12);
+    }
+
+    #[test]
+    fn face_connected_portal_frame_snaps_to_column_axes() {
+        let mut b = Builder::new();
+        b.add(
+            "STEEL",
+            "Material",
+            vec![
+                ("E", Value::Num(210e9)),
+                ("G", Value::Num(81e9)),
+                ("fy", Value::Num(275e6)),
+            ],
+        );
+        let steel = b.r("STEEL");
+        b.add("L0", "Level", vec![("elevation", Value::Num(0.0))]);
+        b.add("L1", "Level", vec![("elevation", Value::Num(3.0))]);
+        let (l0, l1) = (b.r("L0"), b.r("L1"));
+        // Columns at x = 0 and x = 2.4 (0.20 m square -> inner faces at x = 0.10 and x = 2.30).
+        for (cid, x) in [("CW", 0.0), ("CE", 2.4)] {
+            b.add(
+                cid,
+                "Column",
+                vec![
+                    ("x", Value::Num(x)),
+                    ("y", Value::Num(0.0)),
+                    ("base", l0.clone()),
+                    ("top", l1.clone()),
+                    ("section_b", Value::Num(0.20)),
+                    ("section_h", Value::Num(0.20)),
+                    ("material", steel.clone()),
+                ],
+            );
+            b.add(
+                &format!("S_{cid}"),
+                "Support",
+                vec![
+                    ("x", Value::Num(x)),
+                    ("y", Value::Num(0.0)),
+                    ("z", Value::Num(0.0)),
+                    ("ux", Value::Bool(true)),
+                    ("uy", Value::Bool(true)),
+                    ("uz", Value::Bool(true)),
+                    ("rx", Value::Bool(true)),
+                    ("ry", Value::Bool(true)),
+                    ("rz", Value::Bool(true)),
+                ],
+            );
+        }
+        // Beam authored flush between column faces (0.10..2.30 -> 2.20 m long).
+        b.add(
+            "BM",
+            "Beam",
+            vec![
+                ("level", l1),
+                ("x1", Value::Num(0.10)),
+                ("y1", Value::Num(0.0)),
+                ("x2", Value::Num(2.30)),
+                ("y2", Value::Num(0.0)),
+                ("section_b", Value::Num(0.20)),
+                ("section_h", Value::Num(0.24)),
+                ("material", steel),
+            ],
+        );
+        let bm = b.r("BM");
+        b.add(
+            "LL",
+            "LineLoad",
+            vec![
+                ("host", bm),
+                ("fx", Value::Num(0.0)),
+                ("fy", Value::Num(0.0)),
+                ("fz", Value::Num(-4000.0)),
+                ("case", Value::Text("dead".into())),
+            ],
+        );
+        b.add(
+            "ULS",
+            "LoadCombination",
+            vec![
+                ("name", Value::Text("ULS".into())),
+                ("cases", Value::List(vec![Value::Text("dead".into())])),
+                ("factors", Value::List(vec![Value::Num(1.0)])),
+            ],
+        );
+        let out = b.solve().expect("face-connected portal frame must solve cleanly");
+        let sum_rz: f64 = out["reactions"].as_array().unwrap().iter().map(|r| r["fz"].as_f64().unwrap()).sum();
+        assert!((sum_rz - 9600.0).abs() <= 1e-2, "expected snapped beam total reaction 9600 N, got {sum_rz}");
     }
 }

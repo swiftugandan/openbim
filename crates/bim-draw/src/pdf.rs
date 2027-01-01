@@ -198,7 +198,7 @@ fn write_pdf_dim(
     let _ = writeln!(c, "BT /F1 {} Tf {} {} Td ({}) Tj ET", num(size), num(x), num(y), pdf_string(text));
 }
 
-fn write_pdf_text(c: &mut String, at: P2, text: &str, size_pt: f64, anchor: TextAnchor, rotation: f64) {
+pub(crate) fn write_pdf_text(c: &mut String, at: P2, text: &str, size_pt: f64, anchor: TextAnchor, rotation: f64) {
     let w = text_width(text) * size_pt;
     let dx = match anchor {
         TextAnchor::Left => 0.0,
@@ -234,7 +234,7 @@ fn write_pdf_text(c: &mut String, at: P2, text: &str, size_pt: f64, anchor: Text
     }
 }
 
-fn write_pdf_arc(
+pub(crate) fn write_pdf_arc(
     c: &mut String,
     center: P2,
     r: f64,
@@ -293,7 +293,7 @@ fn write_pdf_arc(
     }
 }
 
-fn write_pdf_circle(c: &mut String, center: P2, r: f64, reset_dash: bool) {
+pub(crate) fn write_pdf_circle(c: &mut String, center: P2, r: f64, reset_dash: bool) {
     if !(r > 1e-5) {
         return;
     }

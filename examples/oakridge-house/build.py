@@ -179,9 +179,9 @@ def build_ops() -> list[dict]:
     # WT_INT: 0.120 m insulated partition -> U = 0.23 W/m²K
     ops += [
         create("WT_EXT", "WallType", {
-            "layer_thickness": [0.10, 0.14, 0.10, 0.015],
+            "layer_thickness": [0.015, 0.10, 0.14, 0.10],
             "layer_material": [
-                ref("MAT_BRICK"), ref("MAT_INSUL"), ref("MAT_BLOCK"), ref("MAT_PLASTER"),
+                ref("MAT_PLASTER"), ref("MAT_BLOCK"), ref("MAT_INSUL"), ref("MAT_BRICK"),
             ],
         }),
         create("WT_INT", "WallType", {
@@ -269,13 +269,20 @@ def build_ops() -> list[dict]:
             "height": height,
             "type": ref(wtype),
             "finish_left": ref("oakridge:fin-plaster"),
-            "finish_right": ref("oakridge:fin-plaster"),
         }
+        if wtype != "WT_EXT":
+            props["finish_right"] = ref("oakridge:fin-plaster")
         if top_attach:
             props["top_attach"] = [ref(r) for r in top_attach]
         return create(wid, "Wall", props)
 
+    exterior_walls = {
+        "W_G_SOUTH", "W_G_EAST", "W_G_NORTH", "W_G_WEST",
+        "W_1_SOUTH", "W_1_EAST", "W_1_NORTH", "W_1_WEST",
+    }
+
     def opening(oid, host, kind, offset, sill, width, height, product, **extra):
+        is_ext = host in exterior_walls
         props = {
             "host": ref(host),
             "kind": kind,
@@ -284,10 +291,13 @@ def build_ops() -> list[dict]:
             "width": width,
             "height": height,
             "product": ref(product),
+            "frame_depth": 0.355 if is_ext else 0.12,
             "frame_material": ref("MAT_FRAME"),
             "glass_material": ref("MAT_GLASS"),
             "leaf_material": ref("MAT_TIMBER"),
         }
+        if is_ext and kind == "window":
+            props["sill_projection"] = 0.06
         props.update(extra)
         return create(oid, "Opening", props)
 
@@ -460,7 +470,7 @@ def build_ops() -> list[dict]:
             "width": 0.65, "depth": 0.25, "thickness": 0.25, "material": ref("MAT_CONCRETE"),
         }),
         create("BEAM_PORCH", "Beam", {
-            "level": ref("L1_FIRST"), "x1": 4.105, "y1": -1.35, "x2": 6.295, "y2": -1.35,
+            "level": ref("L1_FIRST"), "x1": 4.10, "y1": -1.35, "x2": 6.30, "y2": -1.35,
             "section_b": 0.20, "section_h": 0.24, "z_offset": 0.0, "material": ref("MAT_STEEL"),
         }),
         # Masonry chimney stack rising from foundation through ridge (clear of roof overhang at x=-0.50)

@@ -242,8 +242,15 @@ impl PreparedSolid {
         // Compute volume, surface area, and centroid using a vertex-average reference point for
         // numerical conditioning (identical Eberly divergence formula as bim_geom::Solid).
         let v_avg = raw_points.iter().fold(Vec3::ZERO, |acc, &p| acc + p) / raw_points.len() as f64;
+        let (mut bmin, mut bmax) = (raw_points[0], raw_points[0]);
+        for &p in &raw_points[1..] {
+            bmin = Vec3::new(bmin.x.min(p.x), bmin.y.min(p.y), bmin.z.min(p.z));
+            bmax = Vec3::new(bmax.x.max(p.x), bmax.y.max(p.y), bmax.z.max(p.z));
+        }
+        let extent = (bmax - bmin).norm().max(1.0);
         let mut vol6 = 0.0;
         let mut area2 = 0.0;
+        let mut net_normal = Vec3::ZERO;
         let mut vol_moment = Vec3::ZERO;
         let mut area_moment = Vec3::ZERO;
         for &(fi, _, _, _) in &valid_faces {
@@ -255,6 +262,7 @@ impl PreparedSolid {
                 let tri_area2 = n.norm();
                 vol6 += a.dot(n);
                 area2 += tri_area2;
+                net_normal += n;
                 let f2 = |w0: f64, w1: f64, w2: f64| {
                     w0 * w0 + w0 * w1 + w1 * w1 + w1 * w2 + w2 * w2 + w2 * w0
                 };
@@ -264,14 +272,25 @@ impl PreparedSolid {
                 area_moment += (a + b + c) * (tri_area2 / 3.0);
             }
         }
-        let volume = vol6 / 6.0;
         let total_area = area2 / 2.0;
-        let center = if volume.abs() > 1e-15 {
-            v_avg + (vol_moment / 24.0) / volume
-        } else if area2 > 1e-15 {
-            v_avg + area_moment / area2
+        let closed_surface = area2 > 1e-15 && net_normal.norm() <= 1e-6 * area2;
+        let volume = if closed_surface { vol6 / 6.0 } else { 0.0 };
+        let area_center = if area2 > 1e-15 { v_avg + area_moment / area2 } else { v_avg };
+        let margin = 1e-3 * extent;
+        let center = if closed_surface && volume.abs() > 1e-6 * total_area * extent {
+            let cand = v_avg + (vol_moment / 24.0) / volume;
+            let in_bounds = cand.x.is_finite()
+                && cand.y.is_finite()
+                && cand.z.is_finite()
+                && cand.x >= bmin.x - margin
+                && cand.x <= bmax.x + margin
+                && cand.y >= bmin.y - margin
+                && cand.y <= bmax.y + margin
+                && cand.z >= bmin.z - margin
+                && cand.z <= bmax.z + margin;
+            if in_bounds { cand } else { area_center }
         } else {
-            v_avg
+            area_center
         };
 
         let verts: Vec<Vec3> = raw_points.iter().map(|&p| p - center).collect();
@@ -775,8 +794,15 @@ fn canonical_tri(t: [usize; 3]) -> [usize; 3] {
 
 fn compute_mesh_mass_props(raw_points: &[Vec3], valid_tris: &[([usize; 3], Vec3, f64, u32)]) -> (Vec3, f64, f64) {
     let v_avg = raw_points.iter().fold(Vec3::ZERO, |acc, &p| acc + p) / raw_points.len() as f64;
+    let (mut bmin, mut bmax) = (raw_points[0], raw_points[0]);
+    for &p in &raw_points[1..] {
+        bmin = Vec3::new(bmin.x.min(p.x), bmin.y.min(p.y), bmin.z.min(p.z));
+        bmax = Vec3::new(bmax.x.max(p.x), bmax.y.max(p.y), bmax.z.max(p.z));
+    }
+    let extent = (bmax - bmin).norm().max(1.0);
     let mut vol6 = 0.0;
     let mut area2 = 0.0;
+    let mut net_normal = Vec3::ZERO;
     let mut vol_moment = Vec3::ZERO;
     let mut area_moment = Vec3::ZERO;
     for &(lp, _, _, _) in valid_tris {
@@ -787,20 +813,32 @@ fn compute_mesh_mass_props(raw_points: &[Vec3], valid_tris: &[([usize; 3], Vec3,
         let tri_area2 = n.norm();
         vol6 += a.dot(n);
         area2 += tri_area2;
+        net_normal += n;
         let f2 = |w0: f64, w1: f64, w2: f64| w0 * w0 + w0 * w1 + w1 * w1 + w1 * w2 + w2 * w2 + w2 * w0;
         vol_moment.x += n.x * f2(a.x, b.x, c.x);
         vol_moment.y += n.y * f2(a.y, b.y, c.y);
         vol_moment.z += n.z * f2(a.z, b.z, c.z);
         area_moment += (a + b + c) * (tri_area2 / 3.0);
     }
-    let volume = vol6 / 6.0;
     let total_area = area2 / 2.0;
-    let center = if volume.abs() > 1e-15 {
-        v_avg + (vol_moment / 24.0) / volume
-    } else if area2 > 1e-15 {
-        v_avg + area_moment / area2
+    let closed_surface = area2 > 1e-15 && net_normal.norm() <= 1e-6 * area2;
+    let volume = if closed_surface { vol6 / 6.0 } else { 0.0 };
+    let area_center = if area2 > 1e-15 { v_avg + area_moment / area2 } else { v_avg };
+    let margin = 1e-3 * extent;
+    let center = if closed_surface && volume.abs() > 1e-6 * total_area * extent {
+        let cand = v_avg + (vol_moment / 24.0) / volume;
+        let in_bounds = cand.x.is_finite()
+            && cand.y.is_finite()
+            && cand.z.is_finite()
+            && cand.x >= bmin.x - margin
+            && cand.x <= bmax.x + margin
+            && cand.y >= bmin.y - margin
+            && cand.y <= bmax.y + margin
+            && cand.z >= bmin.z - margin
+            && cand.z <= bmax.z + margin;
+        if in_bounds { cand } else { area_center }
     } else {
-        v_avg
+        area_center
     };
     (center, volume, total_area)
 }

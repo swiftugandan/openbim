@@ -1398,4 +1398,35 @@ mod tests {
         sc.flush();
         assert_eq!(sc.cull(&all_frustum), vec![0, 1, 2]);
     }
+
+    #[test]
+    fn tilted_planar_terrain_keeps_exact_bounds_and_center() {
+        let pts = [
+            Point3::new(-8.0, -8.0, -0.35),
+            Point3::new(19.0, -8.0, -0.35),
+            Point3::new(19.0, 18.0, -0.32),
+            Point3::new(-8.0, 18.0, -0.32),
+        ];
+        let tris = [[0, 1, 2], [0, 2, 3]];
+        let mut sc = RenderScene::new();
+        sc.set_mesh_with_materials(
+            EntityId::derive("SITE_OAKRIDGE"),
+            &pts,
+            &tris,
+            &[0, 0],
+            EntityMeta { discipline: "site".into(), kind: "Site".into(), level: None },
+        );
+        sc.flush();
+        let b = sc.bounds().expect("non-empty terrain bounds");
+        let eps = 1e-3;
+        assert!((b.min[0] - (-8.0)).abs() < eps && (b.max[0] - 19.0).abs() < eps, "bad x bounds: {b:?}");
+        assert!((b.min[1] - (-8.0)).abs() < eps && (b.max[1] - 18.0).abs() < eps, "bad y bounds: {b:?}");
+        assert!((b.min[2] - (-0.35)).abs() < eps && (b.max[2] - (-0.32)).abs() < eps, "bad z bounds: {b:?}");
+        let m = sc.instances();
+        let (tx, ty, tz) = (m[12] as f64, m[13] as f64, m[14] as f64);
+        assert!(
+            (tx - 5.5).abs() < eps && (ty - 5.0).abs() < eps && (tz - (-0.335)).abs() < eps,
+            "unexpected terrain instance translation: ({tx}, {ty}, {tz})"
+        );
+    }
 }

@@ -270,16 +270,18 @@ fn build_window(cx: &Cx, e: &Entity, wall_t: f64, s0: f64, s1: f64, z0: f64, z1:
     vs.push(id);
 
     // Separate non-overlapping mullion solids: full-height verticals, segmented horizontals.
+    // Keep mullions slim (<= 80 mm deep) when frame_depth spans a deep masonry reveal.
+    let md = fd.min(0.08);
     for &x in &xs {
         if mw > 1e-6 && id - ic > 1e-6 {
-            frame_mesh.append(&single_box(Aabb { lo: [x - mw / 2.0, -fd / 2.0, ic], hi: [x + mw / 2.0, fd / 2.0, id] }));
+            frame_mesh.append(&single_box(Aabb { lo: [x - mw / 2.0, -md / 2.0, ic], hi: [x + mw / 2.0, md / 2.0, id] }));
         }
     }
     for &y in &ys {
         if mw > 1e-6 {
             for a in us.chunks(2) {
                 if a[1] - a[0] > 1e-6 {
-                    frame_mesh.append(&single_box(Aabb { lo: [a[0], -fd / 2.0, y - mw / 2.0], hi: [a[1], fd / 2.0, y + mw / 2.0] }));
+                    frame_mesh.append(&single_box(Aabb { lo: [a[0], -md / 2.0, y - mw / 2.0], hi: [a[1], md / 2.0, y + mw / 2.0] }));
                 }
             }
         }

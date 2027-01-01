@@ -119,6 +119,20 @@ impl Input for WallJoinsOfInput {
     type Value = Rc<WallJoins>;
 }
 
+/// Input: `(name, id)` of entities of `kind` associated with `level_id`, sorted by name then id.
+pub struct KindOnLevelInput;
+impl Input for KindOnLevelInput {
+    type Key = (String, EntityId);
+    type Value = Vec<(String, EntityId)>;
+}
+
+/// Input: `(name, id)` of entities of a global kind (`Site`, `Grid`, `Scene`, `Level`), sorted by name then id.
+pub struct GlobalKindInput;
+impl Input for GlobalKindInput {
+    type Key = String;
+    type Value = Vec<(String, EntityId)>;
+}
+
 /// Extracts the geometry templates of all extension kinds from `kinds`.
 pub(crate) fn extension_geometries(kinds: &KindRegistry) -> BTreeMap<String, Geometry> {
     kinds

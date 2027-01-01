@@ -381,6 +381,9 @@ pub(crate) fn entity_head(o: &mut Out, fx: &Fixed, kind: &str, layer: Layer, sub
 
 /// The XDATA naming the entity shown (always the last groups of an entity).
 pub(crate) fn xdata(o: &mut Out, entity: &str) {
+    if entity.is_empty() {
+        return;
+    }
     o.g(1001, APP);
     o.g(1000, string(entity));
 }

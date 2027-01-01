@@ -13,10 +13,13 @@ use bim_geom::{section, Plane3, Point3, Polygon3, Vec3};
 use bim_model::mesh::{clip_half_plane, cut_prism, Mesh, Slot};
 use bim_model::{entity_name, Model, JOIN_TOL};
 
-use crate::dxf::{build_dxf, closed_polyline, entity_head, line, line_plain, mtext, xdata, Fixed, Out};
+use crate::dxf::{
+    arc, build_dxf, circle, closed_polyline, entity_head, entity_head_lt, line, line_plain, mtext,
+    mtext_item, xdata, Fixed, Out, DASHED,
+};
 use crate::paper::{dim_marks, num, TEXT};
-use crate::pdf::{build_pdf, pdf_string, text_width, PT};
-use crate::{draw, hatch_lines, inside, Drawing, Layer, Shape, View, ViewError, P2};
+use crate::pdf::{build_pdf, pdf_string, text_width, write_pdf_arc, write_pdf_circle, write_pdf_text, PT};
+use crate::{draw, hatch_lines, inside, Drawing, Layer, Shape, SymbolPrim, TextAnchor, View, ViewError, P2};
 
 /// Named ISO 216 landscape sheet sizes or custom `(width, height)` in paper millimetres.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -194,6 +197,48 @@ pub struct ClippedDimension {
     pub text_at: Option<P2>,
 }
 
+/// Clipped 2D primitive on `GRID`, `SYMBOL`, or `ANNOTATION` layer in sheet mm (y up).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClippedPrim {
+    Lines {
+        entity: String,
+        segments: Vec<[P2; 2]>,
+        dashed: bool,
+    },
+    Arc {
+        entity: String,
+        center: P2,
+        radius: f64,
+        start_angle: f64,
+        end_angle: f64,
+        dashed: bool,
+    },
+    Circle {
+        entity: String,
+        center: P2,
+        radius: f64,
+        fill: Option<String>,
+    },
+    Polygon {
+        entity: String,
+        pts: Vec<P2>,
+        filled: bool,
+    },
+    Fill {
+        entity: String,
+        rings: Vec<Vec<P2>>,
+        color: Option<String>,
+    },
+    Text {
+        entity: String,
+        at: P2,
+        text: String,
+        height_mm: f64,
+        anchor: TextAnchor,
+        rotation: f64,
+    },
+}
+
 /// Viewport geometry transformed to sheet mm (y up) and strictly clipped to its frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComposedViewport {
@@ -211,6 +256,9 @@ pub struct ComposedViewport {
     pub projection_lines: Vec<(String, Vec<[P2; 2]>)>,
     pub hidden_lines: Vec<(String, Vec<[P2; 2]>)>,
     pub dimensions: Vec<ClippedDimension>,
+    pub grid_prims: Vec<ClippedPrim>,
+    pub symbol_prims: Vec<ClippedPrim>,
+    pub annotation_prims: Vec<ClippedPrim>,
 }
 
 /// A composed multi-viewport sheet ready for SVG, PDF, or DXF serialization.
@@ -357,6 +405,10 @@ pub fn compose_sheet(doc: &Document, model: &Model, spec: &SheetSpec) -> Result<
         let mut projection_lines: Vec<(String, Vec<[P2; 2]>)> = Vec::new();
         let mut hidden_lines: Vec<(String, Vec<[P2; 2]>)> = Vec::new();
         let mut dimensions: Vec<ClippedDimension> = Vec::new();
+        let mut grid_prims: Vec<ClippedPrim> = Vec::new();
+        let mut symbol_prims: Vec<ClippedPrim> = Vec::new();
+        let mut annotation_prims: Vec<ClippedPrim> = Vec::new();
+        let text_scale = (mm_per_m / drawing.scale.max(1e-6)).clamp(0.75, 1.25);
 
         let use_drawing_hatches = !drawing.hatch_regions.is_empty();
         if use_drawing_hatches {
@@ -477,6 +529,15 @@ pub fn compose_sheet(doc: &Document, model: &Model, spec: &SheetSpec) -> Result<
                         });
                     }
                 }
+                (Layer::Grid | Layer::Symbol | Layer::Annotation, shape) => {
+                    let target = match it.layer {
+                        Layer::Grid => &mut grid_prims,
+                        Layer::Symbol => &mut symbol_prims,
+                        Layer::Annotation => &mut annotation_prims,
+                        _ => unreachable!(),
+                    };
+                    push_clipped_shape(target, &it.entity, shape, &to_sheet, mm_per_m, text_scale, rect);
+                }
                 _ => {}
             }
         }
@@ -501,10 +562,256 @@ pub fn compose_sheet(doc: &Document, model: &Model, spec: &SheetSpec) -> Result<
             projection_lines,
             hidden_lines,
             dimensions,
+            grid_prims,
+            symbol_prims,
+            annotation_prims,
         });
     }
 
     Ok(Sheet { width, height, paper_name: spec.size.dxf_name(), viewports, title: spec.title.clone(), true_north_angle })
+}
+
+fn push_clipped_shape(
+    out: &mut Vec<ClippedPrim>,
+    entity: &str,
+    shape: &Shape,
+    to_sheet: &impl Fn(P2) -> P2,
+    mm_per_m: f64,
+    text_scale: f64,
+    rect: ClipRect,
+) {
+    match shape {
+        Shape::Lines(segs) => {
+            let clipped = clip_segments(segs, to_sheet, rect);
+            if !clipped.is_empty() {
+                out.push(ClippedPrim::Lines {
+                    entity: entity.to_string(),
+                    segments: clipped,
+                    dashed: false,
+                });
+            }
+        }
+        Shape::Region(rings) => {
+            let sheet_rings: Vec<Vec<P2>> = rings
+                .iter()
+                .filter(|r| r.len() >= 3)
+                .map(|r| r.iter().map(|&p| to_sheet(p)).collect())
+                .collect();
+            let clipped = clip_region(&sheet_rings, rect);
+            let mut segs = Vec::new();
+            for r in &clipped {
+                for i in 0..r.len() {
+                    segs.push([r[i], r[(i + 1) % r.len()]]);
+                }
+            }
+            if !segs.is_empty() {
+                out.push(ClippedPrim::Lines {
+                    entity: entity.to_string(),
+                    segments: segs,
+                    dashed: false,
+                });
+            }
+        }
+        Shape::Arc { center, radius, start_angle, end_angle, dashed } => {
+            push_clipped_arc(
+                out,
+                entity,
+                to_sheet(*center),
+                radius.abs() * mm_per_m,
+                *start_angle,
+                *end_angle,
+                *dashed,
+                rect,
+            );
+        }
+        Shape::Circle { center, radius, fill } => {
+            push_clipped_circle(out, entity, to_sheet(*center), radius.abs() * mm_per_m, fill.clone(), rect);
+        }
+        Shape::Fill { rings, color, .. } => {
+            let sheet_rings: Vec<Vec<P2>> = rings
+                .iter()
+                .filter(|r| r.len() >= 3)
+                .map(|r| r.iter().map(|&p| to_sheet(p)).collect())
+                .collect();
+            let clipped = clip_region(&sheet_rings, rect);
+            if !clipped.is_empty() {
+                out.push(ClippedPrim::Fill {
+                    entity: entity.to_string(),
+                    rings: clipped,
+                    color: color.clone(),
+                });
+            }
+        }
+        Shape::Text { at, text, height_mm, anchor, rotation } => {
+            let p = to_sheet(*at);
+            if rect.contains(p) {
+                out.push(ClippedPrim::Text {
+                    entity: entity.to_string(),
+                    at: p,
+                    text: text.clone(),
+                    height_mm: (*height_mm * text_scale).max(0.8),
+                    anchor: *anchor,
+                    rotation: *rotation,
+                });
+            }
+        }
+        Shape::Symbol { primitives, .. } => {
+            let mut solid_segs = Vec::new();
+            for sp in primitives {
+                match sp {
+                    SymbolPrim::Line([a, b]) => {
+                        if let Some(s) = clip_segment(to_sheet(*a), to_sheet(*b), rect) {
+                            solid_segs.push(s);
+                        }
+                    }
+                    SymbolPrim::Arc { center, radius, start_angle, end_angle, dashed } => {
+                        push_clipped_arc(
+                            out,
+                            entity,
+                            to_sheet(*center),
+                            radius.abs() * mm_per_m,
+                            *start_angle,
+                            *end_angle,
+                            *dashed,
+                            rect,
+                        );
+                    }
+                    SymbolPrim::Circle { center, radius, fill } => {
+                        push_clipped_circle(out, entity, to_sheet(*center), radius.abs() * mm_per_m, fill.clone(), rect);
+                    }
+                    SymbolPrim::Polygon { pts, filled } => {
+                        let sheet_pts: Vec<P2> = pts.iter().map(|&p| to_sheet(p)).collect();
+                        let clipped = clip_ring(&sheet_pts, rect);
+                        if clipped.len() >= 3 {
+                            out.push(ClippedPrim::Polygon {
+                                entity: entity.to_string(),
+                                pts: clipped,
+                                filled: *filled,
+                            });
+                        }
+                    }
+                    SymbolPrim::Text { at, text, height_mm, anchor, rotation } => {
+                        let p = to_sheet(*at);
+                        if rect.contains(p) {
+                            out.push(ClippedPrim::Text {
+                                entity: entity.to_string(),
+                                at: p,
+                                text: text.clone(),
+                                height_mm: (*height_mm * text_scale).max(0.8),
+                                anchor: *anchor,
+                                rotation: *rotation,
+                            });
+                        }
+                    }
+                }
+            }
+            if !solid_segs.is_empty() {
+                out.push(ClippedPrim::Lines {
+                    entity: entity.to_string(),
+                    segments: solid_segs,
+                    dashed: false,
+                });
+            }
+        }
+        Shape::Dimension { .. } | Shape::OffsetDimension { .. } => {}
+    }
+}
+
+fn push_clipped_circle(
+    out: &mut Vec<ClippedPrim>,
+    entity: &str,
+    center: P2,
+    r: f64,
+    fill: Option<String>,
+    rect: ClipRect,
+) {
+    if !(r > 1e-5) {
+        return;
+    }
+    const EPS: f64 = 1e-6;
+    if center[0] - r >= rect.x0 - EPS
+        && center[0] + r <= rect.x1 + EPS
+        && center[1] - r >= rect.y0 - EPS
+        && center[1] + r <= rect.y1 + EPS
+    {
+        out.push(ClippedPrim::Circle {
+            entity: entity.to_string(),
+            center,
+            radius: r,
+            fill,
+        });
+        return;
+    }
+    const N: usize = 36;
+    let mut segs = Vec::new();
+    for i in 0..N {
+        let a0 = (i as f64 / N as f64) * std::f64::consts::TAU;
+        let a1 = ((i + 1) as f64 / N as f64) * std::f64::consts::TAU;
+        let p0 = [center[0] + r * a0.cos(), center[1] + r * a0.sin()];
+        let p1 = [center[0] + r * a1.cos(), center[1] + r * a1.sin()];
+        if let Some(s) = clip_segment(p0, p1, rect) {
+            segs.push(s);
+        }
+    }
+    if !segs.is_empty() {
+        out.push(ClippedPrim::Lines {
+            entity: entity.to_string(),
+            segments: segs,
+            dashed: false,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_clipped_arc(
+    out: &mut Vec<ClippedPrim>,
+    entity: &str,
+    center: P2,
+    r: f64,
+    start_angle: f64,
+    end_angle: f64,
+    dashed: bool,
+    rect: ClipRect,
+) {
+    if !(r > 1e-5) {
+        return;
+    }
+    let sweep = end_angle - start_angle;
+    if sweep.abs() >= std::f64::consts::TAU - 1e-5 {
+        push_clipped_circle(out, entity, center, r, None, rect);
+        return;
+    }
+    const N: usize = 24;
+    let pts: Vec<P2> = (0..=N)
+        .map(|i| {
+            let a = start_angle + sweep * (i as f64 / N as f64);
+            [center[0] + r * a.cos(), center[1] + r * a.sin()]
+        })
+        .collect();
+    if pts.iter().all(|&p| rect.contains(p)) {
+        out.push(ClippedPrim::Arc {
+            entity: entity.to_string(),
+            center,
+            radius: r,
+            start_angle,
+            end_angle,
+            dashed,
+        });
+        return;
+    }
+    let mut segs = Vec::new();
+    for w in pts.windows(2) {
+        if let Some(s) = clip_segment(w[0], w[1], rect) {
+            segs.push(s);
+        }
+    }
+    if !segs.is_empty() {
+        out.push(ClippedPrim::Lines {
+            entity: entity.to_string(),
+            segments: segs,
+            dashed,
+        });
+    }
 }
 
 fn drawing_bounds(drawing: &Drawing) -> (P2, P2) {
@@ -1343,7 +1650,13 @@ pub fn to_svg(sheet: &Sheet) -> String {
         );
         for layer in Layer::ALL {
             let sw = num(layer.width());
-            let dash = if layer.dashed() { " stroke-dasharray=\"2.16 0.54\"" } else { "" };
+            let dash = if layer.dashed() {
+                " stroke-dasharray=\"2.16 0.54\""
+            } else if layer.dash_dot() {
+                " stroke-dasharray=\"3.12 0.39 0.13 0.39\""
+            } else {
+                ""
+            };
             let group_head = format!(
                 "<g id=\"vp{i}-{ln}\" data-layer=\"{ln}\" class=\"layer-{ln}\" fill=\"none\" stroke=\"#000\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n",
                 i = vp.index,
@@ -1417,7 +1730,15 @@ pub fn to_svg(sheet: &Sheet) -> String {
                         }
                     }
                 }
-                Layer::Annotation | Layer::Grid | Layer::Symbol => {}
+                Layer::Grid | Layer::Symbol | Layer::Annotation => {
+                    let prims = match layer {
+                        Layer::Grid => &vp.grid_prims,
+                        Layer::Symbol => &vp.symbol_prims,
+                        Layer::Annotation => &vp.annotation_prims,
+                        _ => unreachable!(),
+                    };
+                    write_sheet_svg_prims(&mut body, prims, h, &sw, dash);
+                }
             }
             if !body.is_empty() {
                 s.push_str(&group_head);
@@ -1556,6 +1877,136 @@ pub fn to_svg(sheet: &Sheet) -> String {
     s
 }
 
+fn write_sheet_svg_prims(body: &mut String, prims: &[ClippedPrim], h: f64, sw: &str, layer_dash: &str) {
+    let ea = |ent: &str| {
+        if ent.is_empty() {
+            String::new()
+        } else {
+            format!(" data-entity=\"{}\"", escape_xml(ent))
+        }
+    };
+    for p in prims {
+        match p {
+            ClippedPrim::Lines { entity, segments, dashed } => {
+                if segments.is_empty() {
+                    continue;
+                }
+                let dash = if *dashed { " stroke-dasharray=\"2.16 0.54\"" } else { layer_dash };
+                let d = svg_segs(segments, h);
+                let _ = writeln!(body, "<path{} stroke-width=\"{sw}\"{dash} d=\"{d}\"/>", ea(entity));
+            }
+            ClippedPrim::Arc { entity, center, radius, start_angle, end_angle, dashed } => {
+                let r = radius.abs();
+                if !(r > 1e-5) {
+                    continue;
+                }
+                let dash = if *dashed { " stroke-dasharray=\"2.16 0.54\"" } else { "" };
+                let sweep = end_angle - start_angle;
+                if sweep.abs() >= std::f64::consts::TAU - 1e-5 {
+                    let _ = writeln!(
+                        body,
+                        "<circle{} stroke-width=\"{sw}\" cx=\"{}\" cy=\"{}\" r=\"{}\"/>",
+                        ea(entity),
+                        num(center[0]),
+                        num(h - center[1]),
+                        num(r),
+                    );
+                } else {
+                    let p0 = [center[0] + r * start_angle.cos(), center[1] + r * start_angle.sin()];
+                    let p1 = [center[0] + r * end_angle.cos(), center[1] + r * end_angle.sin()];
+                    let large_arc = if sweep.abs() > std::f64::consts::PI { 1 } else { 0 };
+                    let sweep_flag = if sweep >= 0.0 { 0 } else { 1 };
+                    let _ = writeln!(
+                        body,
+                        "<path{} stroke-width=\"{sw}\"{dash} d=\"M{} {} A{} {} 0 {large_arc} {sweep_flag} {} {}\"/>",
+                        ea(entity),
+                        num(p0[0]),
+                        num(h - p0[1]),
+                        num(r),
+                        num(r),
+                        num(p1[0]),
+                        num(h - p1[1]),
+                    );
+                }
+            }
+            ClippedPrim::Circle { entity, center, radius, fill } => {
+                let r = radius.abs();
+                if !(r > 1e-5) {
+                    continue;
+                }
+                let fill_attr = match fill {
+                    Some(col) => format!(" fill=\"{}\"", escape_xml(col)),
+                    None => String::new(),
+                };
+                let _ = writeln!(
+                    body,
+                    "<circle{} stroke-width=\"{sw}\"{fill_attr} cx=\"{}\" cy=\"{}\" r=\"{}\"/>",
+                    ea(entity),
+                    num(center[0]),
+                    num(h - center[1]),
+                    num(r),
+                );
+            }
+            ClippedPrim::Polygon { entity, pts, filled } => {
+                if pts.len() < 3 {
+                    continue;
+                }
+                let mut d = String::new();
+                for (i, pt) in pts.iter().enumerate() {
+                    let _ = write!(d, "{}{} {} ", if i == 0 { "M" } else { "L" }, num(pt[0]), num(h - pt[1]));
+                }
+                d.push('Z');
+                let fill_attr = if *filled { " fill=\"#000\"" } else { "" };
+                let _ = writeln!(body, "<path{} stroke-width=\"{sw}\"{fill_attr} d=\"{d}\"/>", ea(entity));
+            }
+            ClippedPrim::Fill { entity, rings, color } => {
+                let mut d = String::new();
+                for ring in rings {
+                    if ring.len() < 3 {
+                        continue;
+                    }
+                    for (i, pt) in ring.iter().enumerate() {
+                        let _ = write!(d, "{}{} {} ", if i == 0 { "M" } else { "L" }, num(pt[0]), num(h - pt[1]));
+                    }
+                    d.push_str("Z ");
+                }
+                if !d.is_empty() {
+                    let fill_col = color.as_deref().unwrap_or("#d9d9d9");
+                    let _ = writeln!(
+                        body,
+                        "<path{} stroke-width=\"{sw}\" fill=\"{}\" fill-rule=\"evenodd\" d=\"{}\"/>",
+                        ea(entity),
+                        escape_xml(fill_col),
+                        d.trim_end(),
+                    );
+                }
+            }
+            ClippedPrim::Text { entity, at, text, height_mm, anchor, rotation } => {
+                let svg_anchor = match anchor {
+                    TextAnchor::Left => "start",
+                    TextAnchor::Center => "middle",
+                    TextAnchor::Right => "end",
+                };
+                let (x, y) = (at[0], h - at[1]);
+                let rot_attr = if rotation.abs() > 1e-6 {
+                    format!(" transform=\"rotate({} {} {})\"", num(-rotation.to_degrees()), num(x), num(y))
+                } else {
+                    String::new()
+                };
+                let _ = writeln!(
+                    body,
+                    "<text{} x=\"{}\" y=\"{}\" font-size=\"{}\" font-family=\"sans-serif\" text-anchor=\"{svg_anchor}\" dominant-baseline=\"central\"{rot_attr} fill=\"#000\" stroke=\"none\">{}</text>",
+                    ea(entity),
+                    num(x),
+                    num(y),
+                    num(*height_mm),
+                    escape_xml(text),
+                );
+            }
+        }
+    }
+}
+
 fn svg_segs(segs: &[[P2; 2]], h: f64) -> String {
     let mut d = String::new();
     for [a, b] in segs {
@@ -1643,7 +2094,15 @@ pub fn to_pdf(sheet: &Sheet) -> Vec<u8> {
                         }
                     }
                 }
-                Layer::Annotation | Layer::Grid | Layer::Symbol => {}
+                Layer::Grid | Layer::Symbol | Layer::Annotation => {
+                    let prims = match layer {
+                        Layer::Grid => &vp.grid_prims,
+                        Layer::Symbol => &vp.symbol_prims,
+                        Layer::Annotation => &vp.annotation_prims,
+                        _ => unreachable!(),
+                    };
+                    write_sheet_pdf_prims(&mut body, prims, layer);
+                }
             }
             if !body.is_empty() {
                 let _ = writeln!(c, "/OC /{} BDC", layer.name());
@@ -1651,6 +2110,16 @@ pub fn to_pdf(sheet: &Sheet) -> Vec<u8> {
                 if layer.dashed() {
                     let d = layer.width();
                     let _ = writeln!(c, "[{} {}] 0 d", num(12.0 * d * PT), num(3.0 * d * PT));
+                } else if layer.dash_dot() {
+                    let gd = layer.width();
+                    let _ = writeln!(
+                        c,
+                        "[{} {} {} {}] 0 d",
+                        num(24.0 * gd * PT),
+                        num(4.0 * gd * PT),
+                        num(1.0 * gd * PT),
+                        num(4.0 * gd * PT)
+                    );
                 }
                 c.push_str(&body);
                 c.push_str("Q\nEMC\n");
@@ -1741,6 +2210,63 @@ pub fn to_pdf(sheet: &Sheet) -> Vec<u8> {
     build_pdf(sheet.width, sheet.height, &c)
 }
 
+fn write_sheet_pdf_prims(body: &mut String, prims: &[ClippedPrim], layer: Layer) {
+    for p in prims {
+        match p {
+            ClippedPrim::Lines { segments, dashed, .. } => {
+                if *dashed && !layer.dashed() {
+                    let d = layer.width();
+                    let _ = writeln!(body, "q [{} {}] 0 d", num(12.0 * d * PT), num(3.0 * d * PT));
+                    pdf_segs(body, segments);
+                    body.push_str("Q\n");
+                } else {
+                    pdf_segs(body, segments);
+                }
+            }
+            ClippedPrim::Arc { center, radius, start_angle, end_angle, dashed, .. } => {
+                write_pdf_arc(body, [center[0] * PT, center[1] * PT], radius.abs() * PT, *start_angle, *end_angle, *dashed, layer);
+            }
+            ClippedPrim::Circle { center, radius, .. } => {
+                write_pdf_circle(body, [center[0] * PT, center[1] * PT], radius.abs() * PT, layer.dash_dot());
+            }
+            ClippedPrim::Polygon { pts, filled, .. } => {
+                if pts.len() < 3 {
+                    continue;
+                }
+                if layer.dash_dot() {
+                    body.push_str("q [] 0 d\n");
+                }
+                for (i, pt) in pts.iter().enumerate() {
+                    let _ = writeln!(body, "{} {} {}", num(pt[0] * PT), num(pt[1] * PT), if i == 0 { "m" } else { "l" });
+                }
+                body.push_str(if *filled { "h B\n" } else { "h S\n" });
+                if layer.dash_dot() {
+                    body.push_str("Q\n");
+                }
+            }
+            ClippedPrim::Fill { rings, .. } => {
+                let mut any = false;
+                for ring in rings {
+                    if ring.len() < 3 {
+                        continue;
+                    }
+                    for (i, pt) in ring.iter().enumerate() {
+                        let _ = writeln!(body, "{} {} {}", num(pt[0] * PT), num(pt[1] * PT), if i == 0 { "m" } else { "l" });
+                    }
+                    body.push_str("h\n");
+                    any = true;
+                }
+                if any {
+                    body.push_str("q 0.85 g f* Q\n");
+                }
+            }
+            ClippedPrim::Text { at, text, height_mm, anchor, rotation, .. } => {
+                write_pdf_text(body, [at[0] * PT, at[1] * PT], text, *height_mm * PT, *anchor, *rotation);
+            }
+        }
+    }
+}
+
 fn pdf_segs(out: &mut String, segs: &[[P2; 2]]) {
     if segs.is_empty() {
         return;
@@ -1798,6 +2324,9 @@ pub fn to_dxf(sheet: &Sheet) -> String {
                     xdata(body, &dim.entity);
                 }
             }
+            emit_sheet_dxf_prims(body, fx, Layer::Grid, &vp.grid_prims);
+            emit_sheet_dxf_prims(body, fx, Layer::Symbol, &vp.symbol_prims);
+            emit_sheet_dxf_prims(body, fx, Layer::Annotation, &vp.annotation_prims);
         }
 
         let tl = title_layout(sheet);
@@ -1936,6 +2465,59 @@ fn emit_dxf_hatch(o: &mut Out, fx: &Fixed, hr: &HatchRegion) {
     }
     o.g(98, 0);
     xdata(o, &hr.entity);
+}
+
+fn emit_sheet_dxf_prims(body: &mut Out, fx: &Fixed, layer: Layer, prims: &[ClippedPrim]) {
+    for p in prims {
+        match p {
+            ClippedPrim::Lines { entity, segments, dashed } => {
+                if *dashed && !layer.dashed() {
+                    for &[a, b] in segments {
+                        entity_head_lt(body, fx, "LINE", layer, Some(DASHED), "AcDbLine");
+                        body.point(10, a);
+                        body.point(11, b);
+                        xdata(body, entity);
+                    }
+                } else {
+                    for &[a, b] in segments {
+                        line(body, fx, layer, entity, a, b);
+                    }
+                }
+            }
+            ClippedPrim::Arc { entity, center, radius, start_angle, end_angle, dashed } => {
+                arc(body, fx, layer, entity, *center, *radius, *start_angle, *end_angle, *dashed);
+            }
+            ClippedPrim::Circle { entity, center, radius, .. } => {
+                circle(body, fx, layer, entity, *center, *radius);
+            }
+            ClippedPrim::Polygon { entity, pts, filled } => {
+                if pts.len() < 3 {
+                    continue;
+                }
+                closed_polyline(body, fx, layer, entity, pts);
+                if *filled {
+                    for i in 1..(pts.len() - 1) {
+                        entity_head(body, fx, "SOLID", layer, "AcDbTrace");
+                        body.point(10, pts[0]);
+                        body.point(11, pts[i]);
+                        body.point(12, pts[i + 1]);
+                        body.point(13, pts[i + 1]);
+                        xdata(body, entity);
+                    }
+                }
+            }
+            ClippedPrim::Fill { entity, rings, .. } => {
+                for ring in rings {
+                    if ring.len() >= 3 {
+                        closed_polyline(body, fx, layer, entity, ring);
+                    }
+                }
+            }
+            ClippedPrim::Text { entity, at, text, height_mm, anchor, rotation } => {
+                mtext_item(body, fx, layer, entity, *at, text, *height_mm, *anchor, *rotation);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2133,5 +2715,66 @@ mod tests {
             title: vec![],
         };
         assert!(matches!(compose_sheet(&doc, &model, &oob), Err(SheetError::Overlap(m)) if m.contains("outside sheet bounds")));
+    }
+
+    #[test]
+    fn forwards_grid_symbol_and_annotation_layers_in_sheet() {
+        let mut ops = Vec::new();
+        create(&mut ops, "S0", "Site", &[("name", Value::Text("Plot".into())), ("display_units", Value::Text("mm".into()))]);
+        create(&mut ops, "L0", "Level", &[("elevation", n(0.0))]);
+        create(&mut ops, "M_CONC", "Material", &[("name", Value::Text("concrete".into()))]);
+        create(&mut ops, "WT", "WallType", &[("layer_thickness", Value::List(vec![n(0.2)])), ("layer_material", Value::List(vec![r("M_CONC")]))]);
+        create(&mut ops, "W_S", "Wall", &[("level", r("L0")), ("x1", n(0.0)), ("y1", n(0.0)), ("x2", n(6.0)), ("y2", n(0.0)), ("height", n(3.0)), ("type", r("WT"))]);
+        create(&mut ops, "W_E", "Wall", &[("level", r("L0")), ("x1", n(6.0)), ("y1", n(0.0)), ("x2", n(6.0)), ("y2", n(5.0)), ("height", n(3.0)), ("type", r("WT"))]);
+        create(&mut ops, "W_N", "Wall", &[("level", r("L0")), ("x1", n(6.0)), ("y1", n(5.0)), ("x2", n(0.0)), ("y2", n(5.0)), ("height", n(3.0)), ("type", r("WT"))]);
+        create(&mut ops, "W_W", "Wall", &[("level", r("L0")), ("x1", n(0.0)), ("y1", n(5.0)), ("x2", n(0.0)), ("y2", n(0.0)), ("height", n(3.0)), ("type", r("WT"))]);
+        create(
+            &mut ops,
+            "D1",
+            "Opening",
+            &[
+                ("host", r("W_S")),
+                ("kind", Value::Text("door".into())),
+                ("offset", n(1.0)),
+                ("sill", n(0.0)),
+                ("width", n(0.9)),
+                ("height", n(2.1)),
+                ("swing", Value::Text("left_in".into())),
+            ],
+        );
+        create(&mut ops, "SP1", "Space", &[("level", r("L0")), ("x", n(2.5)), ("y", n(2.5)), ("name", Value::Text("Living Room".into())), ("use", Value::Text("living".into()))]);
+        create(&mut ops, "G_A", "Grid", &[("label", Value::Text("A".into())), ("x1", n(0.0)), ("y1", n(-1.0)), ("x2", n(0.0)), ("y2", n(6.0))]);
+        let mut doc = Document::new();
+        for op in ops {
+            doc.apply(op).unwrap();
+        }
+        let model = Model::compile(&doc);
+        let spec = SheetSpec {
+            size: SheetSize::A3,
+            viewports: vec![ViewportSpec {
+                view: "plan:L0@1.2".into(),
+                scale: ViewportScale::Fixed(50.0),
+                title: Some("Plan".into()),
+                x: 15.0,
+                y: 50.0,
+                w: 220.0,
+                h: 220.0,
+            }],
+            title: vec![("project".into(), "V2 Sheet".into())],
+        };
+        let sheet = compose_sheet(&doc, &model, &spec).unwrap();
+        assert!(!sheet.viewports[0].grid_prims.is_empty());
+        assert!(!sheet.viewports[0].symbol_prims.is_empty());
+        assert!(!sheet.viewports[0].annotation_prims.is_empty());
+
+        let svg = to_svg(&sheet);
+        assert!(svg.contains("id=\"vp0-GRID\"") && svg.contains("id=\"vp0-SYMBOL\"") && svg.contains("id=\"vp0-ANNOTATION\""));
+        assert!(svg.contains("Living Room") && svg.contains("m²") && svg.contains("A"));
+
+        let pdf = String::from_utf8_lossy(&to_pdf(&sheet)).into_owned();
+        assert!(pdf.contains("/OC /GRID BDC") && pdf.contains("/OC /SYMBOL BDC") && pdf.contains("Living Room"));
+
+        let dxf = to_dxf(&sheet);
+        assert!(dxf.contains("\nGRID\n") && dxf.contains("\nSYMBOL\n") && dxf.contains("\nARC\n") && dxf.contains("Living Room"));
     }
 }
