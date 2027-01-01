@@ -624,6 +624,11 @@ fn vs_cap(@location(0) pos: vec3<f32>) -> CapVsOut {
     return out;
 }
 
+struct Cap1xOut {
+    @location(0) color: vec4<f32>,
+    @location(1) id: vec4<u32>,
+};
+
 @fragment
 fn fs_cap() -> @location(0) vec4<f32> {
     // Alpha = 128/255 (~0.502) marks unlit section-box cap pixels for the composite pass.
@@ -631,7 +636,16 @@ fn fs_cap() -> @location(0) vec4<f32> {
 }
 
 @fragment
-fn fs_cap_depth() {
+fn fs_cap_1x() -> Cap1xOut {
+    var out: Cap1xOut;
+    out.color = vec4<f32>(u.cap_color.rgb, 128.0 / 255.0);
+    out.id = vec4<u32>(0u, 0u, 0u, 0u);
+    return out;
+}
+
+@fragment
+fn fs_cap_depth_id() -> @location(0) vec4<u32> {
+    return vec4<u32>(0u, 0u, 0u, 0u);
 }
 "#;
 
@@ -681,9 +695,6 @@ fn view_pos_from_depth(uv: vec2<f32>, depth: f32) -> vec3<f32> {
 }
 
 fn sky_color_srgb(uv: vec2<f32>) -> vec3<f32> {
-    if (u.flags.w > 0.5) {
-        return u.bg_color.rgb;
-    }
     let ndc_x = uv.x * 2.0 - 1.0;
     let ndc_y = 1.0 - uv.y * 2.0;
     var dir = u.cam_fwd.xyz;
@@ -704,6 +715,9 @@ fn sky_color_srgb(uv: vec2<f32>) -> vec3<f32> {
     let ground = vec3<f32>(0.68, 0.71, 0.75);
     if (dir.z >= 0.0) {
         return mix(horizon, zenith, pow(clamp(dir.z, 0.0, 1.0), 0.7));
+    }
+    if (u.flags.w > 0.5) {
+        return horizon * 0.98;
     }
     return mix(horizon * 0.96, ground, clamp(-dir.z * 2.2, 0.0, 1.0));
 }
@@ -735,7 +749,7 @@ fn fs_composite(@builtin(position) frag_coord: vec4<f32>) -> @location(0) vec4<f
     }
 
     // Section-box cap pixel (flat unlit, no SSAO, no edge darkening).
-    if (base.a >= 0.25 && base.a < 0.75 && id_c == 0u) {
+    if (depth < 0.99999 && base.a >= 0.25 && base.a < 0.75 && id_c == 0u) {
         return vec4<f32>(base.rgb, 1.0);
     }
 
@@ -873,21 +887,14 @@ fn fs_composite(@builtin(position) frag_coord: vec4<f32>) -> @location(0) vec4<f
 }
 "#;
 
-/// Material-grouped opaque sub-range `(mat_id, index_start, index_count)` inside a mesh `ibuf`.
-#[derive(Clone, Copy)]
-struct OpaqueSubRange {
-    mat_id: u32,
-    start: u32,
-    count: u32,
-}
-
 struct GpuMeshBuffer {
     vbuf: wgpu::Buffer,
     ibuf: wgpu::Buffer,
     inst_buf: wgpu::Buffer,
     inst_cap: u32,
     opaque_count: u32,
-    opaque_ranges: Vec<OpaqueSubRange>,
+    primary_mat_id: u32,
+    is_closed: bool,
     trans_range: Option<(u32, u32)>,
     shadow: Vec<InstanceData>,
     tail_cluster: Option<u32>,
@@ -1396,9 +1403,26 @@ impl GpuRenderer {
             blend: None,
             write_mask: wgpu::ColorWrites::ALL,
         })];
-        let cap_1x_pipeline = mk_cap_pipeline("cap-1x-pipeline", msaa_1, "fs_cap", &cap_color_targets);
+        let cap_1x_color_targets = [
+            Some(wgpu::ColorTargetState {
+                format: COLOR_FORMAT,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            }),
+            Some(wgpu::ColorTargetState {
+                format: ID_FORMAT,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            }),
+        ];
+        let cap_depth_targets = [Some(wgpu::ColorTargetState {
+            format: ID_FORMAT,
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+        })];
+        let cap_1x_pipeline = mk_cap_pipeline("cap-1x-pipeline", msaa_1, "fs_cap_1x", &cap_1x_color_targets);
         let cap_msaa_pipeline = mk_cap_pipeline("cap-msaa-pipeline", msaa_n, "fs_cap", &cap_color_targets);
-        let cap_depth_1x_pipeline = mk_cap_pipeline("cap-depth-1x-pipeline", msaa_1, "fs_cap_depth", &[]);
+        let cap_depth_1x_pipeline = mk_cap_pipeline("cap-depth-1x-pipeline", msaa_1, "fs_cap_depth_id", &cap_depth_targets);
 
         let glass_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("glass-pipeline"),
@@ -1842,11 +1866,12 @@ impl GpuRenderer {
                 gpu.cap_ranges[active_caps].clear();
                 coalesce_cluster_ranges(&gpu.clusters, &mut vis_clusters, &mut gpu.cap_ranges[active_caps]);
 
-                // Collect distinct opaque materials present in meshes straddling this cap plane.
+                // Collect distinct primary opaque materials of closed meshes straddling this cap plane.
                 let mut cap_mats = BTreeSet::new();
                 for &(mesh_id, _, _) in &gpu.cap_ranges[active_caps] {
-                    for sr in &gpu.meshes[mesh_id as usize].opaque_ranges {
-                        cap_mats.insert(sr.mat_id);
+                    let gm = &gpu.meshes[mesh_id as usize];
+                    if gm.is_closed && gm.opaque_count > 0 {
+                        cap_mats.insert(gm.primary_mat_id);
                     }
                 }
                 for mat_id in cap_mats {
@@ -2200,7 +2225,7 @@ impl GpuRenderer {
                     });
                     pass.set_pipeline(&self.stencil_msaa_pipeline);
                     pass.set_bind_group(0, &t.geom_noshadow_bg, &dyn_off);
-                    draw_material_ranges(&mut pass, &gpu.meshes, &gpu.cap_ranges[cd.face_idx], cd.mat_id);
+                    draw_closed_primary_material_ranges(&mut pass, &gpu.meshes, &gpu.cap_ranges[cd.face_idx], cd.mat_id);
                 }
                 {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2236,7 +2261,7 @@ impl GpuRenderer {
                     pass.set_index_buffer(t.cap_ib.slice(..), wgpu::IndexFormat::Uint16);
                     pass.draw_indexed(0..6, 0, 0..1);
                 }
-                // Stamp cap depth into the 1× depth buffer so composite & glass respect cut faces.
+                // Stamp cap depth and clear ID into the 1× buffers so composite & glass respect cut faces.
                 {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("stencil-1x-cap-depth"),
@@ -2258,12 +2283,20 @@ impl GpuRenderer {
                     });
                     pass.set_pipeline(&self.stencil_1x_pipeline);
                     pass.set_bind_group(0, &t.geom_noshadow_bg, &dyn_off);
-                    draw_material_ranges(&mut pass, &gpu.meshes, &gpu.cap_ranges[cd.face_idx], cd.mat_id);
+                    draw_closed_primary_material_ranges(&mut pass, &gpu.meshes, &gpu.cap_ranges[cd.face_idx], cd.mat_id);
                 }
                 {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("cap-depth-1x-pass"),
-                        color_attachments: &[],
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &t.id_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
                         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                             view: &t.depth_stencil_view,
                             depth_ops: Some(wgpu::Operations {
@@ -2308,20 +2341,31 @@ impl GpuRenderer {
                     });
                     pass.set_pipeline(&self.stencil_1x_pipeline);
                     pass.set_bind_group(0, &t.geom_noshadow_bg, &dyn_off);
-                    draw_material_ranges(&mut pass, &gpu.meshes, &gpu.cap_ranges[cd.face_idx], cd.mat_id);
+                    draw_closed_primary_material_ranges(&mut pass, &gpu.meshes, &gpu.cap_ranges[cd.face_idx], cd.mat_id);
                 }
                 {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("cap-1x-pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &t.color_view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
+                        color_attachments: &[
+                            Some(wgpu::RenderPassColorAttachment {
+                                view: &t.color_view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            }),
+                            Some(wgpu::RenderPassColorAttachment {
+                                view: &t.id_view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            }),
+                        ],
                         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                             view: &t.depth_stencil_view,
                             depth_ops: Some(wgpu::Operations {
@@ -2510,7 +2554,7 @@ fn build_mesh_geometry(
     device: &wgpu::Device,
     scene: &RenderScene,
     mesh_id: u32,
-) -> (wgpu::Buffer, wgpu::Buffer, u32, Vec<OpaqueSubRange>, Option<(u32, u32)>) {
+) -> (wgpu::Buffer, wgpu::Buffer, u32, u32, bool, Option<(u32, u32)>) {
     let pos = scene.mesh_positions(mesh_id);
     let idx = scene.mesh_indices(mesh_id);
     let tri_mats = scene.mesh_triangle_materials(mesh_id);
@@ -2530,12 +2574,17 @@ fn build_mesh_geometry(
             contents: bytemuck::cast_slice(&dummy_idx),
             usage: wgpu::BufferUsages::INDEX,
         });
-        return (vbuf, ibuf, 0, Vec::new(), None);
+        return (vbuf, ibuf, 0, 0, false, None);
     }
 
     let nv = pos.len() / 3;
     let mut accum_n = vec![[0.0f32; 3]; nv];
-    for tri in idx.chunks_exact(3) {
+    let op_start_tri = (opaque_range.start / 3) as usize;
+    let op_end_tri = (opaque_range.end / 3) as usize;
+    let mut net_normal = [0.0f64; 3];
+    let mut total_area2 = 0.0f64;
+    let mut area_by_mat: BTreeMap<u32, f64> = BTreeMap::new();
+    for (ti, tri) in idx.chunks_exact(3).enumerate() {
         let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
         let p0 = [pos[3 * i0], pos[3 * i0 + 1], pos[3 * i0 + 2]];
         let p1 = [pos[3 * i1], pos[3 * i1 + 1], pos[3 * i1 + 2]];
@@ -2549,7 +2598,26 @@ fn build_mesh_geometry(
             accum_n[vi][1] += fnrm[1];
             accum_n[vi][2] += fnrm[2];
         }
+        if ti >= op_start_tri && ti < op_end_tri {
+            let nx = fnrm[0] as f64;
+            let ny = fnrm[1] as f64;
+            let nz = fnrm[2] as f64;
+            let a2 = (nx * nx + ny * ny + nz * nz).sqrt();
+            net_normal[0] += nx;
+            net_normal[1] += ny;
+            net_normal[2] += nz;
+            total_area2 += a2;
+            let mat_id = tri_mats.get(ti).copied().unwrap_or(0);
+            *area_by_mat.entry(mat_id).or_insert(0.0) += a2;
+        }
     }
+    let net_norm = (net_normal[0] * net_normal[0] + net_normal[1] * net_normal[1] + net_normal[2] * net_normal[2]).sqrt();
+    let is_closed = total_area2 > 1e-12 && net_norm <= 1e-4 * total_area2;
+    let primary_mat_id = area_by_mat
+        .into_iter()
+        .max_by(|&(m1, a1), &(m2, a2)| a1.total_cmp(&a2).then_with(|| m2.cmp(&m1)))
+        .map(|(m, _)| m)
+        .unwrap_or(0);
     let normals: Vec<[f32; 3]> = accum_n.into_iter().map(normalize3_f32).collect();
 
     // Split vertices by `(orig_vi, mat_id)` so every triangle carries its exact material ID
@@ -2569,9 +2637,6 @@ fn build_mesh_geometry(
         })
     };
 
-    // Group opaque triangles by `mat_id` so per-material stencil caps draw exact sub-ranges.
-    let op_start_tri = (opaque_range.start / 3) as usize;
-    let op_end_tri = (opaque_range.end / 3) as usize;
     let mut by_mat: BTreeMap<u32, Vec<[u32; 3]>> = BTreeMap::new();
     for t in op_start_tri..op_end_tri.min(idx.len() / 3) {
         let mat_id = tri_mats.get(t).copied().unwrap_or(0);
@@ -2584,14 +2649,10 @@ fn build_mesh_geometry(
     }
 
     let mut indices_out: Vec<u32> = Vec::with_capacity(idx.len());
-    let mut opaque_ranges: Vec<OpaqueSubRange> = Vec::with_capacity(by_mat.len());
-    for (mat_id, tris) in by_mat {
-        let start = indices_out.len() as u32;
+    for (_, tris) in by_mat {
         for tri in tris {
             indices_out.extend_from_slice(&tri);
         }
-        let count = (indices_out.len() as u32) - start;
-        opaque_ranges.push(OpaqueSubRange { mat_id, start, count });
     }
     let opaque_count = indices_out.len() as u32;
 
@@ -2626,7 +2687,7 @@ fn build_mesh_geometry(
         contents: bytemuck::cast_slice(&indices_out),
         usage: wgpu::BufferUsages::INDEX,
     });
-    (vbuf, ibuf, opaque_count, opaque_ranges, trans_range)
+    (vbuf, ibuf, opaque_count, primary_mat_id, is_closed, trans_range)
 }
 
 fn create_mesh_buffer(
@@ -2637,7 +2698,7 @@ fn create_mesh_buffer(
 ) -> GpuMeshBuffer {
     let inst_stride = std::mem::size_of::<InstanceData>() as u64;
     let cap = init_cap.max(1);
-    let (vbuf, ibuf, opaque_count, opaque_ranges, trans_range) =
+    let (vbuf, ibuf, opaque_count, primary_mat_id, is_closed, trans_range) =
         build_mesh_geometry(device, scene, mesh_id);
     let inst_buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("empty-mesh-inst"),
@@ -2651,7 +2712,8 @@ fn create_mesh_buffer(
         inst_buf,
         inst_cap: cap as u32,
         opaque_count,
-        opaque_ranges,
+        primary_mat_id,
+        is_closed,
         trans_range,
         shadow: Vec::new(),
         tail_cluster: None,
@@ -2763,7 +2825,7 @@ impl GpuScene {
 
         let dummy_inst = [InstanceData::zeroed()];
         for (mesh_id, mut list) in per_mesh.into_iter().enumerate() {
-            let (vbuf, ibuf, opaque_count, opaque_ranges, trans_range) =
+            let (vbuf, ibuf, opaque_count, primary_mat_id, is_closed, trans_range) =
                 build_mesh_geometry(device, scene, mesh_id as u32);
             if list.is_empty() || (opaque_count == 0 && trans_range.is_none()) {
                 let inst_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -2777,7 +2839,8 @@ impl GpuScene {
                     inst_buf,
                     inst_cap: 1,
                     opaque_count,
-                    opaque_ranges,
+                    primary_mat_id,
+                    is_closed,
                     trans_range,
                     shadow: Vec::new(),
                     tail_cluster: None,
@@ -2832,7 +2895,8 @@ impl GpuScene {
                 inst_buf,
                 inst_cap,
                 opaque_count,
-                opaque_ranges,
+                primary_mat_id,
+                is_closed,
                 trans_range,
                 shadow: inst_data,
                 tail_cluster: last_ci,
@@ -3148,7 +3212,7 @@ fn draw_opaque_ranges<'a>(
     }
 }
 
-fn draw_material_ranges<'a>(
+fn draw_closed_primary_material_ranges<'a>(
     pass: &mut wgpu::RenderPass<'a>,
     meshes: &'a [GpuMeshBuffer],
     ranges: &[(u32, u32, u32)],
@@ -3157,10 +3221,7 @@ fn draw_material_ranges<'a>(
     let mut bound_mesh: Option<u32> = None;
     for &(mesh_id, start, end) in ranges {
         let m = &meshes[mesh_id as usize];
-        let Some(sr) = m.opaque_ranges.iter().find(|r| r.mat_id == mat_id) else {
-            continue;
-        };
-        if sr.count == 0 || start >= end {
+        if !m.is_closed || m.primary_mat_id != mat_id || m.opaque_count == 0 || start >= end {
             continue;
         }
         if bound_mesh != Some(mesh_id) {
@@ -3169,7 +3230,7 @@ fn draw_material_ranges<'a>(
             pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
             bound_mesh = Some(mesh_id);
         }
-        pass.draw_indexed(sr.start..(sr.start + sr.count), 0, start..end);
+        pass.draw_indexed(0..m.opaque_count, 0, start..end);
     }
 }
 

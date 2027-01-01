@@ -17,11 +17,13 @@ use crate::drawing::{self, ViewQuery};
 use crate::material::MaterialTable;
 use crate::query::{
     extension_geometries, DimensionsForInput, ElementIdsInput, ElementSolid, EntitySet,
-    ExtensionGeometries, IsDefinitionShapeInput, OpeningsOfInput, Record, RoofPlanesOfInput,
-    SlabOpeningsOfInput, SolidIdsInput, StairFlightsOfInput, StairLandingsOfInput, WallJoinsOfInput,
-    WallLayers, DRAWN_KINDS, ELEMENT_KINDS,
+    ExtensionGeometries, GlobalKindInput, IsDefinitionShapeInput, KindOnLevelInput, OpeningsOfInput,
+    Record, RoofPlanesOfInput, SlabOpeningsOfInput, SolidIdsInput, StairFlightsOfInput,
+    StairLandingsOfInput, WallJoinsOfInput, WallLayers, DRAWN_KINDS, ELEMENT_KINDS,
 };
 use crate::{entity_name, Element, Model, WallJoins};
+
+const GLOBAL_KINDS: [&str; 4] = ["Site", "Grid", "Scene", "Level"];
 
 /// What one [`Session::apply`] or [`Session::set_kinds`] recomputed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -39,6 +41,7 @@ pub struct RecomputeStats {
 struct EntityMeta {
     name: String,
     kind: String,
+    levels: Vec<EntityId>,
     opening_host: Option<EntityId>,
     slab_opening_host: Option<EntityId>,
     roof_plane_roof: Option<EntityId>,
@@ -50,6 +53,24 @@ struct EntityMeta {
 
 impl EntityMeta {
     fn of(e: &Entity) -> Self {
+        let mut levels = Vec::new();
+        match e.kind.as_str() {
+            "Wall" | "Slab" | "Furniture" | "Space" => {
+                if let Some(Value::Ref(l)) = e.props.get("level") {
+                    levels.push(*l);
+                }
+            }
+            "Stair" => {
+                for key in ["base", "top"] {
+                    if let Some(Value::Ref(l)) = e.props.get(key) {
+                        levels.push(*l);
+                    }
+                }
+                levels.sort();
+                levels.dedup();
+            }
+            _ => {}
+        }
         let host = match e.props.get("host") {
             Some(Value::Ref(h)) => Some(*h),
             _ => None,
@@ -89,6 +110,7 @@ impl EntityMeta {
         Self {
             name: entity_name(e),
             kind: e.kind.clone(),
+            levels,
             opening_host,
             slab_opening_host,
             roof_plane_roof,
@@ -434,6 +456,7 @@ pub struct Session {
     /// Incrementally maintained entity metadata and sorted indices.
     meta: HashMap<EntityId, EntityMeta>,
     by_kind: BTreeMap<String, BTreeSet<(String, EntityId)>>,
+    by_kind_level: HashMap<(String, EntityId), BTreeSet<(String, EntityId)>>,
     openings: HashMap<EntityId, BTreeSet<(String, EntityId)>>,
     slab_openings: HashMap<EntityId, BTreeSet<(String, EntityId)>>,
     roof_planes: HashMap<EntityId, BTreeSet<(String, EntityId)>>,
@@ -480,6 +503,7 @@ impl Session {
             views: Vec::new(),
             meta: HashMap::new(),
             by_kind: BTreeMap::new(),
+            by_kind_level: HashMap::new(),
             openings: HashMap::new(),
             slab_openings: HashMap::new(),
             roof_planes: HashMap::new(),
@@ -625,6 +649,8 @@ impl Session {
         let mut dirty_stair_landings: HashSet<EntityId> = HashSet::new();
         let mut dirty_dims: HashSet<String> = HashSet::new();
         let mut dirty_def_shapes: HashSet<EntityId> = HashSet::new();
+        let mut dirty_kind_levels: HashSet<(String, EntityId)> = HashSet::new();
+        let mut dirty_global_kinds: HashSet<String> = HashSet::new();
         let mut dirty_walls: HashSet<EntityId> = HashSet::new();
         let mut ids_dirty = force_ids;
         let mut membership_dirty = false;
@@ -645,6 +671,19 @@ impl Session {
             if let Some(old) = old_meta {
                 if let Some(set) = self.by_kind.get_mut(&old.kind) {
                     set.remove(&(old.name.clone(), id));
+                }
+                if GLOBAL_KINDS.contains(&old.kind.as_str()) {
+                    dirty_global_kinds.insert(old.kind.clone());
+                }
+                for lvl in &old.levels {
+                    let key = (old.kind.clone(), *lvl);
+                    if let Some(set) = self.by_kind_level.get_mut(&key) {
+                        set.remove(&(old.name.clone(), id));
+                        if set.is_empty() {
+                            self.by_kind_level.remove(&key);
+                        }
+                    }
+                    dirty_kind_levels.insert(key);
                 }
                 if let Some(h) = old.opening_host {
                     if let Some(set) = self.openings.get_mut(&h) {
@@ -716,6 +755,14 @@ impl Session {
 
             if let Some(new) = new_meta {
                 self.by_kind.entry(new.kind.clone()).or_default().insert((new.name.clone(), id));
+                if GLOBAL_KINDS.contains(&new.kind.as_str()) {
+                    dirty_global_kinds.insert(new.kind.clone());
+                }
+                for lvl in &new.levels {
+                    let key = (new.kind.clone(), *lvl);
+                    self.by_kind_level.entry(key.clone()).or_default().insert((new.name.clone(), id));
+                    dirty_kind_levels.insert(key);
+                }
                 if let Some(h) = new.opening_host {
                     self.openings.entry(h).or_default().insert((new.name.clone(), id));
                     dirty_openings.insert(h);
@@ -755,6 +802,18 @@ impl Session {
 
         if membership_dirty {
             self.db.set::<EntitySet>(&(), Some(self.doc.entities().map(|e| e.id).collect()));
+        }
+        for key in dirty_kind_levels {
+            let v = self.by_kind_level.get(&key).map(|s| s.iter().cloned().collect());
+            self.db.set::<KindOnLevelInput>(&key, v);
+        }
+        for kind in dirty_global_kinds {
+            let v = self
+                .by_kind
+                .get(&kind)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.iter().cloned().collect());
+            self.db.set::<GlobalKindInput>(&kind, v);
         }
         for h in dirty_openings {
             let v = self.openings.get(&h).map(|s| s.iter().map(|&(_, id)| id).collect());

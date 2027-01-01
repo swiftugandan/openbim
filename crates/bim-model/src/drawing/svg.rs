@@ -47,6 +47,7 @@ pub fn to_svg(drawing: &Drawing) -> String {
         let solid_common = format!("stroke-width=\"{sw}\"");
         for it in drawing.items.iter().filter(|it| it.layer == layer) {
             let ent = escape(&it.entity);
+            let ea = entity_attr(&ent);
             match &it.shape {
                 Shape::Region(rings) => {
                     let mut d = String::new();
@@ -57,7 +58,7 @@ pub fn to_svg(drawing: &Drawing) -> String {
                         }
                         d.push_str("Z ");
                     }
-                    let _ = writeln!(s, "<path data-entity=\"{ent}\" {common} fill-rule=\"evenodd\" d=\"{}\"/>", d.trim_end());
+                    let _ = writeln!(s, "<path{ea} {common} fill-rule=\"evenodd\" d=\"{}\"/>", d.trim_end());
                 }
                 Shape::Lines(segs) => {
                     let mut d = String::new();
@@ -66,7 +67,7 @@ pub fn to_svg(drawing: &Drawing) -> String {
                         let _ = write!(d, "M{} {} L{} {} ", num(a[0]), num(a[1]), num(b[0]), num(b[1]));
                     }
                     if !d.is_empty() {
-                        let _ = writeln!(s, "<path data-entity=\"{ent}\" {common} d=\"{}\"/>", d.trim_end());
+                        let _ = writeln!(s, "<path{ea} {common} d=\"{}\"/>", d.trim_end());
                     }
                 }
                 Shape::Arc { center, radius, start_angle, end_angle, dashed } => {
@@ -87,7 +88,7 @@ pub fn to_svg(drawing: &Drawing) -> String {
                         };
                         let _ = writeln!(
                             s,
-                            "<circle data-entity=\"{ent}\" {solid_common}{fill_attr} cx=\"{}\" cy=\"{}\" r=\"{}\"/>",
+                            "<circle{ea} {solid_common}{fill_attr} cx=\"{}\" cy=\"{}\" r=\"{}\"/>",
                             num(c[0]),
                             num(c[1]),
                             num(r_mm)
@@ -107,7 +108,7 @@ pub fn to_svg(drawing: &Drawing) -> String {
                         let fill_col = color.as_deref().unwrap_or("#d9d9d9");
                         let _ = writeln!(
                             s,
-                            "<path data-entity=\"{ent}\" {solid_common} fill=\"{}\" fill-rule=\"evenodd\" d=\"{}\"/>",
+                            "<path{ea} {solid_common} fill=\"{}\" fill-rule=\"evenodd\" d=\"{}\"/>",
                             escape(fill_col),
                             d.trim_end()
                         );
@@ -151,7 +152,7 @@ pub fn to_svg(drawing: &Drawing) -> String {
                                     };
                                     let _ = writeln!(
                                         s,
-                                        "<circle data-entity=\"{ent}\" {solid_common}{fill_attr} cx=\"{}\" cy=\"{}\" r=\"{}\"/>",
+                                        "<circle{ea} {solid_common}{fill_attr} cx=\"{}\" cy=\"{}\" r=\"{}\"/>",
                                         num(c[0]),
                                         num(c[1]),
                                         num(r_mm)
@@ -169,7 +170,7 @@ pub fn to_svg(drawing: &Drawing) -> String {
                                     let fill_attr = if *filled { " fill=\"#000\"" } else { "" };
                                     let _ = writeln!(
                                         s,
-                                        "<path data-entity=\"{ent}\" {solid_common}{fill_attr} d=\"{pd}\"/>"
+                                        "<path{ea} {solid_common}{fill_attr} d=\"{pd}\"/>"
                                     );
                                 }
                             }
@@ -179,7 +180,7 @@ pub fn to_svg(drawing: &Drawing) -> String {
                         }
                     }
                     if !line_d.is_empty() {
-                        let _ = writeln!(s, "<path data-entity=\"{ent}\" {solid_common} d=\"{}\"/>", line_d.trim_end());
+                        let _ = writeln!(s, "<path{ea} {solid_common} d=\"{}\"/>", line_d.trim_end());
                     }
                 }
             }
@@ -187,13 +188,14 @@ pub fn to_svg(drawing: &Drawing) -> String {
         if layer == Layer::Symbol && !drawing.symbols.is_empty() {
             for (ent_name, segs) in &drawing.symbols {
                 let ent = escape(ent_name);
+                let ea = entity_attr(&ent);
                 let mut d = String::new();
                 for seg in segs {
                     let (a, b) = (paper(seg[0]), paper(seg[1]));
                     let _ = write!(d, "M{} {} L{} {} ", num(a[0]), num(a[1]), num(b[0]), num(b[1]));
                 }
                 if !d.is_empty() {
-                    let _ = writeln!(s, "<path data-entity=\"{ent}\" {solid_common} d=\"{}\"/>", d.trim_end());
+                    let _ = writeln!(s, "<path{ea} {solid_common} d=\"{}\"/>", d.trim_end());
                 }
             }
         }
@@ -204,15 +206,16 @@ pub fn to_svg(drawing: &Drawing) -> String {
 }
 
 fn write_svg_dim(s: &mut String, ent: &str, common: &str, marks: &super::paper::DimMarks, text: &str) {
+    let ea = entity_attr(ent);
     let mut d = String::new();
     for [p, q] in &marks.segments {
         let _ = write!(d, "M{} {} L{} {} ", num(p[0]), num(p[1]), num(q[0]), num(q[1]));
     }
-    let _ = writeln!(s, "<path data-entity=\"{ent}\" {common} d=\"{}\"/>", d.trim_end());
+    let _ = writeln!(s, "<path{ea} {common} d=\"{}\"/>", d.trim_end());
     let m = marks.text_at;
     let _ = writeln!(
         s,
-        "<text data-entity=\"{ent}\" x=\"{}\" y=\"{}\" font-size=\"{}\" font-family=\"sans-serif\" text-anchor=\"middle\" fill=\"#000\" stroke=\"none\">{}</text>",
+        "<text{ea} x=\"{}\" y=\"{}\" font-size=\"{}\" font-family=\"sans-serif\" text-anchor=\"middle\" fill=\"#000\" stroke=\"none\">{}</text>",
         num(m[0]),
         num(m[1]),
         num(TEXT),
@@ -230,6 +233,7 @@ fn write_svg_arc(
     start_angle: f64,
     end_angle: f64,
 ) {
+    let ea = entity_attr(ent);
     let r = radius.abs();
     let r_mm = r * frame.scale;
     if !(r_mm > 1e-6) {
@@ -240,7 +244,7 @@ fn write_svg_arc(
         let c = frame.down(center);
         let _ = writeln!(
             s,
-            "<circle data-entity=\"{ent}\" {style} cx=\"{}\" cy=\"{}\" r=\"{}\"/>",
+            "<circle{ea} {style} cx=\"{}\" cy=\"{}\" r=\"{}\"/>",
             num(c[0]),
             num(c[1]),
             num(r_mm)
@@ -254,7 +258,7 @@ fn write_svg_arc(
     let sweep_flag = if sweep >= 0.0 { 0 } else { 1 };
     let _ = writeln!(
         s,
-        "<path data-entity=\"{ent}\" {style} d=\"M{} {} A{} {} 0 {large_arc} {sweep_flag} {} {}\"/>",
+        "<path{ea} {style} d=\"M{} {} A{} {} 0 {large_arc} {sweep_flag} {} {}\"/>",
         num(p0[0]),
         num(p0[1]),
         num(r_mm),
@@ -274,6 +278,7 @@ fn write_svg_text(
     rotation: f64,
     middle_baseline: bool,
 ) {
+    let ea = entity_attr(ent);
     let svg_anchor = match anchor {
         TextAnchor::Left => "start",
         TextAnchor::Center => "middle",
@@ -287,12 +292,20 @@ fn write_svg_text(
     };
     let _ = writeln!(
         s,
-        "<text data-entity=\"{ent}\" x=\"{}\" y=\"{}\" font-size=\"{}\" font-family=\"sans-serif\" text-anchor=\"{svg_anchor}\"{baseline}{rot_attr} fill=\"#000\" stroke=\"none\">{}</text>",
+        "<text{ea} x=\"{}\" y=\"{}\" font-size=\"{}\" font-family=\"sans-serif\" text-anchor=\"{svg_anchor}\"{baseline}{rot_attr} fill=\"#000\" stroke=\"none\">{}</text>",
         num(at[0]),
         num(at[1]),
         num(height_mm),
         escape(text)
     );
+}
+
+fn entity_attr(ent: &str) -> String {
+    if ent.is_empty() {
+        String::new()
+    } else {
+        format!(" data-entity=\"{ent}\"")
+    }
 }
 
 fn escape(s: &str) -> String {

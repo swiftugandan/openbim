@@ -913,7 +913,7 @@ pub(crate) fn collect_vertical_annotations(
             ];
             out.push(Item {
                 layer: Layer::Annotation,
-                entity: name,
+                entity: String::new(),
                 shape: Shape::Symbol {
                     symbol_type: "level_datum".into(),
                     origin: [mark_u, z],

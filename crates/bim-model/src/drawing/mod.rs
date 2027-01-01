@@ -50,6 +50,7 @@ pub use rooms::space_rooms;
 pub mod svg;
 mod symbology;
 
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use bim_doc::{Document, Entity, EntityId, Value};
@@ -63,7 +64,10 @@ pub use ir::{
 };
 
 use crate::build::Cx;
-use crate::query::{DimensionsForInput, ElementIdsInput, ElementSolid, KindList, Record, WallLayers};
+use crate::query::{
+    DimensionsForInput, ElementIdsInput, ElementSolid, GlobalKindInput, KindOnLevelInput,
+    OpeningsOfInput, Record, SlabOpeningsOfInput, StairFlightsOfInput, WallLayers,
+};
 use crate::{entity_name, Mesh, Model, Session};
 
 /// Paper millimetres per model metre at the default scale 1:100.
@@ -741,7 +745,7 @@ pub fn draw(doc: &Document, model: &Model, view: &View) -> Drawing {
     // Lazily construct a Session only if this view cuts and there is at least one visible Wall,
     // so per-layer wall hatches use `Session::wall_layers_by_id` without eager overhead.
     let mut layer_session: Option<Session> = None;
-    let parts: Vec<Rc<Cut>> = model
+    let mut parts_with_ids: Vec<(EntityId, Rc<Cut>)> = model
         .elements
         .iter()
         .filter(|e| {
@@ -783,9 +787,10 @@ pub fn draw(doc: &Document, model: &Model, view: &View) -> Drawing {
                 layer_refs.as_deref(),
                 &default_pat,
             )
-            .map(Rc::new)
+            .map(|c| (e.id, Rc::new(c)))
         })
         .collect();
+    let parts: Vec<Rc<Cut>> = parts_with_ids.iter().map(|(_, c)| Rc::clone(c)).collect();
 
     let mut dims: Vec<(String, EntityId)> = doc
         .entities()
@@ -819,15 +824,54 @@ pub fn draw(doc: &Document, model: &Model, view: &View) -> Drawing {
         }
         drawing.items.extend(symbology::collect_plan_items(view, &all_ents, &display_units, &get));
     } else if let Some((u_bounds, z_bounds)) = drawing_geom_uv_bounds(&drawing) {
+        let ref_levels = collect_referenced_levels(parts_with_ids.drain(..).map(|(id, _)| id), &get);
+        let mut ents: Vec<Rc<Entity>> = Vec::new();
+        for lid in ref_levels {
+            if let Some(e) = get(lid).filter(|e| e.kind == "Level") {
+                ents.push(e);
+            }
+        }
+        for e in &all_ents {
+            if e.kind == "Grid" {
+                ents.push(Rc::clone(e));
+            }
+        }
+        ents.sort_by(|a, b| entity_name(a).cmp(&entity_name(b)).then_with(|| a.id.cmp(&b.id)));
         drawing.items.extend(symbology::collect_vertical_annotations(
             view,
-            &all_ents,
+            &ents,
             Some(u_bounds),
             Some(z_bounds),
             &display_units,
         ));
     }
     drawing
+}
+
+fn collect_referenced_levels(
+    ids: impl IntoIterator<Item = EntityId>,
+    get: &impl Fn(EntityId) -> Option<Rc<Entity>>,
+) -> BTreeSet<EntityId> {
+    let mut levels = BTreeSet::new();
+    let add_level_refs = |e: &Entity, levels: &mut BTreeSet<EntityId>| {
+        for key in ["level", "base", "top"] {
+            if let Some(Value::Ref(lid)) = e.props.get(key) {
+                levels.insert(*lid);
+            }
+        }
+    };
+    for id in ids {
+        let Some(e) = get(id) else { continue };
+        add_level_refs(&e, &mut levels);
+        for key in ["stair", "roof", "host"] {
+            if let Some(Value::Ref(pid)) = e.props.get(key) {
+                if let Some(parent) = get(*pid) {
+                    add_level_refs(&parent, &mut levels);
+                }
+            }
+        }
+    }
+    levels
 }
 
 fn drawing_geom_uv_bounds(drawing: &Drawing) -> Option<((f64, f64), (f64, f64))> {
@@ -1271,41 +1315,113 @@ impl Query for ViewQuery {
     fn execute(db: &Db, text: &String) -> Self::Value {
         let view = db.get::<ViewGeometry>(text).as_ref().clone()?;
         let elem_ids = db.input::<ElementIdsInput>(&()).unwrap_or_default();
-        let parts: Vec<Rc<Cut>> =
-            elem_ids.iter().filter_map(|(_, id)| db.get::<ElementCut>(&(text.clone(), *id)).as_ref().clone()).collect();
+        let parts_with_ids: Vec<(EntityId, Rc<Cut>)> = elem_ids
+            .iter()
+            .filter_map(|(_, id)| {
+                db.get::<ElementCut>(&(text.clone(), *id))
+                    .as_ref()
+                    .clone()
+                    .map(|c| (*id, c))
+            })
+            .collect();
+        let parts: Vec<Rc<Cut>> = parts_with_ids.iter().map(|(_, c)| Rc::clone(c)).collect();
         let cx = Cx { db };
         let dim_ids = db.input::<DimensionsForInput>(&view.text).unwrap_or_default();
-        let site_ids = db.get::<KindList>(&"Site".to_string());
+        let site_ids = db.input::<GlobalKindInput>(&"Site".to_string()).unwrap_or_default();
         let sites: Vec<Rc<Entity>> = site_ids.iter().filter_map(|(_, id)| cx.get(*id)).collect();
         let display_units = symbology::display_units_from(&sites);
         let dims = symbology::dimension_items_with_units(&view, dim_ids.iter().copied(), &display_units, |id| cx.get(id));
         let mut drawing = compose(&view, &parts, dims);
         drawing.display_units = display_units.clone();
 
-        if matches!(view.kind, ViewKind::Plan { .. }) {
-            let mut kinds_to_load: Vec<&str> =
-                vec!["Opening", "Furniture", "Stair", "StairFlight", "Space", "Grid", "Scene"];
-            let space_ids = db.get::<KindList>(&"Space".to_string());
-            if !space_ids.is_empty() {
-                kinds_to_load.extend(["Wall", "Slab", "SlabOpening"]);
+        if let ViewKind::Plan { level, .. } = view.kind {
+            let mut target_levels = vec![level];
+            if let Some((ul, _)) = view.underlay {
+                if ul != level {
+                    target_levels.push(ul);
+                }
             }
-            let mut ents: Vec<Rc<Entity>> = Vec::new();
-            for k in kinds_to_load {
-                for (_, id) in db.get::<KindList>(&k.to_string()).iter() {
-                    if let Some(e) = cx.get(*id) {
-                        ents.push(e);
+            let mut wall_ids: BTreeSet<EntityId> = BTreeSet::new();
+            let mut stair_ids: BTreeSet<EntityId> = BTreeSet::new();
+            let mut cand_ids: BTreeSet<EntityId> = BTreeSet::new();
+
+            for &lvl in &target_levels {
+                for (_, id) in db.input::<KindOnLevelInput>(&("Wall".to_string(), lvl)).unwrap_or_default().iter() {
+                    wall_ids.insert(*id);
+                }
+                for (_, id) in db.input::<KindOnLevelInput>(&("Stair".to_string(), lvl)).unwrap_or_default().iter() {
+                    stair_ids.insert(*id);
+                }
+                for (_, id) in db.input::<KindOnLevelInput>(&("Furniture".to_string(), lvl)).unwrap_or_default().iter() {
+                    cand_ids.insert(*id);
+                }
+            }
+            for &(id, _) in &parts_with_ids {
+                if let Some(e) = cx.get(id) {
+                    match e.kind.as_str() {
+                        "Wall" => {
+                            wall_ids.insert(id);
+                        }
+                        "Stair" => {
+                            stair_ids.insert(id);
+                        }
+                        _ => {}
                     }
                 }
             }
+            for &wid in &wall_ids {
+                for &oid in db.input::<OpeningsOfInput>(&wid).unwrap_or_default().iter() {
+                    cand_ids.insert(oid);
+                }
+            }
+            for &sid in &stair_ids {
+                cand_ids.insert(sid);
+                for &fid in db.input::<StairFlightsOfInput>(&sid).unwrap_or_default().iter() {
+                    cand_ids.insert(fid);
+                }
+            }
+            let mut has_spaces = false;
+            for &lvl in &target_levels {
+                let sp = db.input::<KindOnLevelInput>(&("Space".to_string(), lvl)).unwrap_or_default();
+                if !sp.is_empty() {
+                    has_spaces = true;
+                    for (_, id) in sp.iter() {
+                        cand_ids.insert(*id);
+                    }
+                }
+            }
+            if has_spaces {
+                for &wid in &wall_ids {
+                    cand_ids.insert(wid);
+                }
+                for &lvl in &target_levels {
+                    for (_, sid) in db.input::<KindOnLevelInput>(&("Slab".to_string(), lvl)).unwrap_or_default().iter() {
+                        cand_ids.insert(*sid);
+                        for &soid in db.input::<SlabOpeningsOfInput>(sid).unwrap_or_default().iter() {
+                            cand_ids.insert(soid);
+                        }
+                    }
+                }
+            }
+            for k in ["Grid", "Scene"] {
+                for (_, id) in db.input::<GlobalKindInput>(&k.to_string()).unwrap_or_default().iter() {
+                    cand_ids.insert(*id);
+                }
+            }
+            let mut ents: Vec<Rc<Entity>> = cand_ids.into_iter().filter_map(|id| cx.get(id)).collect();
             ents.sort_by(|a, b| entity_name(a).cmp(&entity_name(b)).then_with(|| a.id.cmp(&b.id)));
             drawing.items.extend(symbology::collect_plan_items(&view, &ents, &display_units, &|id| cx.get(id)));
         } else if let Some((u_bounds, z_bounds)) = drawing_geom_uv_bounds(&drawing) {
+            let ref_levels = collect_referenced_levels(parts_with_ids.iter().map(|&(id, _)| id), &|id| cx.get(id));
             let mut ents: Vec<Rc<Entity>> = Vec::new();
-            for k in ["Level", "Grid"] {
-                for (_, id) in db.get::<KindList>(&k.to_string()).iter() {
-                    if let Some(e) = cx.get(*id) {
-                        ents.push(e);
-                    }
+            for lid in ref_levels {
+                if let Some(e) = cx.get(lid).filter(|e| e.kind == "Level") {
+                    ents.push(e);
+                }
+            }
+            for (_, gid) in db.input::<GlobalKindInput>(&"Grid".to_string()).unwrap_or_default().iter() {
+                if let Some(e) = cx.get(*gid) {
+                    ents.push(e);
                 }
             }
             ents.sort_by(|a, b| entity_name(a).cmp(&entity_name(b)).then_with(|| a.id.cmp(&b.id)));
