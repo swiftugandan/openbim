@@ -185,9 +185,17 @@ read_verdict() { # read_verdict <id> <branch>: 0 and the branch fetched once its
 
 bring_in() { # bring_in: squash FETCH_HEAD into the index, HEAD untouched, so gate() sees it as a session's work
   git merge -q --squash --no-commit FETCH_HEAD > /dev/null 2>&1 && return 0
-  if [ "$(git diff --name-only --diff-filter=U)" = Cargo.lock ]; then
+  local conflicts; conflicts=$(git diff --name-only --diff-filter=U | sort)
+  if [ "$conflicts" = Cargo.lock ]; then
     git checkout -q HEAD -- Cargo.lock
     cargo metadata --format-version 1 > /dev/null 2>&1 && git add Cargo.lock && return 0
+  elif [ "$conflicts" = package-lock.json ]; then
+    git checkout -q HEAD -- package-lock.json
+    npm install --package-lock-only --no-audit --no-fund > /dev/null 2>&1 && git add package-lock.json && return 0
+  elif [ "$conflicts" = "$(printf 'Cargo.lock\npackage-lock.json')" ]; then
+    git checkout -q HEAD -- Cargo.lock package-lock.json
+    cargo metadata --format-version 1 > /dev/null 2>&1 && git add Cargo.lock \
+      && npm install --package-lock-only --no-audit --no-fund > /dev/null 2>&1 && git add package-lock.json && return 0
   fi
   git reset -q --hard HEAD
   return 1

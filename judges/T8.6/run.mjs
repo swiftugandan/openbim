@@ -7,7 +7,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { oracle, CHROME, ROOT } from "../lib/oracle.mjs";
+import { oracle, CHROME, CHROME_ARGS, ROOT } from "../lib/oracle.mjs";
 import { serve, deadline, importMap } from "./serve.mjs";
 import { JudgeFail, fail, check, tid, sleep, until, ready, park, shot } from "./studio.mjs";
 import { cli } from "./peer.mjs";
@@ -39,7 +39,7 @@ const FIXTURE = [
 ];
 
 const { chromium } = await oracle("playwright-core");
-const browser = await chromium.launch({ executablePath: CHROME, headless: true, args: ["--enable-unsafe-webgpu"] });
+const browser = await chromium.launch({ executablePath: CHROME, headless: true, args: ["--enable-unsafe-webgpu", ...CHROME_ARGS] });
 const errors = [];
 let srv = null, srv2 = null;
 let code = 0;

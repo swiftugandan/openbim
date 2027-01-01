@@ -2,7 +2,7 @@
 // Loads judges/T8.1/page.html over http://localhost (WebGPU needs a secure context), builds a Model
 // from JSON ops with bim-wasm, and drives createViewport / mountThree per spec/web.md.
 // Expected pixel positions come from the closed-form pinhole projection of the scene below.
-import { oracle, CHROME, ROOT } from "../lib/oracle.mjs";
+import { oracle, CHROME, CHROME_ARGS, ROOT } from "../lib/oracle.mjs";
 import fs from "node:fs";
 import { serve, deadline, importMap } from "./serve.mjs";
 
@@ -47,7 +47,7 @@ const { chromium } = await oracle("playwright-core");
 const PAGE = fs.readFileSync(new URL("./page.html", import.meta.url), "utf8").replace("__IMPORTMAP__", importMap(ROOT));
 const srv = await serve(ROOT, { overrides: { "/judges/T8.1/page.html": { type: "text/html; charset=utf-8", body: PAGE } } });
 const base = `http://localhost:${srv.port}/judges/T8.1/page.html`;
-const browser = await chromium.launch({ executablePath: CHROME, headless: true, args: ["--enable-unsafe-webgpu"] });
+const browser = await chromium.launch({ executablePath: CHROME, headless: true, args: ["--enable-unsafe-webgpu", ...CHROME_ARGS] });
 const errors = [];
 
 async function openPage(ctxOpts = {}, init = null) {
