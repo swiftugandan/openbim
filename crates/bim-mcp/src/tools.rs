@@ -87,21 +87,61 @@ pub fn list_tools() -> Value {
             },
             {
                 "name": "render_view",
-                "description": "Render a 2D drawing view (plan, section, or elevation) as SVG.",
+                "description": "Render a 2D drawing view as SVG or a 3D PBR view as PNG.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "view": {
                             "type": "string",
-                            "description": "View string: plan:<level>@<h>, section:<x0>,<y0>,<x1>,<y1>, or elevation:<n|s|e|w>."
+                            "description": "View string: plan:<level>@<h>, section:<x0>,<y0>,<x1>,<y1>, elevation:<n|s|e|w>, or iso."
                         },
                         "format": {
                             "type": "string",
-                            "enum": ["svg"],
-                            "description": "Drawing format (only \"svg\" is supported)."
-                        }
+                            "enum": ["svg", "png"],
+                            "description": "Output format (\"svg\" or \"png\")."
+                        },
+                        "depth": { "type": "number" },
+                        "hidden": { "type": "boolean" },
+                        "discipline": { "type": "string" },
+                        "eye": { "type": "string" },
+                        "target": { "type": "string" },
+                        "size": { "type": "string" },
+                        "fov": { "type": "number" },
+                        "ortho": { "type": "number" },
+                        "sun": { "type": "string" },
+                        "style": { "type": "string", "enum": ["realistic", "clay", "technical"] },
+                        "quality": { "type": "string", "enum": ["interactive", "presentation"] },
+                        "section_box": { "type": "string" },
+                        "hide_kinds": { "type": "string" }
                     },
                     "required": ["view", "format"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "route_mep",
+                "description": "Compute orthogonal 3D waypoints for all Segments in an MepSystem matching `bim route --json`.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "system": {
+                            "type": "string",
+                            "description": "MepSystem entity id or name."
+                        },
+                        "chase": {
+                            "type": "string",
+                            "description": "Optional chase XY coordinate `x,y`."
+                        },
+                        "riser": {
+                            "type": "string",
+                            "description": "Optional vertical riser XY coordinate `x,y`."
+                        },
+                        "dry_run": {
+                            "type": "boolean",
+                            "description": "When true, compute routes without modifying the project."
+                        }
+                    },
+                    "required": ["system"],
                     "additionalProperties": false
                 }
             },
@@ -115,6 +155,10 @@ pub fn list_tools() -> Value {
                             "type": "number",
                             "minimum": 0,
                             "description": "Optional soft-clash clearance threshold in metres (default 0)."
+                        },
+                        "discipline": {
+                            "type": "string",
+                            "description": "Optional discipline pair filter `<a>,<b>`."
                         }
                     },
                     "additionalProperties": false
@@ -122,7 +166,7 @@ pub fn list_tools() -> Value {
             },
             {
                 "name": "structural_utilization",
-                "description": "Return structural member utilization ratios sorted descending.",
+                "description": "Return structural member and lintel utilization ratios sorted descending.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
@@ -144,6 +188,7 @@ pub fn call_tool(dir: &Path, tx_store: &mut TxStore, name: &str, args: &Value) -
         "propose_transaction" => run_guarded(|| tool_propose_transaction(dir, tx_store, args)),
         "commit_transaction" => run_guarded(|| tool_commit_transaction(dir, tx_store, args)),
         "render_view" => run_guarded(|| tool_render_view(dir, args)),
+        "route_mep" => run_guarded(|| tool_route_mep(dir, args)),
         "clash_matrix" => run_guarded(|| tool_clash_matrix(dir, args)),
         "structural_utilization" => run_guarded(|| tool_structural_utilization(dir, args)),
         _ => return Err(RpcError::invalid_params(format!("unknown tool `{name}`"))),
@@ -256,19 +301,161 @@ fn tool_commit_transaction(dir: &Path, tx_store: &mut TxStore, args: &Value) -> 
 }
 
 fn tool_render_view(dir: &Path, args: &Value) -> Result<Value, String> {
-    let obj = expect_object(args, &["view", "format"])?;
+    let obj = expect_object(
+        args,
+        &[
+            "view",
+            "format",
+            "depth",
+            "hidden",
+            "discipline",
+            "eye",
+            "target",
+            "size",
+            "fov",
+            "ortho",
+            "sun",
+            "style",
+            "quality",
+            "section_box",
+            "hide_kinds",
+        ],
+    )?;
     let view = require_string(obj, "view")?;
     let format = require_string(obj, "format")?;
-    if format != "svg" {
-        return Err(format!("unsupported format `{format}` (expected \"svg\")"));
-    }
     let project = project::open(dir)?;
-    let svg = project::render_svg(&project, view)?;
-    Ok(json!({ "svg": svg }))
+
+    match format {
+        "svg" => {
+            let svg = project::render_svg(&project, view)?;
+            Ok(json!({ "svg": svg }))
+        }
+        "png" => {
+            let (width, height) = match obj.get("size") {
+                None => (512, 512),
+                Some(Value::String(s)) => parse_size_str(s)?,
+                Some(_) => return Err("argument `size` must be a `WxH` string".to_string()),
+            };
+            let eye = match obj.get("eye") {
+                None => None,
+                Some(Value::String(s)) => Some(parse_f64_tuple_str::<3>(s, "eye")?),
+                Some(_) => return Err("argument `eye` must be an `x,y,z` string".to_string()),
+            };
+            let target = match obj.get("target") {
+                None => None,
+                Some(Value::String(s)) => Some(parse_f64_tuple_str::<3>(s, "target")?),
+                Some(_) => return Err("argument `target` must be an `x,y,z` string".to_string()),
+            };
+            let fov = opt_f64(obj, "fov")?;
+            if let Some(deg) = fov {
+                if !(deg > 0.0 && deg < 180.0) {
+                    return Err("argument `fov` must be in (0, 180)".to_string());
+                }
+            }
+            let ortho_height = opt_f64(obj, "ortho")?;
+            if let Some(h) = ortho_height {
+                if h <= 0.0 {
+                    return Err("argument `ortho` must be positive".to_string());
+                }
+            }
+            let sun = match obj.get("sun") {
+                None => [35.0, 45.0],
+                Some(Value::String(s)) => parse_f64_tuple_str::<2>(s, "sun")?,
+                Some(_) => return Err("argument `sun` must be an `az,el` string".to_string()),
+            };
+            let style = match obj.get("style") {
+                None => "realistic".to_string(),
+                Some(Value::String(s)) => s.clone(),
+                Some(_) => return Err("argument `style` must be a string".to_string()),
+            };
+            let quality = match obj.get("quality") {
+                None => "presentation".to_string(),
+                Some(Value::String(s)) => s.clone(),
+                Some(_) => return Err("argument `quality` must be a string".to_string()),
+            };
+            let section_box = match obj.get("section_box") {
+                None => None,
+                Some(Value::String(s)) => {
+                    let b = parse_f64_tuple_str::<6>(s, "section_box")?;
+                    if !(b[0] < b[3] && b[1] < b[4] && b[2] < b[5]) {
+                        return Err("`section_box` requires x0 < x1, y0 < y1, and z0 < z1".to_string());
+                    }
+                    Some(b)
+                }
+                Some(_) => return Err("argument `section_box` must be an `x0,y0,z0,x1,y1,z1` string".to_string()),
+            };
+            let disciplines = match obj.get("discipline") {
+                None => None,
+                Some(Value::String(s)) => {
+                    let mut set = std::collections::BTreeSet::new();
+                    for part in s.split(',') {
+                        let item = part.trim();
+                        let Some(d) = bim_schema::Discipline::parse(item) else {
+                            return Err(format!("unknown discipline `{item}`"));
+                        };
+                        set.insert(d.name().to_string());
+                    }
+                    Some(set)
+                }
+                Some(_) => return Err("argument `discipline` must be a string".to_string()),
+            };
+            let hide_kinds = match obj.get("hide_kinds") {
+                None => std::collections::BTreeSet::new(),
+                Some(Value::String(s)) => s
+                    .split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect(),
+                Some(_) => return Err("argument `hide_kinds` must be a string".to_string()),
+            };
+            let params = bim_cli::render::PngRenderParams {
+                view: view.to_string(),
+                eye,
+                target,
+                width,
+                height,
+                fov,
+                ortho_height,
+                sun,
+                style,
+                quality,
+                section_box,
+                disciplines,
+                hide_kinds,
+                ssao: true,
+            };
+            let (png_bytes, w, h) = bim_cli::render::render_png(&project, params)?;
+            let b64 = encode_base64(&png_bytes);
+            Ok(json!({ "png_base64": b64, "width": w, "height": h }))
+        }
+        other => Err(format!("unsupported format `{other}` (expected \"svg\" or \"png\")")),
+    }
+}
+
+fn tool_route_mep(dir: &Path, args: &Value) -> Result<Value, String> {
+    let obj = expect_object(args, &["system", "chase", "riser", "dry_run"])?;
+    let system = require_string(obj, "system")?;
+    let chase = match obj.get("chase") {
+        None => None,
+        Some(Value::String(s)) => Some(bim_cli::route::parse_xy_str(s).map_err(|e| format!("argument `chase`: {e}"))?),
+        Some(_) => return Err("argument `chase` must be an `x,y` string".to_string()),
+    };
+    let riser = match obj.get("riser") {
+        None => None,
+        Some(Value::String(s)) => Some(bim_cli::route::parse_xy_str(s).map_err(|e| format!("argument `riser`: {e}"))?),
+        Some(_) => return Err("argument `riser` must be an `x,y` string".to_string()),
+    };
+    let dry_run = match obj.get("dry_run") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("argument `dry_run` must be a boolean".to_string()),
+    };
+    let project = project::open(dir)?;
+    bim_cli::route::route_system(&project, system, chase, riser, dry_run).map_err(|e| e.to_string())
 }
 
 fn tool_clash_matrix(dir: &Path, args: &Value) -> Result<Value, String> {
-    let obj = expect_object(args, &["clearance"])?;
+    let obj = expect_object(args, &["clearance", "discipline"])?;
     let clearance = match obj.get("clearance") {
         None => DEFAULT_CLEARANCE,
         Some(Value::Number(n)) => n
@@ -319,5 +506,86 @@ fn tool_structural_utilization(dir: &Path, args: &Value) -> Result<Value, String
             Value::Object(obj)
         })
         .collect();
-    Ok(json!({ "members": json_members }))
+
+    let mut lintels: Vec<(String, f64)> = Vec::new();
+    if let Some(raw_lintels) = result.get("lintels").and_then(Value::as_array) {
+        for entry in raw_lintels {
+            if let (Some(opening), Some(util)) = (
+                entry.get("opening").and_then(Value::as_str),
+                entry.get("utilization").and_then(Value::as_f64),
+            ) {
+                lintels.push((opening.to_string(), util));
+            }
+        }
+    }
+    lintels.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let json_lintels: Vec<Value> = lintels
+        .into_iter()
+        .map(|(opening, utilization)| {
+            let mut obj = Map::new();
+            obj.insert("opening".to_string(), Value::String(opening));
+            obj.insert("utilization".to_string(), project::json_num(utilization));
+            Value::Object(obj)
+        })
+        .collect();
+
+    Ok(json!({ "members": json_members, "lintels": json_lintels }))
+}
+
+fn opt_f64(obj: &Map<String, Value>, key: &str) -> Result<Option<f64>, String> {
+    match obj.get(key) {
+        None => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_f64()
+            .filter(|x| x.is_finite())
+            .map(Some)
+            .ok_or_else(|| format!("argument `{key}` must be a finite number")),
+        Some(_) => Err(format!("argument `{key}` must be a finite number")),
+    }
+}
+
+fn parse_size_str(s: &str) -> Result<(u32, u32), String> {
+    let sep = s.find(['x', 'X']).ok_or_else(|| format!("`size` expects WxH, got `{s}`"))?;
+    let w: u32 = s[..sep].parse().map_err(|_| format!("invalid width in `size`: `{s}`"))?;
+    let h: u32 = s[sep + 1..].parse().map_err(|_| format!("invalid height in `size`: `{s}`"))?;
+    if w == 0 || h == 0 || w > 8192 || h > 8192 {
+        return Err(format!("`size` dimensions must be in 1..=8192, got {w}x{h}"));
+    }
+    Ok((w, h))
+}
+
+fn parse_f64_tuple_str<const N: usize>(s: &str, name: &str) -> Result<[f64; N], String> {
+    let parts: Vec<&str> = s.split(',').collect();
+    if parts.len() != N {
+        return Err(format!("`{name}` expects {N} comma-separated numbers, got `{s}`"));
+    }
+    let mut vals = [0.0f64; N];
+    for (i, p) in parts.iter().enumerate() {
+        let v: f64 = p
+            .trim()
+            .parse()
+            .map_err(|_| format!("`{name}` has invalid number `{p}`"))?;
+        if !v.is_finite() {
+            return Err(format!("`{name}` values must be finite"));
+        }
+        vals[i] = v;
+    }
+    Ok(vals)
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((triple >> 6) & 0x3f) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(triple & 0x3f) as usize] as char } else { '=' });
+    }
+    out
 }

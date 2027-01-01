@@ -629,7 +629,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Support `PointLoad.snap_to` (with optional param `t`), `LineLoad` (uniform/distributed line loads along `host` or explicit span), automatic `AreaLoad` transfer onto supporting beams and load-bearing walls, and opening `lintels[]` evaluation over masonry/concrete wall openings (span, shear, moment, utilization).
   - Details: `judges/T13.2.sh` compares frame displacements, reactions, distributed line-load moments, and lintel bending utilization against `PyNite`.
 
-- [ ] T13.3: MEP engine: multi-waypoint routed `Segment`s, elbow losses & `bim route` orthogonal helper
+- [x] T13.3: MEP engine: multi-waypoint routed `Segment`s, elbow losses & `bim route` orthogonal helper
   - Files: crates/engines/mep/, crates/bim-model/src/segment.rs, crates/bim-cli/src/route.rs, crates/bim-cli/src/lib.rs, crates/bim-mcp/src/tools.rs
   - Opens: T9.1
   - Needs: .oracles/py/bin/python
