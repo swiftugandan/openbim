@@ -423,7 +423,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: wasm-bindgen crate exposing the `Model` API of spec/web.md, built with wasm-pack by `packages/bim-wasm/build.sh` into `packages/bim-wasm/pkg-node` and `pkg-web` (git-ignored; the judge runs the build script). Judge (node): `positions().buffer === memory.buffer`, values equal the native glTF export, `apply` bumps `generation`, `hash()` equals `bim hash` on the same ops, solve output equals the CLI's.
   - Details: Typed-array semantics and package entry points are in spec/web.md. wasm-pack fetches wasm-bindgen-cli on its first build (cached afterwards).
 
-- [ ] T7.2: render core: tessellation, family instancing, BVH frustum culling
+- [x] T7.2: render core: tessellation, family instancing, BVH frustum culling
   - Files: Cargo.toml, Cargo.lock, crates/bim-render/
   - Opens: T3.1, T2.3
   - Verification: bash judges/T7.2.sh

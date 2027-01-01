@@ -214,6 +214,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bim-render"
+version = "0.1.0"
+dependencies = [
+ "bim-doc",
+ "bim-geom",
+ "bim-spatial",
+]
+
+[[package]]
 name = "bim-schema"
 version = "0.1.0"
 dependencies = [
