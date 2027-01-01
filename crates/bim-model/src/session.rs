@@ -8,17 +8,19 @@ use std::rc::Rc;
 
 use bim_doc::{Document, EntityId, Op};
 use bim_incr::Db;
+use bim_schema::KindRegistry;
 
 use crate::build::{Built, Quantities};
 use crate::drawing::{self, ViewQuery};
-use crate::query::{ElementSolid, EntitySet, Record, SolidIds};
+use crate::query::{extension_geometries, ElementSolid, EntitySet, ExtensionGeometries, Record, SolidIds};
 use crate::{entity_name, Element, Model};
 
-/// What one [`Session::apply`] recomputed.
+/// What one [`Session::apply`] or [`Session::set_kinds`] recomputed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RecomputeStats {
     /// The `_name` (else id) of every entity whose solid query re-executed (walls, slabs, columns,
-    /// beams, curtain walls, stairs, ramps, shapes, openings), each once, in name order.
+    /// beams, curtain walls, stairs, ramps, shapes, extension elements, openings), each once, in
+    /// name order.
     pub solids: Vec<String>,
     /// Every registered view whose drawing re-executed, each once, in registration order.
     pub views: Vec<String>,
@@ -44,25 +46,42 @@ impl Default for Session {
 }
 
 impl Session {
-    /// An empty session: no entities, no views.
+    /// An empty session: no entities, no views, core kinds only.
     pub fn new() -> Session {
         let db = Db::new();
         db.set::<EntitySet>(&(), Some(BTreeSet::new()));
+        db.set::<ExtensionGeometries>(&(), Some(Default::default()));
         Session { doc: Document::new(), db, views: Vec::new(), built: HashMap::new(), ids: Vec::new(), names: HashMap::new() }
     }
 
     /// A session holding a copy of `doc`'s entities (its op log is not replayed), with every
-    /// solid computed.
+    /// solid computed (core kinds only).
     pub fn from_document(doc: &Document) -> Session {
+        Session::from_document_with_kinds(doc, &KindRegistry::core())
+    }
+
+    /// A session holding a copy of `doc`'s entities with extension kind geometry templates taken
+    /// from `kinds`, with every solid computed.
+    pub fn from_document_with_kinds(doc: &Document, kinds: &KindRegistry) -> Session {
         let mut s = Session::new();
         s.doc = doc.clone();
         for e in doc.entities() {
             s.db.set::<Record>(&e.id, Some(e.clone()));
         }
         s.db.set::<EntitySet>(&(), Some(doc.entities().map(|e| e.id).collect()));
+        s.db.set::<ExtensionGeometries>(&(), Some(extension_geometries(kinds)));
         s.refresh();
         s.db.take_log();
         s
+    }
+
+    /// Replaces the extension kind geometry templates with those in `kinds`, bringing every solid
+    /// and registered view up to date, and returns what re-executed.
+    pub fn set_kinds(&mut self, kinds: &KindRegistry) -> RecomputeStats {
+        self.db.take_log();
+        self.db.set::<ExtensionGeometries>(&(), Some(extension_geometries(kinds)));
+        self.refresh();
+        self.collect_stats()
     }
 
     /// Applies `ops` in order (an op the document rejects is skipped) and brings every element
@@ -89,7 +108,10 @@ impl Session {
             self.db.set::<EntitySet>(&(), Some(self.doc.entities().map(|e| e.id).collect()));
         }
         self.refresh();
+        self.collect_stats()
+    }
 
+    fn collect_stats(&mut self) -> RecomputeStats {
         let mut solids: BTreeSet<String> = BTreeSet::new();
         let mut views: BTreeSet<String> = BTreeSet::new();
         for e in self.db.take_log() {

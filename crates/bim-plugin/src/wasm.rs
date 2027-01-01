@@ -68,7 +68,7 @@
 //! crashes the host.
 
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -76,13 +76,18 @@ use wasmtime::component::{Component, Linker, ResourceTable};
 use wasmtime::{Config, Engine, ResourceLimiter, Store, StoreLimits, StoreLimitsBuilder, Trap};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
-use crate::{EngineContext, EngineError, StandardRuleSet, Violation};
+use crate::{EngineContext, EngineError, Metric, StandardRuleSet, TradeEngine, Violation};
 
 mod bindings {
     wasmtime::component::bindgen!({ world: "rule-set", path: "wit" });
 }
 
+mod trade_bindings {
+    wasmtime::component::bindgen!({ world: "trade-engine", path: "wit-trade" });
+}
+
 use bindings::openbim::plugin::types as wit;
+use trade_bindings::openbim::trade::types as trade_wit;
 
 /// The cap on a plugin's linear memory: 512 MiB for all the linear memories of one call's store
 /// together (their initial sizes plus every growth), enforced by the store's `Limits`. wasmtime's
@@ -233,6 +238,17 @@ impl WasiView for Host {
     }
 }
 
+fn build_host(origin: &str) -> Result<(Engine, Linker<Host>), EngineError> {
+    let mut config = Config::new();
+    config.consume_fuel(true).epoch_interruption(true).wasm_component_model(true);
+    let engine = Engine::new(&config).map_err(|e| EngineError::Input(format!("{origin}: cannot start the wasm engine: {e:#}")))?;
+    let mut linker = Linker::new(&engine);
+    wasmtime_wasi::p2::add_to_linker_sync(&mut linker)
+        .and_then(|()| host_limits::shadow_random(&mut linker))
+        .map_err(|e| EngineError::Input(format!("{origin}: cannot link WASI: {e:#}")))?;
+    Ok((engine, linker))
+}
+
 impl WasmRuleSet {
     /// Compiles the component in `path`, checks it implements the `rule-set` world and asks it for
     /// its [`id`](StandardRuleSet::id). An unreadable file or one that is not a valid `rule-set`
@@ -246,14 +262,8 @@ impl WasmRuleSet {
     /// Like [`load`](WasmRuleSet::load), from the component's bytes; `origin` names it in messages.
     pub fn from_bytes(bytes: &[u8], origin: &str) -> Result<WasmRuleSet, EngineError> {
         let invalid = |e: anyhow::Error| EngineError::Input(format!("{origin}: not a valid `rule-set` component: {e:#}"));
-        let mut config = Config::new();
-        config.consume_fuel(true).epoch_interruption(true).wasm_component_model(true);
-        let engine = Engine::new(&config).map_err(|e| EngineError::Input(format!("{origin}: cannot start the wasm engine: {e:#}")))?;
+        let (engine, linker) = build_host(origin)?;
         let component = Component::new(&engine, bytes).map_err(invalid)?;
-        let mut linker = Linker::new(&engine);
-        wasmtime_wasi::p2::add_to_linker_sync(&mut linker)
-            .and_then(|()| host_limits::shadow_random(&mut linker))
-            .map_err(|e| EngineError::Input(format!("{origin}: cannot link WASI: {e:#}")))?;
         // Pre-instantiating type-checks the imports against the host; the bindings then look up
         // and type-check the world's exports (`id`, `check`), all before any guest code runs.
         let instance_pre = linker.instantiate_pre(&component).map_err(invalid)?;
@@ -275,47 +285,56 @@ impl WasmRuleSet {
         what: &str,
         f: impl FnOnce(&mut Store<Host>, &bindings::RuleSet) -> wasmtime::Result<T> + Send + 'static,
     ) -> Result<T, EngineError> {
-        let fail = |cause: &str| EngineError::Plugin(format!("{}: {what}: {cause}", self.origin));
-        let (send, receive) = mpsc::channel::<wasmtime::Result<T>>();
-        let engine = self.engine.clone();
         let pre = self.pre.clone();
-        thread::Builder::new()
-            .name(format!("plugin {what}"))
-            .stack_size(WORKER_STACK)
-            .spawn(move || {
-                let _ = send.send(run_guest(&engine, &pre, f));
-            })
-            .map_err(|e| fail(&format!("cannot start the plugin thread: {e}")))?;
-
-        let result = match receive.recv_timeout(DEADLINE) {
-            Ok(result) => result,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                // Interrupts guest code at once; a guest blocked in a host call is abandoned.
-                self.engine.increment_epoch();
-                match receive.recv_timeout(GRACE) {
-                    Ok(result) => result,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        return Err(fail(&format!(
-                            "the plugin exceeded its time limit: it did not return within {} s (blocked in a host call)",
-                            (DEADLINE + GRACE).as_secs()
-                        )))
-                    }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return Err(fail("the plugin thread failed")),
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(fail("the plugin thread failed")),
-        };
-        result.map_err(|e| fail(&describe(&e)))
+        call_sandboxed(&self.engine, &self.origin, what, move |store| {
+            let guest = pre.instantiate(&mut *store)?;
+            f(store, &guest)
+        })
     }
 }
 
-/// One guest call, on the worker thread: a fresh store with the empty WASI context, the limits,
-/// the fuel and an epoch deadline, a fresh instance, then `f`.
-fn run_guest<T>(
+/// Runs `f` in a fresh sandboxed store on a worker thread under [`FUEL`] and [`DEADLINE`].
+fn call_sandboxed<T: Send + 'static>(
     engine: &Engine,
-    pre: &bindings::RuleSetPre<Host>,
-    f: impl FnOnce(&mut Store<Host>, &bindings::RuleSet) -> wasmtime::Result<T>,
-) -> wasmtime::Result<T> {
+    origin: &str,
+    what: &str,
+    f: impl FnOnce(&mut Store<Host>) -> wasmtime::Result<T> + Send + 'static,
+) -> Result<T, EngineError> {
+    let fail = |cause: &str| EngineError::Plugin(format!("{origin}: {what}: {cause}"));
+    let (send, receive) = mpsc::channel::<wasmtime::Result<T>>();
+    let engine_clone = engine.clone();
+    thread::Builder::new()
+        .name(format!("plugin {what}"))
+        .stack_size(WORKER_STACK)
+        .spawn(move || {
+            let _ = send.send(run_in_sandbox(&engine_clone, f));
+        })
+        .map_err(|e| fail(&format!("cannot start the plugin thread: {e}")))?;
+
+    let result = match receive.recv_timeout(DEADLINE) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            // Interrupts guest code at once; a guest blocked in a host call is abandoned.
+            engine.increment_epoch();
+            match receive.recv_timeout(GRACE) {
+                Ok(result) => result,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(fail(&format!(
+                        "the plugin exceeded its time limit: it did not return within {} s (blocked in a host call)",
+                        (DEADLINE + GRACE).as_secs()
+                    )))
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(fail("the plugin thread failed")),
+            }
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => return Err(fail("the plugin thread failed")),
+    };
+    result.map_err(|e| fail(&describe(&e)))
+}
+
+/// One guest call, on the worker thread: a fresh store with the empty WASI context, the limits,
+/// the fuel and an epoch deadline, then `f`.
+fn run_in_sandbox<T>(engine: &Engine, f: impl FnOnce(&mut Store<Host>) -> wasmtime::Result<T>) -> wasmtime::Result<T> {
     let wasi = WasiCtxBuilder::new()
         .stdout(host_limits::Discard)
         .stderr(host_limits::Discard)
@@ -330,8 +349,7 @@ fn run_guest<T>(
     store.set_fuel(FUEL)?;
     store.set_epoch_deadline(1);
     store.epoch_deadline_trap();
-    let guest = pre.instantiate(&mut store)?;
-    f(&mut store, &guest)
+    f(&mut store)
 }
 
 /// A one-line description of a failed call: what stopped the guest, then wasmtime's message.
@@ -566,6 +584,157 @@ impl StandardRuleSet for WasmRuleSet {
             .collect();
         let found = self.call("check", move |store, guest| guest.call_check(store, &entities))?;
         Ok(found
+            .into_iter()
+            .map(|v| Violation { rule: v.rule, entity: v.entity, message: v.message, measured: v.measured, limit: v.limit })
+            .collect())
+    }
+}
+
+/// Bounded number of recent `(result_json, metrics)` pairs cached by [`WasmTradeEngine`].
+const METRICS_CACHE_LIMIT: usize = 16;
+
+/// A `trade-engine` component (`openbim:trade@0.1.0`) loaded from a file.
+pub struct WasmTradeEngine {
+    engine: Engine,
+    pre: trade_bindings::TradeEnginePre<Host>,
+    name: String,
+    origin: String,
+    metrics_cache: Mutex<Vec<(serde_json::Value, Vec<Metric>)>>,
+}
+
+impl WasmTradeEngine {
+    /// Compiles the component in `path`, checks it implements `trade-engine` and that its `name()`
+    /// equals `expected_name`. An unreadable file, an invalid component, or a name mismatch is
+    /// [`EngineError::Input`]; a trap in `name()` is [`EngineError::Plugin`].
+    pub fn load(path: &Path, expected_name: &str) -> Result<WasmTradeEngine, EngineError> {
+        let origin = path.display().to_string();
+        let bytes = std::fs::read(path).map_err(|e| EngineError::Input(format!("{origin}: {e}")))?;
+        WasmTradeEngine::from_bytes(&bytes, &origin, expected_name)
+    }
+
+    /// Like [`load`](WasmTradeEngine::load), from the component's bytes; `origin` names it in messages.
+    pub fn from_bytes(bytes: &[u8], origin: &str, expected_name: &str) -> Result<WasmTradeEngine, EngineError> {
+        let invalid = |e: anyhow::Error| EngineError::Input(format!("{origin}: not a valid `trade-engine` component: {e:#}"));
+        let (engine, linker) = build_host(origin)?;
+        let component = Component::new(&engine, bytes).map_err(invalid)?;
+        let instance_pre = linker.instantiate_pre(&component).map_err(invalid)?;
+        let pre = trade_bindings::TradeEnginePre::new(instance_pre).map_err(invalid)?;
+        let mut trade = WasmTradeEngine {
+            engine,
+            pre,
+            name: String::new(),
+            origin: origin.to_string(),
+            metrics_cache: Mutex::new(Vec::new()),
+        };
+        let name = trade.call("name", |store, guest| guest.call_name(store))?;
+        if name != expected_name {
+            return Err(EngineError::Input(format!(
+                "{origin}: engine name `{name}` does not match package `{expected_name}`"
+            )));
+        }
+        trade.name = name;
+        Ok(trade)
+    }
+
+    /// Where the component came from (its path), as given to [`load`](WasmTradeEngine::load).
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    fn call<T: Send + 'static>(
+        &self,
+        what: &str,
+        f: impl FnOnce(&mut Store<Host>, &trade_bindings::TradeEngine) -> wasmtime::Result<T> + Send + 'static,
+    ) -> Result<T, EngineError> {
+        let pre = self.pre.clone();
+        call_sandboxed(&self.engine, &self.origin, what, move |store| {
+            let guest = pre.instantiate(&mut *store)?;
+            f(store, &guest)
+        })
+    }
+
+    /// Invokes the component's `solve` once with `entities`, `rooms` and `solids`, each sorted
+    /// byte-wise by `id`.
+    fn invoke(&self, ctx: &EngineContext<'_>) -> Result<trade_wit::Output, EngineError> {
+        let entities: Vec<trade_wit::Entity> = ctx
+            .entities()
+            .into_iter()
+            .map(|(id, e)| trade_wit::Entity { id, kind: e.kind.clone(), props_json: ctx.props_json(e).to_string() })
+            .collect();
+        let mut rooms: Vec<trade_wit::Room> = ctx
+            .rooms()
+            .iter()
+            .map(|r| trade_wit::Room {
+                id: r.id.clone(),
+                level: r.level.clone(),
+                area: r.area,
+                boundary: r.boundary.clone(),
+            })
+            .collect();
+        rooms.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut solids: Vec<trade_wit::Solid> = ctx
+            .model()
+            .elements
+            .iter()
+            .filter_map(|elem| {
+                if elem.mesh.triangles.is_empty() {
+                    return None;
+                }
+                let (lo, hi) = elem.mesh.bounds()?;
+                Some(trade_wit::Solid {
+                    id: elem.name.clone(),
+                    volume: elem.mesh.volume(),
+                    min: vec![lo.x, lo.y, lo.z],
+                    max: vec![hi.x, hi.y, hi.z],
+                })
+            })
+            .collect();
+        solids.sort_by(|a, b| a.id.cmp(&b.id));
+        let result = self.call("solve", move |store, guest| guest.call_solve(store, &entities, &rooms, &solids))?;
+        result.map_err(EngineError::Failed)
+    }
+}
+
+impl TradeEngine for WasmTradeEngine {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn solve(&self, ctx: &EngineContext<'_>) -> Result<serde_json::Value, EngineError> {
+        let output = self.invoke(ctx)?;
+        let value: serde_json::Value = serde_json::from_str(&output.json)
+            .map_err(|e| EngineError::Plugin(format!("{}: solve: output.json is not valid JSON: {e}", self.origin)))?;
+        let metrics: Vec<Metric> = output.metrics.into_iter().map(|m| Metric { key: m.key, value: m.value }).collect();
+        let mut cache = self.metrics_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= METRICS_CACHE_LIMIT {
+            cache.remove(0);
+        }
+        cache.push((value.clone(), metrics));
+        Ok(value)
+    }
+
+    fn metrics(&self, result: &serde_json::Value) -> Vec<Metric> {
+        let cache = self.metrics_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.iter().rev().find(|(v, _)| v == result).map(|(_, m)| m.clone()).unwrap_or_default()
+    }
+}
+
+impl StandardRuleSet for WasmTradeEngine {
+    fn id(&self) -> &str {
+        &self.name
+    }
+
+    fn check(&self, ctx: &EngineContext<'_>) -> Vec<Violation> {
+        match self.try_check(ctx) {
+            Ok(violations) => violations,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    fn try_check(&self, ctx: &EngineContext<'_>) -> Result<Vec<Violation>, EngineError> {
+        let output = self.invoke(ctx)?;
+        Ok(output
+            .violations
             .into_iter()
             .map(|v| Violation { rule: v.rule, entity: v.entity, message: v.message, measured: v.measured, limit: v.limit })
             .collect())

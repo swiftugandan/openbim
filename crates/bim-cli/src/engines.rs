@@ -31,12 +31,13 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use bim_arch::ArchEngine;
 use bim_codes::PackRuleSet;
 use bim_mep::{Method, MepEngine};
-use bim_plugin::{EngineError, Registry, StandardRuleSet, Violation, WasmRuleSet};
+use bim_plugin::{EngineContext, EngineError, Metric, Registry, StandardRuleSet, TradeEngine, Violation, WasmRuleSet, WasmTradeEngine};
 
 use crate::commands::emit;
 use crate::geometry::parse;
@@ -45,6 +46,57 @@ use crate::project::Project;
 use crate::CliError;
 
 type Outcome = Result<u8, CliError>;
+
+/// Lazy wrapper around a trade package's `openbim:trade@0.1.0` component so missing or invalid
+/// engine files fail only when the engine (or rule set) is actually invoked (spec/plugins.md).
+struct PackageTrade {
+    name: String,
+    path: PathBuf,
+    loaded: OnceLock<Result<WasmTradeEngine, EngineError>>,
+}
+
+impl PackageTrade {
+    fn new(name: String, path: PathBuf) -> Arc<PackageTrade> {
+        Arc::new(PackageTrade { name, path, loaded: OnceLock::new() })
+    }
+
+    fn engine(&self) -> Result<&WasmTradeEngine, EngineError> {
+        self.loaded.get_or_init(|| WasmTradeEngine::load(&self.path, &self.name)).as_ref().map_err(Clone::clone)
+    }
+}
+
+struct PackageHandle(Arc<PackageTrade>);
+
+impl TradeEngine for PackageHandle {
+    fn name(&self) -> &str {
+        &self.0.name
+    }
+
+    fn solve(&self, ctx: &EngineContext<'_>) -> Result<serde_json::Value, EngineError> {
+        self.0.engine()?.solve(ctx)
+    }
+
+    fn metrics(&self, result: &serde_json::Value) -> Vec<Metric> {
+        self.0.loaded.get().and_then(|r| r.as_ref().ok()).map(|e| e.metrics(result)).unwrap_or_default()
+    }
+}
+
+impl StandardRuleSet for PackageHandle {
+    fn id(&self) -> &str {
+        &self.0.name
+    }
+
+    fn check(&self, ctx: &EngineContext<'_>) -> Vec<Violation> {
+        match self.try_check(ctx) {
+            Ok(violations) => violations,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    fn try_check(&self, ctx: &EngineContext<'_>) -> Result<Vec<Violation>, EngineError> {
+        self.0.engine()?.try_check(ctx)
+    }
+}
 
 /// The registry of the shipped trades and standards.
 pub(crate) fn registry() -> Registry {
@@ -58,12 +110,27 @@ pub(crate) fn registry() -> Registry {
     registry
 }
 
+/// The registry of shipped trades and standards plus every trade package in `kinds` that declares
+/// an `engine` file (registered lazily under its package name as both trade engine and rule set).
+pub(crate) fn registry_for(dir: &Path, kinds: &bim_schema::KindRegistry) -> Registry {
+    let mut reg = registry();
+    for pkg in kinds.packages() {
+        if let Some(engine_rel) = &pkg.engine {
+            let wasm_path = dir.join("plugins").join(&pkg.name).join(engine_rel);
+            let trade = PackageTrade::new(pkg.name.clone(), wasm_path);
+            reg.register_engine(Box::new(PackageHandle(Arc::clone(&trade))));
+            reg.register_rule_set(Box::new(PackageHandle(trade)));
+        }
+    }
+    reg
+}
+
 /// `bim solve <dir> --trade <trade> [--method newton|hardy-cross] [--json]`.
 pub(crate) fn solve(args: &[OsString], out: &mut dyn Write) -> Outcome {
     let form = "solve <dir> --trade <trade> [--method newton|hardy-cross] --json";
     let p = parse(args, &["--trade", "--method"], form)?;
     let trade = p.value("--trade").ok_or_else(|| CliError::Usage(format!("`bim {form}`: `--trade` is required")))?;
-    let mut registry = registry();
+    let mut override_mep = None;
     if let Some(method) = p.value("--method") {
         if trade != "mep" {
             return Err(CliError::Usage(format!("`bim {form}`: `--method` applies to the `mep` trade only")));
@@ -71,13 +138,25 @@ pub(crate) fn solve(args: &[OsString], out: &mut dyn Write) -> Outcome {
         let method = method.to_str().and_then(Method::parse).ok_or_else(|| {
             CliError::Usage(format!("unknown method `{}` (known: newton, hardy-cross)", method.to_string_lossy()))
         })?;
+        override_mep = Some(method);
+    }
+    let dir = Path::new(p.positional[0]);
+    let built_in = trade.to_str().is_some_and(|name| registry().engine(name).is_some());
+    let project = match Project::open(dir) {
+        Ok(project) => project,
+        Err(_) if !built_in && !dir.exists() => {
+            return Err(CliError::Usage(format!("unknown trade `{}`", trade.to_string_lossy())));
+        }
+        Err(e) => return Err(e),
+    };
+    let mut registry = registry_for(dir, &project.kinds);
+    if let Some(method) = override_mep {
         registry.register_engine(Box::new(MepEngine::with_method(method)));
     }
     let engine = trade
         .to_str()
         .and_then(|name| registry.engine(name))
         .ok_or_else(|| CliError::Usage(format!("unknown trade `{}`", trade.to_string_lossy())))?;
-    let project = Project::open(Path::new(p.positional[0]))?;
     let ctx = project.engine_context();
     let result = engine.solve(&ctx).map_err(CliError::Engine)?;
     if p.json {
@@ -138,7 +217,7 @@ pub(crate) fn validate(args: &[OsString], out: &mut dyn Write) -> Outcome {
     let violations = match p.value("--standard") {
         None => Vec::new(),
         Some(pack) => {
-            let mut registry = registry();
+            let mut registry = registry_for(&project.dir, &project.kinds);
             let id = resolve_standard(&mut registry, pack)?;
             let rule_set = registry.rule_set(&id).ok_or_else(|| CliError::Internal(format!("rule set `{id}` vanished")))?;
             rule_set.try_check(&ctx).map_err(CliError::Engine)?

@@ -30,7 +30,7 @@ use bim_doc::{Document, Entity, EntityId, Value};
 use bim_model::Model;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use wasm::WasmRuleSet;
+pub use wasm::{WasmRuleSet, WasmTradeEngine};
 
 /// One rule broken by one entity (spec/plugins.md).
 #[derive(Debug, Clone, PartialEq)]
@@ -45,6 +45,28 @@ pub struct Violation {
     pub measured: f64,
     /// The limit it was checked against.
     pub limit: f64,
+}
+
+/// One generic numeric summary metric reported by a trade engine (spec/plugins.md).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Metric {
+    /// The metric's key, e.g. `"total_area"`, `"max_utilization"`, `"max_dp"`.
+    pub key: String,
+    /// The metric's value.
+    pub value: f64,
+}
+
+/// One room passed to a `trade-engine` component (spec/plugins.md), matching `bim solve --trade arch`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Room {
+    /// The room's id (`<level>/<n>`).
+    pub id: String,
+    /// The level name.
+    pub level: String,
+    /// The inner-face room area (m²).
+    pub area: f64,
+    /// Flattened boundary coordinates `x0, y0, x1, y1, …`.
+    pub boundary: Vec<f64>,
 }
 
 /// Why an engine or rule set could not produce a result.
@@ -93,6 +115,10 @@ pub trait TradeEngine: Send + Sync {
     fn name(&self) -> &str;
     /// The trade's result for the document in `ctx`.
     fn solve(&self, ctx: &EngineContext<'_>) -> Result<serde_json::Value, EngineError>;
+    /// Generic summary metrics computed from `result` (default: none).
+    fn metrics(&self, _result: &serde_json::Value) -> Vec<Metric> {
+        Vec::new()
+    }
 }
 
 /// A standard's rule set (spec/plugins.md).
@@ -108,18 +134,30 @@ pub trait StandardRuleSet: Send + Sync {
     }
 }
 
+type RoomsFn<'a> = Box<dyn Fn(&EngineContext<'_>) -> Vec<Room> + Send + Sync + 'a>;
+
 /// What an engine or rule set sees: the document, read-only, and derived data computed at most
 /// once per context.
 pub struct EngineContext<'a> {
     doc: &'a Document,
     names: HashMap<EntityId, String>,
+    kinds: Option<&'a bim_schema::KindRegistry>,
+    rooms_fn: Option<RoomsFn<'a>>,
+    rooms: OnceLock<Vec<Room>>,
     model: OnceLock<Model>,
 }
 
 impl<'a> EngineContext<'a> {
     /// A context over `doc`.
     pub fn new(doc: &'a Document) -> EngineContext<'a> {
-        EngineContext { doc, names: HashMap::new(), model: OnceLock::new() }
+        EngineContext {
+            doc,
+            names: HashMap::new(),
+            kinds: None,
+            rooms_fn: None,
+            rooms: OnceLock::new(),
+            model: OnceLock::new(),
+        }
     }
 
     /// Adds fallback names for entities without a `_name` prop (e.g. the names a journal wrote
@@ -129,14 +167,51 @@ impl<'a> EngineContext<'a> {
         self
     }
 
+    /// Supplies the project's kind registry so [`model`](EngineContext::model) compiles extension
+    /// solids as well as core elements.
+    pub fn with_kinds(mut self, kinds: &'a bim_schema::KindRegistry) -> EngineContext<'a> {
+        self.kinds = Some(kinds);
+        self
+    }
+
+    /// Supplies precomputed rooms (matching `bim solve --trade arch`) for `trade-engine` plugins.
+    pub fn with_rooms(self, rooms: Vec<Room>) -> EngineContext<'a> {
+        let cell = OnceLock::new();
+        let _ = cell.set(rooms);
+        EngineContext { rooms: cell, rooms_fn: None, ..self }
+    }
+
+    /// Supplies a lazy room provider (matching `bim solve --trade arch`) called at most once when
+    /// a `trade-engine` plugin requests rooms.
+    pub fn with_rooms_fn<F>(mut self, f: F) -> EngineContext<'a>
+    where
+        F: Fn(&EngineContext<'_>) -> Vec<Room> + Send + Sync + 'a,
+    {
+        self.rooms_fn = Some(Box::new(f));
+        self
+    }
+
     /// The document.
     pub fn document(&self) -> &'a Document {
         self.doc
     }
 
-    /// The compiled building geometry ([`Model::compile`]), computed on first use.
+    /// The compiled building geometry ([`Model::compile`] or [`Model::compile_with_kinds`] when
+    /// [`with_kinds`](EngineContext::with_kinds) was set), computed on first use.
     pub fn model(&self) -> &Model {
-        self.model.get_or_init(|| Model::compile(self.doc))
+        self.model.get_or_init(|| match self.kinds {
+            Some(kinds) => Model::compile_with_kinds(self.doc, kinds),
+            None => Model::compile(self.doc),
+        })
+    }
+
+    /// The rooms of the document (matching `bim solve --trade arch`), computed on first use if a
+    /// provider was attached; empty otherwise.
+    pub fn rooms(&self) -> &[Room] {
+        self.rooms.get_or_init(|| match &self.rooms_fn {
+            Some(f) => f(self),
+            None => Vec::new(),
+        })
     }
 
     /// The name of `id`: its `_name` prop if it is a live entity that has one, else its fallback
@@ -216,6 +291,13 @@ impl Registry {
     /// The rule set with id `id`.
     pub fn rule_set(&self, id: &str) -> Option<&dyn StandardRuleSet> {
         self.rule_sets.get(id).map(|r| r.as_ref())
+    }
+
+    /// Every registered trade engine name, sorted byte-wise.
+    pub fn engine_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.engines.keys().cloned().collect();
+        names.sort();
+        names
     }
 }
 

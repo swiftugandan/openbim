@@ -181,7 +181,7 @@ fn author() -> String {
 /// the geometry cannot be compiled: a viewpoint is worth having even then).
 fn frame(project: &Project, ids: &[EntityId]) -> Camera {
     let bounds = panic::catch_unwind(AssertUnwindSafe(|| {
-        let model = Model::compile(&project.doc);
+        let model = Model::compile_with_kinds(&project.doc, &project.kinds);
         let mut bounds: Option<([f64; 3], [f64; 3])> = None;
         for &id in ids {
             let Some((lo, hi)) = model.element(id).and_then(|element| element.mesh.bounds()) else { continue };

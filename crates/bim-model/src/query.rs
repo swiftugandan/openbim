@@ -23,6 +23,7 @@ use std::rc::Rc;
 
 use bim_doc::{Entity, EntityId, Value};
 use bim_incr::{Db, Input, Query};
+use bim_schema::{Geometry, KindRegistry};
 
 use crate::build::{self, Built, Cx, OpeningIn, WallIn, WallJoins};
 use crate::entity_name;
@@ -41,7 +42,27 @@ impl Input for EntitySet {
     type Value = BTreeSet<EntityId>;
 }
 
-/// The kinds compiled to drawable elements (everything [`crate::Model::compile`] lists).
+/// Input: geometry templates of declared extension kinds, keyed by full kind name.
+pub struct ExtensionGeometries;
+impl Input for ExtensionGeometries {
+    type Key = ();
+    type Value = BTreeMap<String, Geometry>;
+}
+
+/// Extracts the geometry templates of all extension kinds from `kinds`.
+pub(crate) fn extension_geometries(kinds: &KindRegistry) -> BTreeMap<String, Geometry> {
+    kinds
+        .kinds()
+        .into_iter()
+        .filter_map(|name| {
+            let def = kinds.kind(&name)?;
+            def.package.as_ref()?;
+            def.geometry.clone().map(|geom| (name, geom))
+        })
+        .collect()
+}
+
+/// The core kinds compiled to drawable elements (everything [`crate::Model::compile`] lists).
 pub const ELEMENT_KINDS: [&str; 10] = ["Wall", "Slab", "Column", "Beam", "CurtainWall", "Stair", "Ramp", "Segment", "Shape", "ComponentInstance"];
 
 /// What one scan of every record yields.
@@ -145,15 +166,33 @@ impl Query for IsDefinitionShape {
     }
 }
 
+/// The geometry template of an extension kind (`None` for core kinds or kinds without geometry).
+pub struct KindGeometry;
+impl Query for KindGeometry {
+    type Key = String;
+    type Value = Option<Geometry>;
+    fn execute(db: &Db, kind: &String) -> Option<Geometry> {
+        db.input::<ExtensionGeometries>(&())?.get(kind).cloned()
+    }
+}
+
 fn merged_kinds(db: &Db, kinds: &[&str]) -> Vec<(String, EntityId)> {
     let catalog = db.get::<Catalog>(&());
-    let mut out: Vec<(String, EntityId)> = kinds.iter().filter_map(|k| catalog.by_kind.get(*k)).flatten().cloned().collect();
+    let ext = db.input::<ExtensionGeometries>(&());
+    let mut out: Vec<(String, EntityId)> = kinds
+        .iter()
+        .filter_map(|k| catalog.by_kind.get(*k))
+        .chain(ext.iter().flat_map(|m| m.keys()).filter(|k| !kinds.contains(&k.as_str())).filter_map(|k| catalog.by_kind.get(k)))
+        .flatten()
+        .cloned()
+        .collect();
     out.sort();
     out
 }
 
-/// `(name, id)` of every entity of a drawable element kind ([`ELEMENT_KINDS`]), sorted by name
-/// then id: the order of [`crate::Model::elements`] and of the solids fed to a drawing.
+/// `(name, id)` of every entity of a drawable element kind ([`ELEMENT_KINDS`] plus extension kinds
+/// with a geometry template), sorted by name then id: the order of [`crate::Model::elements`] and
+/// of the solids fed to a drawing.
 pub struct ElementIds;
 impl Query for ElementIds {
     type Key = ();
@@ -163,7 +202,8 @@ impl Query for ElementIds {
     }
 }
 
-/// `(name, id)` of every entity with a solid query: the element kinds and Openings.
+/// `(name, id)` of every entity with a solid query: the element kinds, extension kinds with a
+/// geometry template, and Openings.
 pub struct SolidIds;
 impl Query for SolidIds {
     type Key = ();

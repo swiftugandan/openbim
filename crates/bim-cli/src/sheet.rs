@@ -59,7 +59,7 @@ pub(crate) fn sheet(args: &[OsString], _out: &mut dyn Write) -> Outcome {
     let raw = fs::read_to_string(spec_path).map_err(|e| CliError::Input(format!("{}: {e}", spec_path.display())))?;
     let spec = parse_sheet_spec(&raw).map_err(|e| CliError::Input(format!("{}: {e}", spec_path.display())))?;
 
-    let model = Model::compile(&project.doc);
+    let model = Model::compile_with_kinds(&project.doc, &project.kinds);
     let composed = compose_sheet(&project.doc, &model, &spec).map_err(|e| CliError::Usage(e.to_string()))?;
     let bytes = match format {
         "dxf" => to_dxf(&composed).into_bytes(),

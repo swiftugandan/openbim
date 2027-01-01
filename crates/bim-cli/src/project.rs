@@ -166,9 +166,12 @@ impl Project {
     }
 
     /// The [`bim_plugin::EngineContext`] over the document, naming entities as [`Project::name`]
-    /// does.
+    /// does, carrying the project's kind registry and a lazy room provider for trade-engine plugins.
     pub fn engine_context(&self) -> bim_plugin::EngineContext<'_> {
-        bim_plugin::EngineContext::new(&self.doc).with_names(self.names.clone())
+        bim_plugin::EngineContext::new(&self.doc)
+            .with_names(self.names.clone())
+            .with_kinds(&self.kinds)
+            .with_rooms_fn(arch_rooms)
     }
 
     /// The name `id` was written with in the journal (created, referenced or both), if it was.
@@ -254,6 +257,31 @@ impl Project {
         }
         Ok(())
     }
+}
+
+fn arch_rooms(ctx: &bim_plugin::EngineContext<'_>) -> Vec<bim_plugin::Room> {
+    use bim_plugin::TradeEngine;
+    let Ok(result) = bim_arch::ArchEngine::new().solve(ctx) else {
+        return Vec::new();
+    };
+    let Some(rooms) = result.get("rooms").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    rooms
+        .iter()
+        .filter_map(|r| {
+            let id = r.get("id")?.as_str()?.to_string();
+            let level = r.get("level")?.as_str()?.to_string();
+            let area = r.get("area")?.as_f64()?;
+            let boundary = r
+                .get("boundary")?
+                .as_array()?
+                .iter()
+                .flat_map(|pt| pt.as_array().into_iter().flat_map(|coords| coords.iter().filter_map(serde_json::Value::as_f64)))
+                .collect();
+            Some(bim_plugin::Room { id, level, area, boundary })
+        })
+        .collect()
 }
 
 /// The name `entity` is shown under in the store and in revision diffs: its `_name` prop, which

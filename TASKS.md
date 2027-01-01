@@ -296,7 +296,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Sizing: smallest nominal size (round: DN 15,20,25,32,40,50,65,80,100,125,150,200,250,300 mm; rect ducts in 50 mm steps) keeping velocity ≤ 2.0 m/s (water) or ≤ 6.0 m/s (air) and pressure gradient ≤ 400 Pa/m (water) or 1.5 Pa/m (air); rect hydraulic diameter 2wh/(w+h). Circuits: current = Σwatts/voltage, voltage drop = I·2·ρ·L/A. Segments get solids (round as 16-gon prisms). `bim clash` per spec/cli.md using the BVH: hard = positive-volume intersection, soft = clearance violation. Judge: closed forms for sizing/circuits; clash volumes vs manifold3d intersections, soft distances vs trimesh proximity.
   - Details: Nominal DN is the inside diameter in mm. A rect duct keeps its authored height; its width is the smallest multiple of 50 mm meeting the limits; velocity = |flow|/(w·h); the gradient is the Darcy-Weisbach friction loss per metre with Colebrook f at the hydraulic diameter for the solved flow. Ports referenced only by Circuits are not part of a hydraulic network; a MepSystem without Segments solves trivially. Segment solids (spec/schema.md) appear in the glTF export with `extras.id`.
 
-- [ ] T4.8: trade packages: WebAssembly trade engines, extension geometry, generic trade metrics
+- [x] T4.8: trade packages: WebAssembly trade engines, extension geometry, generic trade metrics
   - Files: Cargo.lock, crates/bim-plugin/, crates/bim-model/, crates/bim-cli/, crates/engines/arch/, crates/engines/structural/, crates/engines/mep/
   - Opens: T1.8, T4.1, T4.2, T4.5, T4.7
   - Needs: .oracles/rust-wasip2

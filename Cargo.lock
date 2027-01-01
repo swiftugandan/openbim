@@ -226,6 +226,7 @@ dependencies = [
  "bim-doc",
  "bim-geom",
  "bim-incr",
+ "bim-schema",
  "bim-sketch",
  "bim-spatial",
 ]
@@ -237,6 +238,7 @@ dependencies = [
  "anyhow",
  "bim-doc",
  "bim-model",
+ "bim-schema",
  "bytes",
  "serde_json",
  "tokio",

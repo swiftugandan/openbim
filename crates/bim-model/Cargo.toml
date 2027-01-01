@@ -11,4 +11,5 @@ bim-doc = { path = "../bim-doc" }
 bim-geom = { path = "../bim-geom" }
 bim-sketch = { path = "../bim-sketch" }
 bim-incr = { path = "../bim-incr" }
+bim-schema = { path = "../bim-schema" }
 bim-spatial = { path = "../bim-spatial" }
