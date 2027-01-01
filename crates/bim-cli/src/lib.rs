@@ -184,7 +184,7 @@ fn dispatch(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> Resu
         Some("route") => route::route_command(operands, out),
         Some("clash") => clash::clash_command(operands, out),
         Some("export") => geometry::export(operands, out, err),
-        Some("sheet") => sheet::sheet(operands, out),
+        Some("sheet") => sheet::sheet(operands, out, err),
         Some("bcf") => bcf::bcf(operands, out),
         Some("sketch") => commands::sketch(operands, out),
         Some("catalog") => catalog::catalog(operands, out),

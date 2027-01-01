@@ -585,7 +585,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Define format-agnostic `bim-draw` vector IR (`Path` lines/arcs, `Fill`, `Text` with WinAnsi/Unicode PDF font encoding for `m²`, `°`, `±`, `—`, `Dimension` offset/chain, `Symbol`) honoring `PlanRepr` (`Symbolic2D`/`Hybrid`/`Cut3D` so 3D door leaves suppress under 2D swing arcs). Emit door frames/leaves/90° swing arcs, window frames/mullions/glass, stair diagonal break + `UP` arrow + dashed overhead treads, catalogue `plan_symbol`s, automatic `Space` room name + net area tags (in `Site.display_units`), `Grid` lines/bubbles, elevation `Level` datums, section callouts, and witness-offset/chain `Dimension`s.
   - Details: Exports structured IR JSON for Studio 2D (`bim-wasm` `drawing2d`). `judges/T11.2.sh` verifies SVG/DXF/PDF coordinate and text parity, `ezdxf` 0 audit errors, `pypdf` Unicode text extraction (`m²`), door arcs, room tags, and zero dimension/wall overlaps.
 
-- [ ] T11.3: Smart sheet composition: viewport headers, scale bars, North arrow, auto-scale & overlap validation
+- [x] T11.3: Smart sheet composition: viewport headers, scale bars, North arrow, auto-scale & overlap validation
   - Files: crates/bim-draw/src/sheet.rs, crates/bim-cli/src/sheet.rs
   - Opens: T11.2
   - Needs: .oracles/py/bin/python
