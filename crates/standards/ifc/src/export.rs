@@ -17,7 +17,10 @@
 //! | `Product` | type object by category (`IfcDoorType`, `IfcWindowType`, `IfcFurnitureType`, `IfcCoveringType`, else `IfcBuildingElementProxyType`) with `Pset_ManufacturerTypeInformation` and `openbim_Catalogue`, linked by `IfcRelDefinesByType` | none | none |
 //! | finish refs (`finish_left`/`right`/`top`/`bottom`, `covering`) | `IfcCovering` linked to host by `IfcRelCoversBldgElements`, typed by its `Product` | none | its host's storey |
 //! | extension `<package>:<Kind>` | `IfcBuildingElementProxy` (`ObjectType` = full kind, property set `<package>_<Kind>`) | its template solid, if any | its `level`, if any |
-//! | placed, closed `Shape` (spec/sketch.md) | an occurrence of its `classification` class (`IfcBuildingElementProxy` when absent or not an IFC4 element class; the requested class then goes into `ObjectType`) | an `IfcFacetedBrep` with one `IfcFace` per Shape face (holes as inner bounds), vertices = the Shape's under its `transform`, placed at the world origin | its `level` |
+//! | placed, closed `Shape` (spec/sketch.md) | an occurrence of its `classification` class (`IfcBuildingElementProxy` when absent or not an IFC4 element class; the requested class then goes into `ObjectType`) | an `IfcFacetedBrep` with one `IfcFace` per Shape face (holes as inner bounds, painted faces styled via `IfcStyledItem`), vertices = the Shape's under its `transform`, placed at the world origin | its `level` |
+//! | placed, open `Shape` (spec/sketch.md) | `IfcBuildingElementProxy` | an `IfcShellBasedSurfaceModel` of an `IfcOpenShell` with one `IfcFace` per Shape face (painted faces styled via `IfcStyledItem`) | its `level` |
+//! | `ComponentDefinition` | the occurrence class's type (`IfcBuildingElementProxyType` by default), GlobalId = the definition's | an `IfcRepresentationMap` with identity `MappingOrigin` and the definition Shape's `IfcFacetedBrep` or `IfcShellBasedSurfaceModel` | none |
+//! | `ComponentInstance` | an occurrence of its definition Shape's `classification` class, linked by `IfcRelDefinesByType` | an `IfcMappedItem` referencing the definition's `IfcRepresentationMap` with `MappingTarget` = the instance `transform` | its `level` |
 //!
 //! **Geometry.** Bodies come from the bim-model meshes, so IFC volumes equal `bim solve` volumes: a
 //! mesh that is a vertical prism over a convex plan polygon (walls, columns, beams) becomes an
@@ -202,8 +205,10 @@ enum Body {
     Prism { poly: Vec<[f64; 2]>, z0: f64, depth: f64 },
     /// A closed triangle mesh.
     Brep { points: Vec<[f64; 3]>, triangles: Vec<[u32; 3]> },
-    /// A closed polyhedron: faces as loops of point indices (outer loop first, then holes).
-    Faces { points: Vec<[f64; 3]>, faces: Vec<Vec<Vec<usize>>> },
+    /// A polyhedron or open surface: faces as loops of point indices (outer loop first, then
+    /// holes), whether closed (`IfcFacetedBrep` vs `IfcShellBasedSurfaceModel`), and an optional
+    /// sRGB colour per face attached as an `IfcStyledItem` on that `IfcFace`.
+    Faces { points: Vec<[f64; 3]>, faces: Vec<Vec<Vec<usize>>>, closed: bool, colours: Vec<Option<[u8; 3]>> },
 }
 
 /// The body of `mesh` in `frame`: an extrusion when the mesh is a vertical prism over a convex
@@ -282,6 +287,13 @@ struct Storey {
     spaces: Vec<u64>,
 }
 
+struct ComponentDefOut {
+    type_ifc: u64,
+    rep_map: u64,
+    occ_class: &'static str,
+    object_type: Option<String>,
+}
+
 struct Exporter<'a> {
     doc: &'a Document,
     kinds: &'a KindRegistry,
@@ -295,6 +307,7 @@ struct Exporter<'a> {
     dir_x: u64,
     storeys: BTreeMap<EntityId, Storey>,
     materials: HashMap<String, u64>,
+    surface_styles: HashMap<[u8; 3], u64>,
 }
 
 impl<'a> Exporter<'a> {
@@ -313,6 +326,7 @@ impl<'a> Exporter<'a> {
             dir_x: 0,
             storeys: BTreeMap::new(),
             materials: HashMap::new(),
+            surface_styles: HashMap::new(),
         }
     }
 
@@ -476,6 +490,14 @@ impl<'a> Exporter<'a> {
         let bare = if openings.is_empty() { None } else { Some(Model::compile(&unopened)) };
         let bare = bare.as_ref().unwrap_or(&model);
 
+        let mut comp_defs: BTreeMap<EntityId, ComponentDefOut> = BTreeMap::new();
+        let mut comp_occurrences: BTreeMap<EntityId, Vec<u64>> = BTreeMap::new();
+        for e in doc.entities().filter(|e| e.kind == "ComponentDefinition") {
+            if let Some(out) = self.component_definition(e) {
+                comp_defs.insert(e.id, out);
+            }
+        }
+
         let mut walls: BTreeMap<EntityId, WallOut> = BTreeMap::new();
         let mut walls_by_type: BTreeMap<EntityId, Vec<u64>> = BTreeMap::new();
         let mut by_material: BTreeMap<EntityId, Vec<u64>> = BTreeMap::new();
@@ -527,7 +549,19 @@ impl<'a> Exporter<'a> {
                     }
                 }
                 "Shape" => self.shape_element(e),
+                "ComponentInstance" => self.component_instance(e, &comp_defs, &mut comp_occurrences),
                 _ => {}
+            }
+        }
+
+        for (def_id, occs) in &comp_occurrences {
+            if let Some(def_out) = comp_defs.get(def_id) {
+                self.add_rooted(
+                    "IfcRelDefinesByType",
+                    derived_guid("IfcRelDefinesByType", def_id.0),
+                    "",
+                    vec![("RelatedObjects", Param::refs(occs.iter().copied())), ("RelatingType", Param::Ref(def_out.type_ifc))],
+                );
             }
         }
 
@@ -686,10 +720,10 @@ impl<'a> Exporter<'a> {
                 let shell = self.add("IfcClosedShell", &[("CfsFaces", Param::refs(faces))]);
                 (self.add("IfcFacetedBrep", &[("Outer", Param::Ref(shell))]), "Brep")
             }
-            Body::Faces { points, faces } => {
+            Body::Faces { points, faces, closed, colours } => {
                 let mut ids: Vec<Option<u64>> = vec![None; points.len()];
                 let mut faces_out = Vec::with_capacity(faces.len());
-                for face in &faces {
+                for (fi, face) in faces.iter().enumerate() {
                     let mut bounds = Vec::with_capacity(face.len());
                     for (k, lp) in face.iter().enumerate() {
                         let pts: Vec<u64> = lp
@@ -707,10 +741,20 @@ impl<'a> Exporter<'a> {
                         let class = if k == 0 { "IfcFaceOuterBound" } else { "IfcFaceBound" };
                         bounds.push(self.add(class, &[("Bound", Param::Ref(poly)), ("Orientation", Param::boolean(true))]));
                     }
-                    faces_out.push(self.add("IfcFace", &[("Bounds", Param::refs(bounds))]));
+                    let face_ifc = self.add("IfcFace", &[("Bounds", Param::refs(bounds))]);
+                    if let Some(rgb) = colours.get(fi).copied().flatten() {
+                        let style = self.surface_style(rgb);
+                        self.add("IfcStyledItem", &[("Item", Param::Ref(face_ifc)), ("Styles", Param::refs([style]))]);
+                    }
+                    faces_out.push(face_ifc);
                 }
-                let shell = self.add("IfcClosedShell", &[("CfsFaces", Param::refs(faces_out))]);
-                (self.add("IfcFacetedBrep", &[("Outer", Param::Ref(shell))]), "Brep")
+                if closed {
+                    let shell = self.add("IfcClosedShell", &[("CfsFaces", Param::refs(faces_out))]);
+                    (self.add("IfcFacetedBrep", &[("Outer", Param::Ref(shell))]), "Brep")
+                } else {
+                    let shell = self.add("IfcOpenShell", &[("CfsFaces", Param::refs(faces_out))]);
+                    (self.add("IfcShellBasedSurfaceModel", &[("SbsmBoundary", Param::refs([shell]))]), "SurfaceModel")
+                }
             }
         };
         let ctx = self.body_ctx;
@@ -723,6 +767,24 @@ impl<'a> Exporter<'a> {
                 ("Items", Param::refs([item])),
             ],
         )
+    }
+
+    fn surface_style(&mut self, rgb: [u8; 3]) -> u64 {
+        if let Some(&id) = self.surface_styles.get(&rgb) {
+            return id;
+        }
+        let colour = self.add(
+            "IfcColourRgb",
+            &[
+                ("Red", Param::Real(f64::from(rgb[0]) / 255.0)),
+                ("Green", Param::Real(f64::from(rgb[1]) / 255.0)),
+                ("Blue", Param::Real(f64::from(rgb[2]) / 255.0)),
+            ],
+        );
+        let shading = self.add("IfcSurfaceStyleShading", &[("SurfaceColour", Param::Ref(colour))]);
+        let style = self.add("IfcSurfaceStyle", &[("Side", Param::enumeration("BOTH")), ("Styles", Param::refs([shading]))]);
+        self.surface_styles.insert(rgb, style);
+        style
     }
 
     /// The body representation of `body`.
@@ -780,71 +842,160 @@ impl<'a> Exporter<'a> {
         Some((ifc, pl))
     }
 
-    /// A placed, closed `Shape` (spec/sketch.md): an occurrence of its `classification` class
-    /// (`IfcBuildingElementProxy` when absent or not an IFC4 element class) whose body is an
-    /// `IfcFacetedBrep` with one `IfcFace` per Shape face, its vertices the Shape's under its
-    /// `transform` (world coordinates: the element is placed at the world origin, relative to its
-    /// level's storey, in which it is contained). Open or malformed Shapes are not exported here.
+    /// A placed `Shape` (spec/sketch.md): when closed, an occurrence of its `classification` class
+    /// (`IfcBuildingElementProxy` when absent or not an IFC4 element class) with an
+    /// `IfcFacetedBrep`; when open, an `IfcBuildingElementProxy` with an
+    /// `IfcShellBasedSurfaceModel`. One `IfcFace` per Shape face (painted faces carry an
+    /// `IfcStyledItem`), vertices under the Shape's `transform`, placed at the world origin.
     fn shape_element(&mut self, e: &Entity) {
-        let doc = self.doc;
         let Ok(shape) = bim_sketch::Shape::from_entity(e) else { return };
-        if !shape.is_closed() {
+        if shape.faces.is_empty() {
             return;
         }
-        let m: [f64; 16] = match e.props.get("transform") {
-            None => [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
-            Some(Value::List(l)) if l.len() == 16 => {
-                let mut m = [0.0; 16];
-                for (k, v) in l.iter().enumerate() {
-                    match v {
-                        Value::Num(x) if x.is_finite() => m[k] = *x,
-                        _ => return,
-                    }
-                }
-                m
-            }
-            Some(_) => return,
-        };
-        let points: Vec<[f64; 3]> = shape
-            .vertices
-            .iter()
-            .map(|p| {
-                let w = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15];
-                let w = if w != 0.0 && w.is_finite() { w } else { 1.0 };
-                [
-                    (m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12]) / w,
-                    (m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13]) / w,
-                    (m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14]) / w,
-                ]
-            })
-            .collect();
-        let det = m[0] * (m[5] * m[10] - m[9] * m[6]) - m[4] * (m[1] * m[10] - m[9] * m[2]) + m[8] * (m[1] * m[6] - m[5] * m[2]);
-        let faces: Vec<Vec<Vec<usize>>> = shape
-            .faces
-            .iter()
-            .map(|f| f.loops.iter().map(|lp| if det < 0.0 { lp.iter().rev().copied().collect() } else { lp.clone() }).collect())
-            .collect();
-        let requested = text(doc, e, "classification");
-        let class = requested
-            .and_then(|c| Schema::Ifc4.entity(c))
-            .filter(|d| !d.is_abstract && Schema::Ifc4.is_subtype_of(d.name, "IfcElement") && !Schema::Ifc4.is_subtype_of(d.name, "IfcFeatureElement"))
-            .map_or("IfcBuildingElementProxy", |d| d.name);
-        let level = target(doc, e, "level", "Level").map(|l| l.id);
-        let storey = level.and_then(|l| self.storeys.get(&l).map(|s| (s.placement, s.elevation)));
-        let pl = match storey {
-            Some((st_pl, elev)) => self.placement(Some(st_pl), [0.0, 0.0, -elev], [1.0, 0.0]),
-            None => self.placement(None, [0.0; 3], [1.0, 0.0]),
-        };
-        let body = self.shape(Body::Faces { points, faces });
-        let mut attrs = vec![("ObjectPlacement", Param::Ref(pl)), ("Representation", Param::Ref(body))];
-        if let Some(c) = requested.filter(|c| !c.eq_ignore_ascii_case(class)) {
-            attrs.insert(0, ("ObjectType", Param::string(c)));
+        let Some(m) = parse_transform(e) else { return };
+        let closed = shape.is_closed();
+        let body = shape_body(self.doc, &shape, &m, closed);
+        let (class, object_type) = shape_class(self.doc, e, closed);
+        let pl = self.world_origin_placement(e);
+        let rep = self.shape(body);
+        let mut attrs = vec![("ObjectPlacement", Param::Ref(pl)), ("Representation", Param::Ref(rep))];
+        if let Some(ot) = object_type {
+            attrs.insert(0, ("ObjectType", Param::string(ot)));
         }
         let ifc = self.add_rooted(class, entity_guid(e.id), &entity_name(e), attrs);
-        if let (Some(l), Some(_)) = (level, storey) {
+        self.contain_in_level(e, ifc);
+    }
+
+    /// A `ComponentDefinition`: its occurrence class's type (`IfcBuildingElementProxyType` by
+    /// default) carrying the definition's GlobalId and an `IfcRepresentationMap` whose
+    /// `MappingOrigin` is the identity placement.
+    fn component_definition(&mut self, def: &Entity) -> Option<ComponentDefOut> {
+        let shape_ent = target(self.doc, def, "shape", "Shape")?;
+        let shape = bim_sketch::Shape::from_entity(shape_ent).ok()?;
+        if shape.faces.is_empty() {
+            return None;
+        }
+        let ms = parse_transform(shape_ent)?;
+        let closed = shape.is_closed();
+        let body = shape_body(self.doc, &shape, &ms, closed);
+        let mapped_rep = self.body_rep(body);
+        let mapping_origin = self.axis([0.0; 3], [1.0, 0.0]);
+        let rep_map = self.add(
+            "IfcRepresentationMap",
+            &[("MappingOrigin", Param::Ref(mapping_origin)), ("MappedRepresentation", Param::Ref(mapped_rep))],
+        );
+        let (occ_class, object_type) = shape_class(self.doc, shape_ent, closed);
+        let (type_class, mut attrs) = element_type_for(occ_class);
+        attrs.push(("RepresentationMaps", Param::refs([rep_map])));
+        attrs.push(("Tag", Param::string(entity_name(def))));
+        let name = text(self.doc, def, "name").map(str::to_string).unwrap_or_else(|| entity_name(def));
+        let type_ifc = self.add_rooted(type_class, entity_guid(def.id), &name, attrs);
+        Some(ComponentDefOut { type_ifc, rep_map, occ_class, object_type })
+    }
+
+    /// A `ComponentInstance`: an occurrence of its definition Shape's class whose `Body` is an
+    /// `IfcMappedItem` of the definition's `IfcRepresentationMap` under the instance `transform`.
+    fn component_instance(
+        &mut self,
+        e: &Entity,
+        comp_defs: &BTreeMap<EntityId, ComponentDefOut>,
+        comp_occurrences: &mut BTreeMap<EntityId, Vec<u64>>,
+    ) {
+        let Some(def) = target(self.doc, e, "definition", "ComponentDefinition") else { return };
+        let Some(def_out) = comp_defs.get(&def.id) else { return };
+        let Some(m) = parse_transform(e) else { return };
+        let Some(op) = self.cartesian_transform(&m) else { return };
+        let mapped_item = self.add(
+            "IfcMappedItem",
+            &[("MappingSource", Param::Ref(def_out.rep_map)), ("MappingTarget", Param::Ref(op))],
+        );
+        let ctx = self.body_ctx;
+        let rep = self.add(
+            "IfcShapeRepresentation",
+            &[
+                ("ContextOfItems", Param::Ref(ctx)),
+                ("RepresentationIdentifier", Param::string("Body")),
+                ("RepresentationType", Param::string("MappedRepresentation")),
+                ("Items", Param::refs([mapped_item])),
+            ],
+        );
+        let shape = self.add("IfcProductDefinitionShape", &[("Representations", Param::refs([rep]))]);
+        let pl = self.world_origin_placement(e);
+        let mut attrs = vec![("ObjectPlacement", Param::Ref(pl)), ("Representation", Param::Ref(shape))];
+        if let Some(ot) = &def_out.object_type {
+            attrs.insert(0, ("ObjectType", Param::string(ot.clone())));
+        }
+        let ifc = self.add_rooted(def_out.occ_class, entity_guid(e.id), &entity_name(e), attrs);
+        self.contain_in_level(e, ifc);
+        comp_occurrences.entry(def.id).or_default().push(ifc);
+    }
+
+    fn world_origin_placement(&mut self, e: &Entity) -> u64 {
+        let storey = target(self.doc, e, "level", "Level").and_then(|l| self.storeys.get(&l.id).map(|s| (s.placement, s.elevation)));
+        match storey {
+            Some((st_pl, elev)) => self.placement(Some(st_pl), [0.0, 0.0, -elev], [1.0, 0.0]),
+            None => self.placement(None, [0.0; 3], [1.0, 0.0]),
+        }
+    }
+
+    fn contain_in_level(&mut self, e: &Entity, ifc: u64) {
+        if let Some(l) = target(self.doc, e, "level", "Level").map(|l| l.id) {
             if let Some(s) = self.storeys.get_mut(&l) {
                 s.contained.push(ifc);
             }
+        }
+    }
+
+    /// Converts an orthogonal affine column-major 4×4 matrix into an
+    /// `IfcCartesianTransformationOperator3D` (or `nonUniform` when axis scales differ).
+    fn cartesian_transform(&mut self, m: &[f64; 16]) -> Option<u64> {
+        if m[3].abs() > 1e-12 || m[7].abs() > 1e-12 || m[11].abs() > 1e-12 || (m[15] - 1.0).abs() > 1e-12 {
+            return None;
+        }
+        let c0 = [m[0], m[1], m[2]];
+        let c1 = [m[4], m[5], m[6]];
+        let c2 = [m[8], m[9], m[10]];
+        let len = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let (sx, sy, sz) = (len(c0), len(c1), len(c2));
+        if !(sx > 0.0 && sy > 0.0 && sz > 0.0) {
+            return None;
+        }
+        let a1 = [c0[0] / sx, c0[1] / sx, c0[2] / sx];
+        let a2 = [c1[0] / sy, c1[1] / sy, c1[2] / sy];
+        let a3 = [c2[0] / sz, c2[1] / sz, c2[2] / sz];
+        if dot(a1, a2).abs() > 1e-9 || dot(a1, a3).abs() > 1e-9 || dot(a2, a3).abs() > 1e-9 {
+            return None;
+        }
+        let d1 = if a1 == [1.0, 0.0, 0.0] { self.dir_x } else { self.direction(&a1) };
+        let d2 = self.direction(&a2);
+        let d3 = if a3 == [0.0, 0.0, 1.0] { self.dir_z } else { self.direction(&a3) };
+        let loc = if [m[12], m[13], m[14]] == [0.0; 3] { self.origin3 } else { self.point3([m[12], m[13], m[14]]) };
+        let uniform = (sx - sy).abs() <= 1e-12 * sx.max(sy).max(1.0) && (sx - sz).abs() <= 1e-12 * sx.max(sz).max(1.0);
+        if uniform {
+            Some(self.add(
+                "IfcCartesianTransformationOperator3D",
+                &[
+                    ("Axis1", Param::Ref(d1)),
+                    ("Axis2", Param::Ref(d2)),
+                    ("LocalOrigin", Param::Ref(loc)),
+                    ("Scale", Param::Real(sx)),
+                    ("Axis3", Param::Ref(d3)),
+                ],
+            ))
+        } else {
+            Some(self.add(
+                "IfcCartesianTransformationOperator3DnonUniform",
+                &[
+                    ("Axis1", Param::Ref(d1)),
+                    ("Axis2", Param::Ref(d2)),
+                    ("LocalOrigin", Param::Ref(loc)),
+                    ("Scale", Param::Real(sx)),
+                    ("Axis3", Param::Ref(d3)),
+                    ("Scale2", Param::Real(sy)),
+                    ("Scale3", Param::Real(sz)),
+                ],
+            ))
         }
     }
 
@@ -1180,6 +1331,94 @@ fn extension_kind<'a, 'b>(kinds: &'a KindRegistry, kind: &'b str) -> Option<(&'a
     Some((pkg, short))
 }
 
+const IDENTITY: [f64; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+
+fn parse_transform(e: &Entity) -> Option<[f64; 16]> {
+    match e.props.get("transform") {
+        None => Some(IDENTITY),
+        Some(Value::List(l)) if l.len() == 16 => {
+            let mut m = [0.0; 16];
+            for (k, v) in l.iter().enumerate() {
+                match v {
+                    Value::Num(x) if x.is_finite() => m[k] = *x,
+                    _ => return None,
+                }
+            }
+            Some(m)
+        }
+        Some(_) => None,
+    }
+}
+
+fn shape_body(doc: &Document, shape: &bim_sketch::Shape, m: &[f64; 16], closed: bool) -> Body {
+    let points: Vec<[f64; 3]> = shape
+        .vertices
+        .iter()
+        .map(|p| {
+            let w = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15];
+            let w = if w != 0.0 && w.is_finite() { w } else { 1.0 };
+            [
+                (m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12]) / w,
+                (m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13]) / w,
+                (m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14]) / w,
+            ]
+        })
+        .collect();
+    let det = m[0] * (m[5] * m[10] - m[9] * m[6]) - m[4] * (m[1] * m[10] - m[9] * m[2]) + m[8] * (m[1] * m[6] - m[5] * m[2]);
+    let faces: Vec<Vec<Vec<usize>>> = shape
+        .faces
+        .iter()
+        .map(|f| f.loops.iter().map(|lp| if det < 0.0 { lp.iter().rev().copied().collect() } else { lp.clone() }).collect())
+        .collect();
+    let colours: Vec<Option<[u8; 3]>> = shape
+        .faces
+        .iter()
+        .map(|f| {
+            let pid = shape.product(f.id)?;
+            let prod = doc.get(pid).filter(|p| p.kind == "Product")?;
+            crate::colour::parse_css_colour(text(doc, prod, "colour")?)
+        })
+        .collect();
+    Body::Faces { points, faces, closed, colours }
+}
+
+fn shape_class(doc: &Document, e: &Entity, closed: bool) -> (&'static str, Option<String>) {
+    let requested = text(doc, e, "classification");
+    let class = if closed {
+        requested
+            .and_then(|c| Schema::Ifc4.entity(c))
+            .filter(|d| !d.is_abstract && Schema::Ifc4.is_subtype_of(d.name, "IfcElement") && !Schema::Ifc4.is_subtype_of(d.name, "IfcFeatureElement"))
+            .map_or("IfcBuildingElementProxy", |d| d.name)
+    } else {
+        "IfcBuildingElementProxy"
+    };
+    let object_type = requested.filter(|c| !c.eq_ignore_ascii_case(class)).map(str::to_string);
+    (class, object_type)
+}
+
+fn element_type_for(class: &str) -> (&'static str, Vec<(&'static str, Param)>) {
+    match class {
+        "IfcBeam" | "IfcBeamStandardCase" => ("IfcBeamType", vec![("PredefinedType", Param::enumeration("NOTDEFINED"))]),
+        "IfcColumn" | "IfcColumnStandardCase" => ("IfcColumnType", vec![("PredefinedType", Param::enumeration("NOTDEFINED"))]),
+        "IfcCovering" => ("IfcCoveringType", vec![("PredefinedType", Param::enumeration("NOTDEFINED"))]),
+        "IfcDoor" | "IfcDoorStandardCase" => {
+            ("IfcDoorType", vec![("PredefinedType", Param::enumeration("NOTDEFINED")), ("OperationType", Param::enumeration("NOTDEFINED"))])
+        }
+        "IfcFurnishingElement" => ("IfcFurnishingElementType", vec![]),
+        "IfcFurniture" => {
+            ("IfcFurnitureType", vec![("AssemblyPlace", Param::enumeration("NOTDEFINED")), ("PredefinedType", Param::enumeration("NOTDEFINED"))])
+        }
+        "IfcMember" | "IfcMemberStandardCase" => ("IfcMemberType", vec![("PredefinedType", Param::enumeration("NOTDEFINED"))]),
+        "IfcPlate" | "IfcPlateStandardCase" => ("IfcPlateType", vec![("PredefinedType", Param::enumeration("NOTDEFINED"))]),
+        "IfcSlab" | "IfcSlabElementedCase" | "IfcSlabStandardCase" => ("IfcSlabType", vec![("PredefinedType", Param::enumeration("NOTDEFINED"))]),
+        "IfcWall" | "IfcWallElementedCase" | "IfcWallStandardCase" => ("IfcWallType", vec![("PredefinedType", Param::enumeration("NOTDEFINED"))]),
+        "IfcWindow" | "IfcWindowStandardCase" => {
+            ("IfcWindowType", vec![("PredefinedType", Param::enumeration("NOTDEFINED")), ("PartitioningType", Param::enumeration("NOTDEFINED"))])
+        }
+        _ => ("IfcBuildingElementProxyType", vec![("PredefinedType", Param::enumeration("NOTDEFINED"))]),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1417,6 +1656,114 @@ mod tests {
                 assert!(name.ends_with("Common") || name == "Pset_ManufacturerTypeInformation", "{name}");
             }
         }
+        // Unique GlobalIds.
+        let mut gids: Vec<&str> = f.entities_of("IfcRoot").filter_map(|e| e.get_str("GlobalId")).collect();
+        let total = gids.len();
+        gids.sort();
+        gids.dedup();
+        assert_eq!(gids.len(), total);
+    }
+
+    #[test]
+    fn exports_shapes_open_surfaces_paint_and_components() {
+        let mut doc = Document::new();
+        let t = |s: &str| Value::Text(s.into());
+        for (name, colour) in [("p:red", "red"), ("p:hex", "#336699")] {
+            let id = EntityId::derive(name);
+            doc.apply(Op::Create { id, kind: "Product".into() }).unwrap();
+            doc.apply(Op::Set { id, key: "_name".into(), value: t(name) }).unwrap();
+            doc.apply(Op::Set { id, key: "category".into(), value: t("wall_finish") }).unwrap();
+            doc.apply(Op::Set { id, key: "name".into(), value: t(colour) }).unwrap();
+            doc.apply(Op::Set { id, key: "colour".into(), value: t(colour) }).unwrap();
+        }
+        let cmds = r#"{"schema": 1, "commands": [
+            {"op": "rect", "shape": "BOX", "corner": [0, 0, 0], "u": [2, 0, 0], "v": [0, 1, 0]},
+            {"op": "pushpull", "shape": "BOX", "face": 1, "distance": 1},
+            {"op": "rect", "shape": "CSH", "corner": [0, 0, 0], "u": [1, 0, 0], "v": [0, 1, 0]},
+            {"op": "pushpull", "shape": "CSH", "face": 1, "distance": 1},
+            {"op": "rect", "shape": "SURF", "corner": [5, 0, 0], "u": [2, 0, 0], "v": [0, 0, 1]}
+        ]}"#;
+        for op in bim_sketch::run(&doc, cmds).unwrap() {
+            doc.apply(op).unwrap();
+        }
+        let sketch2 = r#"{"schema": 1, "commands": [
+            {"op": "paint", "shape": "BOX", "faces": [1], "product": "p:red"},
+            {"op": "paint", "shape": "BOX", "faces": [2], "product": "p:hex"},
+            {"op": "make_component", "shape": "CSH", "definition": "D1", "instance": "I1", "name": "Chair"}
+        ]}"#;
+        for op in bim_sketch::run(&doc, sketch2).unwrap() {
+            doc.apply(op).unwrap();
+        }
+        doc.apply(Op::Set { id: EntityId::derive("CSH"), key: "classification".into(), value: t("IfcFurniture") }).unwrap();
+        let i2 = EntityId::derive("I2");
+        doc.apply(Op::Create { id: i2, kind: "ComponentInstance".into() }).unwrap();
+        doc.apply(Op::Set { id: i2, key: "_name".into(), value: t("I2") }).unwrap();
+        doc.apply(Op::Set { id: i2, key: "definition".into(), value: r("D1") }).unwrap();
+        doc.apply(Op::Set { id: i2, key: "transform".into(), value: list(&[2.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 4.0, 5.0, 6.0, 1.0]) }).unwrap();
+        // Unused component definition with open shape.
+        let d2 = EntityId::derive("D2");
+        doc.apply(Op::Create { id: d2, kind: "ComponentDefinition".into() }).unwrap();
+        doc.apply(Op::Set { id: d2, key: "_name".into(), value: t("D2") }).unwrap();
+        doc.apply(Op::Set { id: d2, key: "name".into(), value: t("Panel") }).unwrap();
+        let open_def = EntityId::derive("OS");
+        for op in bim_sketch::run(&doc, r#"{"schema":1,"commands":[{"op":"rect","shape":"OS","corner":[0,0,0],"u":[1,0,0],"v":[0,1,0]}]}"#).unwrap() {
+            doc.apply(op).unwrap();
+        }
+        doc.apply(Op::Set { id: d2, key: "shape".into(), value: Value::Ref(open_def) }).unwrap();
+
+        let step = export_ifc4_string(&doc, "t59.ifc");
+        let f = StepFile::parse_str(&step).unwrap();
+        // Definition shapes are not placed as occurrences.
+        assert!(!f.entities_of("IfcProduct").any(|e| e.get_str("GlobalId") == Some(&entity_guid(EntityId::derive("CSH")))));
+        assert!(!f.entities_of("IfcProduct").any(|e| e.get_str("GlobalId") == Some(&entity_guid(open_def))));
+        // Closed Shape -> IfcFacetedBrep, open Shape -> IfcShellBasedSurfaceModel.
+        assert_eq!(f.entities_of("IfcShellBasedSurfaceModel").count(), 2); // SURF + D2's map
+        assert_eq!(f.entities_of("IfcOpenShell").count(), 2);
+        let surf = by_guid(&f, "SURF");
+        assert!(surf.is_a("IfcBuildingElementProxy"));
+        let surf_rep = surf.get_entity("Representation").unwrap().get_entities("Representations")[0];
+        assert_eq!(surf_rep.get_str("RepresentationType"), Some("SurfaceModel"));
+        assert!(surf_rep.get_entities("Items")[0].is_a("IfcShellBasedSurfaceModel"));
+        // Painted faces carry IfcStyledItem -> IfcSurfaceStyle -> IfcSurfaceStyleShading -> IfcColourRgb.
+        assert_eq!(f.entities_of("IfcStyledItem").count(), 2);
+        let mut rgbs: Vec<[f64; 3]> = f
+            .entities_of("IfcStyledItem")
+            .map(|si| {
+                let face = si.get_entity("Item").unwrap();
+                assert!(face.is_a("IfcFace"));
+                let st = si.get_entities("Styles")[0];
+                let sh = st.get_entities("Styles")[0];
+                let c = sh.get_entity("SurfaceColour").unwrap();
+                [c.get_f64("Red").unwrap(), c.get_f64("Green").unwrap(), c.get_f64("Blue").unwrap()]
+            })
+            .collect();
+        rgbs.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        assert_eq!(rgbs, vec![[0x33 as f64 / 255.0, 0x66 as f64 / 255.0, 0x99 as f64 / 255.0], [1.0, 0.0, 0.0]]);
+        // Component definitions and instances.
+        let d1_ifc = by_guid(&f, "D1");
+        assert!(d1_ifc.is_a("IfcFurnitureType"));
+        assert_eq!(d1_ifc.get_str("Name"), Some("Chair"));
+        let d2_ifc = by_guid(&f, "D2");
+        assert!(d2_ifc.is_a("IfcBuildingElementProxyType"));
+        assert_eq!(f.entities_of("IfcRepresentationMap").count(), 2);
+        let map1 = d1_ifc.get_entities("RepresentationMaps")[0].id();
+        let i1_ifc = by_guid(&f, "I1");
+        let i2_ifc = by_guid(&f, "I2");
+        assert!(i1_ifc.is_a("IfcFurniture"));
+        assert!(i2_ifc.is_a("IfcFurniture"));
+        let mi1 = i1_ifc.get_entity("Representation").unwrap().get_entities("Representations")[0].get_entities("Items")[0];
+        let mi2 = i2_ifc.get_entity("Representation").unwrap().get_entities("Representations")[0].get_entities("Items")[0];
+        assert!(mi1.is_a("IfcMappedItem") && mi2.is_a("IfcMappedItem"));
+        assert_eq!(mi1.get_ref("MappingSource"), Some(map1));
+        assert_eq!(mi2.get_ref("MappingSource"), Some(map1));
+        assert!(mi1.get_entity("MappingTarget").unwrap().is_a("IfcCartesianTransformationOperator3D"));
+        assert!(mi2.get_entity("MappingTarget").unwrap().is_a("IfcCartesianTransformationOperator3DnonUniform"));
+        let rel = f.entities_of("IfcRelDefinesByType").find(|r| r.get_ref("RelatingType") == Some(d1_ifc.id())).unwrap();
+        let mut related = rel.get_refs("RelatedObjects");
+        related.sort();
+        let mut want = vec![i1_ifc.id(), i2_ifc.id()];
+        want.sort();
+        assert_eq!(related, want);
         // Unique GlobalIds.
         let mut gids: Vec<&str> = f.entities_of("IfcRoot").filter_map(|e| e.get_str("GlobalId")).collect();
         let total = gids.len();

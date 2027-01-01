@@ -20,6 +20,7 @@
 //!   content hash) and reads ifcJSON ([`ifcjson::import_ifcjson`]): such an export rebuilds the
 //!   document, any other ifcJSON is imported like the `.ifc` it stands for.
 
+mod colour;
 mod error;
 pub mod export;
 pub mod guid;
