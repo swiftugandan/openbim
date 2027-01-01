@@ -462,8 +462,13 @@ def clash():
     if set(soft2) != {frozenset(("D2", "W1")), frozenset(("P5", "W1"))}:
         fail(f"clearance 0.035: soft clashes {sorted(sorted(k) for k in soft2)}")
 
+    # spec/schema.md: foreign clashes against opening glazing/frames (P2 piercing O1's glazing) are hard clashes
+    o1_p2 = [c for c in doc["hard"] if frozenset((c["a"], c["b"])) == frozenset(("O1", "P2"))]
+    if len(o1_p2) != 1 or not (o1_p2[0]["volume"] > 0):
+        fail(f"expected O1/P2 hard clash (glazing intersection), got {o1_p2}")
+
     # remove the clashing segments: no hard clash -> exit 0 even with soft clashes present
-    apply(d, [{"op": "delete", "id": s} for s in ("P1", "D1", "P3", "P4")], "clash-fix")
+    apply(d, [{"op": "delete", "id": s} for s in ("P1", "P2", "D1", "P3", "P4")], "clash-fix")
     doc3 = clash_json(d, 0.05, 0)
     if pairs(doc3["hard"], "volume", "hard clashes after fix"):
         fail(f"hard clashes remain after deleting the clashing segments: {doc3['hard']}")
