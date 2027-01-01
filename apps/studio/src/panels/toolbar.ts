@@ -13,8 +13,24 @@ function toolIconSvg(id: string): string {
       return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 10l7-4 7 4-7 4-7-4zm0 0v3l7 4 7-4v-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>';
     case "door":
       return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 16V4h9v12M4 16h12M10 10.5h.01" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    case "window":
+      return '<svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3.5" y="4.5" width="13" height="11" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10 4.5v11M3.5 10h13" stroke="currentColor" stroke-width="1.3"/></svg>';
+    case "roof":
+      return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2.5 11.5L10 4.5l7.5 7M4.5 10v6h11v-6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    case "stair":
+      return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 16h4v-3.5h4V9h4V5.5h2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    case "column":
+      return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 4h10M5 16h10M7.5 4v12M12.5 4v12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
+    case "beam":
+      return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2.5 6.5h15M2.5 13.5h15M6 6.5v7M14 6.5v7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
     case "furniture":
       return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 10V7.5A2 2 0 016 5.5h8a2 2 0 012 2V10M2.5 10h15v4.5h-15V10zM4.5 14.5v2M15.5 14.5v2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    case "space":
+      return '<svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3.5" y="4.5" width="13" height="11" rx="1" fill="none" stroke="currentColor" stroke-width="1.4" stroke-dasharray="2.2 1.8"/><circle cx="10" cy="10" r="2" fill="currentColor"/></svg>';
+    case "grid":
+      return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 7h14M3 13h14M7 3v14M13 3v14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-dasharray="2.5 1.5"/></svg>';
+    case "dimension":
+      return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 6v8M16 6v8M4 10h12M6 8l-2 2 2 2M14 8l2 2-2 2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
     case "line":
       return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 16L16 4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="4" cy="16" r="1.6" fill="currentColor"/><circle cx="16" cy="4" r="1.6" fill="currentColor"/></svg>';
     case "rect":
@@ -52,6 +68,9 @@ function toolIconSvg(id: string): string {
   }
 }
 
+import { formatElevation, isDisplayUnits } from "../state/units";
+import type { RenderStyle } from "../state/types";
+
 export class ToolbarPanel {
   readonly element: HTMLElement;
   private readonly store: StudioStore;
@@ -61,6 +80,8 @@ export class ToolbarPanel {
   private readonly undoBtn: HTMLButtonElement;
   private readonly redoBtn: HTMLButtonElement;
   private readonly levelSelect: HTMLSelectElement;
+  private readonly unitsSelect: HTMLSelectElement;
+  private readonly renderStyleSelect: HTMLSelectElement;
   private readonly presencePanel: PresencePanel;
 
   constructor(store: StudioStore, onZoomExtents: () => void, onMakeComponent: () => void) {
@@ -162,6 +183,67 @@ export class ToolbarPanel {
     historyBtns.append(this.undoBtn, this.redoBtn);
     actions.appendChild(historyBtns);
 
+    // Display units picker (mm / m / ft-in)
+    const unitsWrap = document.createElement("div");
+    unitsWrap.className = "level-control";
+    const unitsLabel = document.createElement("label");
+    unitsLabel.className = "level-label";
+    unitsLabel.htmlFor = "studio-units-picker";
+    unitsLabel.textContent = "Units";
+    this.unitsSelect = document.createElement("select");
+    this.unitsSelect.id = "studio-units-picker";
+    this.unitsSelect.className = "level-select";
+    this.unitsSelect.dataset.testid = "units-picker";
+    this.unitsSelect.setAttribute("aria-label", "Display units");
+    for (const [val, text] of [
+      ["mm", "mm"],
+      ["m", "m"],
+      ["ft-in", "ft-in"],
+    ] as const) {
+      const opt = document.createElement("option");
+      opt.value = val;
+      opt.textContent = text;
+      this.unitsSelect.appendChild(opt);
+    }
+    this.unitsSelect.addEventListener("change", () => {
+      if (isDisplayUnits(this.unitsSelect.value)) {
+        this.store.setDisplayUnits(this.unitsSelect.value);
+      }
+    });
+    unitsWrap.append(unitsLabel, this.unitsSelect);
+    actions.appendChild(unitsWrap);
+
+    // 3D Render style picker (realistic / clay / technical)
+    const styleWrap = document.createElement("div");
+    styleWrap.className = "level-control";
+    const styleLabel = document.createElement("label");
+    styleLabel.className = "level-label";
+    styleLabel.htmlFor = "studio-render-style";
+    styleLabel.textContent = "Style";
+    this.renderStyleSelect = document.createElement("select");
+    this.renderStyleSelect.id = "studio-render-style";
+    this.renderStyleSelect.className = "level-select";
+    this.renderStyleSelect.dataset.testid = "render-style";
+    this.renderStyleSelect.setAttribute("aria-label", "3D render style");
+    for (const [val, text] of [
+      ["realistic", "Realistic"],
+      ["clay", "Clay"],
+      ["technical", "Technical"],
+    ] as const) {
+      const opt = document.createElement("option");
+      opt.value = val;
+      opt.textContent = text;
+      this.renderStyleSelect.appendChild(opt);
+    }
+    this.renderStyleSelect.addEventListener("change", () => {
+      const v = this.renderStyleSelect.value;
+      if (v === "realistic" || v === "clay" || v === "technical") {
+        this.store.setRenderStyle(v as RenderStyle);
+      }
+    });
+    styleWrap.append(styleLabel, this.renderStyleSelect);
+    actions.appendChild(styleWrap);
+
     const levelWrap = document.createElement("div");
     levelWrap.className = "level-control";
 
@@ -213,13 +295,22 @@ export class ToolbarPanel {
     this.undoBtn.disabled = !this.store.canUndo();
     this.redoBtn.disabled = !this.store.canRedo();
 
+    const units = this.store.getDisplayUnits();
+    if (this.unitsSelect.value !== units) {
+      this.unitsSelect.value = units;
+    }
+    const style = this.store.getRenderStyle();
+    if (this.renderStyleSelect.value !== style) {
+      this.renderStyleSelect.value = style;
+    }
+
     const levels = this.store.getLevels();
     const activeLevelId = this.store.getActiveLevelId();
     const currentKey = Array.from(this.levelSelect.options)
       .map((o) => `${o.value}:${o.textContent}`)
       .join("|");
     const desiredKey = levels
-      .map((l) => `${l.id}:${l.id} · ${asNum(l.props.elevation).toFixed(2)} m`)
+      .map((l) => `${l.id}:${l.id} · ${formatElevation(asNum(l.props.elevation), units)}`)
       .join("|");
 
     if (currentKey !== desiredKey) {
@@ -227,7 +318,7 @@ export class ToolbarPanel {
       for (const lvl of levels) {
         const opt = document.createElement("option");
         opt.value = lvl.id;
-        opt.textContent = `${lvl.id} · ${asNum(lvl.props.elevation).toFixed(2)} m`;
+        opt.textContent = `${lvl.id} · ${formatElevation(asNum(lvl.props.elevation), units)}`;
         this.levelSelect.appendChild(opt);
       }
     }

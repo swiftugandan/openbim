@@ -11,16 +11,26 @@ import {
   parseSvgSheet,
   traceCommands,
 } from "./svg";
+import {
+  LIGHT_VECTOR_THEME,
+  type VectorDrawingIR,
+  extractVectorDrawingEndpointsMm,
+  isVectorDrawingJson,
+  parseVectorDrawing,
+  renderVectorDrawing,
+} from "./ir";
 
 export interface SheetViewOptions {
   dpr?: number;
 }
 
 export interface SheetView {
+  fit?(): void;
   dispose(): void;
 }
 
 const FIT_MARGIN = 0.94;
+const PAPER_MARGIN_MM = 10.0;
 const SNAP_RADIUS_CSS = 12;
 const SNAP_HALF_CSS = 5;
 const SNAP_COLOR = "#0066ff";
@@ -69,7 +79,23 @@ export function createSheetView(
     throw new Error("Could not acquire 2D canvas context");
   }
 
-  const sheet: ParsedSheet = parseSvgSheet(svgOrDrawing);
+  let svgSheet: ParsedSheet | null = null;
+  let vectorIr: VectorDrawingIR | null = null;
+  let sheetWidth = 100;
+  let sheetHeight = 100;
+  let endpoints: Float64Array;
+
+  if (isVectorDrawingJson(svgOrDrawing)) {
+    vectorIr = parseVectorDrawing(svgOrDrawing);
+    sheetWidth = Math.max(1e-3, vectorIr.width_mm);
+    sheetHeight = Math.max(1e-3, vectorIr.height_mm);
+    endpoints = extractVectorDrawingEndpointsMm(vectorIr);
+  } else {
+    svgSheet = parseSvgSheet(svgOrDrawing);
+    sheetWidth = svgSheet.width;
+    sheetHeight = svgSheet.height;
+    endpoints = svgSheet.endpoints;
+  }
 
   const resolveDpr = (): number => {
     const raw =
@@ -129,12 +155,12 @@ export function createSheetView(
   };
 
   const resetFit = (): void => {
-    const sx = cssWidth / sheet.width;
-    const sy = cssHeight / sheet.height;
+    const sx = cssWidth / sheetWidth;
+    const sy = cssHeight / sheetHeight;
     fitScale = Math.max(1e-6, Math.min(sx, sy) * FIT_MARGIN);
     scale = fitScale;
-    panX = (cssWidth - sheet.width * scale) / 2;
-    panY = (cssHeight - sheet.height * scale) / 2;
+    panX = (cssWidth - sheetWidth * scale) / 2;
+    panY = (cssHeight - sheetHeight * scale) / 2;
     initialized = true;
   };
 
@@ -236,8 +262,8 @@ export function createSheetView(
       target.globalAlpha *= style.fillOpacity;
       const patId = extractUrlId(style.fill);
       let fillStyle: string | CanvasPattern = style.fill;
-      if (patId && target === ctx) {
-        const pat = sheet.patterns.get(patId);
+      if (patId && target === ctx && svgSheet) {
+        const pat = svgSheet.patterns.get(patId);
         if (pat) {
           const cp = resolveFillPattern(pat, ctm);
           if (cp) fillStyle = cp;
@@ -360,8 +386,8 @@ export function createSheetView(
 
   const renderSnapGlyph = (): void => {
     if (snapIndex < 0) return;
-    const ex = sheet.endpoints[snapIndex * 2];
-    const ey = sheet.endpoints[snapIndex * 2 + 1];
+    const ex = endpoints[snapIndex * 2];
+    const ey = endpoints[snapIndex * 2 + 1];
     if (ex === undefined || ey === undefined) return;
     const sx = ex * scale + panX;
     const sy = ey * scale + panY;
@@ -391,8 +417,26 @@ export function createSheetView(
     ctx.fillRect(0, 0, canvas.width, canvas.height);
 
     ctx.save();
-    ctx.setTransform(scale * dpr, 0, 0, scale * dpr, panX * dpr, panY * dpr);
-    renderNodeToContext(ctx, sheet.root, IDENTITY_MATRIX, scale, dpr);
+    if (vectorIr) {
+      const lo = vectorIr.bounds[0];
+      const hi = vectorIr.bounds[1];
+      const mmPerM = vectorIr.scale > 0 ? vectorIr.scale : 10;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      renderVectorDrawing(
+        ctx,
+        vectorIr,
+        (u, v) => {
+          const xMm = PAPER_MARGIN_MM + (u - lo[0]) * mmPerM;
+          const yMm = PAPER_MARGIN_MM + (hi[1] - v) * mmPerM;
+          return [xMm * scale + panX, yMm * scale + panY];
+        },
+        mmPerM * scale,
+        { ...LIGHT_VECTOR_THEME, strictPaperScale: true },
+      );
+    } else if (svgSheet) {
+      ctx.setTransform(scale * dpr, 0, 0, scale * dpr, panX * dpr, panY * dpr);
+      renderNodeToContext(ctx, svgSheet.root, IDENTITY_MATRIX, scale, dpr);
+    }
     ctx.restore();
 
     renderSnapGlyph();
@@ -407,7 +451,7 @@ export function createSheetView(
   };
 
   const findNearestEndpoint = (cssX: number, cssY: number): number => {
-    const pts = sheet.endpoints;
+    const pts = endpoints;
     const count = pts.length / 2;
     if (count === 0) return -1;
     const maxDistSq = SNAP_RADIUS_CSS * SNAP_RADIUS_CSS;
@@ -564,6 +608,12 @@ export function createSheetView(
   render();
 
   return {
+    fit(): void {
+      if (disposed) return;
+      syncBackingStore();
+      resetFit();
+      scheduleRender();
+    },
     dispose(): void {
       if (disposed) return;
       disposed = true;

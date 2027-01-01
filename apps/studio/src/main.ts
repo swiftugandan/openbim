@@ -2,12 +2,17 @@ import initWasm, { Model } from "bim-wasm";
 import { CatalogPanel } from "./panels/catalogPanel";
 import { HistoryPanel } from "./panels/historyPanel";
 import { IssuesPanel } from "./panels/issuesPanel";
+import { MepPanel } from "./panels/mepPanel";
 import { PropsPanel } from "./panels/propsPanel";
 import { ScenesPanel } from "./panels/scenesPanel";
+import { SchedulesPanel } from "./panels/schedulesPanel";
 import { StatusBarPanel } from "./panels/statusBar";
+import { StructPanel } from "./panels/structPanel";
 import { ToolbarPanel } from "./panels/toolbar";
 import { ValidatePanel } from "./panels/validatePanel";
+import { VisibilityPanel } from "./panels/visibilityPanel";
 import { StudioStore } from "./state/store";
+import { formatLength } from "./state/units";
 import { SyncClient } from "./sync/client";
 import { Sheet2DController } from "./views/sheet2d";
 import { Viewport3DController } from "./views/viewport3d";
@@ -54,6 +59,10 @@ async function bootstrap(): Promise<void> {
 
   const toolbar = new ToolbarPanel(store, doZoomExtents, doMakeComponent);
   const propsPanel = new PropsPanel(store);
+  const visibilityPanel = new VisibilityPanel(store);
+  const schedulesPanel = new SchedulesPanel(store);
+  const structPanel = new StructPanel(store);
+  const mepPanel = new MepPanel(store);
   const catalogPanel = new CatalogPanel(store);
   const scenesPanel = new ScenesPanel(store, {
     onSaveScene: () => {
@@ -144,7 +153,7 @@ async function bootstrap(): Promise<void> {
   title2D.textContent = "2D Plan";
   const cutBadge = document.createElement("span");
   cutBadge.className = "pane-badge";
-  cutBadge.textContent = `Cut ${store.getCutHeight().toFixed(2)} m`;
+  cutBadge.textContent = `Cut ${formatLength(store.getCutHeight(), store.getDisplayUnits())}`;
   title2DGroup.append(title2D, cutBadge);
 
   const actions2D = document.createElement("div");
@@ -164,13 +173,15 @@ async function bootstrap(): Promise<void> {
   sheetTab.textContent = "Sheet";
   sheetTab.addEventListener("click", () => store.setViewMode2D("sheet"));
 
-  const reset2DBtn = document.createElement("button");
-  reset2DBtn.type = "button";
-  reset2DBtn.className = "pane-btn";
-  reset2DBtn.title = "Reset 2D plan view";
-  reset2DBtn.textContent = "Reset";
+  const fit2DBtn = document.createElement("button");
+  fit2DBtn.type = "button";
+  fit2DBtn.className = "pane-btn";
+  fit2DBtn.dataset.testid = "fit-2d";
+  fit2DBtn.setAttribute("aria-label", "Fit 2D view to model");
+  fit2DBtn.title = "Fit 2D view to model";
+  fit2DBtn.textContent = "Fit";
 
-  actions2D.append(planTab, sheetTab, reset2DBtn);
+  actions2D.append(planTab, sheetTab, fit2DBtn);
   bar2D.append(title2DGroup, actions2D);
 
   const host2D = document.createElement("div");
@@ -197,6 +208,10 @@ async function bootstrap(): Promise<void> {
   inspector.setAttribute("aria-label", "Inspector");
   inspector.append(
     propsPanel.element,
+    visibilityPanel.element,
+    schedulesPanel.element,
+    structPanel.element,
+    mepPanel.element,
     catalogPanel.element,
     scenesPanel.element,
     issuesPanel.element,
@@ -220,12 +235,29 @@ async function bootstrap(): Promise<void> {
     statusBar.setCursor(pt);
   });
 
+  const autoFrameBoth = (): void => {
+    const bounds = store.getModelBounds();
+    if (!bounds) return;
+    viewport3D.zoomExtents(bounds, store.getShapeExtentsPoints());
+    sheet2D.fitToModel();
+  };
+
   fitBtn.addEventListener("click", doZoomExtents);
-  reset2DBtn.addEventListener("click", () => sheet2D.resetView());
+  fit2DBtn.addEventListener("click", () => sheet2D.fitToModel());
 
   let viewportReady = false;
+  let pendingInitialSyncAutoFit = false;
   let benchStarted = false;
   let benchCompleted = false;
+
+  store.setOnSnapshotLoaded(() => {
+    if (benchMode) return;
+    if (viewportReady) {
+      autoFrameBoth();
+    } else {
+      pendingInitialSyncAutoFit = true;
+    }
+  });
 
   const maybeStartBench = (): void => {
     if (!benchMode || benchStarted || benchCompleted || !viewportReady) return;
@@ -252,9 +284,16 @@ async function bootstrap(): Promise<void> {
     sheetTab.classList.toggle("is-active", isSheet);
     sheetTab.setAttribute("aria-pressed", isSheet ? "true" : "false");
     title2D.textContent = isSheet ? "2D Sheet" : "2D Plan";
+    cutBadge.textContent = `Cut ${formatLength(store.getCutHeight(), store.getDisplayUnits())}`;
 
     toolbar.sync();
     propsPanel.sync();
+    visibilityPanel.sync();
+    if (!benchMode) {
+      schedulesPanel.sync();
+      structPanel.sync();
+      mepPanel.sync();
+    }
     catalogPanel.sync();
     scenesPanel.sync();
     issuesPanel.sync();
@@ -262,7 +301,9 @@ async function bootstrap(): Promise<void> {
     historyPanel.sync();
     statusBar.sync();
     viewport3D.syncFromStore();
-    sheet2D.syncFromStore();
+    if (!benchMode) {
+      sheet2D.syncFromStore();
+    }
     maybeStartBench();
   };
 
@@ -272,7 +313,17 @@ async function bootstrap(): Promise<void> {
 
   const backend = await viewport3D.init();
   viewportReady = true;
+  if (benchMode) {
+    viewport3D.setQuality("interactive");
+  }
   statusBar.setBackend(backend);
+
+  // Auto-fit both 3D and 2D on initial local load if geometry already exists (e.g. persisted project),
+  // or if an initial sync snapshot arrived before the 3D viewport finished initializing.
+  if (!benchMode && (pendingInitialSyncAutoFit || (!syncUrl && store.getModelBounds() !== null))) {
+    pendingInitialSyncAutoFit = false;
+    autoFrameBoth();
+  }
 
   let syncClient: SyncClient | null = null;
   if (syncUrl) {
@@ -377,7 +428,10 @@ async function bootstrap(): Promise<void> {
     } else if (key === "b") {
       ev.preventDefault();
       store.setTool("paint");
-    } else if (key === "enter" && store.getActiveTool() === "slab") {
+    } else if (
+      key === "enter" &&
+      (store.getActiveTool() === "slab" || store.getActiveTool() === "roof")
+    ) {
       ev.preventDefault();
       sheet2D.finishSlabTool();
     } else if ((key === "delete" || key === "backspace") && store.getSelection()) {

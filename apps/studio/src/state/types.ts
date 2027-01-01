@@ -23,7 +23,15 @@ export type ToolId =
   | "wall"
   | "slab"
   | "door"
+  | "window"
+  | "roof"
+  | "stair"
+  | "column"
+  | "beam"
   | "furniture"
+  | "space"
+  | "grid"
+  | "dimension"
   | "section-box"
   | "line"
   | "rect"
@@ -40,6 +48,14 @@ export type ToolId =
   | "paint"
   | "orbit"
   | "pan";
+
+export type RenderStyle = "realistic" | "clay" | "technical";
+
+export interface VisibilityMaskState {
+  readonly disciplines: readonly string[];
+  readonly hideKinds: readonly string[];
+  readonly hideLevels: readonly string[];
+}
 
 export type InferKind =
   | "endpoint"

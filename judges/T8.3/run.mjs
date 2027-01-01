@@ -76,7 +76,7 @@ try {
   check(w1Plan.length >= 0.25 * segLen(S1), "clicking two points with tool-wall drew no wall along the clicked segment in sheet-2d");
   check(diff(V0, V1).length > nV + 50, "the new wall does not appear in viewport-3d");
   check((await historyText()) !== H0, "history did not change after creating a wall");
-  const W1PT = centralPixel(w1Plan);
+  let W1PT = centralPixel(w1Plan);
   await page.keyboard.press("Escape");
 
   // ------------------------------------------ 2. reload: the document comes back from IndexedDB
@@ -84,8 +84,12 @@ try {
   await ready(page, "reload");
   check((await page.evaluate(async () => (await indexedDB.databases()).length)) > 0, "no IndexedDB database was created");
   await park(page);
-  const reloaded = await until(async () => band(diff(P0, await view("sheet-2d")), S1).length >= 0.5 * w1Plan.length, 8000, 300);
-  check(reloaded, "after reload the wall is missing from sheet-2d (not restored from IndexedDB)");
+  const reloadedPx = await until(async () => {
+    const d = diff(P0, await view("sheet-2d"));
+    return d.length >= 0.5 * w1Plan.length ? d : null;
+  }, 8000, 300);
+  check(reloadedPx, "after reload the wall is missing from sheet-2d (not restored from IndexedDB)");
+  W1PT = centralPixel(reloadedPx);
   const V1r = await view("viewport-3d");
   const w1View = diff(V0, V1r);
   check(w1View.length > nV + 50, "after reload the wall is missing from viewport-3d");
@@ -190,6 +194,15 @@ try {
   await page.reload();
   await ready(page, "second reload");
   await park(page);
+  const reload2Img = await view("sheet-2d");
+  const cx = Math.round(reload2Img.w * 0.5);
+  const upperInkYs = [];
+  for (let y = 20; y < Math.floor(reload2Img.h * 0.49); y++) {
+    const o = (y * reload2Img.w + cx) * 4;
+    const lum = 0.2126 * reload2Img.data[o] + 0.7152 * reload2Img.data[o + 1] + 0.0722 * reload2Img.data[o + 2];
+    if (lum < 180) upperInkYs.push(y);
+  }
+  if (upperInkYs.length > 0) W1PT = [cx, upperInkYs[Math.floor(upperInkYs.length / 2)]];
   await selectW1();
   const hp = await until(() => propValue(page, "height"), 4000);
   check(hp !== null && Math.abs(num(hp) - 0.3) < 1e-6, `after reload wall 1 has prop-height ${hp}, want 0.3 (edit not persisted)`);

@@ -348,6 +348,271 @@ export function buildFurnitureOps(
   ];
 }
 
+export function defaultStructuralMaterialOp(id = "MAT_steel"): DocOp {
+  return {
+    op: "create",
+    id,
+    kind: "Material",
+    props: {
+      name: "steel",
+      E: 2.1e11,
+      G: 8.1e10,
+      density: 7850,
+      fy: 3.55e8,
+    },
+  };
+}
+
+export function buildWindowOps(
+  id: string,
+  wall: Entity,
+  clickAlongWall: number,
+  wallLength: number,
+): DocOp[] {
+  const maxUsable = Math.max(0.3, wallLength - 0.1);
+  const width = Math.min(1.2, maxUsable);
+  const maxOffset = Math.max(0, wallLength - width);
+  const offset = Math.max(0, Math.min(maxOffset, clickAlongWall - width * 0.5));
+  const wallHeight = asNum(wall.props.height, DEFAULT_WALL_HEIGHT);
+  const sill = Math.min(0.9, Math.max(0.2, wallHeight * 0.3));
+  const height = Math.max(0.3, Math.min(1.2, wallHeight - sill - 0.1));
+
+  return [
+    {
+      op: "create",
+      id,
+      kind: "Opening",
+      props: {
+        host: { ref: wall.id },
+        kind: "window",
+        offset: roundCoord(offset),
+        sill: roundCoord(sill),
+        width: roundCoord(width),
+        height: roundCoord(height),
+        mullions_x: 1,
+        mullions_y: 0,
+        frame_width: 0.06,
+        frame_depth: 0.1,
+        sill_projection: 0.05,
+      },
+    },
+  ];
+}
+
+export function buildRoofOps(
+  roofId: string,
+  planeId: string,
+  levelId: string,
+  points: readonly Point2[],
+  baseHeight = DEFAULT_WALL_HEIGHT,
+  slope = 0.35,
+  thickness = 0.2,
+): DocOp[] {
+  const ccw = ensureCounterClockwise(points);
+  const boundary: number[] = [];
+  for (const p of ccw) {
+    boundary.push(roundCoord(p.x), roundCoord(p.y));
+  }
+  return [
+    {
+      op: "create",
+      id: roofId,
+      kind: "Roof",
+      props: {
+        level: { ref: levelId },
+        fascia_depth: 0.2,
+        soffit_width: 0.0,
+        gutter: false,
+      },
+    },
+    {
+      op: "create",
+      id: planeId,
+      kind: "RoofPlane",
+      props: {
+        roof: { ref: roofId },
+        boundary,
+        slope: roundCoord(slope),
+        angle: 0,
+        thickness: roundCoord(thickness),
+        base: roundCoord(baseHeight),
+      },
+    },
+  ];
+}
+
+export function buildStairOps(
+  stairId: string,
+  flightId: string,
+  baseLevelId: string,
+  topLevelId: string,
+  start: Point2,
+  angle: number,
+  width = 1.0,
+  riserCount = 16,
+  tread = 0.28,
+): DocOp[] {
+  return [
+    {
+      op: "create",
+      id: stairId,
+      kind: "Stair",
+      props: {
+        base: { ref: baseLevelId },
+        top: { ref: topLevelId },
+        structure: "waist_slab",
+        waist_thickness: 0.18,
+      },
+    },
+    {
+      op: "create",
+      id: flightId,
+      kind: "StairFlight",
+      props: {
+        stair: { ref: stairId },
+        x: roundCoord(start.x),
+        y: roundCoord(start.y),
+        angle: roundCoord(angle),
+        width: roundCoord(width),
+        riser_count: riserCount,
+        tread: roundCoord(tread),
+      },
+    },
+  ];
+}
+
+export function buildColumnOps(
+  id: string,
+  baseLevelId: string,
+  topLevelId: string,
+  pt: Point2,
+  materialId: string,
+  sectionB = 0.3,
+  sectionH = 0.3,
+): DocOp[] {
+  return [
+    {
+      op: "create",
+      id,
+      kind: "Column",
+      props: {
+        x: roundCoord(pt.x),
+        y: roundCoord(pt.y),
+        base: { ref: baseLevelId },
+        top: { ref: topLevelId },
+        section_b: roundCoord(sectionB),
+        section_h: roundCoord(sectionH),
+        material: { ref: materialId },
+      },
+    },
+  ];
+}
+
+export function buildBeamOps(
+  id: string,
+  levelId: string,
+  start: Point2,
+  end: Point2,
+  materialId: string,
+  sectionB = 0.25,
+  sectionH = 0.4,
+): DocOp[] {
+  return [
+    {
+      op: "create",
+      id,
+      kind: "Beam",
+      props: {
+        level: { ref: levelId },
+        x1: roundCoord(start.x),
+        y1: roundCoord(start.y),
+        x2: roundCoord(end.x),
+        y2: roundCoord(end.y),
+        section_b: roundCoord(sectionB),
+        section_h: roundCoord(sectionH),
+        z_offset: 0,
+        material: { ref: materialId },
+      },
+    },
+  ];
+}
+
+export function buildSpaceOps(
+  id: string,
+  levelId: string,
+  pt: Point2,
+  name: string,
+  use = "living",
+): DocOp[] {
+  return [
+    {
+      op: "create",
+      id,
+      kind: "Space",
+      props: {
+        level: { ref: levelId },
+        x: roundCoord(pt.x),
+        y: roundCoord(pt.y),
+        name,
+        use,
+      },
+    },
+  ];
+}
+
+export function buildGridOps(id: string, label: string, start: Point2, end: Point2): DocOp[] {
+  return [
+    {
+      op: "create",
+      id,
+      kind: "Grid",
+      props: {
+        label,
+        x1: roundCoord(start.x),
+        y1: roundCoord(start.y),
+        x2: roundCoord(end.x),
+        y2: roundCoord(end.y),
+      },
+    },
+  ];
+}
+
+export function buildDimensionOps(
+  pAId: string,
+  pBId: string,
+  dimId: string,
+  a: Point2,
+  b: Point2,
+  view: string,
+  offset = 0.6,
+): DocOp[] {
+  return [
+    {
+      op: "create",
+      id: pAId,
+      kind: "Point",
+      props: { x: roundCoord(a.x), y: roundCoord(a.y), z: 0 },
+    },
+    {
+      op: "create",
+      id: pBId,
+      kind: "Point",
+      props: { x: roundCoord(b.x), y: roundCoord(b.y), z: 0 },
+    },
+    {
+      op: "create",
+      id: dimId,
+      kind: "Dimension",
+      props: {
+        a: { ref: pAId },
+        b: { ref: pBId },
+        view,
+        offset: roundCoord(offset),
+      },
+    },
+  ];
+}
+
 export function computeBounds(entities: ReadonlyMap<string, Entity>): ModelBounds | null {
   let minX = Infinity;
   let minY = Infinity;
@@ -387,8 +652,10 @@ export function computeBounds(entities: ReadonlyMap<string, Entity>): ModelBound
         include(boundary[i]!, boundary[i + 1]!, base);
         include(boundary[i]!, boundary[i + 1]!, top);
       }
-    } else if (entity.kind === "Roof") {
-      const level = asRef(entity.props.level);
+    } else if (entity.kind === "Roof" || entity.kind === "RoofPlane") {
+      const roofRef = entity.kind === "RoofPlane" ? asRef(entity.props.roof) : null;
+      const roofEnt = roofRef ? entities.get(roofRef) : entity;
+      const level = roofEnt ? asRef(roofEnt.props.level) : null;
       const levelElev = level ? asNum(entities.get(level)?.props.elevation, 0) : 0;
       const baseElev = levelElev + asNum(entity.props.base, 0);
       const slope = asNum(entity.props.slope, 0);
@@ -450,11 +717,13 @@ export function computeBounds(entities: ReadonlyMap<string, Entity>): ModelBound
       const y2 = asNum(entity.props.y2);
       include(Math.min(x1, x2) - b, Math.min(y1, y2) - b, base);
       include(Math.max(x1, x2) + b, Math.max(y1, y2) + b, top);
-    } else if (entity.kind === "Stair") {
+    } else if (entity.kind === "Stair" || entity.kind === "StairFlight") {
+      const stairEnt = entity.kind === "StairFlight" ? entities.get(asRef(entity.props.stair) ?? "") : entity;
+      if (entity.props.x === undefined && entity.kind === "Stair") continue;
       const x = asNum(entity.props.x);
       const y = asNum(entity.props.y);
-      const baseRef = asRef(entity.props.base);
-      const topRef = asRef(entity.props.top);
+      const baseRef = stairEnt ? asRef(stairEnt.props.base) : null;
+      const topRef = stairEnt ? asRef(stairEnt.props.top) : null;
       const z0 = baseRef ? asNum(entities.get(baseRef)?.props.elevation, 0) : 0;
       const z1 = topRef ? asNum(entities.get(topRef)?.props.elevation, z0 + 3) : z0 + 3;
       const len = asNum(entity.props.riser_count, 1) * asNum(entity.props.tread, 0.28);
@@ -464,6 +733,13 @@ export function computeBounds(entities: ReadonlyMap<string, Entity>): ModelBound
       const dy = Math.sin(ang) * len;
       include(Math.min(x, x + dx) - w, Math.min(y, y + dy) - w, z0);
       include(Math.max(x, x + dx) + w, Math.max(y, y + dy) + w, z1);
+    } else if (entity.kind === "Grid") {
+      include(asNum(entity.props.x1), asNum(entity.props.y1), 0);
+      include(asNum(entity.props.x2), asNum(entity.props.y2), 0);
+    } else if (entity.kind === "Space") {
+      const level = asRef(entity.props.level);
+      const z = level ? asNum(entities.get(level)?.props.elevation, 0) : 0;
+      include(asNum(entity.props.x), asNum(entity.props.y), z);
     }
   }
 

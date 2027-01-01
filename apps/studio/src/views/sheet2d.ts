@@ -1,8 +1,15 @@
-import { type SheetView, createSheetView } from "web-viewport";
-import { getEffectiveEntityProps, resolveFurnitureSize, resolvePlanColour } from "../state/catalog";
-import { wallThickness } from "../state/ops";
+import {
+  DARK_VECTOR_THEME,
+  LIGHT_VECTOR_THEME,
+  type SheetView,
+  type VectorDrawingIR,
+  createSheetView,
+  parseVectorDrawing,
+  renderVectorDrawing,
+} from "web-viewport";
 import type { StudioStore } from "../state/store";
-import { type Entity, type Point2, asNum, asNumList, asRef, asText } from "../state/types";
+import { type Point2, asNum, asNumList } from "../state/types";
+import { formatLength } from "../state/units";
 import { placeDoorOnPlan } from "../tools/door";
 import {
   findSnapEndpoint,
@@ -11,7 +18,6 @@ import {
   hitTestRoofs,
   hitTestSlabs,
   hitTestWalls,
-  wallEndpoints,
 } from "../tools/geometry";
 import { SlabToolState } from "../tools/slab";
 import { WallToolState } from "../tools/wall";
@@ -22,18 +28,6 @@ interface Palette {
   majorGrid: string;
   axis: string;
   label: string;
-  wallCutFill: string;
-  wallCutHatch: string;
-  wallCutStroke: string;
-  wallProjFill: string;
-  wallProjStroke: string;
-  slabFill: string;
-  slabStroke: string;
-  roofFill: string;
-  roofStroke: string;
-  furnFill: string;
-  furnStroke: string;
-  openingSwing: string;
   accent: string;
   accentFill: string;
   badgeBg: string;
@@ -46,18 +40,6 @@ const LIGHT_PALETTE: Palette = {
   majorGrid: "#dce3ec",
   axis: "#b7c4d4",
   label: "#516071",
-  wallCutFill: "#d7e0eb",
-  wallCutHatch: "#7c8fa4",
-  wallCutStroke: "#18212c",
-  wallProjFill: "rgba(155, 174, 196, 0.14)",
-  wallProjStroke: "#6b7d93",
-  slabFill: "rgba(214, 224, 236, 0.42)",
-  slabStroke: "#7a8da3",
-  roofFill: "rgba(186, 134, 96, 0.22)",
-  roofStroke: "#8a5230",
-  furnFill: "rgba(96, 128, 164, 0.28)",
-  furnStroke: "#2c3e50",
-  openingSwing: "#3b526b",
   accent: "#1d5bbf",
   accentFill: "rgba(29, 91, 191, 0.16)",
   badgeBg: "#18212c",
@@ -70,18 +52,6 @@ const DARK_PALETTE: Palette = {
   majorGrid: "#242e3b",
   axis: "#39485c",
   label: "#95a5b9",
-  wallCutFill: "#2a3848",
-  wallCutHatch: "#5e7694",
-  wallCutStroke: "#e4ebf5",
-  wallProjFill: "rgba(100, 128, 160, 0.12)",
-  wallProjStroke: "#7d93ad",
-  slabFill: "rgba(65, 86, 112, 0.25)",
-  slabStroke: "#586d87",
-  roofFill: "rgba(196, 140, 96, 0.2)",
-  roofStroke: "#d89c70",
-  furnFill: "rgba(120, 152, 188, 0.26)",
-  furnStroke: "#cbd5e1",
-  openingSwing: "#a5b8d0",
   accent: "#5b9bff",
   accentFill: "rgba(91, 155, 255, 0.18)",
   badgeBg: "#e4ebf5",
@@ -107,11 +77,17 @@ export class Sheet2DController {
 
   private sheetView: SheetView | null = null;
   private lastSheetSignature = "";
+  private cachedIr: VectorDrawingIR | null = null;
+  private cachedIrSignature = "";
   private resizeObserver: ResizeObserver | null = null;
   private rafId = 0;
   private disposed = false;
 
-  // Plan camera in world metres (origin centered; +y up). Never reframed on model edits.
+  // Two-point and polygon tool states for v2 parametric tools.
+  private twoPtStart: Point2 | null = null;
+  private roofVertices: Point2[] = [];
+
+  // Plan camera in world metres (origin centered; +y up). Never reframed on incremental edits.
   private scale = DEFAULT_SCALE_PX_PER_M;
   private centerX = 0;
   private centerY = 0;
@@ -158,14 +134,33 @@ export class Sheet2DController {
   cancelActiveTool(): void {
     this.wallTool.reset();
     this.slabTool.reset();
+    this.twoPtStart = null;
+    this.roofVertices = [];
     this.snapPoint = null;
     this.scheduleRender();
   }
 
   finishSlabTool(): boolean {
+    const tool = this.store.getActiveTool();
+    if (tool === "roof") {
+      return this.finishRoofTool();
+    }
     const ok = this.slabTool.finish(this.store);
     this.scheduleRender();
     return ok;
+  }
+
+  finishRoofTool(): boolean {
+    if (this.roofVertices.length < 3) {
+      this.roofVertices = [];
+      this.scheduleRender();
+      return false;
+    }
+    const pts = [...this.roofVertices];
+    this.roofVertices = [];
+    const created = this.store.createRoof(pts);
+    this.scheduleRender();
+    return created !== null;
   }
 
   resetView(): void {
@@ -175,47 +170,119 @@ export class Sheet2DController {
     this.scheduleRender();
   }
 
+  fitToModel(): void {
+    if (this.store.getViewMode2D() === "sheet") {
+      this.sheetView?.fit?.();
+      return;
+    }
+    this.syncBackingSize();
+    const ir = this.getVectorDrawing();
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+
+    if (ir && ir.primitives.length > 0) {
+      minX = ir.bounds[0][0];
+      minY = ir.bounds[0][1];
+      maxX = ir.bounds[1][0];
+      maxY = ir.bounds[1][1];
+    } else {
+      const b = this.store.getModelBounds();
+      if (b) {
+        minX = b.min[0];
+        minY = b.min[1];
+        maxX = b.max[0];
+        maxY = b.max[1];
+      }
+    }
+
+    if (!Number.isFinite(minX) || !Number.isFinite(maxX)) {
+      this.resetView();
+      return;
+    }
+
+    const spanX = Math.max(1.0, maxX - minX);
+    const spanY = Math.max(1.0, maxY - minY);
+    this.centerX = (minX + maxX) * 0.5;
+    this.centerY = (minY + maxY) * 0.5;
+    const fitX = (this.cssWidth * 0.84) / spanX;
+    const fitY = (this.cssHeight * 0.84) / spanY;
+    this.scale = Math.max(4, Math.min(200, Math.min(fitX, fitY)));
+    this.render();
+  }
+
   syncFromStore(): void {
     const mode = this.store.getViewMode2D();
     const isSheet = mode === "sheet";
     this.planCanvas.hidden = isSheet;
     this.svgCanvas.hidden = !isSheet;
 
-    if (this.store.getActiveTool() !== "wall" && this.wallTool.start) {
+    const tool = this.store.getActiveTool();
+    if (tool !== "wall" && this.wallTool.start) {
       this.wallTool.reset();
     }
-    if (this.store.getActiveTool() !== "slab" && this.slabTool.vertices.length > 0) {
+    if (tool !== "slab" && this.slabTool.vertices.length > 0) {
       this.slabTool.reset();
+    }
+    if (tool !== "roof" && this.roofVertices.length > 0) {
+      this.roofVertices = [];
+    }
+    if (tool !== "beam" && tool !== "grid" && tool !== "dimension" && tool !== "stair" && this.twoPtStart) {
+      this.twoPtStart = null;
     }
 
     if (isSheet) {
-      this.refreshSvgSheet();
+      this.refreshSheetView();
     } else {
       this.syncBackingSize();
       this.render();
     }
   }
 
-  private refreshSvgSheet(): void {
+  private getVectorDrawing(): VectorDrawingIR | null {
     const model = this.store.getModel();
     const levelId = this.store.getActiveLevelId();
     const cut = this.store.getCutHeight();
-    const sig = `${model.generation()}|${levelId}|${cut}`;
+    const vis = this.store.getVisibility();
+    const sig = `${model.generation()}|${model.hash()}|${levelId}|${cut}|${JSON.stringify(vis)}`;
+    if (sig === this.cachedIrSignature) {
+      return this.cachedIr;
+    }
+    this.cachedIrSignature = sig;
+    try {
+      const viewJson = JSON.stringify({ view: `plan:${levelId}@${cut}` });
+      const raw = model.drawing2d(viewJson);
+      this.cachedIr = parseVectorDrawing(raw);
+    } catch {
+      this.cachedIr = null;
+    }
+    return this.cachedIr;
+  }
+
+  private refreshSheetView(): void {
+    const model = this.store.getModel();
+    const levelId = this.store.getActiveLevelId();
+    const cut = this.store.getCutHeight();
+    const sig = `${model.generation()}|${model.hash()}|${levelId}|${cut}`;
     if (sig === this.lastSheetSignature && this.sheetView) return;
     this.lastSheetSignature = sig;
     try {
-      const svg = model.exportView(`plan:${levelId}@${cut}`, "svg");
+      const irJson = model.drawing2d(JSON.stringify({ view: `plan:${levelId}@${cut}` }));
       this.sheetView?.dispose();
-      this.sheetView = createSheetView(this.svgCanvas, svg);
+      this.sheetView = createSheetView(this.svgCanvas, irJson);
     } catch {
-      // If view export fails on an empty/degenerate document, render a clean blank frame.
       this.sheetView?.dispose();
       this.sheetView = null;
     }
   }
 
+  private isDark(): boolean {
+    return Boolean(this.colorSchemeMq?.matches);
+  }
+
   private getPalette(): Palette {
-    return this.colorSchemeMq?.matches ? DARK_PALETTE : LIGHT_PALETTE;
+    return this.isDark() ? DARK_PALETTE : LIGHT_PALETTE;
   }
 
   private worldToCss(p: Point2): [number, number] {
@@ -275,80 +342,45 @@ export class Sheet2DController {
 
     this.drawGrid(ctx, pal, w, h);
 
-    const entities = this.store.getEntitiesMap();
-    const levelId = this.store.getActiveLevelId();
-    const levelElev = asNum(entities.get(levelId)?.props.elevation, 0);
-    const cutZ = levelElev + this.store.getCutHeight();
-    const selection = this.store.getSelection();
-
-    const minWorld = this.cssToWorld(0, h);
-    const maxWorld = this.cssToWorld(w, 0);
-    const pad = 2.0;
-    const visMinX = minWorld.x - pad;
-    const visMinY = minWorld.y - pad;
-    const visMaxX = maxWorld.x + pad;
-    const visMaxY = maxWorld.y + pad;
-
-    const slabs = this.store.getSlabsOnLevel(levelId);
-    for (const slab of slabs) {
-      this.drawSlab(ctx, pal, slab, slab.id === selection);
+    // Unified bim-draw vector IR rendering (100% parity with exported sheets).
+    const ir = this.getVectorDrawing();
+    if (ir && ir.primitives.length > 0) {
+      const baseTheme = this.isDark() ? DARK_VECTOR_THEME : LIGHT_VECTOR_THEME;
+      renderVectorDrawing(
+        ctx,
+        ir,
+        (u, v) => this.worldToCss({ x: u, y: v }),
+        this.scale,
+        {
+          ...baseTheme,
+          selectedEntity: this.store.getSelection(),
+          entityColors: this.store.getStructHeatmapColors(),
+        },
+      );
     }
 
-    const roofs = this.store.getRoofsOnLevel(levelId);
-    for (const roof of roofs) {
-      this.drawRoof(ctx, pal, roof, roof.id === selection);
-    }
-
-    const walls = this.store.getWallsOnLevel(levelId);
-    const visibleWalls: Entity[] = [];
-    for (const wall of walls) {
-      const x1 = asNum(wall.props.x1);
-      const y1 = asNum(wall.props.y1);
-      const x2 = asNum(wall.props.x2);
-      const y2 = asNum(wall.props.y2);
-      if (
-        Math.max(x1, x2) < visMinX ||
-        Math.min(x1, x2) > visMaxX ||
-        Math.max(y1, y2) < visMinY ||
-        Math.min(y1, y2) > visMaxY
-      ) {
-        continue;
-      }
-      visibleWalls.push(wall);
-    }
-    const wallIds = new Set(visibleWalls.map((wl) => wl.id));
-    const openings = this.store.getOpeningsForWallIds(wallIds);
-
-    // Draw projection walls first, then cut walls on top for clean drafting hierarchy.
-    const projWalls: Entity[] = [];
-    const cutWalls: Entity[] = [];
-    for (const wall of visibleWalls) {
-      const base = levelElev + asNum(wall.props.base_offset, 0);
-      const top = base + asNum(wall.props.height, 3.0);
-      if (base <= cutZ + 1e-6 && top >= cutZ - 1e-6) {
-        cutWalls.push(wall);
-      } else {
-        projWalls.push(wall);
-      }
-    }
-
-    for (const wall of projWalls) {
-      this.drawWall(ctx, pal, entities, wall, false, wall.id === selection);
-    }
-    for (const wall of cutWalls) {
-      this.drawWall(ctx, pal, entities, wall, true, wall.id === selection);
-    }
-    for (const opening of openings) {
-      this.drawOpening(ctx, pal, entities, opening, opening.id === selection);
-    }
-
-    const furniture = this.store.getFurnitureOnLevel(levelId);
-    for (const item of furniture) {
-      this.drawFurniture(ctx, pal, entities, item, item.id === selection);
-    }
-
+    this.drawSelectionHandles(ctx, pal);
     this.drawPreviews(ctx, pal);
     this.drawScaleBar(ctx, pal, w, h);
+  }
+
+  private drawSelectionHandles(ctx: CanvasRenderingContext2D, pal: Palette): void {
+    const sel = this.store.getSelectedEntity();
+    if (!sel) return;
+    if (sel.kind === "Wall" || sel.kind === "Beam" || sel.kind === "Grid") {
+      const pts: Point2[] = [
+        { x: asNum(sel.props.x1), y: asNum(sel.props.y1) },
+        { x: asNum(sel.props.x2), y: asNum(sel.props.y2) },
+      ];
+      for (const p of pts) {
+        const [sx, sy] = this.worldToCss(p);
+        ctx.fillStyle = pal.bg;
+        ctx.strokeStyle = pal.accent;
+        ctx.lineWidth = 2;
+        ctx.fillRect(sx - 4, sy - 4, 8, 8);
+        ctx.strokeRect(sx - 4, sy - 4, 8, 8);
+      }
+    }
   }
 
   private drawGrid(ctx: CanvasRenderingContext2D, pal: Palette, w: number, h: number): void {
@@ -405,369 +437,52 @@ export class Sheet2DController {
     ctx.stroke();
   }
 
-  private drawSlab(
-    ctx: CanvasRenderingContext2D,
-    pal: Palette,
-    slab: Entity,
-    selected: boolean,
-  ): void {
-    const boundary = asNumList(slab.props.boundary);
-    if (boundary.length < 6) return;
-    ctx.beginPath();
-    for (let i = 0; i + 1 < boundary.length; i += 2) {
-      const [sx, sy] = this.worldToCss({ x: boundary[i]!, y: boundary[i + 1]! });
-      if (i === 0) ctx.moveTo(sx, sy);
-      else ctx.lineTo(sx, sy);
-    }
-    ctx.closePath();
-    ctx.fillStyle = selected ? pal.accentFill : pal.slabFill;
-    ctx.fill();
-    ctx.strokeStyle = selected ? pal.accent : pal.slabStroke;
-    ctx.lineWidth = selected ? 2.2 : 1.1;
-    ctx.stroke();
-  }
-
-  private drawRoof(
-    ctx: CanvasRenderingContext2D,
-    pal: Palette,
-    roof: Entity,
-    selected: boolean,
-  ): void {
-    const boundary = asNumList(roof.props.boundary);
-    if (boundary.length < 6) return;
-    let cx = 0;
-    let cy = 0;
-    const count = Math.floor(boundary.length / 2);
-    ctx.beginPath();
-    for (let i = 0; i < count; i++) {
-      const bx = boundary[i * 2]!;
-      const by = boundary[i * 2 + 1]!;
-      cx += bx;
-      cy += by;
-      const [sx, sy] = this.worldToCss({ x: bx, y: by });
-      if (i === 0) ctx.moveTo(sx, sy);
-      else ctx.lineTo(sx, sy);
-    }
-    ctx.closePath();
-    ctx.fillStyle = selected ? pal.accentFill : pal.roofFill;
-    ctx.fill();
-    ctx.strokeStyle = selected ? pal.accent : pal.roofStroke;
-    ctx.lineWidth = selected ? 2.4 : 1.8;
-    ctx.stroke();
-
-    const slope = asNum(roof.props.slope, 0);
-    if (slope > 0 && count >= 3) {
-      cx /= count;
-      cy /= count;
-      const angle = asNum(roof.props.angle, 0);
-      const dx = Math.cos(angle);
-      const dy = Math.sin(angle);
-      const arrowLen = 0.65;
-      const [x0, y0] = this.worldToCss({ x: cx - dx * arrowLen * 0.5, y: cy - dy * arrowLen * 0.5 });
-      const [x1, y1] = this.worldToCss({ x: cx + dx * arrowLen * 0.5, y: cy + dy * arrowLen * 0.5 });
-      const headAng = Math.atan2(y1 - y0, x1 - x0);
-      ctx.beginPath();
-      ctx.strokeStyle = selected ? pal.accent : pal.roofStroke;
-      ctx.lineWidth = 1.4;
-      ctx.moveTo(x0, y0);
-      ctx.lineTo(x1, y1);
-      ctx.lineTo(x1 - 7 * Math.cos(headAng - 0.5), y1 - 7 * Math.sin(headAng - 0.5));
-      ctx.moveTo(x1, y1);
-      ctx.lineTo(x1 - 7 * Math.cos(headAng + 0.5), y1 - 7 * Math.sin(headAng + 0.5));
-      ctx.stroke();
-    }
-  }
-
-  private drawFurniture(
-    ctx: CanvasRenderingContext2D,
-    pal: Palette,
-    entities: ReadonlyMap<string, Entity>,
-    item: Entity,
-    selected: boolean,
-  ): void {
-    const x = asNum(item.props.x);
-    const y = asNum(item.props.y);
-    const angle = asNum(item.props.angle, 0);
-    const [w, d] = resolveFurnitureSize(entities, item);
-    const hw = w * 0.5;
-    const hd = d * 0.5;
-    const ux = Math.cos(angle);
-    const uy = Math.sin(angle);
-    const vx = -uy;
-    const vy = ux;
-    const c0 = this.worldToCss({ x: x - ux * hw - vx * hd, y: y - uy * hw - vy * hd });
-    const c1 = this.worldToCss({ x: x + ux * hw - vx * hd, y: y + uy * hw - vy * hd });
-    const c2 = this.worldToCss({ x: x + ux * hw + vx * hd, y: y + uy * hw + vy * hd });
-    const c3 = this.worldToCss({ x: x - ux * hw + vx * hd, y: y - uy * hw + vy * hd });
-
-    ctx.beginPath();
-    ctx.moveTo(c0[0], c0[1]);
-    ctx.lineTo(c1[0], c1[1]);
-    ctx.lineTo(c2[0], c2[1]);
-    ctx.lineTo(c3[0], c3[1]);
-    ctx.closePath();
-
-    const eff = getEffectiveEntityProps(entities, item).props;
-    const colour = resolvePlanColour(eff.colour);
-    if (selected) {
-      ctx.fillStyle = pal.accentFill;
-      ctx.fill();
-    } else if (colour) {
-      ctx.save();
-      ctx.globalAlpha = 0.45;
-      ctx.fillStyle = pal.furnFill;
-      ctx.fillStyle = colour;
-      ctx.fill();
-      ctx.restore();
-    } else {
-      ctx.fillStyle = pal.furnFill;
-      ctx.fill();
-    }
-    ctx.strokeStyle = selected ? pal.accent : pal.furnStroke;
-    ctx.lineWidth = selected ? 2.4 : 1.6;
-    ctx.stroke();
-
-    // Small orientation mark along the +y (back) edge of the furniture footprint.
-    const m0 = this.worldToCss({
-      x: x - ux * hw * 0.7 + vx * hd * 0.65,
-      y: y - uy * hw * 0.7 + vy * hd * 0.65,
-    });
-    const m1 = this.worldToCss({
-      x: x + ux * hw * 0.7 + vx * hd * 0.65,
-      y: y + uy * hw * 0.7 + vy * hd * 0.65,
-    });
-    ctx.beginPath();
-    ctx.moveTo(m0[0], m0[1]);
-    ctx.lineTo(m1[0], m1[1]);
-    ctx.strokeStyle = selected ? pal.accent : pal.furnStroke;
-    ctx.lineWidth = 1.1;
-    ctx.stroke();
-  }
-
-  private drawWall(
-    ctx: CanvasRenderingContext2D,
-    pal: Palette,
-    entities: ReadonlyMap<string, Entity>,
-    wall: Entity,
-    isCut: boolean,
-    selected: boolean,
-  ): void {
-    const { a, b, length } = wallEndpoints(wall);
-    if (length < 1e-6) return;
-    const thickness = wallThickness(entities, wall);
-    const halfT = thickness * 0.5;
-    const nx = -(b.y - a.y) / length;
-    const ny = (b.x - a.x) / length;
-
-    const corners: [number, number][] = [
-      this.worldToCss({ x: a.x + nx * halfT, y: a.y + ny * halfT }),
-      this.worldToCss({ x: b.x + nx * halfT, y: b.y + ny * halfT }),
-      this.worldToCss({ x: b.x - nx * halfT, y: b.y - ny * halfT }),
-      this.worldToCss({ x: a.x - nx * halfT, y: a.y - ny * halfT }),
-    ];
-
-    const trace = (): void => {
-      ctx.beginPath();
-      ctx.moveTo(corners[0]![0], corners[0]![1]);
-      ctx.lineTo(corners[1]![0], corners[1]![1]);
-      ctx.lineTo(corners[2]![0], corners[2]![1]);
-      ctx.lineTo(corners[3]![0], corners[3]![1]);
-      ctx.closePath();
-    };
-
-    if (isCut) {
-      trace();
-      ctx.fillStyle = selected ? pal.accentFill : pal.wallCutFill;
-      ctx.fill();
-
-      // Diagonal architectural poché hatch clipped to the cut wall polygon.
-      ctx.save();
-      trace();
-      ctx.clip();
-      let minX = Infinity;
-      let minY = Infinity;
-      let maxX = -Infinity;
-      let maxY = -Infinity;
-      for (const [cx, cy] of corners) {
-        if (cx < minX) minX = cx;
-        if (cy < minY) minY = cy;
-        if (cx > maxX) maxX = cx;
-        if (cy > maxY) maxY = cy;
-      }
-      ctx.beginPath();
-      ctx.strokeStyle = selected ? pal.accent : pal.wallCutHatch;
-      ctx.lineWidth = 1;
-      const spacing = 7;
-      const span = maxY - minY;
-      for (let d = minX - span; d <= maxX + span; d += spacing) {
-        ctx.moveTo(d, maxY);
-        ctx.lineTo(d + span, minY);
-      }
-      ctx.stroke();
-      ctx.restore();
-
-      trace();
-      ctx.strokeStyle = selected ? pal.accent : pal.wallCutStroke;
-      ctx.lineWidth = selected ? 2.5 : 2.1;
-      ctx.lineJoin = "miter";
-      ctx.stroke();
-    } else {
-      // Below cut height (e.g. dwarf/low wall): clean projection outline without cut hatch.
-      trace();
-      ctx.fillStyle = selected ? pal.accentFill : pal.wallProjFill;
-      ctx.fill();
-      ctx.strokeStyle = selected ? pal.accent : pal.wallProjStroke;
-      ctx.lineWidth = selected ? 2.0 : 1.2;
-      ctx.lineJoin = "miter";
-      ctx.stroke();
-    }
-
-    if (selected) {
-      for (const p of [a, b]) {
-        const [sx, sy] = this.worldToCss(p);
-        ctx.fillStyle = pal.bg;
-        ctx.strokeStyle = pal.accent;
-        ctx.lineWidth = 2;
-        ctx.fillRect(sx - 4, sy - 4, 8, 8);
-        ctx.strokeRect(sx - 4, sy - 4, 8, 8);
-      }
-    }
-  }
-
-  private drawOpening(
-    ctx: CanvasRenderingContext2D,
-    pal: Palette,
-    entities: ReadonlyMap<string, Entity>,
-    opening: Entity,
-    selected: boolean,
-  ): void {
-    const hostId = asRef(opening.props.host);
-    if (!hostId) return;
-    const wall = entities.get(hostId);
-    if (!wall || wall.kind !== "Wall") return;
-    const { a, b, length } = wallEndpoints(wall);
-    if (length < 1e-6) return;
-
-    const eff = getEffectiveEntityProps(entities, opening).props;
-    const ux = (b.x - a.x) / length;
-    const uy = (b.y - a.y) / length;
-    const nx = -uy;
-    const ny = ux;
-    const offset = asNum(eff.offset);
-    const width = asNum(eff.width, 0.9);
-    const halfT = wallThickness(entities, wall) * 0.5;
-    const kind = asText(eff.kind, "door");
-
-    const p0 = { x: a.x + ux * offset, y: a.y + uy * offset };
-    const p1 = { x: a.x + ux * (offset + width), y: a.y + uy * (offset + width) };
-
-    const c0 = this.worldToCss({ x: p0.x + nx * halfT, y: p0.y + ny * halfT });
-    const c1 = this.worldToCss({ x: p1.x + nx * halfT, y: p1.y + ny * halfT });
-    const c2 = this.worldToCss({ x: p1.x - nx * halfT, y: p1.y - ny * halfT });
-    const c3 = this.worldToCss({ x: p0.x - nx * halfT, y: p0.y - ny * halfT });
-
-    ctx.beginPath();
-    ctx.moveTo(c0[0], c0[1]);
-    ctx.lineTo(c1[0], c1[1]);
-    ctx.lineTo(c2[0], c2[1]);
-    ctx.lineTo(c3[0], c3[1]);
-    ctx.closePath();
-    ctx.fillStyle = pal.bg;
-    ctx.fill();
-
-    ctx.strokeStyle = selected ? pal.accent : pal.wallCutStroke;
-    ctx.lineWidth = selected ? 2.2 : 1.4;
-    ctx.beginPath();
-    ctx.moveTo(c0[0], c0[1]);
-    ctx.lineTo(c3[0], c3[1]);
-    ctx.moveTo(c1[0], c1[1]);
-    ctx.lineTo(c2[0], c2[1]);
-    ctx.stroke();
-
-    if (kind === "door") {
-      const hinge = this.worldToCss({ x: p0.x + nx * halfT, y: p0.y + ny * halfT });
-      const leafEnd = this.worldToCss({
-        x: p0.x + nx * (halfT + width),
-        y: p0.y + ny * (halfT + width),
-      });
-      const rPx = width * this.scale;
-      const startAngle = Math.atan2(c1[1] - hinge[1], c1[0] - hinge[0]);
-      const endAngle = Math.atan2(leafEnd[1] - hinge[1], leafEnd[0] - hinge[0]);
-      ctx.beginPath();
-      ctx.strokeStyle = selected ? pal.accent : pal.openingSwing;
-      ctx.lineWidth = 1.6;
-      ctx.moveTo(hinge[0], hinge[1]);
-      ctx.lineTo(leafEnd[0], leafEnd[1]);
-      ctx.stroke();
-
-      ctx.beginPath();
-      ctx.lineWidth = 1;
-      ctx.arc(hinge[0], hinge[1], rPx, startAngle, endAngle, true);
-      ctx.stroke();
-    } else {
-      const w0 = this.worldToCss(p0);
-      const w1 = this.worldToCss(p1);
-      ctx.beginPath();
-      ctx.strokeStyle = selected ? pal.accent : pal.openingSwing;
-      ctx.lineWidth = 1.5;
-      ctx.moveTo(w0[0], w0[1]);
-      ctx.lineTo(w1[0], w1[1]);
-      ctx.stroke();
-    }
-  }
-
   private drawPreviews(ctx: CanvasRenderingContext2D, pal: Palette): void {
     const tool = this.store.getActiveTool();
+    const units = this.store.getDisplayUnits();
 
     if (tool === "wall" && this.wallTool.start) {
-      const [x1, y1] = this.worldToCss(this.wallTool.start);
-      if (this.wallTool.preview) {
-        const [x2, y2] = this.worldToCss(this.wallTool.preview);
-        const len = Math.hypot(
-          this.wallTool.preview.x - this.wallTool.start.x,
-          this.wallTool.preview.y - this.wallTool.start.y,
-        );
-        ctx.save();
-        ctx.beginPath();
-        ctx.setLineDash([6, 4]);
-        ctx.strokeStyle = pal.accent;
-        ctx.lineWidth = 2;
-        ctx.moveTo(x1, y1);
-        ctx.lineTo(x2, y2);
-        ctx.stroke();
-        ctx.restore();
+      this.drawSegmentPreview(ctx, pal, this.wallTool.start, this.wallTool.preview, units);
+    }
 
-        if (len >= 0.05) {
-          this.drawBadge(ctx, pal, (x1 + x2) * 0.5, (y1 + y2) * 0.5 - 16, `${len.toFixed(2)} m`);
-        }
-      }
-      ctx.fillStyle = pal.accent;
-      ctx.fillRect(x1 - 4, y1 - 4, 8, 8);
+    if (
+      (tool === "beam" || tool === "grid" || tool === "dimension" || tool === "stair") &&
+      this.twoPtStart
+    ) {
+      this.drawSegmentPreview(ctx, pal, this.twoPtStart, this.cursorWorld, units);
     }
 
     if (tool === "slab" && this.slabTool.vertices.length > 0) {
+      this.drawPolygonPreview(ctx, pal, this.slabTool.vertices, this.slabTool.preview);
+    }
+
+    if (tool === "roof" && this.roofVertices.length > 0) {
+      this.drawPolygonPreview(ctx, pal, this.roofVertices, this.cursorWorld);
+    }
+
+    if (tool === "column" && this.cursorWorld) {
+      const [cx, cy] = this.worldToCss(this.cursorWorld);
+      const half = Math.max(4, 0.15 * this.scale);
       ctx.save();
-      ctx.beginPath();
-      for (let i = 0; i < this.slabTool.vertices.length; i++) {
-        const [vx, vy] = this.worldToCss(this.slabTool.vertices[i]!);
-        if (i === 0) ctx.moveTo(vx, vy);
-        else ctx.lineTo(vx, vy);
-      }
-      if (this.slabTool.preview) {
-        const [px, py] = this.worldToCss(this.slabTool.preview);
-        ctx.lineTo(px, py);
-      }
+      ctx.fillStyle = pal.accentFill;
       ctx.strokeStyle = pal.accent;
-      ctx.lineWidth = 2;
-      ctx.setLineDash([5, 4]);
+      ctx.lineWidth = 1.6;
+      ctx.fillRect(cx - half, cy - half, half * 2, half * 2);
+      ctx.strokeRect(cx - half, cy - half, half * 2, half * 2);
+      ctx.restore();
+    }
+
+    if (tool === "space" && this.cursorWorld) {
+      const [cx, cy] = this.worldToCss(this.cursorWorld);
+      ctx.save();
+      ctx.strokeStyle = pal.accent;
+      ctx.fillStyle = pal.accentFill;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 6, 0, Math.PI * 2);
+      ctx.fill();
       ctx.stroke();
       ctx.restore();
-
-      for (const v of this.slabTool.vertices) {
-        const [vx, vy] = this.worldToCss(v);
-        ctx.fillStyle = pal.accent;
-        ctx.fillRect(vx - 3.5, vy - 3.5, 7, 7);
-      }
     }
 
     if (tool === "furniture" && this.cursorWorld) {
@@ -791,11 +506,82 @@ export class Sheet2DController {
       }
     }
 
-    if (this.snapPoint && (tool === "wall" || tool === "slab" || tool === "door")) {
+    if (
+      this.snapPoint &&
+      (tool === "wall" ||
+        tool === "slab" ||
+        tool === "roof" ||
+        tool === "door" ||
+        tool === "window" ||
+        tool === "beam" ||
+        tool === "column" ||
+        tool === "grid" ||
+        tool === "dimension" ||
+        tool === "stair")
+    ) {
       const [sx, sy] = this.worldToCss(this.snapPoint);
       ctx.strokeStyle = pal.accent;
       ctx.lineWidth = 2;
       ctx.strokeRect(sx - 5.5, sy - 5.5, 11, 11);
+    }
+  }
+
+  private drawSegmentPreview(
+    ctx: CanvasRenderingContext2D,
+    pal: Palette,
+    start: Point2,
+    end: Point2 | null,
+    units: ReturnType<StudioStore["getDisplayUnits"]>,
+  ): void {
+    const [x1, y1] = this.worldToCss(start);
+    if (end) {
+      const [x2, y2] = this.worldToCss(end);
+      const len = Math.hypot(end.x - start.x, end.y - start.y);
+      ctx.save();
+      ctx.beginPath();
+      ctx.setLineDash([6, 4]);
+      ctx.strokeStyle = pal.accent;
+      ctx.lineWidth = 2;
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+      ctx.restore();
+
+      if (len >= 0.05) {
+        this.drawBadge(ctx, pal, (x1 + x2) * 0.5, (y1 + y2) * 0.5 - 16, formatLength(len, units));
+      }
+    }
+    ctx.fillStyle = pal.accent;
+    ctx.fillRect(x1 - 4, y1 - 4, 8, 8);
+  }
+
+  private drawPolygonPreview(
+    ctx: CanvasRenderingContext2D,
+    pal: Palette,
+    vertices: readonly Point2[],
+    preview: Point2 | null,
+  ): void {
+    ctx.save();
+    ctx.beginPath();
+    for (let i = 0; i < vertices.length; i++) {
+      const [vx, vy] = this.worldToCss(vertices[i]!);
+      if (i === 0) ctx.moveTo(vx, vy);
+      else ctx.lineTo(vx, vy);
+    }
+    if (preview) {
+      const [px, py] = this.worldToCss(preview);
+      ctx.lineTo(px, py);
+    }
+    ctx.strokeStyle = pal.accent;
+    ctx.lineWidth = 2;
+    ctx.setLineDash([5, 4]);
+    ctx.stroke();
+    ctx.restore();
+
+    for (const v of vertices) {
+      const [vx, vy] = this.worldToCss(v);
+      ctx.fillStyle = pal.accent;
+      ctx.fillRect(vx - 3.5, vy - 3.5, 7, 7);
     }
   }
 
@@ -842,14 +628,25 @@ export class Sheet2DController {
     ctx.font = '500 11px ui-monospace, "SFMono-Regular", monospace';
     ctx.textAlign = "left";
     ctx.textBaseline = "bottom";
-    ctx.fillText(`${metres} m`, x0, y0 - 6);
+    ctx.fillText(formatLength(metres, this.store.getDisplayUnits()), x0, y0 - 6);
     ctx.restore();
   }
 
   private resolveInteractivePoint(cssX: number, cssY: number): Point2 {
     const raw = this.cssToWorld(cssX, cssY);
     const tool = this.store.getActiveTool();
-    if (tool === "wall" || tool === "slab" || tool === "door") {
+    if (
+      tool === "wall" ||
+      tool === "slab" ||
+      tool === "roof" ||
+      tool === "door" ||
+      tool === "window" ||
+      tool === "beam" ||
+      tool === "column" ||
+      tool === "grid" ||
+      tool === "dimension" ||
+      tool === "stair"
+    ) {
       const walls = this.store.getWallsOnLevel(this.store.getActiveLevelId());
       const snapped = findSnapEndpoint(walls, raw, SNAP_RADIUS_PX / this.scale);
       this.snapPoint = snapped;
@@ -968,8 +765,55 @@ export class Sheet2DController {
       this.scheduleRender();
       return;
     }
+    if (tool === "roof") {
+      const closeTol = 12 / this.scale;
+      if (
+        this.roofVertices.length >= 3 &&
+        Math.hypot(pt.x - this.roofVertices[0]!.x, pt.y - this.roofVertices[0]!.y) <= closeTol
+      ) {
+        this.finishRoofTool();
+      } else {
+        this.roofVertices.push(pt);
+        this.scheduleRender();
+      }
+      return;
+    }
     if (tool === "door") {
       placeDoorOnPlan(this.store, pt, HIT_EXTRA_PX / this.scale);
+      this.scheduleRender();
+      return;
+    }
+    if (tool === "window") {
+      const entities = this.store.getEntitiesMap();
+      const walls = this.store.getWallsOnLevel(this.store.getActiveLevelId());
+      const hit = hitTestWalls(entities, walls, pt, HIT_EXTRA_PX / this.scale);
+      if (hit && hit.projection.length >= 0.35) {
+        this.store.createWindow(hit.wall.id, hit.projection.along, hit.projection.length);
+      }
+      this.scheduleRender();
+      return;
+    }
+    if (tool === "column") {
+      this.store.createColumn(pt);
+      this.scheduleRender();
+      return;
+    }
+    if (tool === "space") {
+      this.store.createSpace(pt);
+      this.scheduleRender();
+      return;
+    }
+    if (tool === "beam" || tool === "grid" || tool === "dimension" || tool === "stair") {
+      if (!this.twoPtStart) {
+        this.twoPtStart = pt;
+      } else {
+        const start = this.twoPtStart;
+        this.twoPtStart = null;
+        if (tool === "beam") this.store.createBeam(start, pt);
+        else if (tool === "grid") this.store.createGrid(start, pt);
+        else if (tool === "dimension") this.store.createDimension(start, pt);
+        else if (tool === "stair") this.store.createStair(start, pt);
+      }
       this.scheduleRender();
       return;
     }
@@ -1004,6 +848,23 @@ export class Sheet2DController {
         this.store.setSelection(hitWall.wall.id);
         return;
       }
+      // Hit-test columns, spaces, beams, grids
+      for (const ent of entities.values()) {
+        if (ent.kind === "Column") {
+          const cx = asNum(ent.props.x);
+          const cy = asNum(ent.props.y);
+          const r = Math.max(asNum(ent.props.section_b, 0.3), asNum(ent.props.section_h, 0.3)) * 0.5 + tolWorld;
+          if (Math.hypot(pt.x - cx, pt.y - cy) <= r) {
+            this.store.setSelection(ent.id);
+            return;
+          }
+        } else if (ent.kind === "Space") {
+          if (Math.hypot(pt.x - asNum(ent.props.x), pt.y - asNum(ent.props.y)) <= 0.5 + tolWorld) {
+            this.store.setSelection(ent.id);
+            return;
+          }
+        }
+      }
       const hitRoof = hitTestRoofs(roofs, pt);
       if (hitRoof) {
         this.store.setSelection(hitRoof.id);
@@ -1015,10 +876,15 @@ export class Sheet2DController {
   };
 
   private readonly onDblClick = (ev: MouseEvent): void => {
-    if (this.disposed || this.store.getActiveTool() !== "slab") return;
+    const tool = this.store.getActiveTool();
+    if (this.disposed || (tool !== "slab" && tool !== "roof")) return;
     ev.preventDefault();
-    this.slabTool.finish(this.store);
-    this.scheduleRender();
+    if (tool === "roof") {
+      this.finishRoofTool();
+    } else {
+      this.slabTool.finish(this.store);
+      this.scheduleRender();
+    }
   };
 
   private readonly onPointerLeave = (): void => {
