@@ -10,3 +10,8 @@ publish.workspace = true
 bim-doc = { path = "../bim-doc" }
 bim-geom = { path = "../bim-geom" }
 bim-spatial = { path = "../bim-spatial" }
+bytemuck = { version = "=1.25.2", features = ["derive"] }
+png = "=0.18.1"
+pollster = "=1.0.3"
+wgpu = "=31.0.1"
+

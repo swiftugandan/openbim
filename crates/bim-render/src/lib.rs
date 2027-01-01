@@ -12,6 +12,7 @@
 
 mod bvh;
 mod congruence;
+pub mod gpu;
 
 use std::collections::{BTreeMap, HashMap};
 
