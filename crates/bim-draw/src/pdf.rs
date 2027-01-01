@@ -80,6 +80,11 @@ pub fn to_pdf(drawing: &Drawing) -> Vec<u8> {
         c.push_str("Q\nEMC\n");
     }
 
+    build_pdf(frame.width, frame.height, &c)
+}
+
+/// Writes a single-page PDF 1.7 document of size `width_mm` × `height_mm` with the given content stream.
+pub(crate) fn build_pdf(width_mm: f64, height_mm: f64, content_stream: &str) -> Vec<u8> {
     // Objects: 1 catalog, 2 pages, 3 page, 4 font, 5.. the layer OCGs, then the content stream.
     let ocg = |i: usize| 5 + i;
     let content = ocg(Layer::ALL.len());
@@ -90,8 +95,8 @@ pub fn to_pdf(drawing: &Drawing) -> Vec<u8> {
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
         format!(
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /Font << /F1 4 0 R >> /Properties << {props} >> >> /Contents {content} 0 R >>",
-            num(frame.width * PT),
-            num(frame.height * PT)
+            num(width_mm * PT),
+            num(height_mm * PT)
         )
         .into_bytes(),
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec(),
@@ -99,8 +104,8 @@ pub fn to_pdf(drawing: &Drawing) -> Vec<u8> {
     for layer in Layer::ALL {
         objs.push(format!("<< /Type /OCG /Name ({}) >>", layer.name()).into_bytes());
     }
-    let mut stream = format!("<< /Length {} >>\nstream\n", c.len()).into_bytes();
-    stream.extend_from_slice(c.as_bytes());
+    let mut stream = format!("<< /Length {} >>\nstream\n", content_stream.len()).into_bytes();
+    stream.extend_from_slice(content_stream.as_bytes());
     stream.extend_from_slice(b"endstream");
     objs.push(stream);
 
@@ -123,7 +128,7 @@ pub fn to_pdf(drawing: &Drawing) -> Vec<u8> {
 }
 
 /// The advance width of `s` in Helvetica, in text space units per unit font size.
-fn text_width(s: &str) -> f64 {
+pub(crate) fn text_width(s: &str) -> f64 {
     s.chars()
         .map(|ch| match ch {
             ' ' | '.' | ',' | '/' | ':' | ';' | '!' | 'I' | 'f' | 't' => 278,
@@ -140,7 +145,7 @@ fn text_width(s: &str) -> f64 {
 
 /// A PDF literal string body in WinAnsi: `(`, `)` and `\` escaped, characters outside Latin-1
 /// printable as `?`.
-fn pdf_string(s: &str) -> String {
+pub(crate) fn pdf_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {

@@ -11,6 +11,7 @@
 
 pub mod dxf;
 pub mod pdf;
+pub mod sheet;
 
 use std::rc::Rc;
 
