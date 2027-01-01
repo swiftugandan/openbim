@@ -438,7 +438,127 @@ def check(out, bim, pdir, solve_path, reexport, tag=""):
         except Exception as ex:  # noqa: BLE001
             raise Fail(f"{name}: re-exported geometry unreadable: {ex}")
         need(close(v, e["volume"]), f"{name}: volume after import->export {v}, source {e['volume']}")
+    if tag == "":
+        run_flat_round_trip(out, bim)
     print("ok")
+
+
+def run_flat_round_trip(out, bim):
+    import os
+    flat_dir = os.path.join(out, "flat")
+    os.makedirs(flat_dir, exist_ok=True)
+    rng = random.Random(48)
+    names = ["L0", "WT_EXT", "WT_INT", "WS", "WE", "WN", "WW", "WP", "D1", "N1", "N2", "SP1", "SP2"]
+    ids = {n: ulid_of_guid(ifcopenshell.guid.compress(format(rng.getrandbits(128), "032x"))) for n in names}
+    R = lambda n: {"ref": ids[n]}  # noqa: E731
+    ents = [
+        ("L0", "Level", {"elevation": 0.0}),
+        ("WT_EXT", "WallType", {"layer_thickness": [0.1, 0.2], "layer_material": ["Brick", "Block"]}),
+        ("WT_INT", "WallType", {"layer_thickness": [0.15], "layer_material": ["Stud"]}),
+        # 4 outer walls with mitred L-joins forming an 8x6 m rectangle.
+        ("WS", "Wall", {"level": R("L0"), "type": R("WT_EXT"), "x1": 0.0, "y1": 0.0, "x2": 8.0, "y2": 0.0, "height": 3.0}),
+        ("WE", "Wall", {"level": R("L0"), "type": R("WT_EXT"), "x1": 8.0, "y1": 0.0, "x2": 8.0, "y2": 6.0, "height": 3.0}),
+        ("WN", "Wall", {"level": R("L0"), "type": R("WT_EXT"), "x1": 8.0, "y1": 6.0, "x2": 0.0, "y2": 6.0, "height": 3.0}),
+        ("WW", "Wall", {"level": R("L0"), "type": R("WT_EXT"), "x1": 0.0, "y1": 6.0, "x2": 0.0, "y2": 0.0, "height": 3.0}),
+        # 1 internal partition with T-joins into WS and WN.
+        ("WP", "Wall", {"level": R("L0"), "type": R("WT_INT"), "x1": 4.0, "y1": 0.0, "x2": 4.0, "y2": 6.0, "height": 3.0}),
+        ("D1", "Opening", {"host": R("WP"), "kind": "door", "offset": 1.0, "sill": 0.0, "width": 0.9, "height": 2.1}),
+        ("N1", "Opening", {"host": R("WS"), "kind": "window", "offset": 1.5, "sill": 0.9, "width": 1.2, "height": 1.2}),
+        ("N2", "Opening", {"host": R("WE"), "kind": "window", "offset": 2.0, "sill": 0.9, "width": 1.5, "height": 1.2}),
+        ("SP1", "Space", {"level": R("L0"), "x": 2.0, "y": 3.0, "name": "Living"}),
+        ("SP2", "Space", {"level": R("L0"), "x": 6.0, "y": 3.0, "name": "Bedroom"}),
+    ]
+    ops_path = os.path.join(flat_dir, "ops.json")
+    json.dump({"schema": 1, "ops": [{"op": "create", "id": ids[n], "kind": k, "props": p} for n, k, p in ents]}, open(ops_path, "w"))
+
+    def run_bim(args, what):
+        r = subprocess.run([bim, *args], capture_output=True, text=True, timeout=30)
+        need(r.returncode == 0, f"flat round-trip `{what}` failed ({r.returncode}): {r.stderr[:300]}")
+        return r.stdout
+
+    def show(pdir, eid, what):
+        return json.loads(run_bim(["show", pdir, eid, "--json"], f"bim show {what}"))
+
+    src_dir = os.path.join(flat_dir, "src")
+    ifc_path = os.path.join(flat_dir, "flat.ifc")
+    no_axis_path = os.path.join(flat_dir, "flat-no-axis.ifc")
+    run_bim(["init", src_dir], "init src")
+    run_bim(["apply", src_dir, ops_path], "apply ops")
+    before = json.loads(run_bim(["solve", src_dir, "--trade", "arch", "--json"], "solve src"))
+    run_bim(["export", src_dir, "--format", "ifc", "--out", ifc_path], "export ifc")
+
+    # Also test external-style IFC without Wall Axis representations (mitred quads only).
+    f = ifcopenshell.open(ifc_path)
+    for pds in f.by_type("IfcProductDefinitionShape"):
+        reps = [r for r in pds.Representations if r.RepresentationIdentifier != "Axis"]
+        if len(reps) != len(pds.Representations):
+            pds.Representations = reps
+    f.write(no_axis_path)
+
+    ent_map = {n: {"kind": k, "props": p} for n, k, p in ents}
+    wall_names = ("WS", "WE", "WN", "WW", "WP")
+    want_wall_ids = {ids[n] for n in wall_names}
+    bw = {w["id"]: w["volume"] for w in before.get("walls", [])}
+    need(set(bw) == want_wall_ids, f"flat before solve walls {sorted(bw)} != {sorted(want_wall_ids)}")
+    br = before.get("rooms", [])
+    need(len(br) == 2, f"flat before room count {len(br)}, want 2")
+    want_area = (4.0 - 0.15 - 0.075) * (6.0 - 0.3)
+    b_areas = sorted(float(r["area"]) for r in br)
+    need(all(close(a, want_area) for a in b_areas), f"flat before room areas {b_areas}, want {[want_area, want_area]}")
+
+    for label, path in (("axis", ifc_path), ("no-axis", no_axis_path)):
+        dst_dir = os.path.join(flat_dir, f"dst-{label}")
+        run_bim(["init", dst_dir], f"init {label}")
+        run_bim(["import", dst_dir, path], f"import {label}")
+        after = json.loads(run_bim(["solve", dst_dir, "--trade", "arch", "--json"], f"solve {label}"))
+
+        walls_fwd = {}
+        for name in wall_names:
+            ep = ent_map[name]["props"]
+            d = show(dst_dir, ids[name], f"{label} {name}")
+            p = d["props"]
+            need(d["kind"] == "Wall", f"flat ({label}) {name}: imported as {d['kind']}, want Wall")
+            need(p.get("level") == {"ref": ids["L0"]}, f"flat ({label}) {name}: level {p.get('level')!r}")
+            p1, p2 = (float(p["x1"]), float(p["y1"])), (float(p["x2"]), float(p["y2"]))
+            w1, w2 = (ep["x1"], ep["y1"]), (ep["x2"], ep["y2"])
+            fwd = np.allclose(p1, w1, atol=TOL) and np.allclose(p2, w2, atol=TOL)
+            rev = np.allclose(p1, w2, atol=TOL) and np.allclose(p2, w1, atol=TOL)
+            need(fwd or rev, f"flat ({label}) {name}: centreline {p1}->{p2}, want {w1}->{w2}")
+            walls_fwd[name] = fwd
+            need(close(float(p["height"]), ep["height"], 0), f"flat ({label}) {name}: height {p.get('height')}, want {ep['height']}")
+            need(close(float(p.get("base_offset", 0.0) or 0.0), 0.0, 0), f"flat ({label}) {name}: base_offset {p.get('base_offset')}")
+            wt_name = "WT_EXT" if ep["type"]["ref"] == ids["WT_EXT"] else "WT_INT"
+            want_t = sum(ent_map[wt_name]["props"]["layer_thickness"])
+            wt = show(dst_dir, p["type"]["ref"], f"{label} WallType of {name}")
+            need(wt["kind"] == "WallType", f"flat ({label}) {name}: type points at {wt['kind']}")
+            need(close(sum(wt["props"]["layer_thickness"]), want_t, 0),
+                 f"flat ({label}) {name}: thickness sum {wt['props']['layer_thickness']}, want {want_t}")
+
+        for name in ("D1", "N1", "N2"):
+            ep = ent_map[name]["props"]
+            host_name = next(w for w in wall_names if ids[w] == ep["host"]["ref"])
+            host_p = ent_map[host_name]["props"]
+            host_len = math.hypot(host_p["x2"] - host_p["x1"], host_p["y2"] - host_p["y1"])
+            d = show(dst_dir, ids[name], f"{label} {name}")
+            p = d["props"]
+            need(d["kind"] == "Opening", f"flat ({label}) {name}: imported as {d['kind']}, want Opening")
+            need(p.get("host") == {"ref": ids[host_name]}, f"flat ({label}) {name}: host {p.get('host')!r}")
+            need(p.get("kind") == ep["kind"], f"flat ({label}) {name}: kind {p.get('kind')!r}, want {ep['kind']!r}")
+            for k in ("sill", "width", "height"):
+                need(close(float(p[k]), ep[k], 0), f"flat ({label}) {name}: {k} {p.get(k)}, want {ep[k]}")
+            want_off = ep["offset"] if walls_fwd[host_name] else host_len - ep["offset"] - ep["width"]
+            need(close(float(p["offset"]), want_off, 0), f"flat ({label}) {name}: offset {p.get('offset')}, want {want_off}")
+
+        aw = {w["id"]: w["volume"] for w in after.get("walls", [])}
+        need(set(aw) == want_wall_ids, f"flat ({label}) after solve walls {sorted(aw)} != {sorted(want_wall_ids)}")
+        for n in wall_names:
+            need(close(aw[ids[n]], bw[ids[n]]), f"flat ({label}) {n}: volume {aw[ids[n]]}, before {bw[ids[n]]}")
+
+        ar = after.get("rooms", [])
+        need(len(ar) == 2, f"flat ({label}) room count {len(ar)}, want 2")
+        a_areas = sorted(float(r["area"]) for r in ar)
+        for ba, aa in zip(b_areas, a_areas):
+            need(close(aa, ba), f"flat ({label}) room areas {a_areas}, before {b_areas}")
 
 
 def main():

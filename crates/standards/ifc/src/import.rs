@@ -19,7 +19,7 @@
 //! | IFC | Entity |
 //! |---|---|
 //! | `IfcBuildingStorey` | `Level`, `elevation` = the storey's world z (its `Elevation` when it has no placement) |
-//! | `IfcWall` whose body is one vertical extrusion of a rectangle | `Wall` (centreline = the rectangle's midline along the placement's x axis, else along its long side) with a `WallType` of its material layers (left layer first) |
+//! | `IfcWall` whose body is one vertical extrusion of a rectangle, a mitred quadrilateral/trapezoid, or a convex wall strip matching its `Axis` `Curve2D` | `Wall` (centreline from `Axis` when present, else the midline between parallel faces, with T-joined ends flush with a through wall's face extended to its centreline) with a `WallType` of its material layers (left layer first) |
 //! | `IfcSlab` whose body is one vertical extrusion whose top lies at a storey's elevation | `Slab` (`boundary` counter-clockwise; profile voids become `SlabOpening`s) |
 //! | `IfcColumn`: one vertical extrusion of an axis-aligned rectangle from one storey's elevation to another's | `Column` |
 //! | `IfcBeam`: one horizontal extrusion of a rectangle with a horizontal and a vertical side (or one vertical extrusion of a rectangle) | `Beam` |
@@ -370,6 +370,148 @@ fn rectangle(p: &[V2]) -> Option<(V2, V2, V2)> {
     Some((q[0], a, b))
 }
 
+/// Whether a counter-clockwise polygon (after dropping collinear vertices) is convex.
+fn is_convex_ccw(poly: &[V2]) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let ext = poly.iter().map(|q| q[0].abs().max(q[1].abs())).fold(1.0, f64::max);
+    for i in 0..n {
+        let (a, b, c) = (poly[i], poly[(i + 1) % n], poly[(i + 2) % n]);
+        let (ab, bc) = (sub2(b, a), sub2(c, b));
+        let len = dot2(ab, ab).sqrt() * dot2(bc, bc).sqrt();
+        if cross2(ab, bc) < -DIR_TOL * len.max(ext * LEN_TOL) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Fitted plan geometry of a parametric wall strip.
+struct WallGeomFit {
+    p1: V2,
+    p2: V2,
+    u: V2,
+    len: f64,
+    t: f64,
+    has_axis: bool,
+    /// For non-axis quads, the vertex pairs forming end 0 and end 1 (for T-join face snapping).
+    end_edges: Option<[[V2; 2]; 2]>,
+}
+
+/// Fits a convex CCW wall plan polygon to an explicit centreline `p1 -> p2` from an `Axis` curve.
+fn wall_strip_from_axis(plan: &[V2], p1: V2, p2: V2) -> Option<WallGeomFit> {
+    if !is_convex_ccw(plan) {
+        return None;
+    }
+    let d = sub2(p2, p1);
+    let len = dot2(d, d).sqrt();
+    if !(len > LEN_TOL) {
+        return None;
+    }
+    let u = [d[0] / len, d[1] / len];
+    let v = perp(u);
+    let w: Vec<f64> = plan.iter().map(|q| dot2(sub2(*q, p1), v)).collect();
+    let w0 = w.iter().copied().fold(f64::INFINITY, f64::min);
+    let w1 = w.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let t = w1 - w0;
+    if !(t > LEN_TOL) || (w0 + w1).abs() > LEVEL_TOL {
+        return None;
+    }
+    let has_edge = |target: f64| -> bool {
+        (0..plan.len()).any(|i| {
+            let j = (i + 1) % plan.len();
+            if (w[i] - target).abs() > LEVEL_TOL || (w[j] - target).abs() > LEVEL_TOL {
+                return false;
+            }
+            let e = sub2(plan[j], plan[i]);
+            dot2(e, e).sqrt() > LEN_TOL
+        })
+    };
+    if !has_edge(w0) || !has_edge(w1) {
+        return None;
+    }
+    Some(WallGeomFit { p1, p2, u, len, t, has_axis: true, end_edges: None })
+}
+
+/// Fits a 4-vertex wall footprint (rectangle, mitred trapezoid, or parallelogram) without an `Axis`
+/// curve. For a mitred end, the midpoint of the end edge lies on the exact centreline intersection.
+fn wall_strip_quad(q: &[V2], world: &Xf, mat_t: Option<f64>) -> Option<WallGeomFit> {
+    if q.len() != 4 {
+        return None;
+    }
+    if let Some((_, a, b)) = rectangle(q) {
+        let u = Importer::wall_axis(a, b, world);
+        let v = perp(u);
+        let s: Vec<f64> = q.iter().map(|pt| dot2(*pt, u)).collect();
+        let w: Vec<f64> = q.iter().map(|pt| dot2(*pt, v)).collect();
+        let (s0, s1) = (s.iter().copied().fold(f64::INFINITY, f64::min), s.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+        let (w0, w1) = (w.iter().copied().fold(f64::INFINITY, f64::min), w.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+        let (len, t) = (s1 - s0, w1 - w0);
+        if !(len > LEN_TOL && t > LEN_TOL) {
+            return None;
+        }
+        let wc = (w0 + w1) / 2.0;
+        let p1 = [s0 * u[0] + wc * v[0], s0 * u[1] + wc * v[1]];
+        let p2 = [s1 * u[0] + wc * v[0], s1 * u[1] + wc * v[1]];
+        let e0 = [[s0 * u[0] + w0 * v[0], s0 * u[1] + w0 * v[1]], [s0 * u[0] + w1 * v[0], s0 * u[1] + w1 * v[1]]];
+        let e1 = [[s1 * u[0] + w0 * v[0], s1 * u[1] + w0 * v[1]], [s1 * u[0] + w1 * v[0], s1 * u[1] + w1 * v[1]]];
+        return Some(WallGeomFit { p1, p2, u, len, t, has_axis: false, end_edges: Some([e0, e1]) });
+    }
+    let edges: [V2; 4] = std::array::from_fn(|i| sub2(q[(i + 1) % 4], q[i]));
+    let lens: [f64; 4] = edges.map(|e| dot2(e, e).sqrt());
+    if lens.iter().any(|&l| !(l > LEN_TOL)) {
+        return None;
+    }
+    let x = world.dir([1.0, 0.0, 0.0]);
+    let xp = [x[0], x[1]];
+    let lx = dot2(xp, xp).sqrt();
+    let mut best: Option<(bool, f64, WallGeomFit)> = None;
+    for k in 0..2 {
+        let (ea, eb) = (edges[k], edges[k + 2]);
+        let (la, lb) = (lens[k], lens[k + 2]);
+        if cross2(ea, eb).abs() > DIR_TOL * la * lb || dot2(ea, eb) >= 0.0 {
+            continue;
+        }
+        let mut a0 = q[k];
+        let mut a1 = q[(k + 1) % 4];
+        let mut b0 = q[(k + 3) % 4];
+        let mut b1 = q[(k + 2) % 4];
+        let mut u = [ea[0] / la, ea[1] / la];
+        if lx > 0.0 && dot2(u, xp) < 0.0 {
+            u = [-u[0], -u[1]];
+            std::mem::swap(&mut a0, &mut a1);
+            std::mem::swap(&mut b0, &mut b1);
+        }
+        let v = perp(u);
+        let t = dot2(sub2(b0, a0), v).abs();
+        let p1 = [(a0[0] + b0[0]) / 2.0, (a0[1] + b0[1]) / 2.0];
+        let p2 = [(a1[0] + b1[0]) / 2.0, (a1[1] + b1[1]) / 2.0];
+        let len = dot2(sub2(p2, p1), u);
+        if !(len > LEN_TOL && t > LEN_TOL) {
+            continue;
+        }
+        let aligned = lx > 1.0 - DIR_TOL && cross2(u, [xp[0] / lx, xp[1] / lx]).abs() <= DIR_TOL;
+        let ok = match mat_t {
+            Some(mt) => (t - mt).abs() <= LEVEL_TOL,
+            None => aligned || len >= t,
+        };
+        if !ok {
+            continue;
+        }
+        let fit = WallGeomFit { p1, p2, u, len, t, has_axis: false, end_edges: Some([[a0, b0], [a1, b1]]) };
+        let better = match &best {
+            None => true,
+            Some((ba, bl, _)) => (aligned && !*ba) || (aligned == *ba && len > *bl),
+        };
+        if better {
+            best = Some((aligned, len, fit));
+        }
+    }
+    best.map(|(_, _, fit)| fit)
+}
+
 /// Whether `p` lies strictly inside the polygon (even-odd rule).
 fn inside(poly: &[V2], p: V2) -> bool {
     let mut c = false;
@@ -698,6 +840,16 @@ struct WallFrame {
     thickness: f64,
 }
 
+/// Bookkeeping for a parametric wall emitted into `Importer::out`, used to snap T-joined ends
+/// flush with a through wall's face onto that wall's centreline when no `Axis` was supplied.
+struct WallRecord {
+    ifc_id: u64,
+    out_idx: usize,
+    level: EntityId,
+    has_axis: bool,
+    end_edges: Option<[[V2; 2]; 2]>,
+}
+
 /// A Slab the import made parametric, for its openings.
 struct SlabFrame {
     id: EntityId,
@@ -723,6 +875,7 @@ struct Importer<'a> {
     materials: HashMap<u64, u64>,
     levels: BTreeMap<u64, LevelInfo>,
     walls: HashMap<u64, WallFrame>,
+    wall_records: Vec<WallRecord>,
     slabs: HashMap<u64, SlabFrame>,
     /// Fillings an imported Opening stands for.
     represented: HashSet<u64>,
@@ -792,6 +945,7 @@ impl<'a> Importer<'a> {
             materials: HashMap::new(),
             levels: BTreeMap::new(),
             walls: HashMap::new(),
+            wall_records: Vec::new(),
             slabs: HashMap::new(),
             represented: HashSet::new(),
             cut: HashSet::new(),
@@ -1544,6 +1698,7 @@ impl<'a> Importer<'a> {
                 self.element(e);
             }
         }
+        self.snap_t_joins();
         // Openings.
         for o in f.entities_of("IfcOpeningElement") {
             self.opening(&o);
@@ -1762,25 +1917,207 @@ impl<'a> Importer<'a> {
         }
     }
 
+    /// A wall's straight `Axis` representation (`Curve2D` two-point or collinear polyline) mapped
+    /// into world plan coordinates.
+    fn axis_line(&self, e: &Entity, world: &Xf) -> Option<(V2, V2)> {
+        let pds = param_ref(e.param(P_REPRESENTATION)).and_then(|r| self.f.entity(r))?;
+        let rep = pds
+            .get_entities("Representations")
+            .into_iter()
+            .find(|r| r.get_str("RepresentationIdentifier").is_some_and(|s| s.eq_ignore_ascii_case("Axis")))?;
+        let mut items = Vec::new();
+        self.items(&rep, Xf::ID, 0, &mut items).ok()?;
+        let [(xf, item)] = items.as_slice() else { return None };
+        let (pts, exact) = self.curve(item).ok()?;
+        if !exact || pts.len() < 2 {
+            return None;
+        }
+        let m = world.then(xf);
+        let mapped: Vec<V2> = pts
+            .iter()
+            .map(|q| {
+                let p = m.apply([q[0], q[1], 0.0]);
+                [p[0], p[1]]
+            })
+            .collect();
+        let (p1, p2) = (mapped[0], mapped[mapped.len() - 1]);
+        let d = sub2(p2, p1);
+        let len = dot2(d, d).sqrt();
+        if !(len > LEN_TOL) {
+            return None;
+        }
+        let u = [d[0] / len, d[1] / len];
+        let ext = mapped.iter().map(|q| q[0].abs().max(q[1].abs())).fold(1.0, f64::max);
+        for &q in &mapped[1..mapped.len() - 1] {
+            let v = sub2(q, p1);
+            let s = dot2(v, u);
+            if cross2(v, u).abs() > DIR_TOL * ext || s < -LEN_TOL * ext || s > len + LEN_TOL * ext {
+                return None;
+            }
+        }
+        Some((p1, p2))
+    }
+
+    /// Total thickness (metres) of a wall's associated `IfcMaterialLayerSet`, if valid and positive.
+    fn material_thickness(&self, e: &Entity) -> Option<f64> {
+        let f = self.f;
+        let mat = self.materials.get(&e.id()).or_else(|| self.types.get(&e.id()).and_then(|ty| self.materials.get(ty))).and_then(|m| f.entity(*m));
+        let set = match mat {
+            Some(m) if m.is_a("IfcMaterialLayerSetUsage") => m.get_entity("ForLayerSet"),
+            Some(m) if m.is_a("IfcMaterialLayerSet") => Some(m),
+            _ => None,
+        }?;
+        let layers = set.get_entities("MaterialLayers");
+        if layers.is_empty() {
+            return None;
+        }
+        let mut sum = 0.0;
+        for l in &layers {
+            let t = l.get_f64("LayerThickness")? * self.length;
+            if !(t >= 0.0) || !t.is_finite() {
+                return None;
+            }
+            sum += t;
+        }
+        (sum > LEN_TOL).then_some(sum)
+    }
+
+    /// Extends free ends of non-`Axis` walls that terminate flush against a through wall's side
+    /// face onto that wall's centreline so `bim-model` reconstructs the T-join and closed rooms.
+    fn snap_t_joins(&mut self) {
+        if self.wall_records.len() < 2 {
+            return;
+        }
+        let snap: Vec<Option<(WallFrame, EntityId)>> = self
+            .wall_records
+            .iter()
+            .map(|r| self.walls.get(&r.ifc_id).copied().map(|wf| (wf, r.level)))
+            .collect();
+        let join_tol = bim_model::JOIN_TOL;
+        let already_joined = |p: V2, self_idx: usize, level: EntityId| -> bool {
+            snap.iter().enumerate().any(|(j, entry)| {
+                let Some((other, olevel)) = entry else { return false };
+                if j == self_idx || *olevel != level {
+                    return false;
+                }
+                let op2 = [other.p1[0] + other.u[0] * other.len, other.p1[1] + other.u[1] * other.len];
+                let d1 = sub2(p, other.p1);
+                let d2 = sub2(p, op2);
+                if dot2(d1, d1).sqrt() <= join_tol || dot2(d2, d2).sqrt() <= join_tol {
+                    return true;
+                }
+                let s = dot2(d1, other.u);
+                let lat = dot2(d1, perp(other.u)).abs();
+                lat <= join_tol && s >= -join_tol && s <= other.len + join_tol
+            })
+        };
+        let mut updates: Vec<(usize, V2, V2, f64)> = Vec::new();
+        for (i, rec) in self.wall_records.iter().enumerate() {
+            if rec.has_axis {
+                continue;
+            }
+            let Some([e0, e1]) = rec.end_edges else { continue };
+            let Some((w, level)) = snap[i] else { continue };
+            let mut p1 = w.p1;
+            let mut p2 = [w.p1[0] + w.u[0] * w.len, w.p1[1] + w.u[1] * w.len];
+            let mut changed = false;
+            for (k, [ea, eb]) in [(0, e0), (1, e1)] {
+                let p = if k == 0 { p1 } else { p2 };
+                if already_joined(p, i, level) {
+                    continue;
+                }
+                let outward = if k == 0 { [-w.u[0], -w.u[1]] } else { w.u };
+                let mut best: Option<(f64, V2)> = None;
+                for (j, entry) in snap.iter().enumerate() {
+                    let Some((tw, tlevel)) = entry else { continue };
+                    if j == i || *tlevel != level {
+                        continue;
+                    }
+                    let z_overlap = w.z0 < tw.z0 + tw.height - LEVEL_TOL && tw.z0 < w.z0 + w.height - LEVEL_TOL;
+                    if !z_overlap {
+                        continue;
+                    }
+                    let tv = perp(tw.u);
+                    let da = dot2(sub2(ea, tw.p1), tv);
+                    let db = dot2(sub2(eb, tw.p1), tv);
+                    if da * db <= 0.0 || (da.abs() - tw.thickness / 2.0).abs() > LEVEL_TOL || (db.abs() - tw.thickness / 2.0).abs() > LEVEL_TOL {
+                        continue;
+                    }
+                    let denom = dot2(outward, tv);
+                    if denom.abs() <= DIR_TOL || denom * da >= 0.0 {
+                        continue;
+                    }
+                    let dist = -dot2(sub2(p, tw.p1), tv) / denom;
+                    if !(dist > 0.0) {
+                        continue;
+                    }
+                    let hit = [p[0] + dist * outward[0], p[1] + dist * outward[1]];
+                    let s_hit = dot2(sub2(hit, tw.p1), tw.u);
+                    if s_hit <= join_tol || s_hit >= tw.len - join_tol {
+                        continue;
+                    }
+                    if best.is_none_or(|(bd, _)| dist < bd) {
+                        best = Some((dist, hit));
+                    }
+                }
+                if let Some((_, hit)) = best {
+                    if k == 0 {
+                        p1 = hit;
+                    } else {
+                        p2 = hit;
+                    }
+                    changed = true;
+                }
+            }
+            if changed {
+                let new_len = dot2(sub2(p2, p1), w.u);
+                if new_len > LEN_TOL {
+                    updates.push((i, p1, p2, new_len));
+                }
+            }
+        }
+        for (i, p1, p2, new_len) in updates {
+            let rec = &self.wall_records[i];
+            let Some(wf) = self.walls.get_mut(&rec.ifc_id) else { continue };
+            let wid = wf.id;
+            wf.p1 = p1;
+            wf.len = new_len;
+            if let Some(ent) = self.out.get_mut(rec.out_idx) {
+                if ent.id == wid {
+                    for (k, v) in &mut ent.props {
+                        match k.as_str() {
+                            "x1" => *v = Value::Num(clean(p1[0])),
+                            "y1" => *v = Value::Num(clean(p1[1])),
+                            "x2" => *v = Value::Num(clean(p2[0])),
+                            "y2" => *v = Value::Num(clean(p2[1])),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn wall(&mut self, e: &Entity, id: EntityId, p: &Prism, world: &Xf, level: (EntityId, f64)) -> bool {
         let Some((plan, holes, z0, z1)) = p.vertical() else { return false };
         if !holes.is_empty() {
             return false;
         }
-        let Some((_, a, b)) = rectangle(&plan) else { return false };
-        let u = Importer::wall_axis(a, b, world);
-        let v = perp(u);
-        let s: Vec<f64> = plan.iter().map(|q| dot2(*q, u)).collect();
-        let w: Vec<f64> = plan.iter().map(|q| dot2(*q, v)).collect();
-        let (s0, s1) = (s.iter().copied().fold(f64::INFINITY, f64::min), s.iter().copied().fold(f64::NEG_INFINITY, f64::max));
-        let (w0, w1) = (w.iter().copied().fold(f64::INFINITY, f64::min), w.iter().copied().fold(f64::NEG_INFINITY, f64::max));
-        let (len, t, h) = (s1 - s0, w1 - w0, z1 - z0);
-        if !(len > LEN_TOL && t > LEN_TOL && h > LEN_TOL) {
+        let h = z1 - z0;
+        if !(h > LEN_TOL) {
             return false;
         }
-        let wc = (w0 + w1) / 2.0;
-        let p1 = [s0 * u[0] + wc * v[0], s0 * u[1] + wc * v[1]];
-        let p2 = [s1 * u[0] + wc * v[0], s1 * u[1] + wc * v[1]];
+        let cleaned = drop_collinear(&plan);
+        let fit = self
+            .axis_line(e, world)
+            .and_then(|(p1, p2)| wall_strip_from_axis(&cleaned, p1, p2))
+            .or_else(|| {
+                let mat_t = self.material_thickness(e);
+                wall_strip_quad(&cleaned, world, mat_t)
+            });
+        let Some(fit) = fit else { return false };
+        let (p1, p2, u, len, t) = (fit.p1, fit.p2, fit.u, fit.len, fit.t);
+        let v = perp(u);
         let frame = WallFrame { id, p1, u, z0, len, height: h, thickness: t };
         // Every opening must be an Opening of the parametric wall, else the wall is a Shape with
         // its voids cut (so its volume is kept).
@@ -1805,7 +2142,15 @@ impl<'a> Importer<'a> {
             ("base_offset".into(), Value::Num(clean(z0 - level.1))),
         ];
         self.walls.insert(e.id(), frame);
+        let out_idx = self.out.len();
         self.emit_object(e, id, "Wall", props, &[]);
+        self.wall_records.push(WallRecord {
+            ifc_id: e.id(),
+            out_idx,
+            level: level.0,
+            has_axis: fit.has_axis,
+            end_edges: fit.end_edges,
+        });
         true
     }
 
@@ -2351,10 +2696,10 @@ mod tests {
 
     #[test]
     fn a_non_rectangular_wall_becomes_a_shape_with_its_opening_cut() {
-        // A trapezoid profile is not a parametric wall.
+        // A tapered profile whose long faces are not parallel is not a parametric wall.
         let data = WALL
             .replace("#37=IFCRECTANGLEPROFILEDEF(.AREA.,$,#36,4000.,300.);", "#37=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#80);")
-            .replace("#38=", "#80=IFCPOLYLINE((#81,#82,#83,#84,#81));\n#81=IFCCARTESIANPOINT((0.,-150.));\n#82=IFCCARTESIANPOINT((4000.,-150.));\n#83=IFCCARTESIANPOINT((3500.,150.));\n#84=IFCCARTESIANPOINT((500.,150.));\n#38=");
+            .replace("#38=", "#80=IFCPOLYLINE((#81,#82,#83,#84,#81));\n#81=IFCCARTESIANPOINT((0.,-150.));\n#82=IFCCARTESIANPOINT((4000.,-150.));\n#83=IFCCARTESIANPOINT((4000.,250.));\n#84=IFCCARTESIANPOINT((0.,150.));\n#38=");
         let im = import_ifc(&file("IFC4", &data)).unwrap();
         let w = get(&im, 5);
         assert_eq!(w.kind, "Shape");
@@ -2362,8 +2707,8 @@ mod tests {
         assert_eq!(prop(w, "level"), &Value::Ref(id(3)));
         let shape = Shape::from_entity(&doc_entity(w)).unwrap();
         assert!(shape.is_closed());
-        // The trapezoid prism minus the window opening's box (0.8 × 1.2 through 0.3).
-        let want = (4.0 + 3.0) / 2.0 * 0.3 * 2.5 - 0.8 * 1.2 * 0.3;
+        // The tapered prism minus the window opening's box (0.8 × 1.2; wall thickness 0.325..0.345 across x=1.0..1.8).
+        let want = 4.0 * (0.3 + 0.4) / 2.0 * 2.5 - 0.8 * 1.2 * 0.335;
         assert!(close(shape.volume(), want), "{} vs {want}", shape.volume());
         // Six faces, the front and back with the hole, and the four faces of the tunnel.
         assert_eq!(shape.faces.len(), 10);
@@ -2387,6 +2732,159 @@ mod tests {
         assert_eq!(w2.kind, "Shape");
         let s2 = Shape::from_entity(&doc_entity(w2)).unwrap();
         assert!(s2.is_closed() && close(s2.volume(), shape.volume()));
+    }
+
+    #[test]
+    fn a_mitred_trapezoid_wall_without_axis_becomes_a_parametric_wall() {
+        let data = WALL
+            .replace("#37=IFCRECTANGLEPROFILEDEF(.AREA.,$,#36,4000.,300.);", "#37=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#80);")
+            .replace("#38=", "#80=IFCPOLYLINE((#81,#82,#83,#84,#81));\n#81=IFCCARTESIANPOINT((0.,-150.));\n#82=IFCCARTESIANPOINT((4000.,-150.));\n#83=IFCCARTESIANPOINT((3500.,150.));\n#84=IFCCARTESIANPOINT((500.,150.));\n#38=");
+        let im = import_ifc(&file("IFC4", &data)).unwrap();
+        assert!(im.warnings.is_empty(), "{:?}", im.warnings);
+        let w = get(&im, 5);
+        assert_eq!(w.kind, "Wall");
+        assert_eq!(prop(w, "level"), &Value::Ref(id(3)));
+        for (k, v) in [("x1", 1.5), ("y1", 2.25), ("x2", 1.5), ("y2", 5.75), ("height", 2.5), ("base_offset", 0.0)] {
+            assert!(close(num(w, k), v), "{k} = {}, want {v}", num(w, k));
+        }
+        let o = get(&im, 8);
+        assert_eq!(o.kind, "Opening");
+        assert_eq!(prop(o, "host"), &Value::Ref(id(5)));
+        assert_eq!(prop(o, "kind"), &Value::Text("window".into()));
+        for (k, v) in [("offset", 0.75), ("sill", 0.9), ("width", 0.8), ("height", 1.2)] {
+            assert!(close(num(o, k), v), "{k} = {}, want {v}", num(o, k));
+        }
+        let model = bim_model::Model::compile(&document(&im));
+        let v = model.walls.iter().find(|g| g.id == id(5)).unwrap().volume;
+        assert!(close(v, ((4.0 + 3.0) / 2.0 * 2.5 - 0.8 * 1.2) * 0.3), "{v}");
+    }
+
+    #[test]
+    fn mitred_flat_round_trip_with_and_without_axis() {
+        let mut doc = Document::new();
+        let n = Value::Num;
+        let t = |s: &str| Value::Text(s.into());
+        let r = |s: &str| Value::Ref(EntityId::derive(s));
+        let nl = |xs: &[f64]| Value::List(xs.iter().map(|&x| Value::Num(x)).collect());
+        let tl = |xs: &[&str]| Value::List(xs.iter().map(|&s| Value::Text(s.into())).collect());
+        let ents = vec![
+            ("L0", "Level", vec![("elevation", n(0.0))]),
+            ("WT_EXT", "WallType", vec![("layer_thickness", nl(&[0.1, 0.2])), ("layer_material", tl(&["Brick", "Block"]))]),
+            ("WT_INT", "WallType", vec![("layer_thickness", nl(&[0.15])), ("layer_material", tl(&["Stud"]))]),
+            ("WS", "Wall", vec![("level", r("L0")), ("type", r("WT_EXT")), ("x1", n(0.0)), ("y1", n(0.0)), ("x2", n(8.0)), ("y2", n(0.0)), ("height", n(3.0))]),
+            ("WE", "Wall", vec![("level", r("L0")), ("type", r("WT_EXT")), ("x1", n(8.0)), ("y1", n(0.0)), ("x2", n(8.0)), ("y2", n(6.0)), ("height", n(3.0))]),
+            ("WN", "Wall", vec![("level", r("L0")), ("type", r("WT_EXT")), ("x1", n(8.0)), ("y1", n(6.0)), ("x2", n(0.0)), ("y2", n(6.0)), ("height", n(3.0))]),
+            ("WW", "Wall", vec![("level", r("L0")), ("type", r("WT_EXT")), ("x1", n(0.0)), ("y1", n(6.0)), ("x2", n(0.0)), ("y2", n(0.0)), ("height", n(3.0))]),
+            ("WP", "Wall", vec![("level", r("L0")), ("type", r("WT_INT")), ("x1", n(4.0)), ("y1", n(0.0)), ("x2", n(4.0)), ("y2", n(6.0)), ("height", n(3.0))]),
+            ("D1", "Opening", vec![("host", r("WP")), ("kind", t("door")), ("offset", n(1.0)), ("sill", n(0.0)), ("width", n(0.9)), ("height", n(2.1))]),
+            ("N1", "Opening", vec![("host", r("WS")), ("kind", t("window")), ("offset", n(1.5)), ("sill", n(0.9)), ("width", n(1.2)), ("height", n(1.2))]),
+            ("N2", "Opening", vec![("host", r("WE")), ("kind", t("window")), ("offset", n(2.0)), ("sill", n(0.9)), ("width", n(1.5)), ("height", n(1.2))]),
+        ];
+        for (name, kind, props) in ents {
+            let id = EntityId::derive(name);
+            doc.apply(Op::Create { id, kind: kind.into() }).unwrap();
+            doc.apply(Op::Set { id, key: "_name".into(), value: t(name) }).unwrap();
+            for (k, v) in props {
+                doc.apply(Op::Set { id, key: k.into(), value: v }).unwrap();
+            }
+        }
+        let orig = bim_model::Model::compile(&doc);
+        let text = crate::export::export_ifc4_string(&doc, "flat.ifc");
+        // Strip Axis representations for the second check to simulate an external IFC producer.
+        let mut no_axis = StepFile::parse_str(&text).unwrap();
+        let pds_ids: Vec<u64> = no_axis
+            .instances()
+            .filter(|i| i.entity == "IFCPRODUCTDEFINITIONSHAPE")
+            .map(|i| i.id)
+            .collect();
+        let axis_ids: HashSet<u64> = no_axis
+            .instances()
+            .filter(|i| i.entity == "IFCSHAPEREPRESENTATION" && i.params.get(1).and_then(Param::as_str) == Some("Axis"))
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(axis_ids.len(), 5);
+        for pid in pds_ids {
+            if let Some(inst) = no_axis.get(pid) {
+                if let Some(Param::List(reps)) = inst.params.get(2) {
+                    let kept: Vec<Param> = reps.iter().filter(|r| !r.as_ref_id().is_some_and(|id| axis_ids.contains(&id))).cloned().collect();
+                    if kept.len() != reps.len() {
+                        no_axis.set_attr(pid, "Representations", Param::List(kept)).unwrap();
+                    }
+                }
+            }
+        }
+
+        for (label, step) in [("with_axis", StepFile::parse_str(&text).unwrap()), ("without_axis", no_axis)] {
+            let im = import_ifc(&step).unwrap();
+            assert!(im.warnings.is_empty(), "{label}: {:?}", im.warnings);
+            assert_eq!(im.entities.iter().filter(|e| e.kind == "Wall").count(), 5, "{label}");
+            assert_eq!(im.entities.iter().filter(|e| e.kind == "Opening").count(), 3, "{label}");
+            assert!(!im.entities.iter().any(|e| e.kind == "Shape"), "{label}");
+            let got = bim_model::Model::compile(&document(&im));
+            assert_eq!(got.walls.len(), 5, "{label}");
+            for name in ["WS", "WE", "WN", "WW", "WP"] {
+                let wid = EntityId::derive(name);
+                let ow = orig.walls.iter().find(|w| w.id == wid).unwrap();
+                let gw = got.walls.iter().find(|w| w.id == wid).unwrap();
+                assert!(close(gw.volume, ow.volume), "{label} {name}: {} vs {}", gw.volume, ow.volume);
+            }
+            let wp = got.walls.iter().find(|w| w.id == EntityId::derive("WP")).unwrap();
+            assert_eq!(
+                wp.joins,
+                [Some(bim_model::Join::T(EntityId::derive("WS"))), Some(bim_model::Join::T(EntityId::derive("WN")))],
+                "{label}: WP joins"
+            );
+            for (op_name, kind, off, sill, width, height) in [
+                ("D1", "door", 1.0, 0.0, 0.9, 2.1),
+                ("N1", "window", 1.5, 0.9, 1.2, 1.2),
+                ("N2", "window", 2.0, 0.9, 1.5, 1.2),
+            ] {
+                let o = im.entities.iter().find(|e| e.id == EntityId::derive(op_name)).unwrap();
+                assert_eq!(prop(o, "kind"), &Value::Text(kind.into()), "{label} {op_name}");
+                for (k, v) in [("offset", off), ("sill", sill), ("width", width), ("height", height)] {
+                    assert!(close(num(o, k), v), "{label} {op_name}.{k}: {} vs {v}", num(o, k));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unequal_l_join_and_three_way_t_mitre_round_trip() {
+        let mut doc = Document::new();
+        let n = Value::Num;
+        let t = |s: &str| Value::Text(s.into());
+        let r = |s: &str| Value::Ref(EntityId::derive(s));
+        let nl = |xs: &[f64]| Value::List(xs.iter().map(|&x| Value::Num(x)).collect());
+        let ents = vec![
+            ("L0", "Level", vec![("elevation", n(0.0))]),
+            ("WT3", "WallType", vec![("layer_thickness", nl(&[0.3]))]),
+            ("WT2", "WallType", vec![("layer_thickness", nl(&[0.2]))]),
+            ("XT", "Wall", vec![("level", r("L0")), ("type", r("WT3")), ("x1", n(-4.0)), ("y1", n(0.0)), ("x2", n(4.0)), ("y2", n(0.0)), ("height", n(3.0))]),
+            ("P", "Wall", vec![("level", r("L0")), ("type", r("WT2")), ("x1", n(0.0)), ("y1", n(-3.0)), ("x2", n(0.0)), ("y2", n(0.0)), ("height", n(3.0))]),
+            ("Q", "Wall", vec![("level", r("L0")), ("type", r("WT2")), ("x1", n(-3.0)), ("y1", n(-3.0)), ("x2", n(0.0)), ("y2", n(0.0)), ("height", n(3.0))]),
+            ("U", "Wall", vec![("level", r("L0")), ("type", r("WT2")), ("x1", n(4.0)), ("y1", n(0.0)), ("x2", n(4.0)), ("y2", n(3.0)), ("height", n(3.0))]),
+        ];
+        for (name, kind, props) in ents {
+            let id = EntityId::derive(name);
+            doc.apply(Op::Create { id, kind: kind.into() }).unwrap();
+            doc.apply(Op::Set { id, key: "_name".into(), value: t(name) }).unwrap();
+            for (k, v) in props {
+                doc.apply(Op::Set { id, key: k.into(), value: v }).unwrap();
+            }
+        }
+        let orig = bim_model::Model::compile(&doc);
+        let text = crate::export::export_ifc4_string(&doc, "threeway.ifc");
+        let im = import_ifc(&StepFile::parse_str(&text).unwrap()).unwrap();
+        assert!(im.warnings.is_empty(), "{:?}", im.warnings);
+        assert_eq!(im.entities.iter().filter(|e| e.kind == "Wall").count(), 4);
+        assert!(!im.entities.iter().any(|e| e.kind == "Shape"));
+        let got = bim_model::Model::compile(&document(&im));
+        for name in ["XT", "P", "Q", "U"] {
+            let wid = EntityId::derive(name);
+            let ow = orig.walls.iter().find(|w| w.id == wid).unwrap();
+            let gw = got.walls.iter().find(|w| w.id == wid).unwrap();
+            assert!(close(gw.volume, ow.volume), "{name}: {} vs {}", gw.volume, ow.volume);
+        }
     }
 
     #[test]
