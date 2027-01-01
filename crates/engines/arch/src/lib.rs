@@ -52,6 +52,24 @@ impl TradeEngine for ArchEngine {
     }
 
     fn solve(&self, ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
+        for (name, e) in ctx.entities() {
+            if e.kind == "WallType" {
+                if let Some(v) = e.props.get("layer_material") {
+                    let valid = match v {
+                        Value::List(items) => items.iter().all(|item| match item {
+                            Value::Ref(id) => ctx.document().get(*id).map_or(true, |t| t.kind == "Material"),
+                            _ => false,
+                        }),
+                        _ => false,
+                    };
+                    if !valid {
+                        return Err(EngineError::Input(format!(
+                            "WallType `{name}`: `layer_material` must be List[Ref Material] in schema v2"
+                        )));
+                    }
+                }
+            }
+        }
         let model = ctx.model();
         let mut out = Map::new();
         out.insert("rooms".into(), Json::Array(room_json(ctx, model)));

@@ -132,7 +132,7 @@ mod tests {
         fs::write(
             &ops,
             format!(
-                r#"{{"schema":1,"ops":[
+                r#"{{"schema":2,"ops":[
                 {{"op":"create","id":"L0","kind":"Level","props":{{"elevation":0}}}},
                 {{"op":"create","id":"L1","kind":"Level","props":{{"elevation":3}}}},
                 {},{},{}]}}"#,
@@ -171,7 +171,7 @@ mod tests {
         assert!(out.contains("\"soft\":[]"), "{out}");
         // Soft clashes alone do not fail the command; neither does nothing at all.
         let ops = tmp.path().join("fix.json");
-        fs::write(&ops, r#"{"schema":1,"ops":[{"op":"delete","id":"A"}]}"#).unwrap();
+        fs::write(&ops, r#"{"schema":2,"ops":[{"op":"delete","id":"A"}]}"#).unwrap();
         assert_eq!(run(&["apply", &d, ops.to_str().unwrap()]).0, 0);
         let (code, out, _) = run(&["clash", &d, "--clearance", "0.05", "--json"]);
         assert_eq!(code, 0);

@@ -15,11 +15,38 @@ import {
 
 export const DEFAULT_LEVEL_ID = "L0";
 export const DEFAULT_WALL_TYPE_ID = "WT";
+export const DEFAULT_MATERIAL_ID = "MAT_concrete";
 export const DEFAULT_CUT_HEIGHT = 1.2;
 export const DEFAULT_WALL_HEIGHT = 3.0;
 export const DEFAULT_SLAB_THICKNESS = 0.2;
 export const DEFAULT_DOOR_WIDTH = 0.9;
 export const DEFAULT_DOOR_HEIGHT = 2.1;
+
+/** Default wall layer material (schema v2: conductivity lives on the `Material`). */
+export function defaultMaterialOp(id: string = DEFAULT_MATERIAL_ID): DocOp {
+  return {
+    op: "create",
+    id,
+    kind: "Material",
+    props: {
+      name: "concrete",
+      conductivity: 1.4,
+    },
+  };
+}
+
+/** Default single-layer wall type referencing `materialId` (schema v2 `List[Ref Material]`). */
+export function defaultWallTypeOp(id: string = DEFAULT_WALL_TYPE_ID, materialId: string = DEFAULT_MATERIAL_ID): DocOp {
+  return {
+    op: "create",
+    id,
+    kind: "WallType",
+    props: {
+      layer_thickness: [0.2],
+      layer_material: [{ ref: materialId }],
+    },
+  };
+}
 
 export function defaultProjectOps(): DocOp[] {
   return [
@@ -31,21 +58,13 @@ export function defaultProjectOps(): DocOp[] {
         elevation: 0,
       },
     },
-    {
-      op: "create",
-      id: DEFAULT_WALL_TYPE_ID,
-      kind: "WallType",
-      props: {
-        layer_thickness: [0.2],
-        layer_material: ["concrete"],
-        layer_conductivity: [1.4],
-      },
-    },
+    defaultMaterialOp(),
+    defaultWallTypeOp(),
   ];
 }
 
 export function serializeOps(ops: readonly DocOp[]): string {
-  const doc: JsonOpsDoc = { schema: 1, ops };
+  const doc: JsonOpsDoc = { schema: 2, ops };
   return JSON.stringify(doc);
 }
 

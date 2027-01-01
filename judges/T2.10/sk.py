@@ -86,7 +86,7 @@ class Bim:
                  f"{json.dumps(commands)[:300]}: {r.stderr[:300]}")
 
     def apply(self, ops, what="ops"):
-        p = self._file({"schema": 1, "ops": ops}, "ops")
+        p = self._file({"schema": 2, "ops": ops}, "ops")
         r = self.run(["apply", self.dir, p])
         if r.returncode != 0:
             fail(f"bim apply ({what}) exited {r.returncode}: {r.stderr[:300]}")

@@ -12,12 +12,13 @@ use bim_incr::Db;
 use bim_schema::KindRegistry;
 use bim_spatial::{Aabb as SpatialAabb, RStarTree};
 
-use crate::build::{self, Built, Quantities, WallPlan};
+use crate::build::{self, Built, LayerSolid, Quantities, WallPlan};
 use crate::drawing::{self, ViewQuery};
+use crate::material::MaterialTable;
 use crate::query::{
     extension_geometries, DimensionsForInput, ElementIdsInput, ElementSolid, EntitySet,
     ExtensionGeometries, IsDefinitionShapeInput, OpeningsOfInput, Record, SlabOpeningsOfInput,
-    SolidIdsInput, WallJoinsOfInput, ELEMENT_KINDS,
+    SolidIdsInput, WallJoinsOfInput, WallLayers, DRAWN_KINDS, ELEMENT_KINDS,
 };
 use crate::{entity_name, Element, Model, WallJoins};
 
@@ -412,8 +413,13 @@ pub struct Session {
     /// Incrementally maintained wall plan dependencies and spatial join index.
     wall_deps: WallDeps,
     joins: JoinIndex,
-    /// The current solid of every entity that has one (non-empty mesh), by id.
+    /// The current solid of every entity that has one (non-empty mesh), by id, with `mesh.material_ids`
+    /// and `mesh.parts` mapped into `self.materials`.
     built: HashMap<EntityId, Rc<Built>>,
+    /// Session-wide canonical material palette (index 0 is [`crate::MaterialDef::default`]).
+    materials: MaterialTable,
+    /// Number of live `built` elements referencing each material id in `materials`.
+    mat_counts: Vec<usize>,
     /// Every entity with a solid query, `(name, id)` sorted by name then id.
     ids: Vec<(String, EntityId)>,
     /// Set mirror of `ids` for O(1) liveness checks.
@@ -450,6 +456,8 @@ impl Session {
             wall_deps: WallDeps::default(),
             joins: JoinIndex::default(),
             built: HashMap::new(),
+            materials: MaterialTable::new(),
+            mat_counts: vec![1],
             ids: Vec::new(),
             solid_id_set: HashSet::new(),
             names: HashMap::new(),
@@ -517,19 +525,15 @@ impl Session {
         self.collect_stats()
     }
 
-    fn is_element_kind(&self, kind: &str) -> bool {
+    fn is_solid_kind(&self, kind: &str) -> bool {
         ELEMENT_KINDS.contains(&kind) || self.ext_kinds.contains(kind)
     }
 
-    fn is_solid_kind(&self, kind: &str) -> bool {
-        kind == "Opening" || self.is_element_kind(kind)
-    }
-
     fn rebuild_id_lists(&mut self) -> (Vec<EntityId>, Vec<EntityId>) {
-        let mut elem_ids: Vec<(String, EntityId)> = ELEMENT_KINDS
+        let mut elem_ids: Vec<(String, EntityId)> = DRAWN_KINDS
             .iter()
             .filter_map(|k| self.by_kind.get(*k))
-            .chain(self.ext_kinds.iter().filter(|k| !ELEMENT_KINDS.contains(&k.as_str())).filter_map(|k| self.by_kind.get(k)))
+            .chain(self.ext_kinds.iter().filter(|k| !DRAWN_KINDS.contains(&k.as_str())).filter_map(|k| self.by_kind.get(k)))
             .flatten()
             .cloned()
             .collect();
@@ -539,12 +543,11 @@ impl Session {
         let mut solid_ids: Vec<(String, EntityId)> = ELEMENT_KINDS
             .iter()
             .copied()
-            .chain(std::iter::once("Opening"))
             .filter_map(|k| self.by_kind.get(k))
             .chain(
                 self.ext_kinds
                     .iter()
-                    .filter(|k| k.as_str() != "Opening" && !ELEMENT_KINDS.contains(&k.as_str()))
+                    .filter(|k| !ELEMENT_KINDS.contains(&k.as_str()))
                     .filter_map(|k| self.by_kind.get(k)),
             )
             .flatten()
@@ -553,8 +556,17 @@ impl Session {
         solid_ids.sort();
 
         let new_set: HashSet<EntityId> = solid_ids.iter().map(|&(_, id)| id).collect();
-        let added: Vec<EntityId> = new_set.iter().copied().filter(|id| !self.solid_id_set.contains(id)).collect();
-        let removed: Vec<EntityId> = self.solid_id_set.iter().copied().filter(|id| !new_set.contains(id)).collect();
+        let added: Vec<EntityId> = solid_ids
+            .iter()
+            .map(|&(_, id)| id)
+            .filter(|id| !self.solid_id_set.contains(id))
+            .collect();
+        let removed: Vec<EntityId> = self
+            .ids
+            .iter()
+            .map(|&(_, id)| id)
+            .filter(|id| !new_set.contains(id))
+            .collect();
 
         let mut names = HashMap::with_capacity(solid_ids.len());
         for (name, id) in &solid_ids {
@@ -723,11 +735,76 @@ impl Session {
         self.db.take_log();
     }
 
-    /// Demands added solids and any dirty memoized solids, updates `self.built`, and updates
-    /// registered views.
+    fn remap_built(raw: &Built, table: &mut MaterialTable, mat_counts: &mut Vec<usize>) -> Rc<Built> {
+        let mut cloned = raw.clone();
+        let map: Vec<u32> = raw
+            .materials
+            .iter()
+            .map(|d| {
+                let mid = table.intern(d);
+                if mid as usize >= mat_counts.len() {
+                    mat_counts.resize(mid as usize + 1, 0);
+                }
+                mid
+            })
+            .collect();
+        let mut uniq = map.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        for mid in uniq {
+            mat_counts[mid as usize] += 1;
+        }
+        for m in &mut cloned.mesh.material_ids {
+            *m = map.get(*m as usize).copied().unwrap_or(0);
+        }
+        for p in &mut cloned.mesh.parts {
+            p.material_id = map.get(p.material_id as usize).copied().unwrap_or(0);
+        }
+        Rc::new(cloned)
+    }
+
+    fn release_built_materials(old: &Built, table: &MaterialTable, mat_counts: &mut [usize]) -> bool {
+        let mut uniq: Vec<u32> = old.materials.iter().filter_map(|d| table.lookup(d)).collect();
+        uniq.sort_unstable();
+        uniq.dedup();
+        let mut dropped_to_zero = false;
+        for mid in uniq {
+            if let Some(c) = mat_counts.get_mut(mid as usize) {
+                *c = c.saturating_sub(1);
+                if mid != 0 && *c == 0 {
+                    dropped_to_zero = true;
+                }
+            }
+        }
+        dropped_to_zero
+    }
+
+    fn repack_canonical(&mut self) {
+        self.materials = MaterialTable::new();
+        self.mat_counts = vec![1];
+        self.built.clear();
+        for &(_, id) in &self.ids {
+            if let Some(raw) = self.db.get::<ElementSolid>(&id).as_ref() {
+                if !raw.mesh.triangles.is_empty() {
+                    let mapped = Self::remap_built(raw, &mut self.materials, &mut self.mat_counts);
+                    self.built.insert(id, mapped);
+                }
+            }
+        }
+    }
+
+    /// Demands added solids and any dirty memoized solids, updates `self.built` (keeping
+    /// `self.materials` in canonical `(name, id)` first-seen order in `O(updated)` on ordinary
+    /// geometry edits), and updates registered views.
     fn refresh(&mut self, added: Vec<EntityId>, removed: Vec<EntityId>) {
+        let was_empty = self.built.is_empty() && self.materials.defs().len() <= 1;
+        let mut needs_repack = false;
         for id in removed {
-            self.built.remove(&id);
+            if let Some(old) = self.built.remove(&id) {
+                if Self::release_built_materials(&old, &self.materials, &mut self.mat_counts) {
+                    needs_repack = true;
+                }
+            }
         }
         let log_start = self.db.log_len();
         for id in added {
@@ -736,24 +813,37 @@ impl Session {
         let solid_id_set = &self.solid_id_set;
         self.db.ensure_dirty::<ElementSolid>(|id| solid_id_set.contains(id));
 
-        let mut updated_ids: Vec<EntityId> = Vec::new();
-        self.db.visit_log_from(log_start, |entry| {
-            if let Some(&id) = entry.key::<ElementSolid>() {
-                updated_ids.push(id);
-            }
-        });
-        for id in updated_ids {
-            if !self.solid_id_set.contains(&id) {
-                self.built.remove(&id);
-                continue;
-            }
-            if let Some(b) = self.db.get::<ElementSolid>(&id).as_ref() {
-                if !b.mesh.triangles.is_empty() {
-                    self.built.insert(id, Rc::clone(b));
+        if was_empty {
+            self.repack_canonical();
+        } else {
+            let mut updated_ids: Vec<EntityId> = Vec::new();
+            self.db.visit_log_from(log_start, |entry| {
+                if let Some(&id) = entry.key::<ElementSolid>() {
+                    updated_ids.push(id);
+                }
+            });
+            for id in updated_ids {
+                if let Some(old) = self.built.remove(&id) {
+                    if Self::release_built_materials(&old, &self.materials, &mut self.mat_counts) {
+                        needs_repack = true;
+                    }
+                }
+                if !self.solid_id_set.contains(&id) {
                     continue;
                 }
+                if let Some(raw) = self.db.get::<ElementSolid>(&id).as_ref() {
+                    if !raw.mesh.triangles.is_empty() {
+                        if raw.materials.iter().any(|d| self.materials.lookup(d).is_none()) {
+                            needs_repack = true;
+                        }
+                        let mapped = Self::remap_built(raw, &mut self.materials, &mut self.mat_counts);
+                        self.built.insert(id, mapped);
+                    }
+                }
             }
-            self.built.remove(&id);
+            if needs_repack {
+                self.repack_canonical();
+            }
         }
         for v in &self.views {
             self.db.get::<ViewQuery>(v);
@@ -805,6 +895,23 @@ impl Session {
         self.built.get(&id).map(|b| &b.mesh)
     }
 
+    /// Lazily computes and memoizes the closed 2-manifold per-layer solids of wall `id`
+    /// (`_name` or id string); `None` when `id` is not a valid buildable `Wall`.
+    pub fn wall_layers(&self, id: &str) -> Option<Rc<Vec<LayerSolid>>> {
+        self.wall_layers_by_id(self.resolve(id))
+    }
+
+    /// Lazily computes and memoizes the closed 2-manifold per-layer solids of wall `id` by
+    /// exact `EntityId`.
+    pub fn wall_layers_by_id(&self, id: EntityId) -> Option<Rc<Vec<LayerSolid>>> {
+        self.db.get::<WallLayers>(&id).as_ref().clone()
+    }
+
+    /// The canonical material palette of the session, indexed by `Mesh.material_ids`.
+    pub fn materials(&self) -> &[crate::MaterialDef] {
+        self.materials.defs()
+    }
+
     /// `(name, id)` of every entity with a solid query, sorted by name then id.
     pub fn solid_ids(&self) -> &[(String, EntityId)] {
         &self.ids
@@ -849,13 +956,16 @@ impl Session {
         &self.db
     }
 
-    /// The compiled building as a [`Model`]: every element with a non-empty mesh (openings are
-    /// cutters, not elements) and the quantities, all sorted by name then id.
+    /// The compiled building as a [`Model`]: every element with a non-empty mesh, the canonical
+    /// [`Model::materials`] palette, and the quantities, all sorted by name then id.
     pub fn model(&self) -> Model {
-        let mut model = Model::default();
+        let mut model = Model {
+            materials: self.materials.defs().to_vec(),
+            ..Model::default()
+        };
         for (_, id) in &self.ids {
-            let Some(b) = self.db.get::<ElementSolid>(id).as_ref().clone() else { continue };
-            match &b.quantities {
+            let Some(raw) = self.db.get::<ElementSolid>(id).as_ref().clone() else { continue };
+            match &raw.quantities {
                 Quantities::Wall(g) => model.walls.push(g.clone()),
                 Quantities::Slab(g) => model.slabs.push(g.clone()),
                 Quantities::CurtainWall(g) => model.curtain_walls.push(g.clone()),
@@ -863,8 +973,13 @@ impl Session {
                 Quantities::Roof(g) => model.roofs.push(g.clone()),
                 Quantities::None => {}
             }
-            if b.kind != "Opening" && !b.mesh.triangles.is_empty() {
-                model.elements.push(Element { id: b.id, name: b.name.clone(), kind: b.kind.clone(), mesh: b.mesh.clone() });
+            if let Some(b) = self.built.get(id) {
+                model.elements.push(Element {
+                    id: b.id,
+                    name: b.name.clone(),
+                    kind: b.kind.clone(),
+                    mesh: b.mesh.clone(),
+                });
             }
         }
         model

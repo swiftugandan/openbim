@@ -53,16 +53,19 @@ def shoelace(pts):
 def fixture(out):
     rng = random.Random(52)
     names = ["L0", "L1", "WT3", "WT1", "M1", "W1", "W2", "W3", "W4", "D1", "N1", "N2",
-             "S0", "S1", "SO1", "C1", "B1", "SP1"]
+             "S0", "S1", "SO1", "C1", "B1", "SP1", "MBR", "MIN", "MPL", "MCO"]
     ids = {n: ulid(rng.getrandbits(128)) for n in names}
     R = lambda n: {"ref": ids[n]}  # noqa: E731
     lv = {"L0": 0.0, "L1": 3.2}
     ents = [
         ("L0", "Level", {"elevation": lv["L0"]}),
         ("L1", "Level", {"elevation": lv["L1"]}),
-        ("WT3", "WallType", {"layer_thickness": [0.1, 0.15, 0.05], "layer_material": ["Brick", "Insulation", "Plaster"],
-                             "layer_conductivity": [0.8, 0.035, 0.5]}),
-        ("WT1", "WallType", {"layer_thickness": [0.2], "layer_material": ["Concrete"], "layer_conductivity": [2.0]}),
+        ("MBR", "Material", {"name": "Brick", "conductivity": 0.8}),
+        ("MIN", "Material", {"name": "Insulation", "conductivity": 0.035}),
+        ("MPL", "Material", {"name": "Plaster", "conductivity": 0.5}),
+        ("MCO", "Material", {"name": "Concrete", "conductivity": 2.0}),
+        ("WT3", "WallType", {"layer_thickness": [0.1, 0.15, 0.05], "layer_material": [R("MBR"), R("MIN"), R("MPL")]}),
+        ("WT1", "WallType", {"layer_thickness": [0.2], "layer_material": [R("MCO")]}),
         ("M1", "Material", {"name": "Steel S355", "E": 2.1e11, "G": 8.1e10, "density": 7850.0, "fy": 3.55e8}),
         # L-join W1/W2 at (8,0)
         ("W1", "Wall", {"level": R("L0"), "x1": 0.0, "y1": 0.0, "x2": 8.0, "y2": 0.0, "height": 3.0, "type": R("WT3")}),
@@ -85,7 +88,7 @@ def fixture(out):
         ("SP1", "Space", {"level": R("L0"), "x": 4.0, "y": 3.0, "name": "Living", "use": "office"}),
     ]
     ops = [{"op": "create", "id": ids[n], "kind": k, "props": p} for n, k, p in ents]
-    json.dump({"schema": 1, "ops": ops}, open(f"{out}/ops.json", "w"), indent=1)
+    json.dump({"schema": 2, "ops": ops}, open(f"{out}/ops.json", "w"), indent=1)
     # Same document, different order: creates without refs first, then refs set afterwards.
     perm = []
     for n, k, p in reversed(ents):
@@ -93,8 +96,8 @@ def fixture(out):
     for n, k, p in ents[::2] + ents[1::2]:
         for key, val in sorted(p.items(), reverse=True):
             perm.append({"op": "set", "id": ids[n], "key": key, "value": val})
-    json.dump({"schema": 1, "ops": perm}, open(f"{out}/ops-permuted.json", "w"), indent=1)
-    json.dump({"schema": 1, "ops": [{"op": "set", "id": ids["W3"], "key": "height", "value": 2.2}]},
+    json.dump({"schema": 2, "ops": perm}, open(f"{out}/ops-permuted.json", "w"), indent=1)
+    json.dump({"schema": 2, "ops": [{"op": "set", "id": ids["W3"], "key": "height", "value": 2.2}]},
               open(f"{out}/edit.json", "w"))
 
     def slab_closed(boundary, holes, t):
@@ -128,7 +131,9 @@ def fixture(out):
                                      [max(c[0] for c in corners), max(c[1] for c in corners), 2.8]]
     exp["openings"] = {"D1": ("W1", "IfcDoor", "Pset_DoorCommon"), "N1": ("W2", "IfcWindow", "Pset_WindowCommon"),
                        "N2": ("W3", "IfcWindow", "Pset_WindowCommon")}
-    exp["wall_types"] = {n: {"t": p[n]["layer_thickness"], "m": p[n]["layer_material"]} for n in ("WT3", "WT1")}
+    name_of = {ids[n]: pp.get("name") for n, k, pp in ents if k == "Material"}
+    exp["wall_types"] = {n: {"t": p[n]["layer_thickness"], "m": [name_of[r["ref"]] for r in p[n]["layer_material"]]}
+                         for n in ("WT3", "WT1")}
     exp["space"] = {"SP1": "L0"}
     json.dump(exp, open(f"{out}/expected.json", "w"), indent=1)
 

@@ -67,7 +67,7 @@ impl IdGen {
 fn push_entity(doc: &mut Document, id: EntityId, kind: &str, name: String, props: Vec<(&str, Value)>) {
     doc.apply(Op::Create { id, kind: kind.to_string() }).expect("fresh ulid");
     doc.apply(Op::Set { id, key: "_name".to_string(), value: Value::Text(name) }).expect("set name");
-    doc.apply(Op::Set { id, key: "_schema".to_string(), value: num(1.0) }).expect("set schema");
+    doc.apply(Op::Set { id, key: "_schema".to_string(), value: num(f64::from(Document::SCHEMA_VERSION)) }).expect("set schema");
     for (k, v) in props {
         doc.apply(Op::Set { id, key: k.to_string(), value: v }).expect("set prop");
     }
@@ -83,6 +83,12 @@ pub fn generate(target_elements: usize) -> Corpus {
     let mut ids = IdGen(0);
     let mut doc = Document::new();
 
+    // Shared layer materials, referenced from the wall types' `layer_material`.
+    let mat_concrete = ids.next();
+    push_entity(&mut doc, mat_concrete, "Material", "M_CONCRETE".to_string(), vec![("name", Value::Text("concrete".to_string()))]);
+    let mat_gypsum = ids.next();
+    push_entity(&mut doc, mat_gypsum, "Material", "M_GYPSUM".to_string(), vec![("name", Value::Text("gypsum".to_string()))]);
+
     // Shared wall types (WT_INT = 0.20 m, WT_PART = 0.12 m, WT_EXT = 0.30 m).
     let wt_int = ids.next();
     push_entity(
@@ -92,7 +98,7 @@ pub fn generate(target_elements: usize) -> Corpus {
         "WT_INT".to_string(),
         vec![
             ("layer_thickness", Value::List(vec![num(0.20)])),
-            ("layer_material", Value::List(vec![Value::Text("concrete".to_string())])),
+            ("layer_material", Value::List(vec![Value::Ref(mat_concrete)])),
         ],
     );
     let wt_part = ids.next();
@@ -103,7 +109,7 @@ pub fn generate(target_elements: usize) -> Corpus {
         "WT_PART".to_string(),
         vec![
             ("layer_thickness", Value::List(vec![num(0.12)])),
-            ("layer_material", Value::List(vec![Value::Text("gypsum".to_string())])),
+            ("layer_material", Value::List(vec![Value::Ref(mat_gypsum)])),
         ],
     );
     let wt_thick = ids.next();
@@ -114,7 +120,7 @@ pub fn generate(target_elements: usize) -> Corpus {
         "WT_THICK".to_string(),
         vec![
             ("layer_thickness", Value::List(vec![num(0.30)])),
-            ("layer_material", Value::List(vec![Value::Text("concrete".to_string())])),
+            ("layer_material", Value::List(vec![Value::Ref(mat_concrete)])),
         ],
     );
 

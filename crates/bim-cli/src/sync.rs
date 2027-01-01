@@ -137,7 +137,7 @@ fn line_value(value: &Value, name: &dyn Fn(EntityId) -> String) -> LineValue {
 /// * an entity only `from` has: `delete`;
 /// * an entity only `to` has, or one whose kind differs, or one that lost a prop (a journal cannot
 ///   unset): `delete` if it exists, then a `create` and a `set` for every prop the create does not
-///   already give (`_name` is the seed, `_schema` is 1);
+///   already give (`_name` is the seed, `_schema` is 2);
 /// * otherwise a `set` for every prop that is new or differs (numbers by bit pattern, so `-0.0`
 ///   and `0.0` are different).
 ///

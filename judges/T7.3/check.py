@@ -49,8 +49,9 @@ def ref(i):
 COMMON = [
     {"op": "create", "id": "L0", "kind": "Level", "props": {"elevation": 0.0}},
     {"op": "create", "id": "L1", "kind": "Level", "props": {"elevation": 3.0}},
+    {"op": "create", "id": "MAT_concrete", "kind": "Material", "props": {"name": "concrete", "conductivity": 1.7}},
     {"op": "create", "id": "WT", "kind": "WallType", "props": {
-        "layer_thickness": [0.2], "layer_material": ["concrete"], "layer_conductivity": [1.7]}},
+        "layer_thickness": [0.2], "layer_material": [{"ref": "MAT_concrete"}]}},
     {"op": "create", "id": "M", "kind": "Material", "props": {
         "name": "steel", "E": 2.1e11, "G": 8.1e10, "density": 7850.0, "fy": 3.55e8}},
 ]
@@ -72,7 +73,7 @@ def project(name, ops):
     must(["init", d])
     f = os.path.join(TMP, name + ".json")
     with open(f, "w") as fh:
-        json.dump({"schema": 1, "ops": COMMON + ops}, fh)
+        json.dump({"schema": 2, "ops": COMMON + ops}, fh)
     must(["apply", d, f])
     return d
 

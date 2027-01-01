@@ -67,17 +67,22 @@ mod catalog_geom;
 pub mod clash;
 pub mod drawing;
 pub mod extension;
+mod fenestration;
 pub mod gltf;
+pub mod material;
 pub mod mesh;
 pub mod query;
+mod roof_stair;
 pub mod segment;
 mod session;
 pub mod shape;
+mod struct_geom;
 
 use std::collections::HashSet;
 use bim_doc::{Document, Entity, EntityId, Value};
 
-pub use build::{Built, OpeningIn, Quantities, WallIn, WallJoins};
+pub use build::{Built, LayerSolid, OpeningIn, Quantities, WallIn, WallJoins};
+pub use material::{MaterialDef, MaterialTable, PartRange, PartRole};
 pub use mesh::{box_union, cut_prism, Aabb, Mesh, Slot};
 pub use session::{RecomputeStats, Session};
 
@@ -91,11 +96,12 @@ pub struct Element {
     pub id: EntityId,
     /// The id the entity was created with (its `_name`, else the id's string form).
     pub name: String,
-    /// The entity kind (`Wall`, `Slab`, `Column`, `Beam`, `CurtainWall`, `Stair`, `Ramp`, `Segment`,
-    /// `Shape`, `ComponentInstance`).
+    /// The entity kind (`Wall`, `Opening`, `Slab`, `Column`, `Beam`, `CurtainWall`, `Stair`, `Ramp`,
+    /// `Roof`, `Furniture`, `Foundation`, `Site`, `Segment`, `Shape`, `ComponentInstance`, …).
     pub kind: String,
-    /// Boundary mesh in the model frame (metres, z up): closed and outward-oriented for every
-    /// building element and every closed Shape; an open-surface Shape's mesh is open.
+    /// Combined indexed boundary mesh in the model frame (metres, z up) carrying per-triangle
+    /// `material_ids` (into [`Model::materials`]) and `parts`: closed and outward-oriented for every
+    /// solid building element and every closed Shape; an open-surface Shape or Site terrain is open.
     pub mesh: Mesh,
 }
 
@@ -111,8 +117,10 @@ pub enum Join {
 /// One wall layer's quantities.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayerGeom {
-    /// `layer_material` entry.
+    /// Referenced `Material.name` (empty when unset or dangling).
     pub material: String,
+    /// Referenced `Material` entity id (`None` when unset or dangling).
+    pub material_id: Option<EntityId>,
     /// `layer_thickness` entry.
     pub thickness: f64,
     /// Volume of the layer after end cuts and openings.
@@ -187,10 +195,13 @@ pub struct RoofGeom {
 }
 
 /// The compiled building.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Model {
     /// Every element with a solid, sorted by name.
     pub elements: Vec<Element>,
+    /// Deterministic material palette indexed by `Element.mesh.material_ids` (index 0 is always
+    /// [`MaterialDef::default`]).
+    pub materials: Vec<MaterialDef>,
     /// Every valid wall, sorted by name.
     pub walls: Vec<WallGeom>,
     /// Every valid slab, sorted by name.
@@ -201,6 +212,20 @@ pub struct Model {
     pub curtain_walls: Vec<CurtainWallGeom>,
     /// Every valid roof, sorted by name.
     pub roofs: Vec<RoofGeom>,
+}
+
+impl Default for Model {
+    fn default() -> Self {
+        Model {
+            elements: Vec::new(),
+            materials: vec![MaterialDef::default()],
+            walls: Vec::new(),
+            slabs: Vec::new(),
+            stairs: Vec::new(),
+            curtain_walls: Vec::new(),
+            roofs: Vec::new(),
+        }
+    }
 }
 
 // ------------------------------------------------------------------ prop access

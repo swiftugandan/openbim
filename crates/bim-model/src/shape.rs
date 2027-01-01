@@ -75,7 +75,7 @@ fn mirrors(m: &Mat4) -> bool {
 pub fn shape_mesh(shape: &Shape, m: &Mat4) -> Option<Mesh> {
     // Mesh position of each Shape vertex a face uses, in index order.
     let mut mesh_index: Vec<Option<u32>> = vec![None; shape.vertices.len()];
-    let mut mesh = Mesh { positions: Vec::new(), triangles: Vec::new() };
+    let mut mesh = Mesh::default();
     for &v in shape.faces.iter().flat_map(|f| f.loops.iter().flatten()) {
         if mesh_index[v].is_none() {
             mesh_index[v] = Some(mesh.positions.len() as u32);

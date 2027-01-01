@@ -32,7 +32,7 @@ function project(name, ops) {
   const d = path.join(tmp, name);
   bim(["init", d]);
   const f = path.join(tmp, `${name}.json`);
-  fs.writeFileSync(f, JSON.stringify({ schema: 1, ops }));
+  fs.writeFileSync(f, JSON.stringify({ schema: 2, ops }));
   bim(["apply", d, f]);
   return d;
 }
@@ -67,7 +67,8 @@ const FIX = [
 const BIG = [
   { op: "create", id: "L0", kind: "Level", props: { elevation: 0 } },
   { op: "create", id: "L1", kind: "Level", props: { elevation: 3 } },
-  { op: "create", id: "WT", kind: "WallType", props: { layer_thickness: [0.2], layer_material: ["concrete"], layer_conductivity: [1.7] } },
+  { op: "create", id: "MAT_concrete", kind: "Material", props: { name: "concrete", conductivity: 1.7 } },
+  { op: "create", id: "WT", kind: "WallType", props: { layer_thickness: [0.2], layer_material: [ref("MAT_concrete")] } },
   { op: "create", id: "M", kind: "Material", props: { name: "steel", E: 2.1e11, G: 8.1e10, density: 7850, fy: 3.55e8 } },
 ];
 // 10,000 building elements: 5,000 separate walls and 5,000 columns on a 4 m grid.
@@ -117,7 +118,7 @@ try {
   catch (e) { fail(`cannot import pkg-node: ${e.message}`); }
   const Model = wasm.Model ?? wasm.default?.Model;
   check(typeof Model?.fromOps === "function", "pkg-node does not export Model.fromOps");
-  const wm = Model.fromOps(JSON.stringify({ schema: 1, ops: [...FIX, ISSUE] }));
+  const wm = Model.fromOps(JSON.stringify({ schema: 2, ops: [...FIX, ISSUE] }));
   check(typeof wm.validate === "function" && typeof wm.issues === "function", "wasm Model lacks validate(standard) / issues()");
   const vkey = (v) => `${v.rule}|${v.entity}`;
   const sortV = (vs) => [...vs].sort((a, b) => (vkey(a) < vkey(b) ? -1 : vkey(a) > vkey(b) ? 1 : 0));

@@ -510,7 +510,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
 
 ## M9 Schema v2, unified materials and parametric building assemblies
 
-- [ ] T9.1: Schema v2: unified `Material`, multi-material single-instance meshes, lazy wall layers, `Site`/`Foundation`/`Grid`, submodule split
+- [x] T9.1: Schema v2: unified `Material`, multi-material single-instance meshes, lazy wall layers, `Site`/`Foundation`/`Grid`, submodule split
   - Files: spec/schema.md, Cargo.lock, crates/bim-schema/, crates/bim-doc/, crates/bim-model/, crates/bim-cli/
   - Opens: T4.9, T7.5
   - Builder: fable

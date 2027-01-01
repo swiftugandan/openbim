@@ -34,12 +34,12 @@ pub const ABI: &str = "openbim:trade@0.1.0";
 
 /// Names a trade package may not take: the built-in trades and the shipped pack ids
 /// (spec/plugins.md, Trade packages).
-pub const RESERVED_PACKAGES: [&str; 6] = ["arch", "struct", "mep", "ibc", "eurocode", "accessibility"];
+pub const RESERVED_PACKAGES: [&str; 7] = ["arch", "struct", "mep", "ibc", "eurocode", "uk-regs", "accessibility"];
 
 /// The core kinds, sorted byte-wise: every row of the spec/schema.md kinds table (spec/sketch.md's
 /// `Shape`, `ComponentDefinition`, `ComponentInstance`, `Guide` and `Scene` included, and the
 /// kernel-materialized `ConflictDiagnostic`).
-pub const CORE_KINDS: [&str; 34] = [
+pub const CORE_KINDS: [&str; 42] = [
     "AreaLoad",
     "Beam",
     "Circuit",
@@ -50,10 +50,13 @@ pub const CORE_KINDS: [&str; 34] = [
     "Constraint",
     "CurtainWall",
     "Dimension",
+    "Foundation",
     "Furniture",
+    "Grid",
     "Guide",
     "Issue",
     "Level",
+    "LineLoad",
     "LoadCombination",
     "Material",
     "MepSystem",
@@ -62,19 +65,113 @@ pub const CORE_KINDS: [&str; 34] = [
     "PointLoad",
     "Port",
     "Product",
+    "Railing",
     "Ramp",
     "Roof",
+    "RoofPlane",
     "Scene",
     "Segment",
     "Shape",
+    "Site",
     "Slab",
     "SlabOpening",
     "Space",
     "Stair",
+    "StairFlight",
+    "StairLanding",
     "Support",
     "Wall",
     "WallType",
 ];
+
+/// The canonical discipline of a kind (spec/schema.md, "Disciplines and plan representation policy").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Discipline {
+    /// Architecture.
+    Arch,
+    /// Structure.
+    Struct,
+    /// Mechanical, electrical and plumbing services.
+    Mep,
+    /// Site and terrain.
+    Site,
+    /// Annotation, sketching and coordination kinds.
+    Annotation,
+}
+
+impl Discipline {
+    /// The lower-case name the CLI uses (`arch`, `struct`, `mep`, `site`, `annotation`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Discipline::Arch => "arch",
+            Discipline::Struct => "struct",
+            Discipline::Mep => "mep",
+            Discipline::Site => "site",
+            Discipline::Annotation => "annotation",
+        }
+    }
+
+    /// The discipline named `name`; `None` for any other word.
+    pub fn parse(name: &str) -> Option<Discipline> {
+        Some(match name {
+            "arch" => Discipline::Arch,
+            "struct" => Discipline::Struct,
+            "mep" => Discipline::Mep,
+            "site" => Discipline::Site,
+            "annotation" => Discipline::Annotation,
+            _ => return None,
+        })
+    }
+}
+
+/// The discipline of `kind`, verbatim from spec/schema.md. An extension kind `<package>:<Kind>` takes
+/// the discipline its package is named for (`arch`, `struct`, `mep`, `site`, `annotation`); any other
+/// trade package is a building service ([`Discipline::Mep`]). An unknown core name is
+/// [`Discipline::Annotation`] (it has no geometry).
+pub fn kind_discipline(kind: &str) -> Discipline {
+    if let Some((package, _)) = kind.split_once(':') {
+        return Discipline::parse(package).unwrap_or(Discipline::Mep);
+    }
+    match kind {
+        "Level" | "WallType" | "Wall" | "Opening" | "Slab" | "SlabOpening" | "CurtainWall" | "Stair" | "StairFlight"
+        | "StairLanding" | "Ramp" | "Railing" | "Roof" | "RoofPlane" | "Furniture" | "Product" | "Space" | "Shape"
+        | "ComponentDefinition" | "ComponentInstance" | "Material" => Discipline::Arch,
+        "Column" | "Beam" | "Foundation" | "Support" | "PointLoad" | "LineLoad" | "AreaLoad" | "LoadCombination" => {
+            Discipline::Struct
+        }
+        "MepSystem" | "Port" | "Segment" | "Circuit" => Discipline::Mep,
+        "Site" => Discipline::Site,
+        _ => Discipline::Annotation,
+    }
+}
+
+/// How a kind appears in a 2D plan (spec/schema.md, "Disciplines and plan representation policy").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PlanRepr {
+    /// Section cut polygon + hatch + far-side projection.
+    Cut3D,
+    /// 3D parts suppressed in plan, replaced by 2D symbology.
+    Symbolic2D,
+    /// 3D cut/frame geometry combined with a 2D annotation overlay.
+    Hybrid,
+}
+
+/// The plan representation policy of `kind`: openings (door/window frames + swing/glazing symbols),
+/// curtain walls, stairs, flights and railings are [`PlanRepr::Hybrid`]; rooms, furniture/fixtures and
+/// every non-buildable kind are [`PlanRepr::Symbolic2D`]; every other buildable kind (walls, columns,
+/// slabs, beams, roofs, foundations, landings, ramps, segments, shapes, site, extension kinds) is
+/// [`PlanRepr::Cut3D`].
+pub fn kind_plan_repr(kind: &str) -> PlanRepr {
+    if kind.contains(':') {
+        return PlanRepr::Cut3D;
+    }
+    match kind {
+        "Opening" | "CurtainWall" | "Stair" | "StairFlight" | "Railing" => PlanRepr::Hybrid,
+        "Wall" | "Column" | "Beam" | "Slab" | "Foundation" | "StairLanding" | "Ramp" | "Roof" | "RoofPlane"
+        | "Segment" | "Shape" | "ComponentInstance" | "Site" => PlanRepr::Cut3D,
+        _ => PlanRepr::Symbolic2D,
+    }
+}
 
 /// The declared type of an extension prop: one of the Values of spec/schema.md.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -399,8 +496,8 @@ mod tests {
     }
 
     #[test]
-    fn core_kinds_are_the_34_spec_kinds_sorted_and_unchecked() {
-        assert_eq!(CORE_KINDS.len(), 34);
+    fn core_kinds_are_the_42_spec_kinds_sorted_and_unchecked() {
+        assert_eq!(CORE_KINDS.len(), 42);
         assert!(CORE_KINDS.windows(2).all(|w| w[0] < w[1]), "sorted and distinct");
         let core = KindRegistry::core();
         assert_eq!(core.kinds(), CORE_KINDS);
@@ -410,7 +507,10 @@ mod tests {
             assert_eq!(def.name, name);
             assert!(def.package.is_none() && def.props.is_empty() && def.geometry.is_none(), "{name}");
         }
-        for name in ["Roof", "Furniture", "Product", "Shape", "Scene", "ConflictDiagnostic"] {
+        for name in [
+            "Roof", "Furniture", "Product", "Shape", "Scene", "ConflictDiagnostic", "Site", "Foundation", "Grid", "LineLoad",
+            "RoofPlane", "StairFlight", "StairLanding", "Railing",
+        ] {
             assert!(core.kind(name).is_some(), "{name}");
         }
         for name in ["", "wall", "WALL", "Wall ", " Wall", "Wall2", "fire:Sprinkler", "W"] {
@@ -614,5 +714,35 @@ mod tests {
         let values = [num(1.0), text("a"), Value::Bool(true), Value::Ref(EntityId::derive("a")), Value::List(vec![])];
         let types: Vec<PropType> = values.iter().map(PropType::of).collect();
         assert_eq!(types, [PropType::Num, PropType::Text, PropType::Bool, PropType::Ref, PropType::List]);
+    }
+
+    #[test]
+    fn disciplines_and_plan_reprs_follow_the_spec() {
+        use Discipline::*;
+        let table: [(&str, Discipline); 11] = [
+            ("Wall", Arch),
+            ("Material", Arch),
+            ("RoofPlane", Arch),
+            ("Foundation", Struct),
+            ("LineLoad", Struct),
+            ("Segment", Mep),
+            ("Site", Site),
+            ("Grid", Annotation),
+            ("ConflictDiagnostic", Annotation),
+            ("fire:Sprinkler", Mep),
+            ("struct:Brace", Struct),
+        ];
+        for (kind, want) in table {
+            assert_eq!(kind_discipline(kind), want, "{kind}");
+        }
+        for kind in CORE_KINDS {
+            let d = kind_discipline(kind);
+            assert_eq!(Discipline::parse(d.name()), Some(d));
+        }
+        assert_eq!(kind_plan_repr("Wall"), PlanRepr::Cut3D);
+        assert_eq!(kind_plan_repr("Opening"), PlanRepr::Hybrid);
+        assert_eq!(kind_plan_repr("Stair"), PlanRepr::Hybrid);
+        assert_eq!(kind_plan_repr("Space"), PlanRepr::Symbolic2D);
+        assert_eq!(kind_plan_repr("Furniture"), PlanRepr::Symbolic2D);
     }
 }

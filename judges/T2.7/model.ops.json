@@ -1,13 +1,18 @@
-{"schema": 1, "ops": [
+{"schema": 2, "ops": [
   {"op": "create", "id": "L1", "kind": "Level", "props": {"elevation": 0.0}},
   {"op": "create", "id": "L2", "kind": "Level", "props": {"elevation": 3.5}},
+  {"op": "create", "id": "MAT_gypsum", "kind": "Material", "props": {"name": "gypsum", "conductivity": 0.25}},
+  {"op": "create", "id": "MAT_concrete", "kind": "Material", "props": {"name": "concrete", "conductivity": 1.4}},
+  {"op": "create", "id": "MAT_render", "kind": "Material", "props": {"name": "render", "conductivity": 0.8}},
   {"op": "create", "id": "WT_layered", "kind": "WallType", "props": {
-    "layer_thickness": [0.1, 0.15, 0.05], "layer_material": ["gypsum", "concrete", "render"],
-    "layer_conductivity": [0.25, 1.4, 0.8]}},
+    "layer_thickness": [0.1, 0.15, 0.05], "layer_material": [{"ref": "MAT_gypsum"}, {"ref": "MAT_concrete"}, {"ref": "MAT_render"}]}},
+  {"op": "create", "id": "MAT_brick", "kind": "Material", "props": {"name": "brick", "conductivity": 0.7}},
   {"op": "create", "id": "WT_brick", "kind": "WallType", "props": {
-    "layer_thickness": [0.2], "layer_material": ["brick"], "layer_conductivity": [0.7]}},
+    "layer_thickness": [0.2], "layer_material": [{"ref": "MAT_brick"}]}},
+  {"op": "create", "id": "MAT_insulation", "kind": "Material", "props": {"name": "insulation", "conductivity": 0.04}},
+  {"op": "create", "id": "MAT_block", "kind": "Material", "props": {"name": "block", "conductivity": 0.9}},
   {"op": "create", "id": "WT_thick", "kind": "WallType", "props": {
-    "layer_thickness": [0.12, 0.18], "layer_material": ["insulation", "block"], "layer_conductivity": [0.04, 0.9]}},
+    "layer_thickness": [0.12, 0.18], "layer_material": [{"ref": "MAT_insulation"}, {"ref": "MAT_block"}]}},
   {"op": "create", "id": "M1", "kind": "Material", "props": {"name": "steel", "E": 2.1e11, "G": 8.1e10, "density": 7850, "fy": 3.55e8}},
 
   {"op": "create", "id": "W1", "kind": "Wall", "props": {"level": {"ref": "L1"}, "x1": 0, "y1": 0, "x2": 6, "y2": 0, "height": 3.0, "type": {"ref": "WT_layered"}}},

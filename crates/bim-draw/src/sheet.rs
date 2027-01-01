@@ -596,11 +596,10 @@ fn parse_walls(doc: &Document) -> Vec<WallSpec> {
             })
             .collect();
         let Some(thick) = thick else { continue };
+        // `layer_material` is `List[Ref Material]`: the hatch key is the material's
+        // `hatch_pattern` when set, otherwise its `name`.
         let mats: Vec<String> = match wt.props.get("layer_material") {
-            Some(Value::List(m)) => m
-                .iter()
-                .map(|v| if let Value::Text(s) = v { s.clone() } else { String::new() })
-                .collect(),
+            Some(Value::List(m)) => m.iter().map(|v| layer_hatch_key(doc, v)).collect(),
             _ => Vec::new(),
         };
         let t: f64 = thick.iter().sum();
@@ -619,6 +618,21 @@ fn parse_walls(doc: &Document) -> Vec<WallSpec> {
     }
     walls.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
     walls
+}
+
+/// Hatch key of one `WallType.layer_material` entry (a `Ref Material`): the material's
+/// `hatch_pattern`, else its `name`, else empty (-> `ANSI31`).
+fn layer_hatch_key(doc: &Document, v: &Value) -> String {
+    let Value::Ref(id) = v else { return String::new() };
+    let Some(m) = doc.get(*id).filter(|m| m.kind == "Material") else { return String::new() };
+    for key in ["hatch_pattern", "name"] {
+        if let Some(Value::Text(s)) = m.props.get(key) {
+            if !s.is_empty() {
+                return s.clone();
+            }
+        }
+    }
+    String::new()
 }
 
 fn collect_openings(doc: &Document) -> HashMap<EntityId, Vec<OpeningSpec>> {
@@ -1472,13 +1486,15 @@ mod tests {
     fn composes_multi_viewport_sheet_with_material_hatches() {
         let mut ops = Vec::new();
         create(&mut ops, "L0", "Level", &[("elevation", n(0.0))]);
+        create(&mut ops, "M_CONC", "Material", &[("name", Value::Text("concrete".into()))]);
+        create(&mut ops, "M_INS", "Material", &[("name", Value::Text("insulation".into()))]);
         create(
             &mut ops,
             "WT1",
             "WallType",
             &[
                 ("layer_thickness", Value::List(vec![n(0.2), n(0.1)])),
-                ("layer_material", Value::List(vec![Value::Text("concrete".into()), Value::Text("insulation".into())])),
+                ("layer_material", Value::List(vec![r("M_CONC"), r("M_INS")])),
             ],
         );
         create(

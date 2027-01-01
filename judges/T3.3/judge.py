@@ -144,7 +144,7 @@ def write(name, text):
 
 
 def ops_json(name, ops):
-    return write(name, json.dumps({"schema": 1, "ops": ops}))
+    return write(name, json.dumps({"schema": 2, "ops": ops}))
 
 
 def show(d, i):
@@ -170,8 +170,9 @@ def setup():
     ok("apply", A, ops_json("base.json", [
         {"op": "create", "id": "L1", "kind": "Level", "props": {"elevation": 0}},
         {"op": "create", "id": "L2", "kind": "Level", "props": {"elevation": 3.0}},
+        {"op": "create", "id": "MAT_brick", "kind": "Material", "props": {"name": "brick", "conductivity": 0.8}},
         {"op": "create", "id": "WT", "kind": "WallType", "props": {
-            "layer_thickness": [0.2], "layer_material": ["brick"], "layer_conductivity": [0.8]}},
+            "layer_thickness": [0.2], "layer_material": [{"ref": "MAT_brick"}]}},
         {"op": "create", "id": "W1", "kind": "Wall", "props": {
             "level": {"ref": "L1"}, "x1": 0, "y1": 0, "x2": 5, "y2": 0, "height": 3.0, "type": {"ref": "WT"}}},
     ]))

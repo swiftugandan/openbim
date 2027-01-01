@@ -66,14 +66,16 @@ def close(a, b):
 # ---------------------------------------------------------------- document fixture (doc -> ifcJSON -> doc)
 def fixture(out):
     rng = random.Random(55)
-    names = ["L0", "L1", "WT", "M1", "W1", "W2", "W3", "W4", "D1", "N1", "S0", "S1", "SO1", "C1", "B1", "SP1"]
+    names = ["L0", "L1", "WT", "M1", "W1", "W2", "W3", "W4", "D1", "N1", "S0", "S1", "SO1", "C1", "B1", "SP1",
+             "MAT_brick", "MAT_wool"]
     ids = {n: ulid(rng.getrandbits(128)) for n in names}
     R = lambda n: {"ref": ids[n]}  # noqa: E731
     ents = [
         ("L0", "Level", {"elevation": 0.0}),
         ("L1", "Level", {"elevation": 3.1}),
-        ("WT", "WallType", {"layer_thickness": [0.1, 0.15], "layer_material": ["Brick", "Mineral wool"],
-                            "layer_conductivity": [0.77, 0.04]}),
+        ("MAT_brick", "Material", {"name": "Brick", "conductivity": 0.77}),
+        ("MAT_wool", "Material", {"name": "Mineral wool", "conductivity": 0.04}),
+        ("WT", "WallType", {"layer_thickness": [0.1, 0.15], "layer_material": [R("MAT_brick"), R("MAT_wool")]}),
         ("M1", "Material", {"name": "C30/37", "E": 3.3e10, "G": 1.375e10, "density": 2500.0, "fy": 3.0e7}),
         ("W1", "Wall", {"level": R("L0"), "x1": 0.0, "y1": 0.0, "x2": 7.0, "y2": 0.0, "height": 3.0, "type": R("WT")}),
         ("W2", "Wall", {"level": R("L0"), "x1": 7.0, "y1": 0.0, "x2": 7.0, "y2": 5.0, "height": 3.0, "type": R("WT")}),
@@ -92,7 +94,7 @@ def fixture(out):
         ("SP1", "Space", {"level": R("L0"), "x": 3.5, "y": 2.0, "name": "Hall", "use": "corridor"}),
     ]
     ops = [{"op": "create", "id": ids[n], "kind": k, "props": p} for n, k, p in ents]
-    json.dump({"schema": 1, "ops": ops}, open(f"{out}/ops.json", "w"), indent=1)
+    json.dump({"schema": 2, "ops": ops}, open(f"{out}/ops.json", "w"), indent=1)
     counts = {"IfcBuildingStorey": 2, "IfcWall": 4, "IfcSlab": 2, "IfcColumn": 1, "IfcBeam": 1, "IfcSpace": 1,
               "IfcDoor": 1, "IfcWindow": 1}
     json.dump({"ids": ids, "counts": counts,

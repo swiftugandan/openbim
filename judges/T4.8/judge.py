@@ -75,7 +75,7 @@ def ref(i):
 def apply(d, ops, name):
     f = os.path.join(TMP, name + ".json")
     with open(f, "w") as fh:
-        json.dump({"schema": 1, "ops": ops}, fh)
+        json.dump({"schema": 2, "ops": ops}, fh)
     run(["apply", d, f])
 
 
@@ -122,7 +122,8 @@ COLUMN = (12.0, 2.0, 0.3)
 
 def model_ops():
     ops = [create("L1", "Level", elevation=0.0), create("L2", "Level", elevation=3.0),
-           create("WT", "WallType", layer_thickness=[T], layer_material=["concrete"], layer_conductivity=[1.6]),
+           create("MAT_concrete", "Material", name="concrete", conductivity=1.6),
+           create("WT", "WallType", layer_thickness=[T], layer_material=[ref("MAT_concrete")]),
            create("MAT", "Material", name="concrete", E=30e9, G=12.5e9, density=2400.0, fy=30e6)]
     for w, (x1, y1, x2, y2) in WALLS.items():
         ops.append(create(w, "Wall", level=ref("L1"), type=ref("WT"), x1=x1, y1=y1, x2=x2, y2=y2, height=H))

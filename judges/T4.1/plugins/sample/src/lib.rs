@@ -41,7 +41,7 @@ impl Guest for Plugin {
                     let ok = matches!(props.get("layer_thickness"), Some(Value::Array(a))
                         if a.len() == 1 && a[0].as_f64() == Some(0.2))
                         && matches!(props.get("layer_material"), Some(Value::Array(a))
-                        if a.len() == 1 && a[0].as_str() == Some("concrete"));
+                        if a.len() == 1 && a[0] == serde_json::json!({"ref": "MAT_concrete"}));
                     if !ok {
                         out.push(v("BAD-LIST", &e.id, props.to_string(), 0.0, 0.0));
                     }

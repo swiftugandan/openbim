@@ -586,13 +586,13 @@ mod tests {
         let tmp = TempDir::new();
         for name in ["ops.json", "OPS.JSON"] {
             let file = tmp.path().join(name);
-            fs::write(&file, r#"{"schema": 1, "ops": [{"op": "create", "id": "a", "kind": "W", "props": {"h": 1}}]}"#)
+            fs::write(&file, r#"{"schema": 2, "ops": [{"op": "create", "id": "a", "kind": "W", "props": {"h": 1}}]}"#)
                 .unwrap();
             assert_eq!(read_ops_file(&file).unwrap().len(), 2, "create + one prop set");
         }
         // The same text under another extension is the line format.
         let file = tmp.path().join("ops.txt");
-        fs::write(&file, r#"{"schema": 1, "ops": []}"#).unwrap();
+        fs::write(&file, r#"{"schema": 2, "ops": []}"#).unwrap();
         assert!(input_error(read_ops_file(&file).map(|_| 0)).contains(":1: missing member `op`"));
     }
 
@@ -604,7 +604,7 @@ mod tests {
             r#"{"op": "create", "id": "b", "kind": "W", "props": {"ok": 1, "_name": "x"}}"#,
             r#"{"op": "set", "id": "a", "key": "_schema", "value": 2}"#,
         ] {
-            fs::write(&file, format!(r#"{{"schema": 1, "ops": [{{"op": "create", "id": "a", "kind": "W"}}, {op}]}}"#)).unwrap();
+            fs::write(&file, format!(r#"{{"schema": 2, "ops": [{{"op": "create", "id": "a", "kind": "W"}}, {op}]}}"#)).unwrap();
             let message = input_error(read_ops_file(&file).map(|_| 0));
             assert!(message.contains(": ops[1]: key `_") && message.contains("is reserved"), "{message}");
         }
@@ -614,7 +614,7 @@ mod tests {
     fn json_errors_name_the_file_and_op() {
         let tmp = TempDir::new();
         let file = tmp.path().join("bad.json");
-        fs::write(&file, r#"{"schema": 1, "ops": [{"op": "delete", "id": "a"}, {"op": "set", "id": "a", "key": "k", "value": null}]}"#).unwrap();
+        fs::write(&file, r#"{"schema": 2, "ops": [{"op": "delete", "id": "a"}, {"op": "set", "id": "a", "key": "k", "value": null}]}"#).unwrap();
         let message = input_error(read_ops_file(&file).map(|_| 0));
         assert!(message.starts_with(&format!("{}: ops[1]: `value`: null", file.display())), "{message}");
     }
@@ -651,10 +651,11 @@ mod tests {
         let ops = p("m.json");
         fs::write(
             &ops,
-            r#"{"schema":1,"ops":[
+            r#"{"schema":2,"ops":[
               {"op":"create","id":"L0","kind":"Level","props":{"elevation":0}},
               {"op":"create","id":"L1","kind":"Level","props":{"elevation":3}},
-              {"op":"create","id":"WT","kind":"WallType","props":{"layer_thickness":[0.2],"layer_material":["C"]}},
+              {"op":"create","id":"MC","kind":"Material","props":{"name":"C"}},
+              {"op":"create","id":"WT","kind":"WallType","props":{"layer_thickness":[0.2],"layer_material":[{"ref":"MC"}]}},
               {"op":"create","id":"W1","kind":"Wall","props":{"level":{"ref":"L0"},"type":{"ref":"WT"},"x1":0,"y1":0,"x2":5,"y2":0,"height":3}},
               {"op":"create","id":"D1","kind":"Opening","props":{"host":{"ref":"W1"},"kind":"door","offset":1,"sill":0,"width":0.9,"height":2.1}},
               {"op":"create","id":"S1","kind":"Slab","props":{"level":{"ref":"L1"},"boundary":[0,0,5,0,5,4,2,4,2,2,0,2],"thickness":0.2}}
@@ -692,7 +693,7 @@ mod tests {
         assert_eq!(journal(), after);
         // An id the project holds as another kind is refused.
         let clash = p("clash.json");
-        fs::write(&clash, format!(r#"{{"schema":1,"ops":[{{"op":"create","id":"{}","kind":"Level","props":{{}}}}]}}"#, bim_doc::EntityId::derive("W1").to_ulid_string())).unwrap();
+        fs::write(&clash, format!(r#"{{"schema":2,"ops":[{{"op":"create","id":"{}","kind":"Level","props":{{}}}}]}}"#, bim_doc::EntityId::derive("W1").to_ulid_string())).unwrap();
         let other = p("other");
         assert_eq!(run(&["init", &other]).0, 0);
         assert_eq!(run(&["apply", &other, &clash]).0, 0);
@@ -731,10 +732,12 @@ mod tests {
         fs::write(
             &ops,
             format!(
-                r#"{{"schema":1,"ops":[
+                r#"{{"schema":2,"ops":[
               {{"op":"create","id":"L0","kind":"Level","props":{{"elevation":0}}}},
               {{"op":"create","id":"L1","kind":"Level","props":{{"elevation":3.1}}}},
-              {{"op":"create","id":"WT","kind":"WallType","props":{{"layer_thickness":[0.1,0.15],"layer_material":["Brick","Mineral wool"],"layer_conductivity":[0.77,0.04]}}}},
+              {{"op":"create","id":"MB","kind":"Material","props":{{"name":"Brick","conductivity":0.77}}}},
+              {{"op":"create","id":"MW","kind":"Material","props":{{"name":"Mineral wool","conductivity":0.04}}}},
+              {{"op":"create","id":"WT","kind":"WallType","props":{{"layer_thickness":[0.1,0.15],"layer_material":[{{"ref":"MB"}},{{"ref":"MW"}}]}}}},
               {{"op":"create","id":"M","kind":"Material","props":{{"name":"C30/37","E":3.3e10,"density":2500}}}},
               {{"op":"create","id":"W1","kind":"Wall","props":{{"level":{{"ref":"L0"}},"type":{{"ref":"WT"}},"x1":0,"y1":0,"x2":7,"y2":0.1,"height":3}}}},
               {{"op":"create","id":"{ulid}","kind":"Wall","props":{{"level":{{"ref":"L1"}},"type":{{"ref":"WT"}},"x1":0,"y1":9,"x2":4,"y2":9,"height":2.7,"base_offset":0.05}}}},
@@ -801,7 +804,7 @@ mod tests {
         let other = p("other");
         assert_eq!(run(&["init", &other]).0, 0);
         let clash = p("clash.json");
-        fs::write(&clash, r#"{"schema":1,"ops":[{"op":"create","id":"W1","kind":"Level","props":{}}]}"#).unwrap();
+        fs::write(&clash, r#"{"schema":2,"ops":[{"op":"create","id":"W1","kind":"Level","props":{}}]}"#).unwrap();
         assert_eq!(run(&["apply", &other, &clash]).0, 0);
         let before = journal(&other);
         let (code, err) = run(&["import", &other, &first]);

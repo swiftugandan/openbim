@@ -58,7 +58,7 @@ async function startStress() {
 <script type="importmap">${importMap(ROOT)}</script></head><body><script type="module">window.__ready = true;</script></body></html>`;
   srv2 = await serve(ROOT, { overrides: {
     "/judges/T8.6/latency.html": { type: "text/html; charset=utf-8", body: PAGE },
-    "/judges/T8.6/stress.json": { type: "application/json", body: JSON.stringify({ schema: 1, ops }) },
+    "/judges/T8.6/stress.json": { type: "application/json", body: JSON.stringify({ schema: 2, ops }) },
   } });
   const p2 = await (await browser.newContext({ viewport: { width: 800, height: 600 } })).newPage();
   p2.setDefaultTimeout(90_000);

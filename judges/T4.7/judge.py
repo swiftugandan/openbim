@@ -48,7 +48,7 @@ def as_json(out, what):
 def apply(d, ops, name):
     f = os.path.join(TMP, name + ".json")
     with open(f, "w") as fh:
-        json.dump({"schema": 1, "ops": ops}, fh)
+        json.dump({"schema": 2, "ops": ops}, fh)
     run(["apply", d, f])
 
 
@@ -281,8 +281,9 @@ KIND = {"W1": "Wall", "W2": "Wall", "C1": "Column", "O1": "Opening", **{s: "Segm
 
 def scene_ops():
     ops = [create("L0", "Level", elevation=0.0), create("L1", "Level", elevation=3.0),
-           create("WT", "WallType", layer_thickness=[0.1, 0.1], layer_material=["brick", "block"],
-                  layer_conductivity=[0.8, 0.5]),
+           create("MAT_brick", "Material", name="brick", conductivity=0.8),
+           create("MAT_block", "Material", name="block", conductivity=0.5),
+           create("WT", "WallType", layer_thickness=[0.1, 0.1], layer_material=[ref("MAT_brick"), ref("MAT_block")]),
            create("W1", "Wall", level=ref("L0"), x1=0.0, y1=0.0, x2=6.0, y2=0.0, height=3.0, type=ref("WT")),
            create("W2", "Wall", level=ref("L0"), x1=6.0, y1=0.0, x2=6.0, y2=4.0, height=3.0, type=ref("WT")),
            create("O1", "Opening", host=ref("W1"), kind="window", offset=4.6, sill=0.5, width=0.8, height=1.5),

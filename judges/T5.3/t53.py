@@ -448,13 +448,17 @@ def run_flat_round_trip(out, bim):
     flat_dir = os.path.join(out, "flat")
     os.makedirs(flat_dir, exist_ok=True)
     rng = random.Random(48)
-    names = ["L0", "WT_EXT", "WT_INT", "WS", "WE", "WN", "WW", "WP", "D1", "N1", "N2", "SP1", "SP2"]
+    names = ["L0", "WT_EXT", "WT_INT", "WS", "WE", "WN", "WW", "WP", "D1", "N1", "N2", "SP1", "SP2",
+             "MAT_Brick", "MAT_Block", "MAT_Stud"]
     ids = {n: ulid_of_guid(ifcopenshell.guid.compress(format(rng.getrandbits(128), "032x"))) for n in names}
     R = lambda n: {"ref": ids[n]}  # noqa: E731
     ents = [
         ("L0", "Level", {"elevation": 0.0}),
-        ("WT_EXT", "WallType", {"layer_thickness": [0.1, 0.2], "layer_material": ["Brick", "Block"]}),
-        ("WT_INT", "WallType", {"layer_thickness": [0.15], "layer_material": ["Stud"]}),
+        ("MAT_Brick", "Material", {"name": "Brick"}),
+        ("MAT_Block", "Material", {"name": "Block"}),
+        ("MAT_Stud", "Material", {"name": "Stud"}),
+        ("WT_EXT", "WallType", {"layer_thickness": [0.1, 0.2], "layer_material": [R("MAT_Brick"), R("MAT_Block")]}),
+        ("WT_INT", "WallType", {"layer_thickness": [0.15], "layer_material": [R("MAT_Stud")]}),
         # 4 outer walls with mitred L-joins forming an 8x6 m rectangle.
         ("WS", "Wall", {"level": R("L0"), "type": R("WT_EXT"), "x1": 0.0, "y1": 0.0, "x2": 8.0, "y2": 0.0, "height": 3.0}),
         ("WE", "Wall", {"level": R("L0"), "type": R("WT_EXT"), "x1": 8.0, "y1": 0.0, "x2": 8.0, "y2": 6.0, "height": 3.0}),
@@ -469,7 +473,7 @@ def run_flat_round_trip(out, bim):
         ("SP2", "Space", {"level": R("L0"), "x": 6.0, "y": 3.0, "name": "Bedroom"}),
     ]
     ops_path = os.path.join(flat_dir, "ops.json")
-    json.dump({"schema": 1, "ops": [{"op": "create", "id": ids[n], "kind": k, "props": p} for n, k, p in ents]}, open(ops_path, "w"))
+    json.dump({"schema": 2, "ops": [{"op": "create", "id": ids[n], "kind": k, "props": p} for n, k, p in ents]}, open(ops_path, "w"))
 
     def run_bim(args, what):
         r = subprocess.run([bim, *args], capture_output=True, text=True, timeout=30)

@@ -31,9 +31,10 @@ fn sample() -> B {
     let mut b = B(Document::new());
     b.add("L1", "Level", &[("elevation", n(1.0))]);
     b.add("L2", "Level", &[("elevation", n(4.0))]);
+    b.add("MAT_brick", "Material", &[("name", Value::Text("brick".into()))]);
     b.add("WT", "WallType", &[
         ("layer_thickness", Value::List(vec![n(0.2)])),
-        ("layer_material", Value::List(vec![Value::Text("brick".into())])),
+        ("layer_material", Value::List(vec![r("MAT_brick")])),
     ]);
     b.add("W", "Wall", &[
         ("level", r("L1")), ("type", r("WT")),

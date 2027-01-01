@@ -163,5 +163,5 @@ pub(crate) fn ramp(cx: &Cx, e: &Entity) -> Option<Mesh> {
         [1, 4, 5], [1, 5, 2], // the high end
         [0, 2, 5], [0, 5, 3], // the slope
     ];
-    Frame { origin: [x, y], u: [angle.cos(), angle.sin()], z0: zb }.place(Mesh { positions: positions.to_vec(), triangles })
+    Frame { origin: [x, y], u: [angle.cos(), angle.sin()], z0: zb }.place(Mesh::new(positions.to_vec(), triangles))
 }

@@ -66,11 +66,13 @@ if abs(DASH[0] - 12 * 0.18) > 1e-12 or abs(DASH[1] - 3 * 0.18) > 1e-12:
 ops = [
     {"op": "create", "id": "L0", "kind": "Level", "props": {"elevation": 0.0}},
     {"op": "create", "id": "L1", "kind": "Level", "props": {"elevation": 3.0}},
+    {"op": "create", "id": "MAT_concrete", "kind": "Material", "props": {"name": "concrete", "conductivity": 1.7}},
+    {"op": "create", "id": "MAT_insulation", "kind": "Material", "props": {"name": "insulation", "conductivity": 0.04}},
     {"op": "create", "id": "WT1", "kind": "WallType", "props": {
-        "layer_thickness": [0.2, 0.1], "layer_material": ["concrete", "insulation"],
-        "layer_conductivity": [1.7, 0.04]}},
+        "layer_thickness": [0.2, 0.1], "layer_material": [{"ref": "MAT_concrete"}, {"ref": "MAT_insulation"}]}},
+    {"op": "create", "id": "MAT_brick", "kind": "Material", "props": {"name": "brick", "conductivity": 0.8}},
     {"op": "create", "id": "WT2", "kind": "WallType", "props": {
-        "layer_thickness": [0.3], "layer_material": ["brick"], "layer_conductivity": [0.8]}},
+        "layer_thickness": [0.3], "layer_material": [{"ref": "MAT_brick"}]}},
     # W1: 10 m long, 0.3 m thick, 3 m high. W2 sits 6 m behind it, shorter and narrower, so in a
     # north/south elevation one of them hides part of the other (HIDDEN lines).
     {"op": "create", "id": "W1", "kind": "Wall", "props": {
@@ -81,7 +83,7 @@ ops = [
 proj = os.path.join(TMP, "p")
 must(["init", proj])
 with open(os.path.join(TMP, "ops.json"), "w") as fh:
-    json.dump({"schema": 1, "ops": ops}, fh)
+    json.dump({"schema": 2, "ops": ops}, fh)
 must(["apply", proj, os.path.join(TMP, "ops.json")])
 
 TITLE = {"project": "Judge Hall T74", "drawing": "Plan and south elevation", "number": "A-174"}

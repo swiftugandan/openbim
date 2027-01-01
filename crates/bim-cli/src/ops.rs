@@ -450,7 +450,7 @@ pub fn op_from_json(v: &Json, allow_props: bool) -> Result<Vec<LineOp>, String> 
     Ok(ops)
 }
 
-/// Parses a JSON ops file (spec/cli.md): `{"schema": 1, "ops": [<op>, …]}`. Each op comes with
+/// Parses a JSON ops file (spec/cli.md): `{"schema": 2, "ops": [<op>, …]}`. Each op comes with
 /// its index in `ops`. Nothing is checked against a document here.
 pub fn parse_json_ops(text: &str) -> Result<Vec<(usize, LineOp)>, String> {
     let root = json::parse(text)?;
@@ -752,7 +752,7 @@ mod tests {
             vec![
                 Op::Create { id: wall, kind: "Wall".into() },
                 Op::Set { id: wall, key: "_name".into(), value: Value::Text("wall".into()) },
-                Op::Set { id: wall, key: "_schema".into(), value: Value::Num(1.0) },
+                Op::Set { id: wall, key: "_schema".into(), value: Value::Num(2.0) },
             ]
         );
         assert_eq!(
@@ -816,7 +816,7 @@ mod tests {
 
     #[test]
     fn json_ops_files_expand_create_props_in_order() {
-        let text = r#"{"schema": 1, "ops": [
+        let text = r#"{"schema": 2, "ops": [
             {"op": "create", "id": "L1", "kind": "Level", "props": {"elevation": 0, "on": true}},
             {"op": "set", "id": "L1", "key": "refs", "value": [{"ref": "X"}, [1.5]]},
             {"op": "create", "id": "w", "kind": "Wall"},
@@ -834,34 +834,34 @@ mod tests {
             ]
         );
         assert_eq!(ops[3].1.names().collect::<Vec<_>>(), ["L1", "X"]);
-        assert_eq!(parse_json_ops(r#"{"ops": [], "schema": 1.0}"#), Ok(vec![]));
+        assert_eq!(parse_json_ops(r#"{"ops": [], "schema": 2.0}"#), Ok(vec![]));
     }
 
     #[test]
     fn invalid_json_ops_files_are_rejected() {
         let cases = [
             ("[]", "must be an object"),
-            (r#"{"schema": 2, "ops": []}"#, "unsupported schema version 2"),
+            (r#"{"schema": 1, "ops": []}"#, "unsupported schema version 1"),
             (r#"{"schema": "1", "ops": []}"#, "`schema` must be a number"),
             (r#"{"ops": []}"#, "missing member `schema`"),
-            (r#"{"schema": 1}"#, "missing member `ops`"),
-            (r#"{"schema": 1, "ops": {}}"#, "`ops` must be an array"),
-            (r#"{"schema": 1, "ops": [], "x": 1}"#, "unknown member `x`"),
-            (r#"{"schema": 1, "schema": 1, "ops": []}"#, "duplicate member `schema`"),
-            (r#"{"schema": 1, "ops": [3]}"#, "ops[0]: an op must be an object"),
-            (r#"{"schema": 1, "ops": [{"id": "a"}]}"#, "missing member `op`"),
-            (r#"{"schema": 1, "ops": [{"op": "create", "id": "a"}]}"#, "missing member `kind`"),
-            (r#"{"schema": 1, "ops": [{"op": "create", "id": "a", "kind": ""}]}"#, "`kind` must not be empty"),
-            (r#"{"schema": 1, "ops": [{"op": "create", "id": 1, "kind": "W"}]}"#, "`id` must be a string"),
-            (r#"{"schema": 1, "ops": [{"op": "create", "id": "a", "kind": "W", "props": []}]}"#, "`props` must be an object"),
-            (r#"{"schema": 1, "ops": [{"op": "create", "id": "a", "kind": "W", "props": {"k": 1, "k": 2}}]}"#, "duplicate member `k`"),
-            (r#"{"schema": 1, "ops": [{"op": "create", "id": "a", "kind": "W", "props": {"k": [null]}}]}"#, "null"),
-            (r#"{"schema": 1, "ops": [{"op": "set", "id": "a", "key": "k"}]}"#, "missing member `value`"),
-            (r#"{"schema": 1, "ops": [{"op": "set", "id": "a", "key": "k", "value": {"ref": 1}}]}"#, "{\"ref\""),
-            (r#"{"schema": 1, "ops": [{"op": "set", "id": "a", "key": "k", "value": {"ref": "x", "y": 1}}]}"#, "{\"ref\""),
-            (r#"{"schema": 1, "ops": [{"op": "set", "id": "a", "key": "k", "value": 1e999}]}"#, "not a finite"),
-            (r#"{"schema": 1, "ops": [{"op": "Delete", "id": "a"}]}"#, "unknown op `Delete`"),
-            (r#"{"schema": 1, "ops": []} x"#, "invalid JSON"),
+            (r#"{"schema": 2}"#, "missing member `ops`"),
+            (r#"{"schema": 2, "ops": {}}"#, "`ops` must be an array"),
+            (r#"{"schema": 2, "ops": [], "x": 1}"#, "unknown member `x`"),
+            (r#"{"schema": 2, "schema": 2, "ops": []}"#, "duplicate member `schema`"),
+            (r#"{"schema": 2, "ops": [3]}"#, "ops[0]: an op must be an object"),
+            (r#"{"schema": 2, "ops": [{"id": "a"}]}"#, "missing member `op`"),
+            (r#"{"schema": 2, "ops": [{"op": "create", "id": "a"}]}"#, "missing member `kind`"),
+            (r#"{"schema": 2, "ops": [{"op": "create", "id": "a", "kind": ""}]}"#, "`kind` must not be empty"),
+            (r#"{"schema": 2, "ops": [{"op": "create", "id": 1, "kind": "W"}]}"#, "`id` must be a string"),
+            (r#"{"schema": 2, "ops": [{"op": "create", "id": "a", "kind": "W", "props": []}]}"#, "`props` must be an object"),
+            (r#"{"schema": 2, "ops": [{"op": "create", "id": "a", "kind": "W", "props": {"k": 1, "k": 2}}]}"#, "duplicate member `k`"),
+            (r#"{"schema": 2, "ops": [{"op": "create", "id": "a", "kind": "W", "props": {"k": [null]}}]}"#, "null"),
+            (r#"{"schema": 2, "ops": [{"op": "set", "id": "a", "key": "k"}]}"#, "missing member `value`"),
+            (r#"{"schema": 2, "ops": [{"op": "set", "id": "a", "key": "k", "value": {"ref": 1}}]}"#, "{\"ref\""),
+            (r#"{"schema": 2, "ops": [{"op": "set", "id": "a", "key": "k", "value": {"ref": "x", "y": 1}}]}"#, "{\"ref\""),
+            (r#"{"schema": 2, "ops": [{"op": "set", "id": "a", "key": "k", "value": 1e999}]}"#, "not a finite"),
+            (r#"{"schema": 2, "ops": [{"op": "Delete", "id": "a"}]}"#, "unknown op `Delete`"),
+            (r#"{"schema": 2, "ops": []} x"#, "invalid JSON"),
         ];
         for (text, want) in cases {
             let err = parse_json_ops(text).unwrap_err();
