@@ -32,12 +32,12 @@ use serde_json::Value as Json;
 
 use crate::geom;
 use crate::pack::{Check, Limit, Pack, Rule};
-use crate::rooms::{self, Room};
+use crate::rooms::{self, Room, RoomLayout};
 
 /// Every violation of `pack` in the document of `ctx`: by rule in pack order, within a rule by
 /// entity name (byte-wise).
 pub(crate) fn run(pack: &Pack, ctx: &EngineContext<'_>) -> Vec<Violation> {
-    let mut run = Run { ctx, doc: ctx.document(), ents: ctx.entities(), levels: Vec::new(), rooms: OnceCell::new() };
+    let mut run = Run { ctx, doc: ctx.document(), ents: ctx.entities(), levels: Vec::new(), layout: OnceCell::new() };
     let levels: Vec<(EntityId, f64)> =
         run.ents.iter().filter(|(_, e)| e.kind == "Level").filter_map(|(_, e)| Some((e.id, run.num(e, "elevation")?))).collect();
     run.levels = levels;
@@ -112,7 +112,7 @@ struct Run<'c, 'a> {
     ents: Vec<(String, &'a Entity)>,
     /// Every Level with a finite elevation.
     levels: Vec<(EntityId, f64)>,
-    rooms: OnceCell<Vec<Room>>,
+    layout: OnceCell<RoomLayout>,
 }
 
 impl<'a> Run<'_, 'a> {
@@ -172,8 +172,18 @@ impl<'a> Run<'_, 'a> {
 
     // ---------------------------------------------------------------- rooms
 
+    fn layout(&self) -> &RoomLayout {
+        self.layout.get_or_init(|| rooms::layout(self.ctx, &self.ents))
+    }
+
     fn rooms(&self) -> &[Room] {
-        self.rooms.get_or_init(|| rooms::rooms(self.ctx, &self.ents))
+        &self.layout().rooms
+    }
+
+    /// Whether `wall` is an internal partition (bounds valid rooms on both sides of every
+    /// room-bounding edge; standalone walls and partly external walls return `false`).
+    fn is_internal_partition(&self, wall: &'a Entity) -> bool {
+        self.layout().internal_walls.contains(&wall.id)
     }
 
     /// The room a Space labels.
@@ -201,7 +211,12 @@ impl<'a> Run<'_, 'a> {
             Check::TreadMin => self.num(e, "tread"),
             // 2 · riser + tread, in that order of operations.
             Check::Blondel => Some(2.0 * self.riser(e)? + self.num(e, "tread")?),
-            Check::UValueMax => self.u_value(e),
+            // Internal partition walls (rooms on both sides) are excluded from envelope U-value
+            // checks; standalone walls with no adjacent rooms and exterior walls are still checked.
+            Check::UValueMax => {
+                let u = self.u_value(e)?;
+                (!self.is_internal_partition(e)).then_some(u)
+            }
             Check::SlopeMax => self.slope(e),
             Check::EgressDistanceMax => self.egress(e),
         }
@@ -479,6 +494,72 @@ mod tests {
         assert_eq!(keys(&all), [("U", "wall-good"), ("U", "wall-poor")]);
         assert_eq!(all[0].measured, expect(&[(0.2, 2.0), (0.3, 0.035)]));
         assert!(all[0].measured < 0.35, "{}", all[0].measured);
+    }
+
+    #[test]
+    fn u_value_skips_internal_partitions_but_flags_outer_and_partial_walls() {
+        let mut doc = base_doc();
+        wall_type(&mut doc, "concrete", &[0.2], Some(&[1.7]));
+        let add_wall = |doc: &mut Document, name: &str, a: [f64; 2], b: [f64; 2]| {
+            create(
+                doc,
+                name,
+                "Wall",
+                vec![
+                    ("level", reference("L0")),
+                    ("x1", num(a[0])),
+                    ("y1", num(a[1])),
+                    ("x2", num(b[0])),
+                    ("y2", num(b[1])),
+                    ("height", num(3.0)),
+                    ("type", reference("concrete")),
+                ],
+            );
+        };
+        // Issue #50 layout: 4 outer walls + internal partition WP.
+        add_wall(&mut doc, "WS", [0.0, 0.0], [8.0, 0.0]);
+        add_wall(&mut doc, "WE", [8.0, 0.0], [8.0, 6.0]);
+        add_wall(&mut doc, "WN", [8.0, 6.0], [0.0, 6.0]);
+        add_wall(&mut doc, "WW", [0.0, 6.0], [0.0, 0.0]);
+        add_wall(&mut doc, "WP", [4.0, 0.0], [4.0, 6.0]);
+
+        let expected_u = 1.0 / (0.13 + 0.2 / 1.7 + 0.04);
+        let found = check(&doc, pack(vec![rule("EC-wall-u-value", "Wall", "u_value_max", json!(0.35))]));
+        assert_eq!(
+            keys(&found),
+            [
+                ("EC-wall-u-value", "WE"),
+                ("EC-wall-u-value", "WN"),
+                ("EC-wall-u-value", "WS"),
+                ("EC-wall-u-value", "WW"),
+            ]
+        );
+        assert!(found.iter().all(|v| (v.measured - expected_u).abs() <= 1e-12 && v.limit == 0.35));
+
+        // Add a second partition dividing the east room; both partitions are skipped.
+        add_wall(&mut doc, "WP2", [4.0, 3.0], [8.0, 3.0]);
+        let found = check(&doc, pack(vec![rule("EC-wall-u-value", "Wall", "u_value_max", json!(0.35))]));
+        assert_eq!(
+            keys(&found),
+            [
+                ("EC-wall-u-value", "WE"),
+                ("EC-wall-u-value", "WN"),
+                ("EC-wall-u-value", "WS"),
+                ("EC-wall-u-value", "WW"),
+            ]
+        );
+
+        // Stepped wing sharing wall WM (internal on y=[0,3], external on y=[3,6]): WM must still be flagged.
+        add_wall(&mut doc, "W2-S", [20.0, 0.0], [26.0, 0.0]);
+        add_wall(&mut doc, "W2-N", [26.0, 6.0], [20.0, 6.0]);
+        add_wall(&mut doc, "W2-W", [20.0, 6.0], [20.0, 0.0]);
+        add_wall(&mut doc, "WM", [26.0, 0.0], [26.0, 6.0]);
+        add_wall(&mut doc, "W2-BS", [26.0, 0.0], [30.0, 0.0]);
+        add_wall(&mut doc, "W2-BE", [30.0, 0.0], [30.0, 3.0]);
+        add_wall(&mut doc, "W2-BN", [30.0, 3.0], [26.0, 3.0]);
+        let found = check(&doc, pack(vec![rule("EC-wall-u-value", "Wall", "u_value_max", json!(0.35))]));
+        assert!(found.iter().any(|v| v.entity == "WM"));
+        assert!(!found.iter().any(|v| v.entity == "WP" || v.entity == "WP2"));
     }
 
     #[test]
