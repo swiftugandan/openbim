@@ -1,0 +1,16 @@
+{"pack": "uk-regs", "version": "2026", "rules": [
+  {"id": "UK-K-stair-width", "applies_to": "Stair", "check": "stair_width_min", "limit": 0.85},
+  {"id": "UK-K-riser", "applies_to": "Stair", "check": "riser_max", "limit": 0.22},
+  {"id": "UK-K-tread", "applies_to": "Stair", "check": "tread_min", "limit": 0.22},
+  {"id": "UK-K-headroom", "applies_to": "Stair", "check": "headroom_min", "limit": 2.0},
+  {"id": "UK-K-guard", "applies_to": "Railing", "check": "guard_height_min", "limit": 0.90},
+  {"id": "UK-B-egress-area", "applies_to": "Space", "where": {"use": "bedroom"}, "check": "egress_clear_area_min", "limit": 0.33},
+  {"id": "UK-B-egress-sill", "applies_to": "Space", "where": {"use": "bedroom"}, "check": "egress_sill_max", "limit": 1.10},
+  {"id": "UK-L-daylight", "applies_to": "Space", "check": "daylight_ratio_min", "limit": 0.05},
+  {"id": "UK-L-wall-u", "applies_to": "Wall", "check": "u_value_max", "limit": 0.26},
+  {"id": "UK-L-roof-u", "applies_to": "RoofPlane", "check": "roof_u_value_max", "limit": 0.16},
+  {"id": "UK-L-opening-u", "applies_to": "Opening", "check": "opening_u_value_max", "limit": 1.4},
+  {"id": "UK-M-door-width", "applies_to": "Opening", "where": {"kind": "door"}, "check": "min_width", "limit": 0.85},
+  {"id": "UK-M-corridor-width", "applies_to": "Space", "where": {"use": "corridor"}, "check": "min_width", "limit": 1.20},
+  {"id": "UK-M-ramp-slope", "applies_to": "Ramp", "check": "slope_max", "limit": 0.08333333333333333}
+]}

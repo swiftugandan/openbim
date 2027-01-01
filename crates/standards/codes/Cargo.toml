@@ -11,4 +11,5 @@ bim-arch = { path = "../../engines/arch" }
 bim-doc = { path = "../../bim-doc" }
 bim-model = { path = "../../bim-model" }
 bim-plugin = { path = "../../bim-plugin" }
+bim-struct = { path = "../../engines/structural", features = ["engine"] }
 serde_json = { version = "=1.0.140", features = ["preserve_order"] }

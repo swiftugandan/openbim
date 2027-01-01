@@ -637,7 +637,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Support `Segment.waypoints` (routed 3D polyline sweeps with elbow minor losses + total length), `service` classification (`cold_water`, `hot_water`, `drainage`, `supply_air`, `return_air`, `heating`), and `bim route <dir> --system <id> [--chase x,y] [--riser x,y]` (plus MCP `route_mep` and `render_view` PNG / v2 Datalog relations per `spec/mcp.md`) computing collision-free orthogonal cavity/ceiling/riser routes atomically.
   - Details: `judges/T13.3.sh` compares total routed length, elbow pressure drop, and continuity against `WNTR`, and verifies `bim route` eliminates diagonal room clashes (`bim clash`).
 
-- [ ] T13.4: Real code packs (`ibc`, `eurocode`, `uk-regs`, `accessibility`) & 3D headroom/egress checks
+- [x] T13.4: Real code packs (`ibc`, `eurocode`, `uk-regs`, `accessibility`) & 3D headroom/egress checks
   - Files: crates/standards/codes/
   - Opens: T13.1, T13.2, T13.3
   - Verification: bash judges/T13.4.sh
