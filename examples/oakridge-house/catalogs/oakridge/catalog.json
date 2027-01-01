@@ -1,0 +1,270 @@
+{
+  "catalog": "oakridge",
+  "version": "2027.1",
+  "manufacturer": "Oakridge Architectural Supply",
+  "products": [
+    {
+      "sku": "door-front",
+      "category": "door",
+      "name": "Oak front entrance door 1000 x 2150",
+      "props": {
+        "width": 1.00,
+        "height": 2.15,
+        "u_value": 1.1,
+        "fire_rating": "FD30",
+        "frame_width": 0.065,
+        "frame_depth": 0.09,
+        "swing": "right_in",
+        "open_angle": 0.0,
+        "colour": "#3b2a1e",
+        "roughness": 0.50
+      },
+      "geometry": { "template": "door", "params": { "panels": 4, "glazing_ratio": 0.15 } }
+    },
+    {
+      "sku": "door-patio",
+      "category": "door",
+      "name": "Glazed French patio doors 2400 x 2200",
+      "props": {
+        "width": 2.40,
+        "height": 2.20,
+        "u_value": 1.2,
+        "frame_width": 0.06,
+        "frame_depth": 0.085,
+        "swing": "double",
+        "open_angle": 0.0,
+        "colour": "#334155",
+        "roughness": 0.42,
+        "transmission": 0.78
+      },
+      "geometry": { "template": "door", "params": { "panels": 2, "glazing_ratio": 0.75 } }
+    },
+    {
+      "sku": "door-internal",
+      "category": "door",
+      "name": "Solid oak internal door 900 x 2100",
+      "props": {
+        "width": 0.90,
+        "height": 2.10,
+        "u_value": 1.3,
+        "frame_width": 0.05,
+        "frame_depth": 0.07,
+        "swing": "left_in",
+        "open_angle": 0.25,
+        "colour": "#a67c52",
+        "roughness": 0.55
+      },
+      "geometry": { "template": "door", "params": { "panels": 4, "glazing_ratio": 0.0 } }
+    },
+    {
+      "sku": "win-picture",
+      "category": "window",
+      "name": "Triple-glazed picture casement 2200 x 1500",
+      "props": {
+        "width": 2.20,
+        "height": 1.50,
+        "u_value": 1.0,
+        "glazing": "triple",
+        "mullions_x": 2,
+        "mullions_y": 1,
+        "frame_width": 0.06,
+        "frame_depth": 0.085,
+        "sill_projection": 0.06,
+        "colour": "#334155",
+        "roughness": 0.40,
+        "transmission": 0.78
+      },
+      "geometry": { "template": "window", "params": { "sill_projection": 0.06 } }
+    },
+    {
+      "sku": "win-std",
+      "category": "window",
+      "name": "Triple-glazed casement window 1400 x 1400",
+      "props": {
+        "width": 1.40,
+        "height": 1.40,
+        "u_value": 1.1,
+        "glazing": "triple",
+        "mullions_x": 1,
+        "mullions_y": 1,
+        "frame_width": 0.055,
+        "frame_depth": 0.08,
+        "sill_projection": 0.055,
+        "colour": "#334155",
+        "roughness": 0.40,
+        "transmission": 0.78
+      },
+      "geometry": { "template": "window", "params": { "sill_projection": 0.055 } }
+    },
+    {
+      "sku": "win-bath",
+      "category": "window",
+      "name": "Obscure triple-glazed bathroom window 900 x 1100",
+      "props": {
+        "width": 0.90,
+        "height": 1.10,
+        "u_value": 1.1,
+        "glazing": "triple",
+        "mullions_x": 1,
+        "mullions_y": 0,
+        "frame_width": 0.055,
+        "frame_depth": 0.08,
+        "sill_projection": 0.05,
+        "colour": "#334155",
+        "roughness": 0.40,
+        "transmission": 0.72
+      },
+      "geometry": { "template": "window", "params": { "sill_projection": 0.05 } }
+    },
+    {
+      "sku": "fin-plaster",
+      "category": "wall_finish",
+      "name": "Warm white matt emulsion on gypsum skim",
+      "props": { "colour": "#f5f2eb", "roughness": 0.92, "coats": 2, "hatch_pattern": "solid" }
+    },
+    {
+      "sku": "fin-oak",
+      "category": "floor_finish",
+      "name": "Engineered European oak flooring 18 mm",
+      "props": { "thickness": 0.018, "colour": "#b58b60", "roughness": 0.46, "hatch_pattern": "wood" }
+    },
+    {
+      "sku": "fin-ceiling",
+      "category": "ceiling_finish",
+      "name": "Smooth white plasterboard ceiling",
+      "props": { "colour": "#fafafa", "roughness": 0.95, "hatch_pattern": "solid" }
+    },
+    {
+      "sku": "roof-slate",
+      "category": "roof_covering",
+      "name": "Natural Welsh slate roofing",
+      "props": { "mass_per_area": 28, "colour": "#3b424c", "roughness": 0.62, "hatch_pattern": "ansi31" }
+    },
+    {
+      "sku": "sofa-3",
+      "category": "furniture",
+      "name": "Three-seat upholstered sofa",
+      "props": { "size": [2.20, 0.92, 0.84], "colour": "#4a647c", "roughness": 0.88 },
+      "geometry": { "template": "sofa", "params": { "seats": 3 } }
+    },
+    {
+      "sku": "armchair-1",
+      "category": "furniture",
+      "name": "Upholstered lounge armchair",
+      "props": { "size": [0.90, 0.88, 0.82], "colour": "#5c768e", "roughness": 0.88 },
+      "geometry": { "template": "armchair", "params": {} }
+    },
+    {
+      "sku": "table-coffee",
+      "category": "furniture",
+      "name": "Oak coffee table",
+      "props": { "size": [1.20, 0.65, 0.44], "colour": "#8d6342", "roughness": 0.48 },
+      "geometry": { "template": "table", "params": {} }
+    },
+    {
+      "sku": "table-dining",
+      "category": "furniture",
+      "name": "Six-seat oak dining table",
+      "props": { "size": [1.80, 0.95, 0.75], "colour": "#8d6342", "roughness": 0.46 },
+      "geometry": { "template": "table", "params": {} }
+    },
+    {
+      "sku": "chair-dining",
+      "category": "furniture",
+      "name": "Timber dining chair",
+      "props": { "size": [0.46, 0.50, 0.85], "colour": "#7a5436", "roughness": 0.52 },
+      "geometry": { "template": "chair", "params": {} }
+    },
+    {
+      "sku": "desk-study",
+      "category": "furniture",
+      "name": "Home office writing desk",
+      "props": { "size": [1.40, 0.70, 0.74], "colour": "#946b47", "roughness": 0.48 },
+      "geometry": { "template": "desk", "params": {} }
+    },
+    {
+      "sku": "bed-king",
+      "category": "furniture",
+      "name": "King-size upholstered bed",
+      "props": { "size": [1.85, 2.10, 1.05], "colour": "#d8d4cc", "roughness": 0.90 },
+      "geometry": { "template": "bed", "params": {} }
+    },
+    {
+      "sku": "bed-double",
+      "category": "furniture",
+      "name": "Double bed",
+      "props": { "size": [1.55, 2.05, 1.00], "colour": "#cfd6de", "roughness": 0.90 },
+      "geometry": { "template": "bed", "params": {} }
+    },
+    {
+      "sku": "bed-single",
+      "category": "furniture",
+      "name": "Single bed",
+      "props": { "size": [1.05, 2.00, 0.95], "colour": "#d4ddd5", "roughness": 0.90 },
+      "geometry": { "template": "bed", "params": {} }
+    },
+    {
+      "sku": "wardrobe-150",
+      "category": "furniture",
+      "name": "Fitted double wardrobe",
+      "props": { "size": [1.50, 0.60, 2.20], "colour": "#e6e0d5", "roughness": 0.62 },
+      "geometry": { "template": "wardrobe", "params": {} }
+    },
+    {
+      "sku": "kitchen-base",
+      "category": "furniture",
+      "name": "Kitchen base unit with worktop",
+      "props": { "size": [2.40, 0.62, 0.90], "colour": "#475b63", "roughness": 0.55 },
+      "geometry": { "template": "kitchen_unit", "params": {} }
+    },
+    {
+      "sku": "kitchen-wall",
+      "category": "furniture",
+      "name": "Kitchen wall cabinet",
+      "props": { "size": [2.00, 0.34, 0.72], "colour": "#e9e6df", "roughness": 0.58 },
+      "geometry": { "template": "kitchen_unit", "params": {} }
+    },
+    {
+      "sku": "bath-170",
+      "category": "furniture",
+      "name": "1700 mm acrylic bathtub",
+      "props": { "size": [1.70, 0.75, 0.56], "colour": "#f7f9fb", "roughness": 0.22 },
+      "geometry": { "template": "bathtub", "params": {} }
+    },
+    {
+      "sku": "wc-std",
+      "category": "furniture",
+      "name": "Close-coupled ceramic WC",
+      "props": { "size": [0.38, 0.66, 0.78], "colour": "#f8fafc", "roughness": 0.18 },
+      "geometry": { "template": "wc", "params": {} }
+    },
+    {
+      "sku": "basin-std",
+      "category": "furniture",
+      "name": "Pedestal washbasin",
+      "props": { "size": [0.56, 0.45, 0.84], "colour": "#f8fafc", "roughness": 0.18 },
+      "geometry": { "template": "basin", "params": {} }
+    },
+    {
+      "sku": "shower-90",
+      "category": "furniture",
+      "name": "900 x 900 glass shower enclosure",
+      "props": { "size": [0.90, 0.90, 2.05], "colour": "#e2eef5", "roughness": 0.12, "transmission": 0.70 },
+      "geometry": { "template": "shower", "params": {} }
+    },
+    {
+      "sku": "rad-panel",
+      "category": "furniture",
+      "name": "Double-convector steel panel radiator",
+      "props": { "size": [1.00, 0.10, 0.60], "colour": "#f1f5f9", "roughness": 0.35, "metallic": 0.25 },
+      "geometry": { "template": "radiator", "params": {} }
+    },
+    {
+      "sku": "lum-pendant",
+      "category": "furniture",
+      "name": "Architectural pendant luminaire",
+      "props": { "size": [0.36, 0.36, 0.28], "colour": "#e5c07b", "roughness": 0.30, "metallic": 0.65 },
+      "geometry": { "template": "luminaire", "params": {} }
+    }
+  ]
+}

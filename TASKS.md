@@ -662,7 +662,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Add `drawing2d(viewJson)` and `catalogs()` to `bim-wasm`; replace ad-hoc `sheet2d.ts` rendering with unified `bim-draw` vector IR + interactive overlay (100% parity with exported sheets). Add auto-fit for both 3D & 2D on load/initial sync, `fit-2d` button, `units-picker` (`mm`/`m`/`ft-in`), `render-style` selector, full parametric authoring tools (`tool-window`, `tool-roof`, `tool-stair`, `tool-column`, `tool-beam`, `tool-space`, `tool-grid`, `tool-dimension`), and multi-trade inspector panels (`schedules-panel`, `struct-panel` utilization heatmap, `mep-panel`, `visibility-panel`).
   - Details: Updates `judges/T8.2.sh`, `T8.3.sh`, `T8.4.sh` where v1 hooks/behavior expand. `judges/T14.2.sh` verifies authoring a multi-element room (walls, door, window, roof, stair, column, grid, space, dim) inside Studio with zero Python, 2D sheet parity, auto-fit, trade panels, responsive 390/1440 px layout, and 0 serious/critical `axe-core` violations.
 
-- [ ] T14.3: Pro-grade Oakridge House reference model & golden visual/interop/engineering gate
+- [x] T14.3: Pro-grade Oakridge House reference model & golden visual/interop/engineering gate
   - Files: examples/oakridge-house/, judges/T14.3.sh, judges/T14.3/
   - Opens: T11.3, T12.2, T13.4, T14.2
   - Needs: .oracles/py/bin/python, .oracles/node/node_modules/playwright-core, .oracles/node/node_modules/gltf-validator

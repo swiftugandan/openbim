@@ -54,14 +54,16 @@ if (report.issues.numErrors > 0) {
 
 # 5. Sheet exports (A101 / A201) if sheet configs exist
 if [ -f "$house/sheets/A101.json" ]; then
-  "$bim" sheet "$house" --sheet "$house/sheets/A101.json" --out "$tmp/A101.pdf" --dxf "$tmp/A101.dxf" >/dev/null || fail "A101 sheet failed"
+  "$bim" sheet "$house" "$house/sheets/A101.json" --format pdf --out "$tmp/A101.pdf" >/dev/null || fail "A101 pdf sheet failed"
+  "$bim" sheet "$house" "$house/sheets/A101.json" --format dxf --out "$tmp/A101.dxf" >/dev/null || fail "A101 dxf sheet failed"
 fi
 if [ -f "$house/sheets/A201.json" ]; then
-  "$bim" sheet "$house" --sheet "$house/sheets/A201.json" --out "$tmp/A201.pdf" --dxf "$tmp/A201.dxf" >/dev/null || fail "A201 sheet failed"
+  "$bim" sheet "$house" "$house/sheets/A201.json" --format pdf --out "$tmp/A201.pdf" >/dev/null || fail "A201 pdf sheet failed"
+  "$bim" sheet "$house" "$house/sheets/A201.json" --format dxf --out "$tmp/A201.dxf" >/dev/null || fail "A201 dxf sheet failed"
 fi
 
 # 6. Presentation render still
-"$bim" render "$house" --quality presentation --style realistic --out "$tmp/hero.png" >/dev/null || fail "bim render failed"
+"$bim" render "$house" --eye -11.5,-11.5,7.2 --target 5.5,4.3,2.8 --size 1280x800 --sun 215,38 --quality presentation --style realistic --out "$tmp/hero.png" >/dev/null || fail "bim render failed"
 [ -s "$tmp/hero.png" ] || fail "render output empty"
 
 # 7. Python external-oracle checks (code packs, clashes, IFC4, sheets, render stats)

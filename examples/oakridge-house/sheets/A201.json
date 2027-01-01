@@ -1,0 +1,38 @@
+{
+  "size": "A3",
+  "viewports": [
+    {
+      "view": "elevation:s",
+      "scale": "auto",
+      "x": 14,
+      "y": 175,
+      "w": 190,
+      "h": 105,
+      "title": "South Elevation"
+    },
+    {
+      "view": "elevation:n",
+      "scale": "auto",
+      "x": 216,
+      "y": 175,
+      "w": 190,
+      "h": 105,
+      "title": "North Elevation"
+    },
+    {
+      "view": "section:0,4.3,11,4.3",
+      "scale": "auto",
+      "x": 14,
+      "y": 65,
+      "w": 265,
+      "h": 100,
+      "title": "Longitudinal Section (y = 4.3 m)"
+    }
+  ],
+  "title": {
+    "project": "Oakridge House",
+    "drawing": "Elevations & Longitudinal Section (182 m² GIA)",
+    "number": "A201",
+    "scale": "AUTO"
+  }
+}
