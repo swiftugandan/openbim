@@ -152,7 +152,7 @@ pub fn hlr(solids: &[Solid], view: &OrthoView) -> HlrResult {
     let proj = |p: Point3| Point2::new(p.to_vec().dot(r), p.to_vec().dot(v));
 
     // ---------------------------------------------------------------- feature edges
-    let infos: Vec<SolidInfo> = solids.iter().map(analyse).collect();
+    let infos: Vec<SolidInfo> = solids.iter().map(|s| analyse(s, w, r, v)).collect();
     let mut edges: Vec<(usize, Point3, Point3)> = Vec::new();
     for (k, s) in solids.iter().enumerate() {
         for (h, he) in s.half_edges.iter().enumerate() {
@@ -225,6 +225,8 @@ pub fn hlr(solids: &[Solid], view: &OrthoView) -> HlrResult {
             };
             let nw = n.dot(w);
             let mut bb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+            let mut w_min = f64::INFINITY;
+            let mut w_max = f64::NEG_INFINITY;
             let loops: Vec<Vec<LoopPt>> = face
                 .loops
                 .iter()
@@ -235,6 +237,9 @@ pub fn hlr(solids: &[Solid], view: &OrthoView) -> HlrResult {
                         let p = s.vertices[s.half_edges[h].origin].point;
                         let q = proj(p);
                         bb = [bb[0].min(q.x), bb[1].min(q.y), bb[2].max(q.x), bb[3].max(q.y)];
+                        let pw = p.to_vec().dot(w);
+                        w_min = w_min.min(pw);
+                        w_max = w_max.max(pw);
                         lp.push(LoopPt { p, q });
                         h = s.half_edges[h].next;
                         if h == start || lp.len() > s.half_edges.len() {
@@ -250,11 +255,12 @@ pub fn hlr(solids: &[Solid], view: &OrthoView) -> HlrResult {
             let p0 = s.vertices[s.half_edges[face.loops[0]].origin].point;
             // A face seen edge-on has no projected area: it yields no plane-crossing events, but
             // its edges and vertices do, and the ray can run along it.
-            faces.push(FaceRec { solid: k, n, nw, edge_on: nw.abs() <= 1e-12, p0, loops, bb });
+            faces.push(FaceRec { solid: k, n, nw, edge_on: nw.abs() <= 1e-12, p0, loops, bb, w_min, w_max });
         }
     }
     let grid = Grid::new(&faces, band);
-    let ctx = Ctx { solids, infos: &infos, faces: &faces, grid: &grid, w, eps, band };
+    let ctx = Ctx { infos: &infos, faces: &faces, grid: &grid, w, eps, band };
+    let mut scratch = Scratch::default();
 
     // ---------------------------------------------------------------- pieces
     for item in &items {
@@ -290,7 +296,7 @@ pub fn hlr(solids: &[Solid], view: &OrthoView) -> HlrResult {
                 .map(|m| m.1)
                 .unwrap_or(0);
             let seg = Seg2 { a: proj(line.o + line.t * c0), b: proj(line.o + line.t * c1), solid: owner };
-            if ctx.hidden(p, proj(p)) {
+            if ctx.hidden(p, proj(p), &mut scratch) {
                 out.hidden.push(seg);
             } else {
                 out.visible.push(seg);
@@ -303,14 +309,199 @@ pub fn hlr(solids: &[Solid], view: &OrthoView) -> HlrResult {
 // -------------------------------------------------------------------------------------------
 // per-solid analysis
 
+struct WindingFace {
+    n: Vec3,
+    p0: Point3,
+    tri_start: usize,
+    tri_end: usize,
+}
+
+struct CapTri {
+    v0: Point3,
+    v1: Point3,
+    v2: Point3,
+    q0: Point2,
+    q1: Point2,
+    q2: Point2,
+    n: Vec3,
+    nw: f64,
+    bb: [f64; 4],
+    mult: i32,
+}
+
+struct CapComp {
+    center: Point3,
+    radius: f64,
+    area: f64,
+    start: usize,
+    end: usize,
+}
+
 struct SolidInfo {
     /// Unit outward normal of each face (`None` for a degenerate face).
     normals: Vec<Option<Vec3>>,
     /// Whether each half-edge lies on a feature edge.
     feature: Vec<bool>,
+    /// True iff the solid is geometrically closed (every valid-normal face edge cancels an
+    /// opposite directed edge, or all half-edges are twinned with valid face normals).
+    closed: bool,
+    /// Minimum and maximum vertex depth along `w` (towards the eye).
+    w_min: f64,
+    w_max: f64,
+    /// 3D axis-aligned bounding box `[lo, hi]`.
+    aabb: [Vec3; 2],
+    /// Pre-fanned face loops for fallback winding-number evaluation without chasing half-edges.
+    winding_faces: Vec<WindingFace>,
+    /// Flat triangle storage referenced by `winding_faces`.
+    winding_tris: Vec<[Point3; 3]>,
+    /// Optional virtual cap closing the algebraic boundary `∂S` of an open solid via Stokes'
+    /// theorem so `W_S(m) = W_{S ∪ S_cap}(m) - W_{S_cap}(m)` evaluates only boundary edges.
+    cap_comps: Vec<CapComp>,
+    cap_tris: Vec<CapTri>,
 }
 
-fn analyse(s: &Solid) -> SolidInfo {
+fn bit_key(p: Point3) -> [u64; 3] {
+    [
+        if p.x == 0.0 { 0 } else { p.x.to_bits() },
+        if p.y == 0.0 { 0 } else { p.y.to_bits() },
+        if p.z == 0.0 { 0 } else { p.z.to_bits() },
+    ]
+}
+
+fn build_cap(s: &Solid, normals: &[Option<Vec3>], w: Vec3, r: Vec3, v: Vec3, max_tris: usize) -> (bool, Vec<CapComp>, Vec<CapTri>) {
+    use std::collections::HashMap;
+    let mut edge_map: HashMap<([u64; 3], [u64; 3]), i32> = HashMap::new();
+    let mut any_face = false;
+    for (fi, face) in s.faces.iter().enumerate() {
+        if normals[fi].is_none() || face.loops.is_empty() {
+            continue;
+        }
+        any_face = true;
+        for &start in &face.loops {
+            let mut h = start;
+            let mut guard = 0;
+            loop {
+                let pa = s.vertices[s.half_edges[h].origin].point;
+                let next = s.half_edges[h].next;
+                let pb = s.vertices[s.half_edges[next].origin].point;
+                let ka = bit_key(pa);
+                let kb = bit_key(pb);
+                if ka != kb {
+                    if ka < kb {
+                        *edge_map.entry((ka, kb)).or_default() += 1;
+                    } else {
+                        *edge_map.entry((kb, ka)).or_default() -= 1;
+                    }
+                }
+                h = next;
+                guard += 1;
+                if h == start || guard > s.half_edges.len() {
+                    break;
+                }
+            }
+        }
+    }
+    if !any_face {
+        return (false, Vec::new(), Vec::new());
+    }
+    let mut unm: Vec<(usize, usize, i32)> = Vec::new();
+    let mut pts: Vec<Point3> = Vec::new();
+    let mut key_to_local: HashMap<[u64; 3], usize> = HashMap::new();
+    let mut ensure_local = |k: [u64; 3], pts: &mut Vec<Point3>| {
+        if let Some(&id) = key_to_local.get(&k) {
+            id
+        } else {
+            let id = pts.len();
+            // Look up exact point from original mesh by recording on insertion.
+            key_to_local.insert(k, id);
+            let p = Point3::new(f64::from_bits(k[0]), f64::from_bits(k[1]), f64::from_bits(k[2]));
+            pts.push(p);
+            id
+        }
+    };
+    for ((ka, kb), count) in edge_map {
+        if count == 0 {
+            continue;
+        }
+        let (a, b, mult) = if count > 0 { (ka, kb, count) } else { (kb, ka, -count) };
+        let ia = ensure_local(a, &mut pts);
+        let ib = ensure_local(b, &mut pts);
+        unm.push((ia, ib, mult));
+    }
+    if unm.is_empty() {
+        return (true, Vec::new(), Vec::new());
+    }
+    let mut parent: Vec<usize> = (0..pts.len()).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    for &(ia, ib, _) in &unm {
+        let ra = find(&mut parent, ia);
+        let rb = find(&mut parent, ib);
+        if ra != rb {
+            parent[rb] = ra;
+        }
+    }
+    let mut comp_verts: HashMap<usize, (Vec3, usize)> = HashMap::new();
+    for (i, p) in pts.iter().enumerate() {
+        let root = find(&mut parent, i);
+        let entry = comp_verts.entry(root).or_insert((Vec3::ZERO, 0));
+        entry.0 += p.to_vec();
+        entry.1 += 1;
+    }
+    let mut comp_edges: HashMap<usize, Vec<(usize, usize, i32)>> = HashMap::new();
+    for (ia, ib, mult) in unm {
+        let root = find(&mut parent, ia);
+        comp_edges.entry(root).or_default().push((ia, ib, mult));
+    }
+    let proj = |p: Point3| Point2::new(p.to_vec().dot(r), p.to_vec().dot(v));
+    let mut cap_comps = Vec::with_capacity(comp_edges.len());
+    let mut cap_tris = Vec::new();
+    for (root, edges) in comp_edges {
+        let (sum, cnt) = comp_verts[&root];
+        let c = (sum * (1.0 / cnt as f64)).to_point();
+        let qc = proj(c);
+        let start = cap_tris.len();
+        let mut radius = 0.0f64;
+        let mut area = 0.0f64;
+        for (ia, ib, mult) in edges {
+            let va = pts[ia];
+            let vb = pts[ib];
+            // Cap triangle [c, vb, va] has boundary edge vb -> va cancelling va -> vb.
+            let n_raw = (vb - c).cross(va - c);
+            let Some(n) = n_raw.normalized() else {
+                continue;
+            };
+            let qa = proj(va);
+            let qb = proj(vb);
+            let bb = [qc.x.min(qb.x).min(qa.x), qc.y.min(qb.y).min(qa.y), qc.x.max(qb.x).max(qa.x), qc.y.max(qb.y).max(qa.y)];
+            if !bb.iter().all(|x| x.is_finite()) {
+                return (false, Vec::new(), Vec::new());
+            }
+            let nw = n.dot(w);
+            radius = radius.max((va - c).norm()).max((vb - c).norm());
+            area += (mult as f64) * 0.5 * n_raw.norm();
+            cap_tris.push(CapTri { v0: c, v1: vb, v2: va, q0: qc, q1: qb, q2: qa, n, nw, bb, mult });
+            if cap_tris.len() >= max_tris {
+                return (false, Vec::new(), Vec::new());
+            }
+        }
+        let end = cap_tris.len();
+        if end > start {
+            cap_comps.push(CapComp { center: c, radius, area, start, end });
+        }
+    }
+    if cap_tris.is_empty() {
+        return (true, Vec::new(), Vec::new());
+    }
+    (false, cap_comps, cap_tris)
+}
+
+fn analyse(s: &Solid, w: Vec3, r: Vec3, v: Vec3) -> SolidInfo {
     let normals: Vec<Option<Vec3>> = (0..s.faces.len()).map(|f| s.face_normal(f).normalized()).collect();
     let feature = s
         .half_edges
@@ -323,7 +514,55 @@ fn analyse(s: &Solid) -> SolidInfo {
             },
         })
         .collect();
-    SolidInfo { normals, feature }
+    let mut closed = !s.faces.is_empty() && s.half_edges.iter().all(|he| he.twin.is_some()) && normals.iter().all(Option::is_some);
+    let inf = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+    let (mut lo3, mut hi3) = (inf, -inf);
+    let (mut w_min, mut w_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    for vx in &s.vertices {
+        let p = vx.point.to_vec();
+        lo3 = Vec3::new(lo3.x.min(p.x), lo3.y.min(p.y), lo3.z.min(p.z));
+        hi3 = Vec3::new(hi3.x.max(p.x), hi3.y.max(p.y), hi3.z.max(p.z));
+        let pw = p.dot(w);
+        w_min = w_min.min(pw);
+        w_max = w_max.max(pw);
+    }
+    let mut winding_faces = Vec::with_capacity(s.faces.len());
+    let mut winding_tris = Vec::new();
+    for (fi, face) in s.faces.iter().enumerate() {
+        let Some(n) = normals[fi] else {
+            continue;
+        };
+        if face.loops.is_empty() {
+            continue;
+        }
+        let p0 = s.vertices[s.half_edges[face.loops[0]].origin].point;
+        let tri_start = winding_tris.len();
+        for &start in &face.loops {
+            let va = s.vertices[s.half_edges[start].origin].point;
+            let mut h = s.half_edges[start].next;
+            let mut vb = s.vertices[s.half_edges[h].origin].point;
+            h = s.half_edges[h].next;
+            let mut guard = 0;
+            while h != start && guard < s.half_edges.len() {
+                let vc = s.vertices[s.half_edges[h].origin].point;
+                winding_tris.push([va, vb, vc]);
+                vb = vc;
+                h = s.half_edges[h].next;
+                guard += 1;
+            }
+        }
+        winding_faces.push(WindingFace { n, p0, tri_start, tri_end: winding_tris.len() });
+    }
+    let (cap_comps, cap_tris) = if !closed && !s.faces.is_empty() {
+        let (geom_closed, comps, tris) = build_cap(s, &normals, w, r, v, winding_tris.len());
+        if geom_closed {
+            closed = true;
+        }
+        (comps, tris)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    SolidInfo { normals, feature, closed, w_min, w_max, aabb: [lo3, hi3], winding_faces, winding_tris, cap_comps, cap_tris }
 }
 
 // -------------------------------------------------------------------------------------------
@@ -495,6 +734,9 @@ struct FaceRec {
     loops: Vec<Vec<LoopPt>>,
     /// Projected bounding box.
     bb: [f64; 4],
+    /// Minimum and maximum vertex depth along `w` (towards the eye).
+    w_min: f64,
+    w_max: f64,
 }
 
 /// Uniform grid over the projected face boxes, each padded by `band`.
@@ -549,36 +791,96 @@ impl Grid {
     }
 }
 
-/// Whether the closed projected polygon of the face contains `q`: within `eps` of a loop vertex
-/// or edge, or strictly inside by the even-odd rule with the exact [`orient2d`] predicate.
-fn contains(f: &FaceRec, q: Point2, eps: f64) -> bool {
-    let mut crossings = 0;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Classify2d {
+    Outside,
+    NearBoundary,
+    StrictInside,
+}
+
+/// Classifies `q` against the projected polygon of `f` in a single pass while recording any
+/// vertex/edge boundary events within `eps` of `q`.
+///
+/// When `check_near` is true (`|f.nw| > 1e-9`), points within `tol` of any loop vertex or edge
+/// return `NearBoundary` (and `within_eps` indicates whether `q` was within `eps`, matching the
+/// previous plane-event trigger). When `check_near` is false, `NearBoundary` is only flagged if
+/// `q` is within `eps` so `1e-12 < |f.nw| <= 1e-9` faces still emit plane events identically.
+fn classify_2d(
+    f: &FaceRec,
+    q: Point2,
+    p: Point3,
+    w: Vec3,
+    eps: f64,
+    tol: f64,
+    check_near: bool,
+    events: &mut Vec<f64>,
+) -> (Classify2d, bool) {
+    let eps2 = eps * eps;
+    let tol2 = tol * tol;
+    let need_parity = !f.edge_on;
+    let mut near = false;
+    let mut within_eps = false;
+    let mut parity = 0u32;
+    let depth = |x: Point3| (x - p).dot(w);
     for lp in &f.loops {
         let n = lp.len();
         for k in 0..n {
-            let a = lp[k].q;
-            let b = lp[(k + 1) % n].q;
-            let qa = q - a;
-            if qa.x * qa.x + qa.y * qa.y <= eps * eps {
-                return true;
-            }
-            let e = b - a;
+            let (a, b) = (lp[k], lp[(k + 1) % n]);
+            let qa = q - a.q;
+            let qa2 = qa.x * qa.x + qa.y * qa.y;
+            let e = b.q - a.q;
             let l2 = dot2(e, e);
+            if qa2 <= eps2 {
+                within_eps = true;
+                near = true;
+                let t = depth(a.p);
+                if t.is_finite() {
+                    events.push(t);
+                }
+                if l2 <= eps2 {
+                    let tb = depth(b.p); // seen end-on: the whole edge is over `q`
+                    if tb.is_finite() {
+                        events.push(tb);
+                    }
+                }
+            } else if check_near && !near && qa2 <= tol2 {
+                near = true;
+            }
             if l2 > 0.0 {
                 let tau = dot2(qa, e) / l2;
-                if tau > 0.0 && tau < 1.0 && cross2(e, qa).abs() <= eps * l2.sqrt() {
-                    return true;
+                if tau > 0.0 && tau < 1.0 {
+                    let l = l2.sqrt();
+                    let dist = cross2(e, qa).abs();
+                    if dist <= eps * l {
+                        within_eps = true;
+                        near = true;
+                        if l2 > eps2 {
+                            let t = depth(a.p + (b.p - a.p) * tau);
+                            if t.is_finite() {
+                                events.push(t);
+                            }
+                        }
+                    } else if check_near && !near && dist <= tol * l {
+                        near = true;
+                    }
                 }
             }
-            if (a.y > q.y) != (b.y > q.y) {
-                let o = orient2d(a, b, q);
-                if (b.y > a.y && o > 0.0) || (b.y < a.y && o < 0.0) {
-                    crossings += 1;
+            if !near && need_parity && (a.q.y > q.y) != (b.q.y > q.y) {
+                let o = orient2d(a.q, b.q, q);
+                if (b.q.y > a.q.y && o > 0.0) || (b.q.y < a.q.y && o < 0.0) {
+                    parity ^= 1;
                 }
             }
         }
     }
-    crossings % 2 == 1
+    let class = if near {
+        Classify2d::NearBoundary
+    } else if parity == 1 {
+        Classify2d::StrictInside
+    } else {
+        Classify2d::Outside
+    };
+    (class, within_eps)
 }
 
 /// Distance from `m` to the closed segment `a`-`b`.
@@ -599,8 +901,17 @@ fn solid_angle(a: Vec3, b: Vec3, c: Vec3) -> f64 {
     2.0 * num.atan2(den)
 }
 
+/// Reusable per-call scratch buffers to avoid allocating per piece.
+#[derive(Default)]
+struct Scratch {
+    cands: Vec<u32>,
+    events: Vec<f64>,
+    kept: Vec<f64>,
+    /// `(t, sign(n · w), |n · w|)` for clean `StrictInside` plane crossings.
+    crossings: Vec<(f64, i32, f64)>,
+}
+
 struct Ctx<'a> {
-    solids: &'a [Solid],
     infos: &'a [SolidInfo],
     faces: &'a [FaceRec],
     grid: &'a Grid,
@@ -615,24 +926,39 @@ struct Ctx<'a> {
 impl Ctx<'_> {
     /// Whether the open ray from `p` (projecting to `q`) towards the eye passes through the
     /// interior of some solid (see the [module documentation](self)).
-    fn hidden(&self, p: Point3, q: Point2) -> bool {
+    fn hidden(&self, p: Point3, q: Point2, scratch: &mut Scratch) -> bool {
         let band = self.band;
-        let mut cands: Vec<u32> = self
-            .grid
-            .query(q)
-            .iter()
-            .copied()
-            .filter(|&fi| {
-                let bb = self.faces[fi as usize].bb;
-                q.x >= bb[0] - band && q.x <= bb[2] + band && q.y >= bb[1] - band && q.y <= bb[3] + band
-            })
-            .collect();
-        cands.sort_unstable_by_key(|&fi| self.faces[fi as usize].solid);
+        let pw = p.to_vec().dot(self.w);
+        scratch.cands.clear();
+        for &fi in self.grid.query(q) {
+            let f = &self.faces[fi as usize];
+            let bb = f.bb;
+            if q.x < bb[0] - band || q.x > bb[2] + band || q.y < bb[1] - band || q.y > bb[3] + band {
+                continue;
+            }
+            if self.infos[f.solid].w_max <= pw + self.eps {
+                continue;
+            }
+            scratch.cands.push(fi);
+        }
+        scratch.cands.sort_unstable_by_key(|&fi| self.faces[fi as usize].solid);
         let mut i = 0;
-        while i < cands.len() {
-            let k = self.faces[cands[i] as usize].solid;
-            let j = cands[i..].iter().position(|&fi| self.faces[fi as usize].solid != k).map_or(cands.len(), |n| i + n);
-            if self.through_solid(k, &cands[i..j], p, q) {
+        while i < scratch.cands.len() {
+            let k = self.faces[scratch.cands[i] as usize].solid;
+            let mut j = i + 1;
+            while j < scratch.cands.len() && self.faces[scratch.cands[j] as usize].solid == k {
+                j += 1;
+            }
+            if self.through_solid(
+                k,
+                &scratch.cands[i..j],
+                p,
+                q,
+                pw,
+                &mut scratch.events,
+                &mut scratch.kept,
+                &mut scratch.crossings,
+            ) {
                 return true;
             }
             i = j;
@@ -642,50 +968,224 @@ impl Ctx<'_> {
 
     /// Whether the ray from `p` passes through the interior of solid `k`, whose candidate faces
     /// are `cands`.
-    fn through_solid(&self, k: usize, cands: &[u32], p: Point3, q: Point2) -> bool {
-        let (eps, w) = (self.eps, self.w);
-        let depth = |x: Point3| (x - p).dot(w);
-        // Depths at which the ray can touch the boundary.
-        let mut events: Vec<f64> = Vec::new();
+    #[allow(clippy::too_many_arguments)]
+    fn through_solid(
+        &self,
+        k: usize,
+        cands: &[u32],
+        p: Point3,
+        q: Point2,
+        pw: f64,
+        events: &mut Vec<f64>,
+        kept: &mut Vec<f64>,
+        crossings: &mut Vec<(f64, i32, f64)>,
+    ) -> bool {
+        let (eps, band, w) = (self.eps, self.band, self.w);
+        let info = &self.infos[k];
+        let near_tol = 2.0 * band;
+        events.clear();
+        crossings.clear();
+        let mut grazing_min_t = f64::INFINITY;
+        let mut grazing_max_t = f64::NEG_INFINITY;
         for &fi in cands {
             let f = &self.faces[fi as usize];
-            if !f.edge_on && contains(f, q, eps) {
-                events.push(f.n.dot(f.p0 - p) / f.nw);
-            }
-            for lp in &f.loops {
-                let n = lp.len();
-                for i in 0..n {
-                    let (a, b) = (lp[i], lp[(i + 1) % n]);
-                    let qa = q - a.q;
-                    let e = b.q - a.q;
-                    let l2 = dot2(e, e);
-                    if qa.x * qa.x + qa.y * qa.y <= eps * eps {
-                        events.push(depth(a.p));
-                        if l2 <= eps * eps {
-                            events.push(depth(b.p)); // seen end-on: the whole edge is over `q`
+            let nw_abs = f.nw.abs();
+            let clean_angle = nw_abs > 1e-9;
+            let (class, within_eps) = classify_2d(f, q, p, w, eps, near_tol, clean_angle, events);
+            if !clean_angle {
+                grazing_min_t = grazing_min_t.min(f.w_min - pw - band);
+                grazing_max_t = grazing_max_t.max(f.w_max - pw + band);
+                if !f.edge_on && (within_eps || class == Classify2d::StrictInside) {
+                    let t = f.n.dot(f.p0 - p) / f.nw;
+                    if t.is_finite() {
+                        events.push(t);
+                    }
+                }
+            } else {
+                match class {
+                    Classify2d::StrictInside => {
+                        let t = f.n.dot(f.p0 - p) / f.nw;
+                        if t.is_finite() {
+                            events.push(t);
+                            crossings.push((t, if f.nw > 0.0 { 1 } else { -1 }, nw_abs));
                         }
                     }
-                    if l2 > eps * eps {
-                        let tau = dot2(qa, e) / l2;
-                        if tau > 0.0 && tau < 1.0 && cross2(e, qa).abs() <= eps * l2.sqrt() {
-                            events.push(depth(a.p + (b.p - a.p) * tau));
+                    Classify2d::NearBoundary => {
+                        grazing_min_t = grazing_min_t.min(f.w_min - pw - band);
+                        grazing_max_t = grazing_max_t.max(f.w_max - pw + band);
+                        if within_eps {
+                            let t = f.n.dot(f.p0 - p) / f.nw;
+                            if t.is_finite() {
+                                events.push(t);
+                            }
                         }
                     }
+                    Classify2d::Outside => {}
                 }
             }
         }
-        events.retain(|t| t.is_finite());
+        if events.is_empty() {
+            return false;
+        }
         events.sort_by(|a, b| a.total_cmp(b));
-        let mut kept = vec![0.0];
-        for t in events {
+        kept.clear();
+        kept.push(0.0);
+        for &t in events.iter() {
             if t > kept[kept.len() - 1] + eps {
                 kept.push(t);
             }
         }
-        kept.windows(2).any(|iv| {
-            let m = p + w * (0.5 * (iv[0] + iv[1]));
-            !self.on_boundary(cands, m) && self.winding(k, m) > 0.5
-        })
+        if kept.len() < 2 {
+            return false;
+        }
+        let [lo3, hi3] = info.aabb;
+        for iv in kept.windows(2) {
+            let t_m = 0.5 * (iv[0] + iv[1]);
+            let mw = pw + t_m;
+            if mw < info.w_min - band || mw > info.w_max + band {
+                continue;
+            }
+            let m = p + w * t_m;
+            if m.x < lo3.x - band
+                || m.x > hi3.x + band
+                || m.y < lo3.y - band
+                || m.y > hi3.y + band
+                || m.z < lo3.z - band
+                || m.z > hi3.z + band
+            {
+                continue;
+            }
+            let can_use_parity = (info.closed || !info.cap_tris.is_empty())
+                && !crossings.iter().any(|&(t, _, nw)| (t_m - t).abs() * nw <= band);
+            let interior = if can_use_parity && t_m > grazing_max_t {
+                // Leaving a closed outward-wound solid across n · w > 0 drops winding by 1.
+                let w_int: i32 = crossings.iter().filter(|&&(t, _, _)| t > t_m).map(|&(_, s, _)| s).sum();
+                if info.closed {
+                    w_int > 0
+                } else {
+                    self.eval_cap(info, w_int, m, q, true)
+                        .unwrap_or_else(|| !self.on_boundary(cands, m) && self.winding_flat(k, m) > 0.5)
+                }
+            } else if can_use_parity && t_m < grazing_min_t {
+                let w_int: i32 = crossings.iter().filter(|&&(t, _, _)| t < t_m).map(|&(_, s, _)| -s).sum();
+                if info.closed {
+                    w_int > 0
+                } else {
+                    self.eval_cap(info, w_int, m, q, false)
+                        .unwrap_or_else(|| !self.on_boundary(cands, m) && self.winding_flat(k, m) > 0.5)
+                }
+            } else {
+                !self.on_boundary(cands, m) && self.winding_flat(k, m) > 0.5
+            };
+            if interior {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Evaluates `W_S(m) > 0.5` for an open solid closed virtually by `info.cap_comps` /
+    /// `info.cap_tris`: `W_S(m) = W_{S ∪ S_cap}(m) - W_{S_cap}(m)`. Returns `None` if the ray
+    /// comes close to or grazes any cap triangle, signalling fallback to `winding_flat`.
+    fn eval_cap(&self, info: &SolidInfo, mut w_int: i32, m: Point3, q: Point2, dir_pos: bool) -> Option<bool> {
+        let band = self.band;
+        let near_tol = 2.0 * band;
+        let near_tol2 = near_tol * near_tol;
+        for ct in &info.cap_tris {
+            if q.x < ct.bb[0] - near_tol || q.x > ct.bb[2] + near_tol || q.y < ct.bb[1] - near_tol || q.y > ct.bb[3] + near_tol {
+                continue;
+            }
+            let nw_abs = ct.nw.abs();
+            if nw_abs <= 1e-9 {
+                return None;
+            }
+            let verts = [ct.q0, ct.q1, ct.q2];
+            for e_i in 0..3 {
+                let a = verts[e_i];
+                let b = verts[(e_i + 1) % 3];
+                let qa = q - a;
+                if qa.x * qa.x + qa.y * qa.y <= near_tol2 {
+                    return None;
+                }
+                let e = b - a;
+                let l2 = dot2(e, e);
+                if l2 > 0.0 {
+                    let tau = dot2(qa, e) / l2;
+                    if tau > 0.0 && tau < 1.0 && cross2(e, qa).abs() <= near_tol * l2.sqrt() {
+                        return None;
+                    }
+                }
+            }
+            let o1 = orient2d(ct.q0, ct.q1, q);
+            let o2 = orient2d(ct.q1, ct.q2, q);
+            let o3 = orient2d(ct.q2, ct.q0, q);
+            if (o1 > 0.0 && o2 > 0.0 && o3 > 0.0) || (o1 < 0.0 && o2 < 0.0 && o3 < 0.0) {
+                let t = ct.n.dot(ct.v0 - m) / ct.nw;
+                if !t.is_finite() || t.abs() * nw_abs <= band {
+                    return None;
+                }
+                if dir_pos && t > 0.0 {
+                    w_int += if ct.nw > 0.0 { ct.mult } else { -ct.mult };
+                } else if !dir_pos && t < 0.0 {
+                    w_int += if ct.nw > 0.0 { -ct.mult } else { ct.mult };
+                }
+            }
+        }
+        // Provable upper bound: |W_C(m)| <= area_C / (4π (d - R)^2) when d > R.
+        let inv_4pi = 1.0 / (4.0 * std::f64::consts::PI);
+        let comp_bound = |comp: &CapComp| -> f64 {
+            let d = (comp.center - m).norm();
+            let gap = d - comp.radius * (1.0 + 1e-12);
+            if gap > 0.0 {
+                comp.area * inv_4pi / (gap * gap)
+            } else {
+                f64::INFINITY
+            }
+        };
+        let comp_winding = |comp: &CapComp| -> f64 {
+            let vc = comp.center - m;
+            let lc = vc.norm();
+            let mut sum = 0.0;
+            for ct in &info.cap_tris[comp.start..comp.end] {
+                let b = ct.v1 - m;
+                let a = ct.v2 - m;
+                let (lb, la) = (b.norm(), a.norm());
+                let num = vc.dot(b.cross(a));
+                let den = lc * lb * la + vc.dot(b) * la + b.dot(a) * lc + a.dot(vc) * lb;
+                sum += (ct.mult as f64) * 2.0 * num.atan2(den);
+            }
+            sum * inv_4pi
+        };
+        let mut total_bound = 0.0;
+        for comp in &info.cap_comps {
+            total_bound += comp_bound(comp);
+            if total_bound >= 0.45 {
+                break;
+            }
+        }
+        if total_bound < 0.45 {
+            return Some(w_int > 0);
+        }
+        let mut w_cap = 0.0;
+        let mut skipped_bound = 0.0;
+        for comp in &info.cap_comps {
+            let bound = comp_bound(comp);
+            if bound <= 0.01 {
+                skipped_bound += bound;
+            } else {
+                w_cap += comp_winding(comp);
+            }
+        }
+        let est = (w_int as f64) - w_cap;
+        if (est - 0.5).abs() > skipped_bound + 1e-6 {
+            return Some(est > 0.5);
+        }
+        for comp in &info.cap_comps {
+            if comp_bound(comp) <= 0.01 {
+                w_cap += comp_winding(comp);
+            }
+        }
+        Some((w_int as f64) - w_cap > 0.5)
     }
 
     /// Whether `m` lies on one of the candidate faces (within `band` of its plane and inside the
@@ -729,33 +1229,18 @@ impl Ctx<'_> {
         crossings % 2 == 1
     }
 
-    /// Generalised winding number of solid `k` at `m` (1 inside, 0 outside), leaving out the
-    /// faces whose plane passes within `eps` of `m`.
-    fn winding(&self, k: usize, m: Point3) -> f64 {
-        let s = &self.solids[k];
+    /// Generalised winding number of solid `k` at `m` (1 inside, 0 outside) using pre-fanned
+    /// triangles, leaving out the faces whose plane passes within `eps` of `m`.
+    fn winding_flat(&self, k: usize, m: Point3) -> f64 {
         let info = &self.infos[k];
+        let tris = &info.winding_tris;
         let mut total = 0.0;
-        for (fi, face) in s.faces.iter().enumerate() {
-            let Some(n) = info.normals[fi] else {
-                continue;
-            };
-            let p0 = s.vertices[s.half_edges[face.loops[0]].origin].point;
-            if n.dot(m - p0).abs() <= self.eps {
+        for wf in &info.winding_faces {
+            if wf.n.dot(m - wf.p0).abs() <= self.eps {
                 continue;
             }
-            for &start in &face.loops {
-                let a = s.vertices[s.half_edges[start].origin].point - m;
-                let mut h = s.half_edges[start].next;
-                let mut b = s.vertices[s.half_edges[h].origin].point - m;
-                h = s.half_edges[h].next;
-                let mut guard = 0;
-                while h != start && guard < s.half_edges.len() {
-                    let c = s.vertices[s.half_edges[h].origin].point - m;
-                    total += solid_angle(a, b, c);
-                    b = c;
-                    h = s.half_edges[h].next;
-                    guard += 1;
-                }
+            for t in &tris[wf.tri_start..wf.tri_end] {
+                total += solid_angle(t[0] - m, t[1] - m, t[2] - m);
             }
         }
         total / (4.0 * std::f64::consts::PI)
