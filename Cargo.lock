@@ -273,6 +273,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "bim-wasm"
+version = "0.1.0"
+dependencies = [
+ "bim-arch",
+ "bim-doc",
+ "bim-draw",
+ "bim-mep",
+ "bim-model",
+ "bim-plugin",
+ "bim-schema",
+ "bim-struct",
+ "js-sys",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
