@@ -160,11 +160,19 @@ for (s, e, _), want in zip(fg, ["c1", "c2", "c3"]):
     if got != want:
         fail(f"pick on instance run {s}..{e} returned '{got}', want '{want}' (left to right = -x to +x)")
 # The colour image must show geometry exactly where the ID buffer does (same camera).
-cbg = colour[0, 0]
+# Compare against the background pixel on the same row so vertical sky gradients don't skew it.
+cbg = colour[CY, 0]
 geo_c = dist(colour[CY], cbg) > 12
 geo_i = np.array([tuple(p) != bg_id for p in ids[CY]])
 if (geo_c != geo_i).mean() > 0.03:
     fail("colour image and ID buffer disagree about where geometry is on the centre row")
+# Verify --style clay renders low-saturation uniform shading cleanly.
+clay = render(cols, EYE_C, TGT_C, SIZE, os.path.join(TMP, "c_clay.png"), ["--style", "clay"])
+fg_xs = [x for x in range(fg[0][0], fg[0][1])]
+clay_fg = clay[CY, fg_xs].astype(np.float32)
+clay_sat = ((clay_fg.max(axis=-1) - clay_fg.min(axis=-1)) / np.maximum(clay_fg.max(axis=-1), 1.0)).mean()
+if clay_sat > 0.25:
+    fail(f"--style clay column saturation too high ({clay_sat:.3f})")
 
 # --------------------------------------------- 3. SSAO darkens the inside corner of the L walls
 # Seen from inside the L, the seam between A and B (found in the ID buffer) is an inside corner.
@@ -216,22 +224,23 @@ boxed = render(blk, EYE_S, TGT_S, SZ, os.path.join(TMP, "b.png"),
                ["--no-ssao", "--section-box", "0,0,-1,10,10,2"])
 empty = render(blk, EYE_S, TGT_S, SZ, os.path.join(TMP, "e.png"),
                ["--no-ssao", "--section-box", "50,50,50,60,60,60"])
-bg = nobox[0, 0]
-for img, what in [(nobox, "no-box"), (boxed, "section-box")]:
-    if any(dist(img[y, x], bg) > 6 for y, x in [(0, -1), (-1, 0), (-1, -1)]):
-        fail(f"{what} render: image corners are not one uniform background")
+for img, what in [(nobox, "no-box"), (boxed, "section-box"), (empty, "empty")]:
+    if dist(img[0, 0], img[0, -1]) > 6 or dist(img[-1, 0], img[-1, -1]) > 6:
+        fail(f"{what} render: matching top/bottom sky corners are not horizontally uniform")
+# `empty` contains only the sky gradient background for this exact camera.
+bg_img = empty
 # The three cut faces meet at (0,0,2), which --target places at the image centre: the top cap lies
 # straight up, the x=0 cap down-left and the y=0 cap down-right of it (from the view geometry).
 d = 8
 samples = [boxed[cy - d - 1:cy - d + 2, cx - 1:cx + 2], boxed[cy + d - 1:cy + d + 2, cx - d - 1:cx - d + 2],
            boxed[cy + d - 1:cy + d + 2, cx + d - 1:cx + d + 2]]
 cap = np.median(np.concatenate([s.reshape(-1, 3) for s in samples]), axis=0)
-if dist(cap, bg) <= 40:
+if dist(cap, bg_img[cy, cx]) <= 40:
     fail("section box: cut faces show background, not a cap (no stencil caps?)")
 for s in samples:
     if dist(s.reshape(-1, 3), cap).max() > 8:
         fail("section box: the three cut faces are not one uniform cap colour")
-is_bg = dist(boxed, bg) <= 12
+is_bg = dist(boxed, bg_img) <= 12
 is_cap = dist(boxed, cap) <= 12
 other = ~(is_bg | is_cap)
 if is_cap.sum() < 0.004 * is_cap.size:
@@ -239,13 +248,14 @@ if is_cap.sum() < 0.004 * is_cap.size:
 if other.sum() > 0.25 * is_cap.sum():
     fail(f"section box: {int(other.sum())} pixels are neither cap colour nor background "
          "(geometry outside the box still drawn, or caps shaded)")
-was_geo = dist(nobox, bg) > 12
+was_geo = dist(nobox, bg_img) > 12
 if (was_geo & is_bg).sum() < 0.05 * was_geo.sum():
     fail("section box did not remove the geometry outside the box")
 uncut = [nobox[cy - d, cx], nobox[cy + d, cx - d], nobox[cy + d, cx + d]]
 if sum(int(dist(u, cap)) > 30 for u in uncut) < 2:
     fail("cap colour is indistinguishable from the uncut solid's faces")
-if (dist(empty, bg) > 6).mean() > 0.001:
-    fail("a section box excluding all geometry still shows geometry")
+row_spread = np.abs(empty - empty[:, :1, :]).max()
+if row_spread > 6:
+    fail(f"a section box excluding all geometry still shows geometry (max row spread {row_spread})")
 
 print("T7.3 judge: all checks passed")

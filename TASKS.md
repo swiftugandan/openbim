@@ -551,7 +551,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Add `BufferKind::TriangleMaterial`, `MaterialUniform[]` PBR table, and visibility filtering (`disciplines`, `hideKinds`, `hideLevels`) to `RenderScene` with minimal dirty-range tracking; congruence instancing keeps 1 opaque instance per element and separates distinct material palettes cleanly. Expose zero-copy `triangleMaterial()`, `materials()`, and `setVisibility()` on `bim-wasm` `Model`. Fix `bim render` to call `Model::compile_with_kinds(&project.doc, &project.kinds)` so trade-package extension geometry renders.
   - Details: Updates `judges/T7.1.sh` / `judges/T7.2.sh` expectations if buffer counts expand. `judges/T10.1.sh` verifies zero-copy `memory.buffer` identity for `triangleMaterial()` and `materials()`, extension-kind rendering in `bim render`, and preserves `incremental_ms < 50` on the 100k stress scene.
 
-- [ ] T10.2: Native `wgpu` two-tier PBR renderer (`Interactive` & `Presentation`), shadows, MSAA, glass & CLI flags
+- [x] T10.2: Native `wgpu` two-tier PBR renderer (`Interactive` & `Presentation`), shadows, MSAA, glass & CLI flags
   - Files: crates/bim-render/src/gpu.rs, crates/bim-cli/src/render.rs
   - Opens: T10.1, T9.2
   - Needs: .oracles/py/bin/python
