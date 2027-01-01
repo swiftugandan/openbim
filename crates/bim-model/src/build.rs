@@ -25,9 +25,9 @@ use bim_incr::Db;
 use bim_spatial::{Aabb as SpatialAabb, RStarTree};
 
 use crate::material::{self, MaterialDef, PartRole};
-use crate::mesh::{self, cut_prism, Mesh, Slot};
+use crate::mesh::{self, cut_prism, cut_prism_clipped, roof_envelope_z, Mesh, RoofClip, Slot};
 use crate::query::{Elevation, OpeningParams, OpeningsOfInput, Record, SlabOpeningsOfInput, WallJoinsOfInput};
-use crate::{entity_name, CurtainWallGeom, Join, LayerGeom, RoofGeom, SlabGeom, StairGeom, WallGeom, JOIN_TOL};
+use crate::{entity_name, CurtainWallGeom, Join, LayerGeom, ModelDiagnostic, RoofGeom, SlabGeom, StairGeom, WallGeom, JOIN_TOL};
 
 /// Read access to the document from inside a query: every entity read is a recorded dependency.
 #[derive(Clone, Copy)]
@@ -180,6 +180,8 @@ pub struct Built {
     pub mesh: Mesh,
     /// The element's local material palette.
     pub materials: Vec<MaterialDef>,
+    /// Non-fatal diagnostics associated with this element.
+    pub diagnostics: Vec<ModelDiagnostic>,
     solid_cache: OnceCell<Solid>,
 }
 
@@ -196,6 +198,7 @@ impl Clone for Built {
             quantities: self.quantities.clone(),
             mesh: self.mesh.clone(),
             materials: self.materials.clone(),
+            diagnostics: self.diagnostics.clone(),
             solid_cache,
         }
     }
@@ -209,6 +212,7 @@ impl PartialEq for Built {
             && self.quantities == other.quantities
             && self.mesh == other.mesh
             && self.materials == other.materials
+            && self.diagnostics == other.diagnostics
     }
 }
 
@@ -220,7 +224,16 @@ impl Built {
 
     /// A built element with its own palette: `mesh.material_ids` and `mesh.parts` index `materials`.
     pub(crate) fn with_materials(e: &Entity, quantities: Quantities, mesh: Mesh, materials: Vec<MaterialDef>) -> Built {
-        Built { id: e.id, name: entity_name(e), kind: e.kind.clone(), quantities, mesh, materials, solid_cache: OnceCell::new() }
+        Built {
+            id: e.id,
+            name: entity_name(e),
+            kind: e.kind.clone(),
+            quantities,
+            mesh,
+            materials,
+            diagnostics: Vec::new(),
+            solid_cache: OnceCell::new(),
+        }
     }
 
     /// The mesh as a lazily constructed half-edge [`Solid`].
@@ -757,13 +770,15 @@ pub(crate) fn place_wall_mesh(w: &WallIn, mut mesh: Mesh) -> Mesh {
     mesh
 }
 
-/// Everything a wall's solids are cut from: its inputs, end cuts, strip extensions, opening slots
-/// and the joins it reports.
+/// Everything a wall's solids are cut from: its inputs, end cuts, strip extensions, opening slots,
+/// attached roof clips, diagnostics, and the joins it reports.
 pub(crate) struct WallFrame {
     pub w: Rc<WallIn>,
     cuts: Vec<Cut>,
     ext: [f64; 2],
     pub slots: Vec<Slot>,
+    pub roofs: Vec<RoofClip>,
+    pub diagnostics: Vec<ModelDiagnostic>,
     joins: [Option<Join>; 2],
 }
 
@@ -785,7 +800,7 @@ impl WallFrame {
 }
 
 /// The frame of Wall `e`. Reads the wall's inputs, its joins, the inputs of every joined wall (so
-/// an edit to a joined wall reaches it) and its openings' params.
+/// an edit to a joined wall reaches it), its openings' params, and any attached roofs.
 pub(crate) fn wall_frame(cx: &Cx, e: &Entity) -> Option<WallFrame> {
     let db = cx.db;
     let w = db.get::<crate::query::WallInput>(&e.id).as_ref().clone()?;
@@ -823,16 +838,54 @@ pub(crate) fn wall_frame(cx: &Cx, e: &Entity) -> Option<WallFrame> {
             jout[k] = Some(if kind == 'L' { Join::L(other) } else { Join::T(other) });
         }
     }
-    let slots: Vec<Slot> = db
-        .input::<OpeningsOfInput>(&e.id)
-        .map(|ops| {
-            ops.iter()
-                .filter_map(|op| db.get::<OpeningParams>(op).as_ref().clone())
-                .map(|p| p.slot(&w))
-                .collect()
-        })
-        .unwrap_or_default();
-    Some(WallFrame { w, cuts, ext, slots, joins: jout })
+    let roofs = crate::roof_stair::wall_roof_clips(cx, e, &w);
+    let mut slots: Vec<Slot> = Vec::new();
+    let mut diagnostics: Vec<ModelDiagnostic> = Vec::new();
+    if let Some(ops) = db.input::<OpeningsOfInput>(&e.id) {
+        let full_plan = if roofs.is_empty() {
+            Vec::new()
+        } else {
+            wall_plan(&w, -w.t / 2.0, w.t / 2.0, ext, &cuts)
+        };
+        for op_id in ops.iter() {
+            let Some(p) = db.get::<OpeningParams>(op_id).as_ref().clone() else { continue };
+            let slot = p.slot(&w);
+            slots.push(slot);
+            if !roofs.is_empty() && full_plan.len() >= 3 {
+                let mut op_poly = mesh::clip_half_plane(&full_plan, -slot.s0, 1.0, 0.0);
+                op_poly = mesh::clip_half_plane(&op_poly, slot.s1, -1.0, 0.0);
+                if op_poly.len() >= 3 {
+                    let mut min_roof_z = f64::INFINITY;
+                    for pt in &op_poly {
+                        if let Some(rz) = roof_envelope_z(&roofs, pt[0], pt[1]) {
+                            min_roof_z = min_roof_z.min(rz);
+                        }
+                    }
+                    // Also sample midpoints/domain intersections across the opening span for valleys.
+                    for k in 0..=8 {
+                        let sm = slot.s0 + (slot.s1 - slot.s0) * (k as f64 / 8.0);
+                        for &lm in &[-w.t / 2.0, 0.0, w.t / 2.0] {
+                            if let Some(rz) = roof_envelope_z(&roofs, sm, lm) {
+                                min_roof_z = min_roof_z.min(rz);
+                            }
+                        }
+                    }
+                    if min_roof_z.is_finite() && slot.z1 > min_roof_z + 1e-6 {
+                        let op_name = cx.get(*op_id).map(|oe| entity_name(&oe)).unwrap_or_else(|| op_id.to_string());
+                        diagnostics.push(ModelDiagnostic {
+                            entity: op_name.clone(),
+                            rule: "arch.opening.roof_pierce".to_string(),
+                            message: format!(
+                                "diagnostic: Opening `{}` on Wall `{}` pierces attached roof underside (opening top {:.3} m exceeds roof underside {:.3} m)",
+                                op_name, w.name, slot.z1, min_roof_z
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Some(WallFrame { w, cuts, ext, slots, roofs, diagnostics, joins: jout })
 }
 
 /// The resolved material of each layer of `w` (`layer_material[i]`, else the finish product on
@@ -859,16 +912,33 @@ fn layer_materials(cx: &Cx, e: &Entity, w: &WallIn) -> Vec<(MaterialDef, Option<
         .collect()
 }
 
-/// The wall's solid and quantities: its plan strip clipped by the end cuts of its joins, extruded,
-/// minus its openings — one combined outer-skin mesh whose triangles carry the material of the
-/// layer they lie in (parts [`PartRole::WallLayer`]). Per-layer solids are built lazily by
-/// [`crate::query::WallLayers`].
+fn wall_u_value(w: &WallIn, mats: &[(MaterialDef, Option<EntityId>)]) -> Option<f64> {
+    if w.layers.is_empty() || w.layers.len() != mats.len() {
+        return None;
+    }
+    let mut resistance = 0.0;
+    for ((lt, _), (def, mat_id)) in w.layers.iter().zip(mats) {
+        (*mat_id)?;
+        let lambda = def.conductivity.filter(|&l| l > 0.0 && l.is_finite())?;
+        if !(*lt >= 0.0 && lt.is_finite()) {
+            return None;
+        }
+        resistance += lt / lambda;
+    }
+    Some(1.0 / (0.13 + resistance + 0.04))
+}
+
+/// The wall's solid and quantities: its plan strip clipped by the end cuts of its joins, extruded
+/// (and clipped to any attached roof underside envelope), minus its openings — one combined
+/// outer-skin mesh whose triangles carry the material of the layer they lie in
+/// (parts [`PartRole::WallLayer`]). Per-layer solids are built lazily by [`crate::query::WallLayers`].
 fn wall(cx: &Cx, e: &Entity) -> Option<Built> {
     let f = wall_frame(cx, e)?;
     let w = &f.w;
     let plan = f.plan(-w.t / 2.0, w.t / 2.0);
-    let (volume, mut local) = cut_prism(&plan, w.z0, w.h, &f.slots, true);
+    let (volume, mut local) = cut_prism_clipped(&plan, w.z0, w.h, &f.slots, &f.roofs, true);
     let mats = layer_materials(cx, e, w);
+    let u_value = wall_u_value(w, &mats);
     let mut layers = Vec::with_capacity(w.layers.len());
     let palette: Vec<MaterialDef>;
     if w.layers.len() == 1 {
@@ -880,7 +950,7 @@ fn wall(cx: &Cx, e: &Entity) -> Option<Built> {
     } else {
         for (i, &(lt, _)) in w.layers.iter().enumerate() {
             let (lo, hi) = f.layer_extent(i);
-            let (v, _) = cut_prism(&f.plan(lo, hi), w.z0, w.h, &f.slots, false);
+            let (v, _) = cut_prism_clipped(&f.plan(lo, hi), w.z0, w.h, &f.slots, &f.roofs, false);
             let (def, material_id) = &mats[i];
             let name = if material_id.is_some() { def.name.clone() } else { String::new() };
             layers.push(LayerGeom { material: name, material_id: *material_id, thickness: lt, volume: v });
@@ -913,8 +983,19 @@ fn wall(cx: &Cx, e: &Entity) -> Option<Built> {
         local.assign_parts(|i| (PartRole::WallLayer(tri_layer[i]), layer_mat[tri_layer[i]]));
         palette = pal;
     }
-    let geom = WallGeom { id: w.id, name: w.name.clone(), volume, thickness: w.t, side_area: volume / w.t, layers, joins: f.joins };
-    Some(Built::with_materials(e, Quantities::Wall(geom), place_wall_mesh(w, local), palette))
+    let geom = WallGeom {
+        id: w.id,
+        name: w.name.clone(),
+        volume,
+        thickness: w.t,
+        side_area: volume / w.t,
+        u_value,
+        layers,
+        joins: f.joins,
+    };
+    let mut built = Built::with_materials(e, Quantities::Wall(geom), place_wall_mesh(w, local), palette);
+    built.diagnostics = f.diagnostics;
+    Some(built)
 }
 
 /// One wall layer's own solid (an entry of [`crate::query::WallLayers`]).
@@ -934,8 +1015,8 @@ pub struct LayerSolid {
     pub mesh: Mesh,
 }
 
-/// The per-layer solids of Wall `id`: exact mitred prisms per layer minus the opening boxes, each
-/// a closed 2-manifold; their volumes sum to the wall volume.
+/// The per-layer solids of Wall `id`: exact mitred prisms per layer minus the opening boxes (and
+/// clipped to any attached roof envelope), each a closed 2-manifold; their volumes sum to the wall volume.
 pub(crate) fn wall_layers(cx: &Cx, id: EntityId) -> Option<Vec<LayerSolid>> {
     let e = cx.get(id).filter(|e| e.kind == "Wall")?;
     let f = wall_frame(cx, &e)?;
@@ -943,7 +1024,7 @@ pub(crate) fn wall_layers(cx: &Cx, id: EntityId) -> Option<Vec<LayerSolid>> {
     let mut out = Vec::with_capacity(f.w.layers.len());
     for (i, &(lt, _)) in f.w.layers.iter().enumerate() {
         let (lo, hi) = f.layer_extent(i);
-        let (volume, local) = cut_prism(&f.plan(lo, hi), f.w.z0, f.w.h, &f.slots, true);
+        let (volume, local) = cut_prism_clipped(&f.plan(lo, hi), f.w.z0, f.w.h, &f.slots, &f.roofs, true);
         let mut mesh = place_wall_mesh(&f.w, local);
         mesh.set_single_part(PartRole::WallLayer(i), 0);
         let (material, material_id) = mats[i].clone();

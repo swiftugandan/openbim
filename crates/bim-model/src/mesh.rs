@@ -241,6 +241,404 @@ fn merge_levels(mut v: Vec<f64>) -> Vec<f64> {
     out
 }
 
+/// One mitred roof plane in local plan coordinates `(s, l)`: active where every half-plane
+/// `[c, ns, nl]` in `domain` satisfies `c + ns·s + nl·l ≥ 0`, with underside elevation
+/// `z(s, l) = z_c + dz_ds·s + dz_dl·l`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoofPlaneClip {
+    pub z_c: f64,
+    pub dz_ds: f64,
+    pub dz_dl: f64,
+    pub domain: Vec<[f64; 3]>,
+}
+
+impl RoofPlaneClip {
+    #[inline]
+    pub fn eval(&self, s: f64, l: f64) -> f64 {
+        self.z_c + self.dz_ds * s + self.dz_dl * l
+    }
+
+    #[inline]
+    pub fn domain_margin(&self, s: f64, l: f64) -> f64 {
+        self.domain
+            .iter()
+            .map(|&[c, ns, nl]| {
+                let len = ns.hypot(nl).max(1e-15);
+                (c + ns * s + nl * l) / len
+            })
+            .fold(f64::INFINITY, f64::min)
+    }
+}
+
+/// One attached `Roof`'s piecewise-linear underside envelope, partitioned into mitred [`RoofPlaneClip`]s.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoofClip {
+    pub planes: Vec<RoofPlaneClip>,
+}
+
+impl RoofClip {
+    /// Underside elevation of this roof at `(s, l)`.
+    pub fn eval(&self, s: f64, l: f64) -> Option<f64> {
+        if self.planes.is_empty() {
+            return None;
+        }
+        let mut best_in: Option<f64> = None;
+        let mut fallback: Option<(f64, f64)> = None;
+        for p in &self.planes {
+            let z = p.eval(s, l);
+            if !z.is_finite() {
+                continue;
+            }
+            let m = p.domain_margin(s, l);
+            if m >= -1e-9 {
+                best_in = Some(best_in.map_or(z, |b| b.min(z)));
+            }
+            if fallback.map_or(true, |(bm, _)| m > bm) {
+                fallback = Some((m, z));
+            }
+        }
+        best_in.or_else(|| fallback.map(|(_, z)| z))
+    }
+}
+
+/// Minimum underside elevation across all attached `roofs` at `(s, l)`.
+pub fn roof_envelope_z(roofs: &[RoofClip], s: f64, l: f64) -> Option<f64> {
+    roofs.iter().filter_map(|r| r.eval(s, l)).reduce(f64::min)
+}
+
+/// Signed area and area-centroid of a 2D polygon ring.
+pub fn polygon_area_centroid(poly: &[[f64; 2]]) -> (f64, [f64; 2]) {
+    let n = poly.len();
+    let (mut a2, mut cx, mut cy) = (0.0, 0.0, 0.0);
+    for i in 0..n {
+        let (p, q) = (poly[i], poly[(i + 1) % n]);
+        let cross = p[0] * q[1] - q[0] * p[1];
+        a2 += cross;
+        cx += (p[0] + q[0]) * cross;
+        cy += (p[1] + q[1]) * cross;
+    }
+    let area = a2 / 2.0;
+    if area.abs() <= 1e-18 {
+        let m = n.max(1) as f64;
+        let sx = poly.iter().map(|p| p[0]).sum::<f64>() / m;
+        let sy = poly.iter().map(|p| p[1]).sum::<f64>() / m;
+        return (0.0, [sx, sy]);
+    }
+    (area, [cx / (3.0 * a2), cy / (3.0 * a2)])
+}
+
+/// Like [`cut_prism`], additionally clipping each vertical cell at
+/// `z_top(s, l) = min(z0 + h, min_k roof_underside_k(s, l))` directly inside the convex 2D+z
+/// cell complex without general 3D CSG booleans.
+pub fn cut_prism_clipped(
+    poly: &[[f64; 2]],
+    z0: f64,
+    h: f64,
+    slots: &[Slot],
+    roofs: &[RoofClip],
+    with_mesh: bool,
+) -> (f64, Mesh) {
+    if roofs.is_empty() || roofs.iter().all(|r| r.planes.is_empty()) {
+        return cut_prism(poly, z0, h, slots, with_mesh);
+    }
+    use std::collections::HashMap;
+
+    let mut mesh = Mesh::default();
+    let poly = dedup_ring(poly.to_vec());
+    if poly.len() < 3 || !(h > 0.0) || !(ring_area(&poly) > 0.0) {
+        return (0.0, mesh);
+    }
+    let z1 = z0 + h;
+    let smin = poly.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+    let smax = poly.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
+
+    let slots: Vec<Slot> = slots
+        .iter()
+        .filter(|b| b.s0.is_finite() && b.s1.is_finite() && b.z0.is_finite() && b.z1.is_finite())
+        .map(|b| Slot { s0: b.s0.max(smin), s1: b.s1.min(smax), z0: b.z0.max(z0), z1: b.z1.min(z1) })
+        .filter(|b| b.s1 - b.s0 > SNAP && b.z1 - b.z0 > SNAP)
+        .collect();
+
+    let mut zs = vec![z0, z1];
+    for b in &slots {
+        if b.z0 - z0 > SNAP && z1 - b.z0 > SNAP {
+            zs.push(b.z0);
+        }
+        if b.z1 - z0 > SNAP && z1 - b.z1 > SNAP {
+            zs.push(b.z1);
+        }
+    }
+    let zs = merge_levels(zs);
+    let nz = zs.len() - 1;
+
+    // Collect normalized canonical 2D cut lines `c + ns*s + nl*l = 0`.
+    let mut lines: Vec<[f64; 3]> = Vec::new();
+    let mut push_line = |mut c: f64, mut ns: f64, mut nl: f64| {
+        if !(c.is_finite() && ns.is_finite() && nl.is_finite()) {
+            return;
+        }
+        let len = ns.hypot(nl);
+        if !(len > 1e-12) {
+            return;
+        }
+        c /= len;
+        ns /= len;
+        nl /= len;
+        if ns < -1e-12 || (ns.abs() <= 1e-12 && nl < 0.0) {
+            c = -c;
+            ns = -ns;
+            nl = -nl;
+        }
+        let dup = lines.iter().any(|&[oc, ons, onl]| {
+            (ns - ons).abs() <= 1e-9 && (nl - onl).abs() <= 1e-9 && (c - oc).abs() <= SNAP
+        });
+        if !dup {
+            lines.push([c, ns, nl]);
+        }
+    };
+
+    for sc in merge_levels(slots.iter().flat_map(|b| [b.s0, b.s1]).collect()) {
+        if sc - smin > SNAP && smax - sc > SNAP {
+            let snapped = poly.iter().map(|p| p[0]).find(|&s| (s - sc).abs() <= SNAP).unwrap_or(sc);
+            push_line(-snapped, 1.0, 0.0);
+        }
+    }
+    for r in roofs {
+        for p in &r.planes {
+            for &[c, ns, nl] in &p.domain {
+                push_line(c, ns, nl);
+            }
+            for &z_lvl in &zs {
+                push_line(p.z_c - z_lvl, p.dz_ds, p.dz_dl);
+            }
+        }
+    }
+    for i in 0..roofs.len() {
+        for j in (i + 1)..roofs.len() {
+            for p1 in &roofs[i].planes {
+                for p2 in &roofs[j].planes {
+                    push_line(p1.z_c - p2.z_c, p1.dz_ds - p2.dz_ds, p1.dz_dl - p2.dz_dl);
+                }
+            }
+        }
+    }
+
+    // Subdivide `poly` into convex 2D cells across all cut lines.
+    let mut raw_cells: Vec<Vec<[f64; 2]>> = vec![poly];
+    for &[c, ns, nl] in &lines {
+        let mut next: Vec<Vec<[f64; 2]>> = Vec::with_capacity(raw_cells.len() + 2);
+        for cell in raw_cells {
+            let mut fmin = f64::INFINITY;
+            let mut fmax = f64::NEG_INFINITY;
+            for &v in &cell {
+                let fv = c + ns * v[0] + nl * v[1];
+                fmin = fmin.min(fv);
+                fmax = fmax.max(fv);
+            }
+            if fmin < -SNAP && fmax > SNAP {
+                let pos = clip_half_plane(&cell, c, ns, nl);
+                let neg = clip_half_plane(&cell, -c, -ns, -nl);
+                let pos_ok = pos.len() >= 3 && ring_area(&pos) > 1e-13;
+                let neg_ok = neg.len() >= 3 && ring_area(&neg) > 1e-13;
+                if pos_ok && neg_ok {
+                    next.push(pos);
+                    next.push(neg);
+                } else {
+                    next.push(cell);
+                }
+            } else {
+                next.push(cell);
+            }
+        }
+        raw_cells = next;
+    }
+
+    // Canonicalize 2D vertices within SNAP and conform shared edges so zero T-junctions exist.
+    let mut q: Vec<[f64; 2]> = Vec::new();
+    let mut intern_2d = |pt: [f64; 2]| -> usize {
+        if let Some(idx) = q.iter().position(|&o| (o[0] - pt[0]).hypot(o[1] - pt[1]) <= SNAP) {
+            idx
+        } else {
+            q.push(pt);
+            q.len() - 1
+        }
+    };
+    let mut indexed_cells: Vec<Vec<usize>> = Vec::with_capacity(raw_cells.len());
+    for cell in &raw_cells {
+        let mut idx: Vec<usize> = Vec::with_capacity(cell.len());
+        for &pt in cell {
+            let id = intern_2d(pt);
+            if idx.last().copied() != Some(id) {
+                idx.push(id);
+            }
+        }
+        while idx.len() > 1 && idx.first() == idx.last() {
+            idx.pop();
+        }
+        if idx.len() >= 3 {
+            indexed_cells.push(idx);
+        }
+    }
+
+    let mut pieces: Vec<Vec<usize>> = Vec::with_capacity(indexed_cells.len());
+    let mut areas: Vec<f64> = Vec::with_capacity(indexed_cells.len());
+    let mut centroids: Vec<[f64; 2]> = Vec::with_capacity(indexed_cells.len());
+    for cell in indexed_cells {
+        let mut refined: Vec<usize> = Vec::with_capacity(cell.len() + 2);
+        for e in 0..cell.len() {
+            let (u, v) = (cell[e], cell[(e + 1) % cell.len()]);
+            refined.push(u);
+            let (a, b) = (q[u], q[v]);
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let len2 = dx * dx + dy * dy;
+            if len2 <= SNAP * SNAP {
+                continue;
+            }
+            let mut mids: Vec<(f64, usize)> = Vec::new();
+            for (w, &pw) in q.iter().enumerate() {
+                if w == u || w == v {
+                    continue;
+                }
+                let t = ((pw[0] - a[0]) * dx + (pw[1] - a[1]) * dy) / len2;
+                if t > 0.0 && t < 1.0 {
+                    let proj = [a[0] + t * dx, a[1] + t * dy];
+                    if (pw[0] - proj[0]).hypot(pw[1] - proj[1]) <= SNAP {
+                        mids.push((t, w));
+                    }
+                }
+            }
+            mids.sort_by(|x, y| x.0.total_cmp(&y.0));
+            for (_, w) in mids {
+                if refined.last().copied() != Some(w) && w != v {
+                    refined.push(w);
+                }
+            }
+        }
+        while refined.len() > 1 && refined.first() == refined.last() {
+            refined.pop();
+        }
+        if refined.len() < 3 {
+            continue;
+        }
+        let ring_pts: Vec<[f64; 2]> = refined.iter().map(|&i| q[i]).collect();
+        let (area, centroid) = polygon_area_centroid(&ring_pts);
+        if area > 1e-13 {
+            pieces.push(refined);
+            areas.push(area);
+            centroids.push(centroid);
+        }
+    }
+
+    let ncells = pieces.len();
+    if ncells == 0 {
+        return (0.0, mesh);
+    }
+
+    let mut solid = vec![vec![false; nz]; ncells];
+    let mut volume = 0.0;
+    for j in 0..ncells {
+        let c = centroids[j];
+        let z_ceil_c = roof_envelope_z(roofs, c[0], c[1]).unwrap_or(z1).clamp(z0, z1);
+        for k in 0..nz {
+            let zm = 0.5 * (zs[k] + zs[k + 1]);
+            let in_slot = slots.iter().any(|b| b.s0 <= c[0] && c[0] <= b.s1 && b.z0 <= zm && zm <= b.z1);
+            if !in_slot && z_ceil_c - zs[k] > SNAP {
+                solid[j][k] = true;
+                let z_top = z_ceil_c.min(zs[k + 1]);
+                volume += areas[j] * (z_top - zs[k]).max(0.0);
+            }
+        }
+    }
+    if !with_mesh || !(volume > 0.0) {
+        return (volume, mesh);
+    }
+
+    // Per-2D-vertex roof ceiling clamped to [z0, z1] and snapped to any level within SNAP.
+    let cap: Vec<f64> = q
+        .iter()
+        .map(|&pt| {
+            let raw = roof_envelope_z(roofs, pt[0], pt[1]).unwrap_or(z1).clamp(z0, z1);
+            zs.iter().copied().find(|&z| (raw - z).abs() <= SNAP).unwrap_or(raw)
+        })
+        .collect();
+
+    let mut vid = vec![vec![u32::MAX; nz + 1]; q.len()];
+    let mut cap_vid = vec![u32::MAX; q.len()];
+    let mut vertex = |mesh: &mut Mesh, i: usize, k: usize| -> u32 {
+        if zs[k] >= cap[i] - 1e-12 {
+            if cap_vid[i] == u32::MAX {
+                mesh.positions.push(Point3::new(q[i][0], q[i][1], cap[i]));
+                cap_vid[i] = (mesh.positions.len() - 1) as u32;
+            }
+            cap_vid[i]
+        } else {
+            if vid[i][k] == u32::MAX {
+                mesh.positions.push(Point3::new(q[i][0], q[i][1], zs[k]));
+                vid[i][k] = (mesh.positions.len() - 1) as u32;
+            }
+            vid[i][k]
+        }
+    };
+
+    let mut edge_owner: HashMap<(usize, usize), usize> = HashMap::new();
+    for (j, idx) in pieces.iter().enumerate() {
+        for e in 0..idx.len() {
+            edge_owner.insert((idx[e], idx[(e + 1) % idx.len()]), j);
+        }
+    }
+
+    let is_solid = |j: usize, k: isize| k >= 0 && (k as usize) < nz && solid[j][k as usize];
+    for j in 0..ncells {
+        let idx = &pieces[j];
+        // Horizontal and sloped cap faces where the cell below and the cell above differ.
+        for k in 0..=nz {
+            let (below, above) = (is_solid(j, k as isize - 1), is_solid(j, k as isize));
+            if below == above {
+                continue;
+            }
+            let ring_vids: Vec<u32> = idx.iter().map(|&i| vertex(&mut mesh, i, k)).collect();
+            let m = ring_vids.len() as f64;
+            let (mut cs, mut cl, mut cz) = (0.0, 0.0, 0.0);
+            for &vi in &ring_vids {
+                let p = mesh.positions[vi as usize];
+                cs += p.x;
+                cl += p.y;
+                cz += p.z;
+            }
+            mesh.positions.push(Point3::new(cs / m, cl / m, cz / m));
+            let centre = (mesh.positions.len() - 1) as u32;
+            for e in 0..ring_vids.len() {
+                let a = ring_vids[e];
+                let b = ring_vids[(e + 1) % ring_vids.len()];
+                if a != b {
+                    mesh.triangles.push(if below { [centre, a, b] } else { [centre, b, a] });
+                }
+            }
+        }
+        // Vertical faces on the piece's edges.
+        for e in 0..idx.len() {
+            let (ia, ib) = (idx[e], idx[(e + 1) % idx.len()]);
+            let neighbour = edge_owner.get(&(ib, ia)).copied();
+            for k in 0..nz {
+                if !solid[j][k] || neighbour.is_some_and(|o| solid[o][k]) {
+                    continue;
+                }
+                let a0 = vertex(&mut mesh, ia, k);
+                let b0 = vertex(&mut mesh, ib, k);
+                let b1 = vertex(&mut mesh, ib, k + 1);
+                let a1 = vertex(&mut mesh, ia, k + 1);
+                if a0 != b0 && b0 != b1 && a0 != b1 {
+                    mesh.triangles.push([a0, b0, b1]);
+                }
+                if a0 != b1 && b1 != a1 && a0 != a1 {
+                    mesh.triangles.push([a0, b1, a1]);
+                }
+            }
+        }
+    }
+    (volume, mesh)
+}
+
 /// The prism over the convex counter-clockwise polygon `poly` (plan coordinates `(s, l)`) from
 /// `z0` up by `h`, minus every [`Slot`]. Returns the exact volume and, when `with_mesh`, the
 /// closed outward-oriented boundary mesh with vertices `(s, l, z)` (empty when nothing is left).

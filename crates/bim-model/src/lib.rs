@@ -83,11 +83,23 @@ use bim_doc::{Document, Entity, EntityId, Value};
 
 pub use build::{Built, LayerSolid, OpeningIn, Quantities, WallIn, WallJoins};
 pub use material::{MaterialDef, MaterialTable, PartRange, PartRole};
-pub use mesh::{box_union, cut_prism, Aabb, Mesh, Slot};
+pub use mesh::{box_union, cut_prism, cut_prism_clipped, Aabb, Mesh, RoofClip, RoofPlaneClip, Slot};
 pub use session::{RecomputeStats, Session};
 
 /// Endpoint coincidence tolerance for wall joins (spec/schema.md).
 pub const JOIN_TOL: f64 = 1e-6;
+
+/// A non-fatal geometry diagnostic emitted during compilation (e.g. an `Opening` whose top
+/// pierces an attached `Roof` underside).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelDiagnostic {
+    /// `_name` (else id) of the entity.
+    pub entity: String,
+    /// Rule identifier (e.g. `"arch.opening.roof_pierce"`).
+    pub rule: String,
+    /// Human-readable message.
+    pub message: String,
+}
 
 /// One building element's solid.
 #[derive(Debug, Clone, PartialEq)]
@@ -138,6 +150,8 @@ pub struct WallGeom {
     pub thickness: f64,
     /// Area of the section by the vertical plane through the centreline (= volume / thickness).
     pub side_area: f64,
+    /// Thermal transmittance `1 / (0.13 + Σ tᵢ/λᵢ + 0.04)` when every layer has `λᵢ > 0`.
+    pub u_value: Option<f64>,
     /// Layers in WallType order (left side first, looking from (x1,y1) to (x2,y2)).
     pub layers: Vec<LayerGeom>,
     /// Joins at the (x1,y1) end and the (x2,y2) end.
@@ -212,6 +226,8 @@ pub struct Model {
     pub curtain_walls: Vec<CurtainWallGeom>,
     /// Every valid roof, sorted by name.
     pub roofs: Vec<RoofGeom>,
+    /// Non-fatal compilation diagnostics (e.g. an Opening piercing an attached Roof plane).
+    pub diagnostics: Vec<ModelDiagnostic>,
 }
 
 impl Default for Model {
@@ -224,6 +240,7 @@ impl Default for Model {
             stairs: Vec::new(),
             curtain_walls: Vec::new(),
             roofs: Vec::new(),
+            diagnostics: Vec::new(),
         }
     }
 }

@@ -1180,3 +1180,126 @@ fn site_terrain_foundations_and_material_precedence() {
     assert_eq!(gltf::model_to_gltf(&m), gltf::model_to_gltf(&Model::compile(&b.0)));
 }
 
+#[test]
+fn top_attach_gable_and_eave_walls_preserve_layers_joins_u_values_and_emit_pierce_diagnostics() {
+    let mut b = B::new();
+    b.add("L1", "Level", &[("elevation", n(0.0))]);
+    b.add("MB", "Material", &[("name", t("brick")), ("conductivity", n(0.7))]);
+    b.add("MI", "Material", &[("name", t("insulation")), ("conductivity", n(0.04))]);
+    b.add(
+        "WT",
+        "WallType",
+        &[("layer_thickness", nl(&[0.1, 0.1])), ("layer_material", Value::List(vec![r("MB"), r("MI")]))],
+    );
+    b.add("R", "Roof", &[("level", r("L1")), ("fascia_depth", n(0.0)), ("soffit_width", n(0.0)), ("gutter", Value::Bool(false))]);
+    b.add(
+        "RPA",
+        "RoofPlane",
+        &[("roof", r("R")), ("boundary", nl(&[-0.5, -0.5, 3.0, -0.5, 3.0, 6.5, -0.5, 6.5])), ("slope", n(0.5)), ("angle", n(0.0)), ("thickness", n(0.15)), ("base", n(2.25))],
+    );
+    b.add(
+        "RPB",
+        "RoofPlane",
+        &[("roof", r("R")), ("boundary", nl(&[6.5, -0.5, 6.5, 6.5, 3.0, 6.5, 3.0, -0.5])), ("slope", n(0.5)), ("angle", n(std::f64::consts::PI)), ("thickness", n(0.15)), ("base", n(2.25))],
+    );
+
+    let attach = Value::List(vec![r("R")]);
+    // Closed 4-wall L-joined box clipped to the gable roof, plus an unattached flat wall.
+    b.add("WS", "Wall", &[("level", r("L1")), ("type", r("WT")), ("x1", n(0.0)), ("y1", n(0.0)), ("x2", n(6.0)), ("y2", n(0.0)), ("height", n(5.0)), ("top_attach", attach.clone())]);
+    b.add("WE", "Wall", &[("level", r("L1")), ("type", r("WT")), ("x1", n(6.0)), ("y1", n(0.0)), ("x2", n(6.0)), ("y2", n(6.0)), ("height", n(5.0)), ("top_attach", attach.clone())]);
+    b.add("WN", "Wall", &[("level", r("L1")), ("type", r("WT")), ("x1", n(6.0)), ("y1", n(6.0)), ("x2", n(0.0)), ("y2", n(6.0)), ("height", n(5.0)), ("top_attach", attach.clone())]);
+    b.add("WW", "Wall", &[("level", r("L1")), ("type", r("WT")), ("x1", n(0.0)), ("y1", n(6.0)), ("x2", n(0.0)), ("y2", n(0.0)), ("height", n(5.0)), ("top_attach", attach)]);
+    b.add("WFLAT", "Wall", &[("level", r("L1")), ("type", r("WT")), ("x1", n(0.0)), ("y1", n(15.0)), ("x2", n(6.0)), ("y2", n(15.0)), ("height", n(3.0))]);
+
+    // Safe opening on WS, roof-piercing opening on WN.
+    b.add("OP_OK", "Opening", &[("host", r("WS")), ("kind", t("window")), ("offset", n(2.0)), ("sill", n(0.8)), ("width", n(1.0)), ("height", n(1.0))]);
+    b.add("OP_PIERCE", "Opening", &[("host", r("WN")), ("kind", t("window")), ("offset", n(0.2)), ("sill", n(2.0)), ("width", n(0.8)), ("height", n(1.2))]);
+
+    let s = Session::from_document(&b.0);
+    let m = s.model();
+
+    let expected_u = 1.0 / (0.13 + 0.1 / 0.7 + 0.1 / 0.04 + 0.04);
+    for wid in ["WS", "WE", "WN", "WW"] {
+        let wg = m.walls.iter().find(|w| w.name == wid).unwrap();
+        assert!(wg.joins[0].is_some() && wg.joins[1].is_some(), "{wid} L-joins preserved");
+        assert!((wg.u_value.unwrap() - expected_u).abs() < 1e-12);
+        let el = m.elements.iter().find(|e| e.name == wid).unwrap();
+        assert!(el.mesh.is_closed(), "{wid} mesh not closed");
+        assert!(el.mesh.to_solid().is_closed_manifold(), "{wid} not 2-manifold");
+
+        let layers = s.wall_layers(wid).unwrap();
+        assert_eq!(layers.len(), 2);
+        for ls in layers.iter() {
+            assert!(ls.mesh.is_closed() && ls.mesh.to_solid().is_closed_manifold(), "{wid} layer {}", ls.index);
+        }
+        let sum_l: f64 = layers.iter().map(|l| l.volume).sum();
+        assert!((sum_l - wg.volume).abs() < 1e-9, "{wid}: sum {sum_l} vs {}", wg.volume);
+    }
+    let wflat = m.walls.iter().find(|w| w.name == "WFLAT").unwrap();
+    assert_eq!(wflat.u_value, m.walls.iter().find(|w| w.name == "WS").unwrap().u_value);
+
+    assert_eq!(m.diagnostics.len(), 1);
+    assert_eq!(m.diagnostics[0].entity, "OP_PIERCE");
+    assert!(m.diagnostics[0].message.contains("pierces") && m.diagnostics[0].message.contains("exceeds"));
+
+    // Clipped walls do not hard-clash with the roof planes (only OP_PIERCE's window frame sticks through).
+    let clashes = clash::clash(&b.0, &m, 0.0);
+    for c in &clashes.hard {
+        assert!(!(c.a.starts_with('W') && c.b.starts_with("RP")), "unexpected wall-roof clash: {c:?}");
+        assert!(!(c.b.starts_with('W') && c.a.starts_with("RP")), "unexpected wall-roof clash: {c:?}");
+    }
+}
+
+#[test]
+fn mitred_roofs_stairs_railings_gltf_nodes_and_incremental_dependencies() {
+    let mut b = B::new();
+    b.add("L1", "Level", &[("elevation", n(0.0))]);
+    b.add("L2", "Level", &[("elevation", n(2.8))]);
+
+    // Hip roof with fascia, soffit, and gutter.
+    b.add("RH", "Roof", &[("level", r("L1")), ("fascia_depth", n(0.2)), ("soffit_width", n(0.25)), ("gutter", Value::Bool(true))]);
+    let rect = nl(&[0.0, 0.0, 4.0, 0.0, 4.0, 4.0, 0.0, 4.0]);
+    b.add("HW", "RoofPlane", &[("roof", r("RH")), ("boundary", rect.clone()), ("slope", n(0.5)), ("angle", n(0.0)), ("thickness", n(0.15)), ("base", n(2.5))]);
+    b.add("HE", "RoofPlane", &[("roof", r("RH")), ("boundary", nl(&[4.0, 4.0, 0.0, 4.0, 0.0, 0.0, 4.0, 0.0])), ("slope", n(0.5)), ("angle", n(std::f64::consts::PI)), ("thickness", n(0.15)), ("base", n(2.5))]);
+    b.add("HS", "RoofPlane", &[("roof", r("RH")), ("boundary", rect), ("slope", n(0.5)), ("angle", n(std::f64::consts::FRAC_PI_2)), ("thickness", n(0.15)), ("base", n(2.5))]);
+    b.add("HN", "RoofPlane", &[("roof", r("RH")), ("boundary", nl(&[0.0, 4.0, 0.0, 0.0, 4.0, 0.0, 4.0, 4.0])), ("slope", n(0.5)), ("angle", n(-std::f64::consts::FRAC_PI_2)), ("thickness", n(0.15)), ("base", n(2.5))]);
+
+    // Multi-flight stair + landing + stair railing + 3D polyline path railing.
+    b.add("ST", "Stair", &[("base", r("L1")), ("top", r("L2")), ("structure", t("open_riser")), ("waist_thickness", n(0.18))]);
+    b.add("FL1", "StairFlight", &[("stair", r("ST")), ("x", n(10.0)), ("y", n(0.0)), ("angle", n(0.0)), ("width", n(1.0)), ("riser_count", n(8.0)), ("tread", n(0.28))]);
+    b.add("LND", "StairLanding", &[("stair", r("ST")), ("boundary", nl(&[12.24, -0.5, 13.44, -0.5, 13.44, 0.5, 12.24, 0.5])), ("elevation", n(1.4)), ("thickness", n(0.18))]);
+    b.add("FL2", "StairFlight", &[("stair", r("ST")), ("x", n(13.44)), ("y", n(0.0)), ("z", n(1.4)), ("angle", n(0.0)), ("width", n(1.0)), ("riser_count", n(8.0)), ("tread", n(0.28))]);
+    b.add("RLS", "Railing", &[("stair", r("ST")), ("side", t("both")), ("height", n(1.0))]);
+    b.add("RLP", "Railing", &[("level", r("L2")), ("path", nl(&[20.0, 0.0, 0.0, 23.0, 0.0, 0.0, 23.0, 2.0, 0.0])), ("height", n(1.0)), ("post_spacing", n(1.0))]);
+
+    let mut s = Session::from_document(&b.0);
+    let m = s.model();
+
+    let rg = m.roofs.iter().find(|r| r.name == "RH").unwrap();
+    assert!((rg.volume - 16.0 * 0.15).abs() < 1e-9);
+    for pid in ["HW", "HE", "HS", "HN", "FL1", "FL2", "LND", "RLS", "RLP"] {
+        let el = m.elements.iter().find(|e| e.name == pid).unwrap();
+        assert!(el.mesh.is_closed(), "{pid} mesh not closed");
+    }
+    let hw = m.elements.iter().find(|e| e.name == "HW").unwrap();
+    let roles: Vec<PartRole> = hw.mesh.parts.iter().map(|p| p.role).collect();
+    assert!(roles.contains(&PartRole::RoofCover) && roles.contains(&PartRole::Fascia) && roles.contains(&PartRole::Soffit) && roles.contains(&PartRole::Gutter));
+
+    let rls = m.elements.iter().find(|e| e.name == "RLS").unwrap();
+    assert_eq!(rls.mesh.parts[0].role, PartRole::Railing);
+
+    let clashes = clash::clash(&b.0, &m, 0.0);
+    assert!(clashes.hard.is_empty(), "expected zero hard clashes, got {:?}", clashes.hard);
+
+    let gltf_json = gltf::model_to_gltf(&m);
+    for id in ["HW", "FL1", "LND", "RLS", "RLP"] {
+        assert!(gltf_json.contains(&format!("\"id\":\"{id}\"")), "missing extras.id for {id}");
+    }
+
+    // Incremental Session propagation: editing Stair.structure recomputes FL1, FL2, ST (and RLS reads ST).
+    let stats = s.apply(vec![Op::Set { id: EntityId::derive("ST"), key: "structure".into(), value: t("waist_slab") }]);
+    assert!(stats.solids.contains(&"FL1".to_string()) && stats.solids.contains(&"FL2".to_string()) && stats.solids.contains(&"RLS".to_string()));
+    assert!(!stats.solids.contains(&"HW".to_string()) && !stats.solids.contains(&"RLP".to_string()));
+}
+
+

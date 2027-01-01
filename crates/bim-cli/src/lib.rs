@@ -146,7 +146,7 @@ impl std::error::Error for CliError {}
 /// messages to `err`, and returns the process exit code. Never panics: a panic inside a command is
 /// reported as an internal error (exit 3).
 pub fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
-    let code = match guard(|| dispatch(args, out)) {
+    let code = match guard(|| dispatch(args, out, err)) {
         Ok(code) => code,
         Err(error) => {
             report(err, &error);
@@ -163,7 +163,7 @@ pub fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     }
 }
 
-fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliError> {
+fn dispatch(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> Result<u8, CliError> {
     let Some((command, operands)) = args.split_first() else {
         return Err(CliError::Usage("no command given".to_string()));
     };
@@ -178,9 +178,9 @@ fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliError> {
         Some("diff") => commands::diff(operands, out),
         Some("plugin") => commands::plugin(operands, out),
         Some("sync") => commands::sync(operands, out),
-        Some("solve") => engines::solve(operands, out),
+        Some("solve") => engines::solve(operands, out, err),
         Some("clash") => clash::clash_command(operands, out),
-        Some("export") => geometry::export(operands, out),
+        Some("export") => geometry::export(operands, out, err),
         Some("sheet") => sheet::sheet(operands, out),
         Some("bcf") => bcf::bcf(operands, out),
         Some("sketch") => commands::sketch(operands, out),

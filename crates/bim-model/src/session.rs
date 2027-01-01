@@ -17,8 +17,9 @@ use crate::drawing::{self, ViewQuery};
 use crate::material::MaterialTable;
 use crate::query::{
     extension_geometries, DimensionsForInput, ElementIdsInput, ElementSolid, EntitySet,
-    ExtensionGeometries, IsDefinitionShapeInput, OpeningsOfInput, Record, SlabOpeningsOfInput,
-    SolidIdsInput, WallJoinsOfInput, WallLayers, DRAWN_KINDS, ELEMENT_KINDS,
+    ExtensionGeometries, IsDefinitionShapeInput, OpeningsOfInput, Record, RoofPlanesOfInput,
+    SlabOpeningsOfInput, SolidIdsInput, StairFlightsOfInput, StairLandingsOfInput, WallJoinsOfInput,
+    WallLayers, DRAWN_KINDS, ELEMENT_KINDS,
 };
 use crate::{entity_name, Element, Model, WallJoins};
 
@@ -40,6 +41,9 @@ struct EntityMeta {
     kind: String,
     opening_host: Option<EntityId>,
     slab_opening_host: Option<EntityId>,
+    roof_plane_roof: Option<EntityId>,
+    flight_stair: Option<EntityId>,
+    landing_stair: Option<EntityId>,
     dim_view: Option<String>,
     comp_def_shape: Option<EntityId>,
 }
@@ -52,6 +56,20 @@ impl EntityMeta {
         };
         let opening_host = if e.kind == "Opening" { host } else { None };
         let slab_opening_host = if e.kind == "SlabOpening" { host } else { None };
+        let roof_plane_roof = if e.kind == "RoofPlane" {
+            match e.props.get("roof") {
+                Some(Value::Ref(r)) => Some(*r),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let stair_ref = match e.props.get("stair") {
+            Some(Value::Ref(s)) => Some(*s),
+            _ => None,
+        };
+        let flight_stair = if e.kind == "StairFlight" { stair_ref } else { None };
+        let landing_stair = if e.kind == "StairLanding" { stair_ref } else { None };
         let dim_view = if e.kind == "Dimension" {
             match e.props.get("view") {
                 Some(Value::Text(v)) => Some(v.clone()),
@@ -68,7 +86,17 @@ impl EntityMeta {
         } else {
             None
         };
-        Self { name: entity_name(e), kind: e.kind.clone(), opening_host, slab_opening_host, dim_view, comp_def_shape }
+        Self {
+            name: entity_name(e),
+            kind: e.kind.clone(),
+            opening_host,
+            slab_opening_host,
+            roof_plane_roof,
+            flight_stair,
+            landing_stair,
+            dim_view,
+            comp_def_shape,
+        }
     }
 }
 
@@ -408,6 +436,9 @@ pub struct Session {
     by_kind: BTreeMap<String, BTreeSet<(String, EntityId)>>,
     openings: HashMap<EntityId, BTreeSet<(String, EntityId)>>,
     slab_openings: HashMap<EntityId, BTreeSet<(String, EntityId)>>,
+    roof_planes: HashMap<EntityId, BTreeSet<(String, EntityId)>>,
+    stair_flights: HashMap<EntityId, BTreeSet<(String, EntityId)>>,
+    stair_landings: HashMap<EntityId, BTreeSet<(String, EntityId)>>,
     dimensions: HashMap<String, BTreeSet<(String, EntityId)>>,
     def_shapes: HashMap<EntityId, usize>,
     /// Incrementally maintained wall plan dependencies and spatial join index.
@@ -451,6 +482,9 @@ impl Session {
             by_kind: BTreeMap::new(),
             openings: HashMap::new(),
             slab_openings: HashMap::new(),
+            roof_planes: HashMap::new(),
+            stair_flights: HashMap::new(),
+            stair_landings: HashMap::new(),
             dimensions: HashMap::new(),
             def_shapes: HashMap::new(),
             wall_deps: WallDeps::default(),
@@ -586,6 +620,9 @@ impl Session {
         }
         let mut dirty_openings: HashSet<EntityId> = HashSet::new();
         let mut dirty_slab_openings: HashSet<EntityId> = HashSet::new();
+        let mut dirty_roof_planes: HashSet<EntityId> = HashSet::new();
+        let mut dirty_stair_flights: HashSet<EntityId> = HashSet::new();
+        let mut dirty_stair_landings: HashSet<EntityId> = HashSet::new();
         let mut dirty_dims: HashSet<String> = HashSet::new();
         let mut dirty_def_shapes: HashSet<EntityId> = HashSet::new();
         let mut dirty_walls: HashSet<EntityId> = HashSet::new();
@@ -627,6 +664,33 @@ impl Session {
                     }
                     dirty_slab_openings.insert(h);
                 }
+                if let Some(r) = old.roof_plane_roof {
+                    if let Some(set) = self.roof_planes.get_mut(&r) {
+                        set.remove(&(old.name.clone(), id));
+                        if set.is_empty() {
+                            self.roof_planes.remove(&r);
+                        }
+                    }
+                    dirty_roof_planes.insert(r);
+                }
+                if let Some(s) = old.flight_stair {
+                    if let Some(set) = self.stair_flights.get_mut(&s) {
+                        set.remove(&(old.name.clone(), id));
+                        if set.is_empty() {
+                            self.stair_flights.remove(&s);
+                        }
+                    }
+                    dirty_stair_flights.insert(s);
+                }
+                if let Some(s) = old.landing_stair {
+                    if let Some(set) = self.stair_landings.get_mut(&s) {
+                        set.remove(&(old.name.clone(), id));
+                        if set.is_empty() {
+                            self.stair_landings.remove(&s);
+                        }
+                    }
+                    dirty_stair_landings.insert(s);
+                }
                 if let Some(v) = old.dim_view {
                     if let Some(set) = self.dimensions.get_mut(&v) {
                         set.remove(&(old.name.clone(), id));
@@ -660,6 +724,18 @@ impl Session {
                     self.slab_openings.entry(h).or_default().insert((new.name.clone(), id));
                     dirty_slab_openings.insert(h);
                 }
+                if let Some(r) = new.roof_plane_roof {
+                    self.roof_planes.entry(r).or_default().insert((new.name.clone(), id));
+                    dirty_roof_planes.insert(r);
+                }
+                if let Some(s) = new.flight_stair {
+                    self.stair_flights.entry(s).or_default().insert((new.name.clone(), id));
+                    dirty_stair_flights.insert(s);
+                }
+                if let Some(s) = new.landing_stair {
+                    self.stair_landings.entry(s).or_default().insert((new.name.clone(), id));
+                    dirty_stair_landings.insert(s);
+                }
                 if let Some(v) = new.dim_view.clone() {
                     self.dimensions.entry(v.clone()).or_default().insert((new.name.clone(), id));
                     dirty_dims.insert(v);
@@ -687,6 +763,18 @@ impl Session {
         for h in dirty_slab_openings {
             let v = self.slab_openings.get(&h).map(|s| s.iter().map(|&(_, id)| id).collect());
             self.db.set::<SlabOpeningsOfInput>(&h, v);
+        }
+        for r in dirty_roof_planes {
+            let v = self.roof_planes.get(&r).map(|s| s.iter().map(|&(_, id)| id).collect());
+            self.db.set::<RoofPlanesOfInput>(&r, v);
+        }
+        for s in dirty_stair_flights {
+            let v = self.stair_flights.get(&s).map(|set| set.iter().map(|&(_, id)| id).collect());
+            self.db.set::<StairFlightsOfInput>(&s, v);
+        }
+        for s in dirty_stair_landings {
+            let v = self.stair_landings.get(&s).map(|set| set.iter().map(|&(_, id)| id).collect());
+            self.db.set::<StairLandingsOfInput>(&s, v);
         }
         for view in dirty_dims {
             let v = self.dimensions.get(&view).map(|s| s.iter().map(|&(_, id)| id).collect());
@@ -972,6 +1060,9 @@ impl Session {
                 Quantities::Stair(g) => model.stairs.push(g.clone()),
                 Quantities::Roof(g) => model.roofs.push(g.clone()),
                 Quantities::None => {}
+            }
+            if !raw.diagnostics.is_empty() {
+                model.diagnostics.extend(raw.diagnostics.iter().cloned());
             }
             if let Some(b) = self.built.get(id) {
                 model.elements.push(Element {
