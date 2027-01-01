@@ -78,8 +78,8 @@ pub(crate) fn export(args: &[OsString], _out: &mut dyn Write, err: &mut dyn Writ
     }
     let format = p.value("--format").ok_or_else(|| CliError::Usage(format!("`bim {form}`: `--format` is required")))?;
     let file = p.value("--out").ok_or_else(|| CliError::Usage(format!("`bim {form}`: `--out` is required")))?;
-    let Some(format) = format.to_str().filter(|f| ["gltf", "ifc", "ifcjson", "svg", "dxf", "pdf"].contains(f)) else {
-        return Err(CliError::Usage(format!("unknown export format `{}` (known: gltf, ifc, ifcjson, svg, dxf, pdf)", format.to_string_lossy())));
+    let Some(format) = format.to_str().filter(|f| ["gltf", "glb", "ifc", "ifcjson", "svg", "dxf", "pdf"].contains(f)) else {
+        return Err(CliError::Usage(format!("unknown export format `{}` (known: gltf, glb, ifc, ifcjson, svg, dxf, pdf)", format.to_string_lossy())));
     };
     let drawing_format = matches!(format, "svg" | "dxf" | "pdf");
     let view = p.value("--view");
@@ -119,7 +119,16 @@ pub(crate) fn export(args: &[OsString], _out: &mut dyn Write, err: &mut dyn Writ
         for d in &model.diagnostics {
             let _ = writeln!(err, "bim: {}", d.message);
         }
-        bim_model::gltf::model_to_gltf(&model).into_bytes()
+        let is_glb = format == "glb"
+            || Path::new(file)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("glb"));
+        if is_glb {
+            bim_model::gltf::model_to_glb_with_doc(&project.doc, &model)
+        } else {
+            bim_model::gltf::model_to_gltf_with_doc(&project.doc, &model).into_bytes()
+        }
     };
     write_atomically(Path::new(file), &bytes)?;
     Ok(0)

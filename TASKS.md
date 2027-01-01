@@ -559,7 +559,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Implement the two-tier `wgpu` Render Graph per `spec/cli.md`: `interactive` (single-pass Cook-Torrance PBR + hemisphere lighting, 1× MSAA, no shadow pass) and `presentation` (2048² PCF soft shadow map, 4× MSAA, SSAO, sorted alpha-blended transmissive glass pass, subtle crease edge accent, sky gradient/horizon when no `Site` terrain overrides it, per-material section-box cap tints). Add `--fov`, `--ortho`, `--sun az,el`, `--style realistic|clay|technical`, `--quality interactive|presentation`, `--discipline`, `--hide-kinds` to `bim render`.
   - Details: Intentionally upgrades `judges/T7.3.sh` (which previously asserted a single flat clay color) to verify PBR/clay styles. `judges/T10.2.sh` checks distinct material colours, shadow darkening behind an occluder, glass transparency revealing interior geometry, `--ortho` projection, `--hide-kinds`, `--style clay|technical`, and per-material section caps on Lavapipe Vulkan.
 
-- [ ] T10.3: WebGPU/WebGL2 PBR parity & binary `.glb` / PBR `.gltf` hierarchy exporter
+- [x] T10.3: WebGPU/WebGL2 PBR parity & binary `.glb` / PBR `.gltf` hierarchy exporter
   - Files: packages/web-viewport/, crates/bim-model/src/gltf.rs, crates/bim-cli/src/geometry.rs
   - Opens: T10.1, T10.2
   - Needs: .oracles/node/node_modules/playwright-core, .oracles/node/node_modules/gltf-validator

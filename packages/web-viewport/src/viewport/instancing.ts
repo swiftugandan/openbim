@@ -18,6 +18,8 @@ export interface InstancedPrototype {
   readonly positions: Float32Array;
   /** Local normals (3 floats per vertex) matching positions. */
   readonly normals: Float32Array;
+  /** Per-vertex material index (1 u32 per vertex) matching positions. */
+  readonly matIds: Uint32Array;
   /** Number of vertices (always a multiple of 3). */
   readonly vertexCount: number;
   /** Packed interleaved instance buffer: [ox f32, oy f32, oz f32, entityIdPlus1 u32] per instance (16 bytes). */
@@ -42,6 +44,7 @@ interface RawInstance {
 interface ProtoBuilder {
   positions: Float32Array;
   normals: Float32Array;
+  matIds: Uint32Array;
   localMaxX: number;
   localMaxY: number;
   localMaxZ: number;
@@ -63,11 +66,13 @@ export function buildInstancedPrototypes(
   normals: Float32Array,
   indices: Uint32Array,
   triEntity: Uint32Array,
+  triMaterial?: Uint32Array,
 ): InstancedPrototype[] | null {
   const triCount = triEntity.length;
   if (triCount < MIN_ENTITIES_FOR_INSTANCING || indices.length < triCount * 3) {
     return null;
   }
+  const hasMat = triMaterial !== undefined && triMaterial.length >= triCount;
 
   // Partition contiguous entity runs and ensure entity indices do not repeat non-contiguously.
   const seenEntities = new Set<number>();
@@ -95,6 +100,7 @@ export function buildInstancedPrototypes(
   const allProtos: ProtoBuilder[] = [];
   const maxFloatScratch = new Float32Array(MAX_PROTOTYPE_TRIS * 9);
   const normScratch = new Float32Array(MAX_PROTOTYPE_TRIS * 9);
+  const matScratch = new Uint32Array(MAX_PROTOTYPE_TRIS * 3);
 
   for (let r = 0; r < runs.length; r++) {
     const run = runs[r]!;
@@ -144,6 +150,7 @@ export function buildInstancedPrototypes(
       const vc = entTris * 3;
       const pArr = new Float32Array(vc * 3);
       const nArr = new Float32Array(vc * 3);
+      const mArr = new Uint32Array(vc);
       for (let c = 0; c < vc; c++) {
         const vBase = indices[iStart + c]! * 3;
         const dst = c * 3;
@@ -153,10 +160,12 @@ export function buildInstancedPrototypes(
         nArr[dst] = normals[vBase]!;
         nArr[dst + 1] = normals[vBase + 1]!;
         nArr[dst + 2] = normals[vBase + 2]!;
+        mArr[c] = hasMat ? triMaterial![run.start + Math.floor(c / 3)]! : 0;
       }
       allProtos.push({
         positions: pArr,
         normals: nArr,
+        matIds: mArr,
         localMaxX: maxX - minX,
         localMaxY: maxY - minY,
         localMaxZ: maxZ - minZ,
@@ -168,7 +177,7 @@ export function buildInstancedPrototypes(
 
     const vc = entTris * 3;
     const len = vc * 3;
-    // Hash quantized local coordinates & normals (0.1 mm position, 0.001 normal tolerance).
+    // Hash quantized local coordinates, normals, and material IDs.
     let h1 = 2166136261 >>> 0;
     let h2 = 0x9e3779b9 >>> 0;
     for (let c = 0; c < vc; c++) {
@@ -179,6 +188,7 @@ export function buildInstancedPrototypes(
       const nx = normals[vBase]!;
       const ny = normals[vBase + 1]!;
       const nz = normals[vBase + 2]!;
+      const mId = hasMat ? triMaterial![run.start + Math.floor(c / 3)]! : 0;
       const dst = c * 3;
       maxFloatScratch[dst] = lx;
       maxFloatScratch[dst + 1] = ly;
@@ -186,6 +196,7 @@ export function buildInstancedPrototypes(
       normScratch[dst] = nx;
       normScratch[dst + 1] = ny;
       normScratch[dst + 2] = nz;
+      matScratch[c] = mId;
 
       const qx = Math.round(lx * 10000);
       const qy = Math.round(ly * 10000);
@@ -199,6 +210,7 @@ export function buildInstancedPrototypes(
       h2 = Math.imul(h2 ^ qnx, 2246822519) >>> 0;
       h2 = Math.imul(h2 ^ qny, 2246822519) >>> 0;
       h2 = Math.imul(h2 ^ qnz, 2246822519) >>> 0;
+      h2 = Math.imul(h2 ^ mId, 2246822519) >>> 0;
     }
 
     const key = `${entTris}:${h1}:${h2}`;
@@ -219,6 +231,14 @@ export function buildInstancedPrototypes(
           }
         }
         if (same) {
+          for (let c = 0; c < vc; c++) {
+            if (cand.matIds[c] !== matScratch[c]) {
+              same = false;
+              break;
+            }
+          }
+        }
+        if (same) {
           matched = cand;
           break;
         }
@@ -231,6 +251,7 @@ export function buildInstancedPrototypes(
       const builder: ProtoBuilder = {
         positions: maxFloatScratch.slice(0, len),
         normals: normScratch.slice(0, len),
+        matIds: matScratch.slice(0, vc),
         localMaxX: maxX - minX,
         localMaxY: maxY - minY,
         localMaxZ: maxZ - minZ,
@@ -316,6 +337,7 @@ function finalizePrototype(proto: ProtoBuilder): InstancedPrototype {
   return {
     positions: proto.positions,
     normals: proto.normals,
+    matIds: proto.matIds,
     vertexCount: proto.vertexCount,
     instanceData,
     instanceCount: n,

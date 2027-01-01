@@ -1,16 +1,35 @@
-import type { BimModel, CameraState, FrameStats, SectionBox, Vec3, Viewport } from "../types";
+import type {
+  BimModel,
+  CameraState,
+  FrameStats,
+  QualityMode,
+  RenderStyle,
+  SceneBounds,
+  SectionBox,
+  SunState,
+  Vec3,
+  Viewport,
+  VisibilityMask,
+} from "../types";
 import {
   BG_COLOR,
   CAP_COLOR,
+  DEFAULT_MATERIAL_DATA,
   FrameTimer,
+  computeLightViewProj,
+  computeSceneBounds,
   computeViewProj,
   cssToCanvasPixel,
   defaultCamera,
+  defaultSun,
   extractFrustumPlanes,
+  hasTransmissiveMaterial,
   isAabbInFrustum,
   isIdentityIndices,
   isPointInsideBox,
   normalizeSectionBox,
+  styleToCode,
+  sunDirection,
 } from "./math";
 import { type InstancedTile, buildInstancedPrototypes } from "./instancing";
 import {
@@ -18,6 +37,7 @@ import {
   GLSL_FRAG_EMPTY,
   GLSL_FRAG_PICK,
   GLSL_FRAG_SHADED,
+  GLSL_FRAG_SHADOW,
   GLSL_VERT_BOX,
   GLSL_VERT_FAST,
   GLSL_VERT_FAST_SHADED,
@@ -26,11 +46,17 @@ import {
   GLSL_VERT_INSTANCED_SHADED,
 } from "./shaders";
 
+const SHADOW_SIZE = 1024;
+const REFINE_DELAY_MS = 150;
+
 interface ModelProgram {
   program: WebGLProgram;
   viewProj: WebGLUniformLocation | null;
   triEntity: WebGLUniformLocation | null;
   triWidth: WebGLUniformLocation | null;
+  triMat: WebGLUniformLocation | null;
+  triMatWidth: WebGLUniformLocation | null;
+  hasTriMat: WebGLUniformLocation | null;
   positions: WebGLUniformLocation | null;
   normals: WebGLUniformLocation | null;
   indices: WebGLUniformLocation | null;
@@ -40,6 +66,17 @@ interface ModelProgram {
   clipEnabled: WebGLUniformLocation | null;
   boxMin: WebGLUniformLocation | null;
   boxMax: WebGLUniformLocation | null;
+  eyePos: WebGLUniformLocation | null;
+  sunDir: WebGLUniformLocation | null;
+  style: WebGLUniformLocation | null;
+  quality: WebGLUniformLocation | null;
+  passMode: WebGLUniformLocation | null;
+  materials: WebGLUniformLocation | null;
+  matWidth: WebGLUniformLocation | null;
+  matCount: WebGLUniformLocation | null;
+  lightViewProj: WebGLUniformLocation | null;
+  shadowMap: WebGLUniformLocation | null;
+  shadowEnabled: WebGLUniformLocation | null;
 }
 
 interface BoxProgram {
@@ -92,6 +129,9 @@ function createModelProgram(gl: WebGL2RenderingContext, vertSrc: string, fragSrc
     viewProj: gl.getUniformLocation(program, "u_viewProj"),
     triEntity: gl.getUniformLocation(program, "u_triEntity"),
     triWidth: gl.getUniformLocation(program, "u_triWidth"),
+    triMat: gl.getUniformLocation(program, "u_triMat"),
+    triMatWidth: gl.getUniformLocation(program, "u_triMatWidth"),
+    hasTriMat: gl.getUniformLocation(program, "u_hasTriMat"),
     positions: gl.getUniformLocation(program, "u_positions"),
     normals: gl.getUniformLocation(program, "u_normals"),
     indices: gl.getUniformLocation(program, "u_indices"),
@@ -101,6 +141,17 @@ function createModelProgram(gl: WebGL2RenderingContext, vertSrc: string, fragSrc
     clipEnabled: gl.getUniformLocation(program, "u_clipEnabled"),
     boxMin: gl.getUniformLocation(program, "u_boxMin"),
     boxMax: gl.getUniformLocation(program, "u_boxMax"),
+    eyePos: gl.getUniformLocation(program, "u_eyePos"),
+    sunDir: gl.getUniformLocation(program, "u_sunDir"),
+    style: gl.getUniformLocation(program, "u_style"),
+    quality: gl.getUniformLocation(program, "u_quality"),
+    passMode: gl.getUniformLocation(program, "u_passMode"),
+    materials: gl.getUniformLocation(program, "u_materials"),
+    matWidth: gl.getUniformLocation(program, "u_matWidth"),
+    matCount: gl.getUniformLocation(program, "u_matCount"),
+    lightViewProj: gl.getUniformLocation(program, "u_lightViewProj"),
+    shadowMap: gl.getUniformLocation(program, "u_shadowMap"),
+    shadowEnabled: gl.getUniformLocation(program, "u_shadowEnabled"),
   };
 }
 
@@ -125,8 +176,8 @@ function configureDataTexture(gl: WebGL2RenderingContext, tex: WebGLTexture): vo
 
 /**
  * Copies already-uploaded GPU buffer contents (from a zero-copy wasm view upload) into a 2D
- * R32F/R32UI data texture via PIXEL_UNPACK_BUFFER so vertex shaders can index arbitrary triangles
- * with zero JS memory copies.
+ * R32F/R32UI data texture via PIXEL_UNPACK_BUFFER so shaders can index arbitrary triangles
+ * and materials with zero JS memory copies.
  */
 function populateTextureFromPbo(
   gl: WebGL2RenderingContext,
@@ -203,6 +254,7 @@ interface GpuTile {
 interface GpuPrototype {
   posBuf: WebGLBuffer;
   normBuf: WebGLBuffer;
+  matIdBuf: WebGLBuffer;
   instBuf: WebGLBuffer;
   vertexCount: number;
   tiles: GpuTile[];
@@ -223,14 +275,17 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
   const maxTexSize = Math.max(256, gl.getParameter(gl.MAX_TEXTURE_SIZE) as number);
 
   const fastShaded = createModelProgram(gl, GLSL_VERT_FAST_SHADED, GLSL_FRAG_SHADED);
+  const fastShadow = createModelProgram(gl, GLSL_VERT_FAST_SHADED, GLSL_FRAG_SHADOW);
   const fastStencil = createModelProgram(gl, GLSL_VERT_FAST_SHADED, GLSL_FRAG_EMPTY);
   const fastPick = createModelProgram(gl, GLSL_VERT_FAST, GLSL_FRAG_PICK);
 
   const idxShaded = createModelProgram(gl, GLSL_VERT_INDEXED, GLSL_FRAG_SHADED);
+  const idxShadow = createModelProgram(gl, GLSL_VERT_INDEXED, GLSL_FRAG_SHADOW);
   const idxStencil = createModelProgram(gl, GLSL_VERT_INDEXED, GLSL_FRAG_EMPTY);
   const idxPick = createModelProgram(gl, GLSL_VERT_INDEXED, GLSL_FRAG_PICK);
 
   const instShaded = createModelProgram(gl, GLSL_VERT_INSTANCED_SHADED, GLSL_FRAG_SHADED);
+  const instShadow = createModelProgram(gl, GLSL_VERT_INSTANCED_SHADED, GLSL_FRAG_SHADOW);
   const instStencil = createModelProgram(gl, GLSL_VERT_INSTANCED_SHADED, GLSL_FRAG_EMPTY);
   const instPick = createModelProgram(gl, GLSL_VERT_INSTANCED, GLSL_FRAG_PICK);
 
@@ -240,8 +295,12 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
   const normBuf = mustCreateBuffer(gl);
   const idxBuf = mustCreateBuffer(gl);
   const triBuf = mustCreateBuffer(gl);
+  const triMatBuf = mustCreateBuffer(gl);
+  const matBuf = mustCreateBuffer(gl);
 
   const triTex = mustCreateTexture(gl);
+  const triMatTex = mustCreateTexture(gl);
+  const matTex = mustCreateTexture(gl);
   const posTex = mustCreateTexture(gl);
   const normTex = mustCreateTexture(gl);
   const idxTex = mustCreateTexture(gl);
@@ -258,6 +317,28 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
 
   const emptyVao = mustCreateVao(gl);
 
+  // Offscreen shadow depth framebuffer (1024x1024 DEPTH_COMPONENT24).
+  const shadowFbo = gl.createFramebuffer();
+  if (!shadowFbo) throw new Error("failed to create WebGL2 shadow framebuffer");
+  const shadowTex = mustCreateTexture(gl);
+  configureDataTexture(gl, shadowTex);
+  gl.texImage2D(
+    gl.TEXTURE_2D,
+    0,
+    gl.DEPTH_COMPONENT24,
+    SHADOW_SIZE,
+    SHADOW_SIZE,
+    0,
+    gl.DEPTH_COMPONENT,
+    gl.UNSIGNED_INT,
+    null,
+  );
+  gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, shadowTex, 0);
+  gl.drawBuffers([gl.NONE]);
+  gl.readBuffer(gl.NONE);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
   // Offscreen pick framebuffer (RGBA8 + DEPTH_COMPONENT24).
   const pickFbo = gl.createFramebuffer();
   if (!pickFbo) throw new Error("failed to create WebGL2 pick framebuffer");
@@ -268,6 +349,11 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
   let pickH = 0;
 
   let triWidth = 1;
+  let triMatWidth = 1;
+  let hasTriMat = 0;
+  let matWidth = 1;
+  let matCount = 1;
+  let sceneHasGlass = false;
   let posWidth = 1;
   let normWidth = 1;
   let idxWidth = 1;
@@ -275,16 +361,23 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
   let drawVertexCount = 0;
   let gpuPrototypes: GpuPrototype[] | null = null;
   let uploadedGeneration = -1;
+  let sceneBounds: SceneBounds = computeSceneBounds(new Float32Array(0));
 
   let camera: CameraState = defaultCamera();
+  let sun: SunState = defaultSun();
+  let style: RenderStyle = "realistic";
+  let requestedQuality: QualityMode = "presentation";
+  let effectiveQuality: QualityMode = "interactive";
   let sectionBox: SectionBox | null = null;
   const viewProj = new Float32Array(16);
+  const lightViewProj = new Float32Array(16);
   const frustumPlanes = new Float32Array(24);
   const pickPixel = new Uint8Array(4);
   const timer = new FrameTimer();
 
   let dirty = true;
   let rafId = 0;
+  let refineTimer: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
 
   function disposePrototypes(): void {
@@ -295,6 +388,7 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
       }
       gl!.deleteBuffer(proto.posBuf);
       gl!.deleteBuffer(proto.normBuf);
+      gl!.deleteBuffer(proto.matIdBuf);
       gl!.deleteBuffer(proto.instBuf);
     }
     gpuPrototypes = null;
@@ -320,6 +414,16 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
     }
   }
 
+  function uploadMaterials(rawMats: Float32Array | undefined): void {
+    const mats = rawMats && rawMats.length >= 8 ? rawMats : DEFAULT_MATERIAL_DATA;
+    matCount = Math.max(1, Math.floor(mats.length / 8));
+    sceneHasGlass = hasTransmissiveMaterial(mats);
+    gl!.bindBuffer(gl!.PIXEL_UNPACK_BUFFER, matBuf);
+    gl!.bufferData(gl!.PIXEL_UNPACK_BUFFER, mats, gl!.STATIC_DRAW);
+    matWidth = populateTextureFromPbo(gl!, matTex, matBuf, mats.length, false, maxTexSize);
+    gl!.bindBuffer(gl!.PIXEL_UNPACK_BUFFER, null);
+  }
+
   function uploadGeometry(): void {
     disposePrototypes();
     // Re-fetch every view fresh from wasm memory on generation bump (never retain stale views).
@@ -327,12 +431,16 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
     const normals = model.normals();
     const indices = model.indices();
     const triEntity = model.triangleEntity();
+    const triMaterial = model.triangleMaterial?.();
+    const rawMats = model.materials?.();
 
     gl!.bindVertexArray(null);
+    uploadMaterials(rawMats);
+    sceneBounds = computeSceneBounds(positions);
 
     drawVertexCount = Math.min(triEntity.length * 3, indices.length);
 
-    const protos = buildInstancedPrototypes(positions, normals, indices, triEntity);
+    const protos = buildInstancedPrototypes(positions, normals, indices, triEntity, triMaterial);
     if (protos !== null) {
       const built: GpuPrototype[] = [];
       for (const proto of protos) {
@@ -343,6 +451,10 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
         const nBuf = mustCreateBuffer(gl!);
         gl!.bindBuffer(gl!.ARRAY_BUFFER, nBuf);
         gl!.bufferData(gl!.ARRAY_BUFFER, proto.normals, gl!.STATIC_DRAW);
+
+        const mBuf = mustCreateBuffer(gl!);
+        gl!.bindBuffer(gl!.ARRAY_BUFFER, mBuf);
+        gl!.bufferData(gl!.ARRAY_BUFFER, proto.matIds, gl!.STATIC_DRAW);
 
         const iBuf = mustCreateBuffer(gl!);
         gl!.bindBuffer(gl!.ARRAY_BUFFER, iBuf);
@@ -372,6 +484,11 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
           gl!.vertexAttribIPointer(3, 1, gl!.UNSIGNED_INT, 16, byteOffset + 12);
           gl!.vertexAttribDivisor(3, 1);
 
+          gl!.bindBuffer(gl!.ARRAY_BUFFER, mBuf);
+          gl!.enableVertexAttribArray(4);
+          gl!.vertexAttribIPointer(4, 1, gl!.UNSIGNED_INT, 0, 0);
+          gl!.vertexAttribDivisor(4, 0);
+
           gl!.bindVertexArray(null);
           return {
             vao,
@@ -388,6 +505,7 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
         built.push({
           posBuf: pBuf,
           normBuf: nBuf,
+          matIdBuf: mBuf,
           instBuf: iBuf,
           vertexCount: proto.vertexCount,
           tiles,
@@ -412,6 +530,16 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
     gl!.bindBuffer(gl!.PIXEL_UNPACK_BUFFER, triBuf);
     gl!.bufferData(gl!.PIXEL_UNPACK_BUFFER, triEntity, gl!.STATIC_DRAW);
     triWidth = populateTextureFromPbo(gl!, triTex, triBuf, triEntity.length, true, maxTexSize);
+
+    if (triMaterial && triMaterial.length > 0) {
+      gl!.bindBuffer(gl!.PIXEL_UNPACK_BUFFER, triMatBuf);
+      gl!.bufferData(gl!.PIXEL_UNPACK_BUFFER, triMaterial, gl!.STATIC_DRAW);
+      triMatWidth = populateTextureFromPbo(gl!, triMatTex, triMatBuf, triMaterial.length, true, maxTexSize);
+      hasTriMat = 1;
+    } else {
+      hasTriMat = 0;
+      triMatWidth = 1;
+    }
 
     const vertexCount = positions.length / 3;
     useFastPath = isIdentityIndices(indices, vertexCount);
@@ -439,12 +567,69 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
     }
   }
 
-  function drawInstanced(prog: ModelProgram, clipEnabled: boolean): void {
+  function bindShadingUniforms(
+    prog: ModelProgram,
+    vpMatrix: Float32Array,
+    clipEnabled: boolean,
+    passMode: number,
+    shadowEnabled: boolean,
+  ): void {
+    gl!.useProgram(prog.program);
+    gl!.uniformMatrix4fv(prog.viewProj, false, vpMatrix);
+    bindClipUniforms(prog, clipEnabled);
+
+    if (prog.triMat !== null) {
+      gl!.activeTexture(gl!.TEXTURE4);
+      gl!.bindTexture(gl!.TEXTURE_2D, triMatTex);
+      gl!.uniform1i(prog.triMat, 4);
+      gl!.uniform1i(prog.triMatWidth, triMatWidth);
+      gl!.uniform1i(prog.hasTriMat, hasTriMat);
+    }
+    if (prog.materials !== null) {
+      gl!.activeTexture(gl!.TEXTURE5);
+      gl!.bindTexture(gl!.TEXTURE_2D, matTex);
+      gl!.uniform1i(prog.materials, 5);
+      gl!.uniform1i(prog.matWidth, matWidth);
+      gl!.uniform1i(prog.matCount, matCount);
+    }
+    if (prog.eyePos !== null) {
+      gl!.uniform3f(prog.eyePos, camera.eye[0], camera.eye[1], camera.eye[2]);
+    }
+    if (prog.sunDir !== null) {
+      const sd = sunDirection(sun.azimuthDeg, sun.elevationDeg);
+      gl!.uniform3f(prog.sunDir, sd[0], sd[1], sd[2]);
+    }
+    if (prog.style !== null) {
+      gl!.uniform1i(prog.style, styleToCode(style));
+    }
+    if (prog.quality !== null) {
+      gl!.uniform1i(prog.quality, effectiveQuality === "presentation" ? 1 : 0);
+    }
+    if (prog.passMode !== null) {
+      gl!.uniform1i(prog.passMode, passMode);
+    }
+    if (prog.lightViewProj !== null) {
+      gl!.uniformMatrix4fv(prog.lightViewProj, false, lightViewProj);
+    }
+    if (prog.shadowMap !== null) {
+      gl!.activeTexture(gl!.TEXTURE6);
+      gl!.bindTexture(gl!.TEXTURE_2D, shadowEnabled ? shadowTex : null);
+      gl!.uniform1i(prog.shadowMap, 6);
+      gl!.uniform1i(prog.shadowEnabled, shadowEnabled ? 1 : 0);
+    }
+  }
+
+  function drawInstanced(
+    prog: ModelProgram,
+    vpMatrix: Float32Array,
+    clipEnabled: boolean,
+    passMode: number,
+    shadowEnabled: boolean,
+    frustumCull: boolean,
+  ): void {
     const protos = gpuPrototypes;
     if (!protos) return;
-    gl!.useProgram(prog.program);
-    gl!.uniformMatrix4fv(prog.viewProj, false, viewProj);
-    bindClipUniforms(prog, clipEnabled);
+    bindShadingUniforms(prog, vpMatrix, clipEnabled, passMode, shadowEnabled);
 
     const box = clipEnabled ? sectionBox : null;
     for (let p = 0; p < protos.length; p++) {
@@ -462,7 +647,7 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
             continue;
           }
         }
-        if (!isAabbInFrustum(frustumPlanes, tile.minX, tile.minY, tile.minZ, tile.maxX, tile.maxY, tile.maxZ)) {
+        if (frustumCull && !isAabbInFrustum(frustumPlanes, tile.minX, tile.minY, tile.minZ, tile.maxX, tile.maxY, tile.maxZ)) {
           continue;
         }
         gl!.bindVertexArray(tile.vao);
@@ -471,9 +656,14 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
     }
   }
 
-  function bindModelProgram(prog: ModelProgram, clipEnabled: boolean): void {
-    gl!.useProgram(prog.program);
-    gl!.uniformMatrix4fv(prog.viewProj, false, viewProj);
+  function bindModelProgram(
+    prog: ModelProgram,
+    vpMatrix: Float32Array,
+    clipEnabled: boolean,
+    passMode: number,
+    shadowEnabled: boolean,
+  ): void {
+    bindShadingUniforms(prog, vpMatrix, clipEnabled, passMode, shadowEnabled);
 
     if (prog.triEntity !== null) {
       gl!.activeTexture(gl!.TEXTURE0);
@@ -502,8 +692,6 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
     } else {
       gl!.bindVertexArray(fastVao);
     }
-
-    bindClipUniforms(prog, clipEnabled);
   }
 
   function bindBoxProgram(box: SectionBox): void {
@@ -515,13 +703,47 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
     gl!.bindVertexArray(emptyVao);
   }
 
-  function drawScenePass(shaded: ModelProgram, clipEnabled: boolean): void {
+  function drawScenePass(
+    prog: ModelProgram,
+    vpMatrix: Float32Array,
+    clipEnabled: boolean,
+    passMode: number,
+    shadowEnabled: boolean,
+    frustumCull = true,
+  ): void {
     if (gpuPrototypes !== null) {
-      drawInstanced(shaded, clipEnabled);
+      drawInstanced(prog, vpMatrix, clipEnabled, passMode, shadowEnabled, frustumCull);
     } else {
-      bindModelProgram(shaded, clipEnabled);
+      bindModelProgram(prog, vpMatrix, clipEnabled, passMode, shadowEnabled);
       gl!.drawArrays(gl!.TRIANGLES, 0, drawVertexCount);
     }
+  }
+
+  function renderShadowPass(clipEnabled: boolean): void {
+    const sd = sunDirection(sun.azimuthDeg, sun.elevationDeg);
+    computeLightViewProj(sceneBounds, sd, false, lightViewProj);
+
+    // Ensure shadowTex is not bound as a sampler while rendering into shadowFbo.
+    gl!.activeTexture(gl!.TEXTURE6);
+    gl!.bindTexture(gl!.TEXTURE_2D, null);
+
+    gl!.bindFramebuffer(gl!.FRAMEBUFFER, shadowFbo);
+    gl!.viewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
+    gl!.colorMask(false, false, false, false);
+    gl!.depthMask(true);
+    gl!.enable(gl!.DEPTH_TEST);
+    gl!.depthFunc(gl!.LESS);
+    gl!.disable(gl!.STENCIL_TEST);
+    gl!.disable(gl!.BLEND);
+    gl!.disable(gl!.CULL_FACE);
+    gl!.clearDepth(1.0);
+    gl!.clear(gl!.DEPTH_BUFFER_BIT);
+
+    const shadowProg = gpuPrototypes !== null ? instShadow : useFastPath ? fastShadow : idxShadow;
+    drawScenePass(shadowProg, lightViewProj, clipEnabled, 1, false, false);
+
+    gl!.bindFramebuffer(gl!.FRAMEBUFFER, null);
+    gl!.colorMask(true, true, true, true);
   }
 
   function renderFrame(): void {
@@ -536,6 +758,11 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
     const w = canvas.width;
     const h = canvas.height;
     if (w <= 0 || h <= 0) return;
+
+    const useShadows = effectiveQuality === "presentation" && drawVertexCount > 0;
+    if (useShadows) {
+      renderShadowPass(sectionBox !== null);
+    }
 
     gl!.bindFramebuffer(gl!.FRAMEBUFFER, null);
     gl!.viewport(0, 0, w, h);
@@ -559,6 +786,7 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
       }
       const shaded = gpuPrototypes !== null ? instShaded : useFastPath ? fastShaded : idxShaded;
       const stencil = gpuPrototypes !== null ? instStencil : useFastPath ? fastStencil : idxStencil;
+      const opaquePassMode = sceneHasGlass ? 1 : 0;
 
       if (sectionBox !== null && !isPointInsideBox(camera.eye, sectionBox)) {
         // 1. Write depth of the front-facing section box entry surface.
@@ -581,7 +809,7 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
         gl!.stencilOpSeparate(gl!.FRONT, gl!.KEEP, gl!.KEEP, gl!.INCR_WRAP);
         gl!.stencilOpSeparate(gl!.BACK, gl!.KEEP, gl!.KEEP, gl!.DECR_WRAP);
         gl!.disable(gl!.CULL_FACE);
-        drawScenePass(stencil, false);
+        drawScenePass(stencil, viewProj, false, 0, false);
 
         // 3. Reset depth and emit flat cap faces wherever the entry surface lies inside a solid.
         gl!.depthMask(true);
@@ -596,18 +824,29 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
         bindBoxProgram(sectionBox);
         gl!.drawArrays(gl!.TRIANGLES, 0, 36);
 
-        // 4. Draw shaded geometry clipped to the section box behind the caps.
+        // 4. Draw shaded opaque geometry clipped to the section box behind the caps.
         gl!.disable(gl!.STENCIL_TEST);
         gl!.stencilMask(0xFF);
         gl!.depthFunc(gl!.LESS);
-        drawScenePass(shaded, true);
+        drawScenePass(shaded, viewProj, true, opaquePassMode, useShadows);
       } else {
         gl!.enable(gl!.DEPTH_TEST);
         gl!.depthFunc(gl!.LESS);
         gl!.disable(gl!.STENCIL_TEST);
         gl!.enable(gl!.CULL_FACE);
         gl!.cullFace(gl!.BACK);
-        drawScenePass(shaded, sectionBox !== null);
+        drawScenePass(shaded, viewProj, sectionBox !== null, opaquePassMode, useShadows);
+      }
+
+      // Transmissive glass pass (alpha-blended over opaque geometry).
+      if (sceneHasGlass) {
+        gl!.enable(gl!.BLEND);
+        gl!.blendFunc(gl!.SRC_ALPHA, gl!.ONE_MINUS_SRC_ALPHA);
+        gl!.depthMask(false);
+        gl!.disable(gl!.CULL_FACE);
+        drawScenePass(shaded, viewProj, sectionBox !== null, 2, useShadows);
+        gl!.depthMask(true);
+        gl!.disable(gl!.BLEND);
       }
     }
 
@@ -626,6 +865,13 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
     });
   }
 
+  function clearRefineTimer(): void {
+    if (refineTimer !== null) {
+      clearTimeout(refineTimer);
+      refineTimer = null;
+    }
+  }
+
   uploadGeometry();
   scheduleRender();
 
@@ -637,10 +883,43 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
         target: [target[0], target[1], target[2]],
         fovY,
       };
+      if (requestedQuality === "presentation") {
+        effectiveQuality = "interactive";
+        clearRefineTimer();
+        refineTimer = setTimeout(() => {
+          refineTimer = null;
+          if (!disposed && requestedQuality === "presentation") {
+            effectiveQuality = "presentation";
+            scheduleRender();
+          }
+        }, REFINE_DELAY_MS);
+      }
       scheduleRender();
     },
     setSectionBox(min: Vec3, max: Vec3 | null): void {
       sectionBox = normalizeSectionBox(min, max);
+      scheduleRender();
+    },
+    setQuality(mode: QualityMode): void {
+      clearRefineTimer();
+      requestedQuality = mode;
+      effectiveQuality = mode;
+      scheduleRender();
+    },
+    setSun(azimuthDeg: number, elevationDeg: number): void {
+      sun = { azimuthDeg, elevationDeg };
+      scheduleRender();
+    },
+    setStyle(nextStyle: RenderStyle): void {
+      style = nextStyle;
+      scheduleRender();
+    },
+    setVisibility(mask: VisibilityMask): void {
+      if (disposed) return;
+      model.setVisibility?.(JSON.stringify(mask));
+      if (model.generation() !== uploadedGeneration) {
+        uploadGeometry();
+      }
       scheduleRender();
     },
     async pick(x: number, y: number): Promise<string | null> {
@@ -675,7 +954,7 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
       const pickProg = gpuPrototypes !== null ? instPick : useFastPath ? fastPick : idxPick;
-      drawScenePass(pickProg, sectionBox !== null);
+      drawScenePass(pickProg, viewProj, sectionBox !== null, 0, false);
       gl.readPixels(coords[0], coords[1], 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pickPixel);
 
       gl.bindVertexArray(null);
@@ -698,6 +977,7 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
     dispose(): void {
       if (disposed) return;
       disposed = true;
+      clearRefineTimer();
       if (rafId !== 0) {
         cancelAnimationFrame(rafId);
         rafId = 0;
@@ -707,19 +987,25 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
       gl.deleteBuffer(normBuf);
       gl.deleteBuffer(idxBuf);
       gl.deleteBuffer(triBuf);
+      gl.deleteBuffer(triMatBuf);
+      gl.deleteBuffer(matBuf);
       gl.deleteTexture(triTex);
+      gl.deleteTexture(triMatTex);
+      gl.deleteTexture(matTex);
       gl.deleteTexture(posTex);
       gl.deleteTexture(normTex);
       gl.deleteTexture(idxTex);
+      gl.deleteTexture(shadowTex);
+      gl.deleteFramebuffer(shadowFbo);
       gl.deleteTexture(pickTex);
       gl.deleteRenderbuffer(pickDepth);
       gl.deleteFramebuffer(pickFbo);
       gl.deleteVertexArray(fastVao);
       gl.deleteVertexArray(emptyVao);
       for (const p of [
-        fastShaded, fastStencil, fastPick,
-        idxShaded, idxStencil, idxPick,
-        instShaded, instStencil, instPick,
+        fastShaded, fastShadow, fastStencil, fastPick,
+        idxShaded, idxShadow, idxStencil, idxPick,
+        instShaded, instShadow, instStencil, instPick,
         boxProg,
       ]) {
         gl.deleteProgram(p.program);

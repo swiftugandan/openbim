@@ -1,12 +1,106 @@
 // src/viewport/math.ts
 var BG_COLOR = [0.92, 0.94, 0.97, 1];
 var CAP_COLOR = [0.82, 0.36, 0.24, 1];
+var DEFAULT_MATERIAL_DATA = new Float32Array([0.65, 0.68, 0.72, 1, 0.78, 0.05, 0, 0]);
 function defaultCamera() {
   return {
     eye: [10, -10, 8],
     target: [0, 0, 1.5],
     fovY: 0.8
   };
+}
+function defaultSun() {
+  return { azimuthDeg: 35, elevationDeg: 45 };
+}
+function styleToCode(style) {
+  if (style === "clay") return 1;
+  if (style === "technical") return 2;
+  return 0;
+}
+function sunDirection(azimuthDeg, elevationDeg) {
+  const az = azimuthDeg * Math.PI / 180;
+  const el = Math.max(5, Math.min(89, elevationDeg)) * Math.PI / 180;
+  const cosEl = Math.cos(el);
+  return [cosEl * Math.sin(az), cosEl * Math.cos(az), Math.sin(el)];
+}
+function computeSceneBounds(positions) {
+  if (positions.length < 3) {
+    return { minX: -5, minY: -5, minZ: 0, maxX: 5, maxY: 5, maxZ: 5, cx: 0, cy: 0, cz: 2.5, radius: 10 };
+  }
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  for (let i = 0; i + 2 < positions.length; i += 3) {
+    const x = positions[i];
+    const y = positions[i + 1];
+    const z = positions[i + 2];
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (z < minZ) minZ = z;
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+    if (z > maxZ) maxZ = z;
+  }
+  const cx = (minX + maxX) * 0.5;
+  const cy = (minY + maxY) * 0.5;
+  const cz = (minZ + maxZ) * 0.5;
+  const radius = Math.max(2, Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) * 0.55);
+  return { minX, minY, minZ, maxX, maxY, maxZ, cx, cy, cz, radius };
+}
+function computeLightViewProj(bounds, sunDir, zeroToOne, out) {
+  const r = bounds.radius;
+  const ex = bounds.cx + sunDir[0] * r * 2.2;
+  const ey = bounds.cy + sunDir[1] * r * 2.2;
+  const ez = bounds.cz + sunDir[2] * r * 2.2;
+  const fx = -sunDir[0];
+  const fy = -sunDir[1];
+  const fz = -sunDir[2];
+  const useYUp = Math.abs(fz) > 0.99;
+  const upx = 0;
+  const upy = useYUp ? 1 : 0;
+  const upz = useYUp ? 0 : 1;
+  let rx = fy * upz - fz * upy;
+  let ry = fz * upx - fx * upz;
+  let rz = fx * upy - fy * upx;
+  const rLen = Math.hypot(rx, ry, rz) || 1;
+  rx /= rLen;
+  ry /= rLen;
+  rz /= rLen;
+  const ux = ry * fz - rz * fy;
+  const uy = rz * fx - rx * fz;
+  const uz = rx * fy - ry * fx;
+  const near = 0.1;
+  const far = r * 4.6;
+  const invR = 1 / r;
+  const tx = -(rx * ex + ry * ey + rz * ez);
+  const ty = -(ux * ex + uy * ey + uz * ez);
+  const tz = fx * ex + fy * ey + fz * ez;
+  const sz = zeroToOne ? -1 / (far - near) : -2 / (far - near);
+  const oz = zeroToOne ? -near / (far - near) : -(far + near) / (far - near);
+  out[0] = rx * invR;
+  out[1] = ux * invR;
+  out[2] = -fx * sz;
+  out[3] = 0;
+  out[4] = ry * invR;
+  out[5] = uy * invR;
+  out[6] = -fy * sz;
+  out[7] = 0;
+  out[8] = rz * invR;
+  out[9] = uz * invR;
+  out[10] = -fz * sz;
+  out[11] = 0;
+  out[12] = tx * invR;
+  out[13] = ty * invR;
+  out[14] = tz * sz + oz;
+  out[15] = 1;
+  return out;
+}
+function hasTransmissiveMaterial(materials) {
+  for (let i = 0; i + 7 < materials.length; i += 8) {
+    if ((materials[i + 6] ?? 0) > 0.05 || (materials[i + 3] ?? 1) < 0.98) {
+      return true;
+    }
+  }
+  return false;
 }
 function normalizeSectionBox(min, max) {
   if (max === null) return null;
@@ -174,11 +268,12 @@ var MIN_ENTITIES_FOR_INSTANCING = 32;
 var MAX_PROTOTYPE_TRIS = 64;
 var TILE_GRID_X = 8;
 var TILE_GRID_Y = 4;
-function buildInstancedPrototypes(positions, normals, indices, triEntity) {
+function buildInstancedPrototypes(positions, normals, indices, triEntity, triMaterial) {
   const triCount = triEntity.length;
   if (triCount < MIN_ENTITIES_FOR_INSTANCING || indices.length < triCount * 3) {
     return null;
   }
+  const hasMat = triMaterial !== void 0 && triMaterial.length >= triCount;
   const seenEntities = /* @__PURE__ */ new Set();
   const runs = [];
   let curEnt = triEntity[0];
@@ -202,6 +297,7 @@ function buildInstancedPrototypes(positions, normals, indices, triEntity) {
   const allProtos = [];
   const maxFloatScratch = new Float32Array(MAX_PROTOTYPE_TRIS * 9);
   const normScratch = new Float32Array(MAX_PROTOTYPE_TRIS * 9);
+  const matScratch = new Uint32Array(MAX_PROTOTYPE_TRIS * 3);
   for (let r = 0; r < runs.length; r++) {
     const run = runs[r];
     const entTris = run.count;
@@ -244,6 +340,7 @@ function buildInstancedPrototypes(positions, normals, indices, triEntity) {
       const vc2 = entTris * 3;
       const pArr = new Float32Array(vc2 * 3);
       const nArr = new Float32Array(vc2 * 3);
+      const mArr = new Uint32Array(vc2);
       for (let c = 0; c < vc2; c++) {
         const vBase = indices[iStart + c] * 3;
         const dst = c * 3;
@@ -253,10 +350,12 @@ function buildInstancedPrototypes(positions, normals, indices, triEntity) {
         nArr[dst] = normals[vBase];
         nArr[dst + 1] = normals[vBase + 1];
         nArr[dst + 2] = normals[vBase + 2];
+        mArr[c] = hasMat ? triMaterial[run.start + Math.floor(c / 3)] : 0;
       }
       allProtos.push({
         positions: pArr,
         normals: nArr,
+        matIds: mArr,
         localMaxX: maxX - minX,
         localMaxY: maxY - minY,
         localMaxZ: maxZ - minZ,
@@ -277,6 +376,7 @@ function buildInstancedPrototypes(positions, normals, indices, triEntity) {
       const nx = normals[vBase];
       const ny = normals[vBase + 1];
       const nz = normals[vBase + 2];
+      const mId = hasMat ? triMaterial[run.start + Math.floor(c / 3)] : 0;
       const dst = c * 3;
       maxFloatScratch[dst] = lx;
       maxFloatScratch[dst + 1] = ly;
@@ -284,6 +384,7 @@ function buildInstancedPrototypes(positions, normals, indices, triEntity) {
       normScratch[dst] = nx;
       normScratch[dst + 1] = ny;
       normScratch[dst + 2] = nz;
+      matScratch[c] = mId;
       const qx = Math.round(lx * 1e4);
       const qy = Math.round(ly * 1e4);
       const qz = Math.round(lz * 1e4);
@@ -296,6 +397,7 @@ function buildInstancedPrototypes(positions, normals, indices, triEntity) {
       h2 = Math.imul(h2 ^ qnx, 2246822519) >>> 0;
       h2 = Math.imul(h2 ^ qny, 2246822519) >>> 0;
       h2 = Math.imul(h2 ^ qnz, 2246822519) >>> 0;
+      h2 = Math.imul(h2 ^ mId, 2246822519) >>> 0;
     }
     const key = `${entTris}:${h1}:${h2}`;
     let list = buckets.get(key);
@@ -315,6 +417,14 @@ function buildInstancedPrototypes(positions, normals, indices, triEntity) {
           }
         }
         if (same) {
+          for (let c = 0; c < vc; c++) {
+            if (cand.matIds[c] !== matScratch[c]) {
+              same = false;
+              break;
+            }
+          }
+        }
+        if (same) {
           matched = cand;
           break;
         }
@@ -326,6 +436,7 @@ function buildInstancedPrototypes(positions, normals, indices, triEntity) {
       const builder = {
         positions: maxFloatScratch.slice(0, len),
         normals: normScratch.slice(0, len),
+        matIds: matScratch.slice(0, vc),
         localMaxX: maxX - minX,
         localMaxY: maxY - minY,
         localMaxZ: maxZ - minZ,
@@ -401,6 +512,7 @@ function finalizePrototype(proto) {
   return {
     positions: proto.positions,
     normals: proto.normals,
+    matIds: proto.matIds,
     vertexCount: proto.vertexCount,
     instanceData,
     instanceCount: n,
@@ -489,12 +601,14 @@ uniform int u_triWidth;
 out vec3 v_worldPos;
 out vec3 v_normal;
 flat out uint v_entity;
+flat out uint v_mat;
 
 void main() {
   uint triIdx = uint(gl_VertexID) / 3u;
   uint w = uint(max(u_triWidth, 1));
   ivec2 tc = ivec2(int(triIdx % w), int(triIdx / w));
   v_entity = texelFetch(u_triEntity, tc, 0).r + 1u;
+  v_mat = 0u;
   v_worldPos = a_position;
   v_normal = a_normal;
   gl_Position = u_viewProj * vec4(a_position, 1.0);
@@ -502,18 +616,31 @@ void main() {
 `;
 var GLSL_VERT_FAST_SHADED = `#version 300 es
 precision highp float;
+precision highp int;
+precision highp usampler2D;
 
 layout(location = 0) in vec3 a_position;
 layout(location = 1) in vec3 a_normal;
 
 uniform mat4 u_viewProj;
+uniform usampler2D u_triMat;
+uniform int u_triMatWidth;
+uniform int u_hasTriMat;
 
 out vec3 v_worldPos;
 out vec3 v_normal;
 flat out uint v_entity;
+flat out uint v_mat;
 
 void main() {
   v_entity = 0u;
+  if (u_hasTriMat != 0) {
+    uint triIdx = uint(gl_VertexID) / 3u;
+    uint w = uint(max(u_triMatWidth, 1));
+    v_mat = texelFetch(u_triMat, ivec2(int(triIdx % w), int(triIdx / w)), 0).r;
+  } else {
+    v_mat = 0u;
+  }
   v_worldPos = a_position;
   v_normal = a_normal;
   gl_Position = u_viewProj * vec4(a_position, 1.0);
@@ -527,39 +654,46 @@ layout(location = 0) in vec3 a_position;
 layout(location = 1) in vec3 a_normal;
 layout(location = 2) in vec3 a_offset;
 layout(location = 3) in uint a_entity;
+layout(location = 4) in uint a_mat;
 
 uniform mat4 u_viewProj;
 
 out vec3 v_worldPos;
 out vec3 v_normal;
 flat out uint v_entity;
+flat out uint v_mat;
 
 void main() {
   vec3 pos = a_position + a_offset;
   v_worldPos = pos;
   v_normal = a_normal;
   v_entity = a_entity;
+  v_mat = a_mat;
   gl_Position = u_viewProj * vec4(pos, 1.0);
 }
 `;
 var GLSL_VERT_INSTANCED_SHADED = `#version 300 es
 precision highp float;
+precision highp int;
 
 layout(location = 0) in vec3 a_position;
 layout(location = 1) in vec3 a_normal;
 layout(location = 2) in vec3 a_offset;
+layout(location = 4) in uint a_mat;
 
 uniform mat4 u_viewProj;
 
 out vec3 v_worldPos;
 out vec3 v_normal;
 flat out uint v_entity;
+flat out uint v_mat;
 
 void main() {
   vec3 pos = a_position + a_offset;
   v_worldPos = pos;
   v_normal = a_normal;
   v_entity = 0u;
+  v_mat = a_mat;
   gl_Position = u_viewProj * vec4(pos, 1.0);
 }
 `;
@@ -574,14 +708,18 @@ uniform sampler2D u_positions;
 uniform sampler2D u_normals;
 uniform usampler2D u_indices;
 uniform usampler2D u_triEntity;
+uniform usampler2D u_triMat;
 uniform int u_posWidth;
 uniform int u_normWidth;
 uniform int u_idxWidth;
 uniform int u_triWidth;
+uniform int u_triMatWidth;
+uniform int u_hasTriMat;
 
 out vec3 v_worldPos;
 out vec3 v_normal;
 flat out uint v_entity;
+flat out uint v_mat;
 
 float fetchF(sampler2D tex, int width, uint i) {
   uint w = uint(max(width, 1));
@@ -609,6 +747,7 @@ void main() {
     fetchF(u_normals, u_normWidth, base + 2u)
   );
   v_entity = fetchU(u_triEntity, u_triWidth, triIdx) + 1u;
+  v_mat = u_hasTriMat != 0 ? fetchU(u_triMat, u_triMatWidth, triIdx) : 0u;
   v_worldPos = pos;
   v_normal = nrm;
   gl_Position = u_viewProj * vec4(pos, 1.0);
@@ -617,16 +756,75 @@ void main() {
 var GLSL_FRAG_SHADED = `#version 300 es
 precision highp float;
 precision highp int;
+precision highp sampler2D;
 
 in vec3 v_worldPos;
 in vec3 v_normal;
 flat in uint v_entity;
+flat in uint v_mat;
 
 uniform int u_clipEnabled;
 uniform vec3 u_boxMin;
 uniform vec3 u_boxMax;
+uniform vec3 u_eyePos;
+uniform vec3 u_sunDir;
+uniform int u_style;         // 0 = realistic, 1 = clay, 2 = technical
+uniform int u_quality;       // 0 = interactive, 1 = presentation
+uniform int u_passMode;      // 0 = all, 1 = opaque only, 2 = glass only
+uniform sampler2D u_materials;
+uniform int u_matWidth;
+uniform int u_matCount;
+uniform mat4 u_lightViewProj;
+uniform sampler2D u_shadowMap;
+uniform int u_shadowEnabled;
 
 out vec4 fragColor;
+
+float fetchMat(uint idx) {
+  uint w = uint(max(u_matWidth, 1));
+  return texelFetch(u_materials, ivec2(int(idx % w), int(idx / w)), 0).r;
+}
+
+float distributionGGX(float ndh, float rough) {
+  float a = rough * rough;
+  float a2 = a * a;
+  float d = (ndh * ndh) * (a2 - 1.0) + 1.0;
+  return a2 / max(3.14159265 * d * d, 1e-5);
+}
+
+float geometrySchlickGGX(float ndx, float rough) {
+  float r = rough + 1.0;
+  float k = (r * r) * 0.125;
+  return ndx / max(ndx * (1.0 - k) + k, 1e-5);
+}
+
+float geometrySmith(float ndv, float ndl, float rough) {
+  return geometrySchlickGGX(ndv, rough) * geometrySchlickGGX(ndl, rough);
+}
+
+vec3 fresnelSchlick(float cosTheta, vec3 f0) {
+  return f0 + (1.0 - f0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
+float sampleShadowPcf(vec3 worldPos, vec3 n, float ndl) {
+  if (u_shadowEnabled == 0 || ndl <= 0.0) return 1.0;
+  vec4 lp = u_lightViewProj * vec4(worldPos + n * 0.04, 1.0);
+  vec3 ndc = lp.xyz / max(lp.w, 1e-5);
+  vec3 uv = ndc * 0.5 + 0.5;
+  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || uv.z < 0.0 || uv.z > 1.0) {
+    return 1.0;
+  }
+  float bias = max(0.0018 * (1.0 - ndl), 0.0006);
+  float texel = 1.0 / 1024.0;
+  float lit = 0.0;
+  for (int dy = -1; dy <= 1; dy++) {
+    for (int dx = -1; dx <= 1; dx++) {
+      float depth = texture(u_shadowMap, uv.xy + vec2(float(dx), float(dy)) * texel).r;
+      lit += (uv.z - bias <= depth) ? 1.0 : 0.0;
+    }
+  }
+  return mix(0.32, 1.0, lit / 9.0);
+}
 
 void main() {
   if (u_clipEnabled != 0) {
@@ -634,17 +832,131 @@ void main() {
       discard;
     }
   }
+
+  uint mIdx = u_matCount > 0 ? min(v_mat, uint(u_matCount - 1)) : 0u;
+  uint mBase = mIdx * 8u;
+  vec4 baseCol = vec4(
+    fetchMat(mBase),
+    fetchMat(mBase + 1u),
+    fetchMat(mBase + 2u),
+    fetchMat(mBase + 3u)
+  );
+  float roughness = clamp(fetchMat(mBase + 4u), 0.05, 1.0);
+  float metallic = clamp(fetchMat(mBase + 5u), 0.0, 1.0);
+  float transmission = clamp(fetchMat(mBase + 6u), 0.0, 1.0);
+
+  bool isGlass = (transmission > 0.05 || baseCol.a < 0.98);
+  if (u_passMode == 1 && isGlass) discard;
+  if (u_passMode == 2 && !isGlass) discard;
+
   float nLen = length(v_normal);
   vec3 n = nLen > 1e-6 ? v_normal / nLen : vec3(0.0, 0.0, 1.0);
   if (!gl_FrontFacing) n = -n;
-  vec3 keyDir = normalize(vec3(-0.45, -0.7, 0.55));
-  vec3 fillDir = normalize(vec3(0.55, 0.6, 0.3));
-  float keyDiff = max(dot(n, keyDir), 0.0);
-  float fillDiff = max(dot(n, fillDir), 0.0);
-  float hemi = mix(0.32, 0.50, n.z * 0.5 + 0.5);
-  float shade = clamp(hemi + 0.48 * keyDiff + 0.16 * fillDiff, 0.0, 1.0);
-  vec3 base = vec3(0.55, 0.59, 0.65);
-  fragColor = vec4(base * shade, 1.0);
+
+  vec3 albedo = baseCol.rgb;
+  if (u_style == 1) {
+    // Clay: uniform warm matte architectural clay.
+    albedo = isGlass ? vec3(0.75, 0.77, 0.79) : vec3(0.76, 0.74, 0.71);
+    roughness = 0.88;
+    metallic = 0.0;
+  } else if (u_style == 2) {
+    // Technical: crisp light drafting surface with dark ink creases.
+    albedo = isGlass ? vec3(0.86, 0.92, 0.96) : vec3(0.94, 0.95, 0.96);
+    roughness = 0.95;
+    metallic = 0.0;
+  }
+
+  vec3 v = normalize(u_eyePos - v_worldPos);
+  float ndv = max(dot(n, v), 0.001);
+  vec3 f0 = mix(vec3(0.04), albedo, metallic);
+
+  vec3 sunDir = normalize(u_sunDir);
+  vec3 fillDir = normalize(vec3(-sunDir.x, -sunDir.y, max(0.35, sunDir.z * 0.85)));
+
+  float ndlSun = max(dot(n, sunDir), 0.0);
+  vec3 hSun = normalize(sunDir + v);
+  float dSun = distributionGGX(max(dot(n, hSun), 0.0), roughness);
+  float gSun = geometrySmith(ndv, ndlSun, roughness);
+  vec3 fSun = fresnelSchlick(max(dot(hSun, v), 0.0), f0);
+  vec3 specSun = (dSun * gSun * fSun) / max(4.0 * ndv * max(ndlSun, 0.001), 1e-4);
+  vec3 kdSun = (vec3(1.0) - fSun) * (1.0 - metallic);
+  float shadow = sampleShadowPcf(v_worldPos, n, ndlSun);
+  vec3 sunRad = vec3(1.18, 1.14, 1.07);
+  vec3 loSun = (kdSun * albedo + specSun * 0.35) * sunRad * ndlSun * shadow;
+
+  float ndlFill = max(dot(n, fillDir), 0.0);
+  vec3 fillRad = vec3(0.28, 0.31, 0.36);
+  vec3 loFill = albedo * (1.0 - 0.5 * metallic) * fillRad * ndlFill;
+
+  vec3 skyCol = vec3(0.64, 0.70, 0.78);
+  vec3 gndCol = vec3(0.36, 0.34, 0.32);
+  vec3 hemi = mix(gndCol, skyCol, n.z * 0.5 + 0.5);
+  vec3 ambient = hemi * albedo * (1.0 - 0.45 * metallic) * 0.54;
+
+  // Metallic sky reflection approximation so high-metallic materials stay distinct.
+  vec3 refl = reflect(-v, n);
+  vec3 envRefl = mix(vec3(0.35, 0.37, 0.40), vec3(0.75, 0.82, 0.92), clamp(refl.z * 0.5 + 0.5, 0.0, 1.0));
+  vec3 specAmb = envRefl * f0 * (1.0 - roughness * 0.7) * 0.45;
+
+  vec3 color = ambient + loSun + loFill + specAmb;
+
+  if (u_style == 2 || u_quality == 1) {
+    float edge = clamp(length(dFdx(n)) + length(dFdy(n)), 0.0, 1.0);
+    if (u_style == 2) {
+      color = mix(color, vec3(0.10, 0.12, 0.16), smoothstep(0.12, 0.40, edge));
+    } else {
+      color *= (1.0 - 0.14 * smoothstep(0.25, 0.65, edge));
+    }
+  }
+
+  color = clamp(color, 0.0, 1.0);
+
+  if (isGlass) {
+    float fresnel = 0.04 + 0.96 * pow(1.0 - ndv, 5.0);
+    float alpha = clamp((1.0 - transmission) * baseCol.a + fresnel * 0.38 + 0.12, 0.18, 0.92);
+    vec3 glassRgb = mix(color, vec3(0.90, 0.95, 1.0), fresnel * 0.50);
+    fragColor = vec4(glassRgb, alpha);
+  } else {
+    fragColor = vec4(color, 1.0);
+  }
+}
+`;
+var GLSL_FRAG_SHADOW = `#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+
+in vec3 v_worldPos;
+flat in uint v_mat;
+
+uniform int u_clipEnabled;
+uniform vec3 u_boxMin;
+uniform vec3 u_boxMax;
+uniform sampler2D u_materials;
+uniform int u_matWidth;
+uniform int u_matCount;
+
+out vec4 fragColor;
+
+float fetchMat(uint idx) {
+  uint w = uint(max(u_matWidth, 1));
+  return texelFetch(u_materials, ivec2(int(idx % w), int(idx / w)), 0).r;
+}
+
+void main() {
+  if (u_clipEnabled != 0) {
+    if (any(lessThan(v_worldPos, u_boxMin)) || any(greaterThan(v_worldPos, u_boxMax))) {
+      discard;
+    }
+  }
+  uint mIdx = u_matCount > 0 ? min(v_mat, uint(u_matCount - 1)) : 0u;
+  uint mBase = mIdx * 8u;
+  float alpha = fetchMat(mBase + 3u);
+  float transmission = fetchMat(mBase + 6u);
+  if (transmission > 0.05 || alpha < 0.98) {
+    discard;
+  }
+  fragColor = vec4(0.0);
 }
 `;
 var GLSL_FRAG_EMPTY = `#version 300 es
@@ -709,9 +1021,13 @@ void main() {
 var WGSL_SHADER = `
 struct Uniforms {
   viewProj: mat4x4<f32>,
-  boxMin: vec4<f32>,
-  boxMax: vec4<f32>,
+  lightViewProj: mat4x4<f32>,
+  boxMin: vec4<f32>,     // xyz = min, w = clipEnabled (0/1)
+  boxMax: vec4<f32>,     // xyz = max, w = matCount
   capColor: vec4<f32>,
+  eyePos: vec4<f32>,     // xyz = camera eye, w = passMode (0 all, 1 opaque, 2 glass)
+  sunDir: vec4<f32>,     // xyz = unit sun dir, w = shadowEnabled (0/1)
+  params: vec4<f32>,     // x = style (0/1/2), y = quality (0/1), z = hasTriMat (0/1), w = 0
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -719,12 +1035,17 @@ struct Uniforms {
 @group(0) @binding(2) var<storage, read> normals: array<f32>;
 @group(0) @binding(3) var<storage, read> indices: array<u32>;
 @group(0) @binding(4) var<storage, read> triEntity: array<u32>;
+@group(0) @binding(5) var<storage, read> triMaterial: array<u32>;
+@group(0) @binding(6) var<storage, read> materials: array<vec4<f32>>;
+@group(0) @binding(7) var shadowMap: texture_depth_2d;
+@group(0) @binding(8) var shadowSampler: sampler_comparison;
 
 struct VsOut {
   @builtin(position) clipPos: vec4<f32>,
   @location(0) worldPos: vec3<f32>,
   @location(1) normal: vec3<f32>,
   @location(2) @interpolate(flat) entity: u32,
+  @location(3) @interpolate(flat) matId: u32,
 };
 
 @vertex
@@ -739,29 +1060,233 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
   out.worldPos = pos;
   out.normal = nrm;
   out.entity = triEntity[triIdx] + 1u;
+  out.matId = select(0u, triMaterial[triIdx], u.params.z > 0.5);
   return out;
 }
 
+@vertex
+fn vs_shadow(@builtin(vertex_index) vid: u32) -> VsOut {
+  let triIdx = vid / 3u;
+  let vIdx = indices[vid];
+  let base = vIdx * 3u;
+  let pos = vec3<f32>(positions[base], positions[base + 1u], positions[base + 2u]);
+  let nrm = vec3<f32>(normals[base], normals[base + 1u], normals[base + 2u]);
+  var out: VsOut;
+  out.clipPos = u.lightViewProj * vec4<f32>(pos, 1.0);
+  out.worldPos = pos;
+  out.normal = nrm;
+  out.entity = 0u;
+  out.matId = select(0u, triMaterial[triIdx], u.params.z > 0.5);
+  return out;
+}
+
+fn distribution_ggx(ndh: f32, rough: f32) -> f32 {
+  let a = rough * rough;
+  let a2 = a * a;
+  let d = (ndh * ndh) * (a2 - 1.0) + 1.0;
+  return a2 / max(3.14159265 * d * d, 1e-5);
+}
+
+fn geometry_schlick_ggx(ndx: f32, rough: f32) -> f32 {
+  let r = rough + 1.0;
+  let k = (r * r) * 0.125;
+  return ndx / max(ndx * (1.0 - k) + k, 1e-5);
+}
+
+fn geometry_smith(ndv: f32, ndl: f32, rough: f32) -> f32 {
+  return geometry_schlick_ggx(ndv, rough) * geometry_schlick_ggx(ndl, rough);
+}
+
+fn fresnel_schlick(cosTheta: f32, f0: vec3<f32>) -> vec3<f32> {
+  return f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
+fn sample_shadow_pcf(worldPos: vec3<f32>, n: vec3<f32>, ndl: f32) -> f32 {
+  let lp = u.lightViewProj * vec4<f32>(worldPos + n * 0.04, 1.0);
+  let ndc = lp.xyz / max(lp.w, 1e-5);
+  let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+  let z = ndc.z;
+  let bias = max(0.0018 * (1.0 - ndl), 0.0006);
+  let cmpZ = clamp(z - bias, 0.0, 1.0);
+  let texel = 1.0 / 1024.0;
+  var lit = 0.0;
+  for (var dy = -1; dy <= 1; dy = dy + 1) {
+    for (var dx = -1; dx <= 1; dx = dx + 1) {
+      let off = vec2<f32>(f32(dx), f32(dy)) * texel;
+      lit = lit + textureSampleCompare(shadowMap, shadowSampler, clamp(uv + off, vec2<f32>(0.0), vec2<f32>(1.0)), cmpZ);
+    }
+  }
+  let inBounds = uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0 && z >= 0.0 && z <= 1.0;
+  let useShadow = u.sunDir.w > 0.5 && ndl > 0.0 && inBounds;
+  return select(1.0, mix(0.32, 1.0, lit / 9.0), useShadow);
+}
+
 @fragment
-fn fs_shaded(in: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec4<f32> {
+fn fs_interactive(in: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec4<f32> {
   if (u.boxMin.w > 0.5) {
     if (any(in.worldPos < u.boxMin.xyz) || any(in.worldPos > u.boxMax.xyz)) {
       discard;
     }
   }
+  let maxMat = max(u32(u.boxMax.w), 1u) - 1u;
+  let mIdx = min(in.matId, maxMat);
+  let baseCol = materials[mIdx * 2u];
+  let pbr = materials[mIdx * 2u + 1u];
+  let roughness = clamp(pbr.x, 0.05, 1.0);
+  let metallic = clamp(pbr.y, 0.0, 1.0);
+  let transmission = clamp(pbr.z, 0.0, 1.0);
+
+  let isGlass = transmission > 0.05 || baseCol.a < 0.98;
+  let passMode = u.eyePos.w;
+  if (passMode > 0.5 && passMode < 1.5 && isGlass) {
+    discard;
+  }
+  if (passMode >= 1.5 && !isGlass) {
+    discard;
+  }
+
   let nLen = length(in.normal);
   var n = select(vec3<f32>(0.0, 0.0, 1.0), in.normal / nLen, nLen > 1e-6);
   if (!isFront) {
     n = -n;
   }
-  let keyDir = normalize(vec3<f32>(-0.45, -0.7, 0.55));
-  let fillDir = normalize(vec3<f32>(0.55, 0.6, 0.3));
-  let keyDiff = max(dot(n, keyDir), 0.0);
-  let fillDiff = max(dot(n, fillDir), 0.0);
-  let hemi = mix(0.32, 0.50, n.z * 0.5 + 0.5);
-  let shade = clamp(hemi + 0.48 * keyDiff + 0.16 * fillDiff, 0.0, 1.0);
-  let baseColor = vec3<f32>(0.55, 0.59, 0.65);
-  return vec4<f32>(baseColor * shade, 1.0);
+  let style = u.params.x;
+  var albedo = baseCol.rgb;
+  if (style > 0.5 && style < 1.5) {
+    albedo = select(vec3<f32>(0.76, 0.74, 0.71), vec3<f32>(0.75, 0.77, 0.79), isGlass);
+  } else if (style >= 1.5) {
+    albedo = select(vec3<f32>(0.94, 0.95, 0.96), vec3<f32>(0.86, 0.92, 0.96), isGlass);
+  }
+  let sunDir = normalize(u.sunDir.xyz);
+  let fillDir = normalize(vec3<f32>(-sunDir.x, -sunDir.y, max(0.35, sunDir.z * 0.85)));
+  let ndlSun = max(dot(n, sunDir), 0.0);
+  let ndlFill = max(dot(n, fillDir), 0.0);
+  let hemi = mix(vec3<f32>(0.36, 0.34, 0.32), vec3<f32>(0.64, 0.70, 0.78), n.z * 0.5 + 0.5);
+  let v = normalize(u.eyePos.xyz - in.worldPos);
+  let ndv = max(dot(n, v), 0.001);
+  let specPow = mix(64.0, 4.0, roughness);
+  let h = normalize(sunDir + v);
+  let spec = pow(max(dot(n, h), 0.0), specPow) * mix(0.15, 0.85, metallic);
+  let color = clamp(albedo * (hemi * 0.54 + vec3<f32>(1.1, 1.06, 1.0) * ndlSun * (1.0 - 0.3 * metallic) + vec3<f32>(0.28, 0.31, 0.36) * ndlFill) + vec3<f32>(spec), vec3<f32>(0.0), vec3<f32>(1.0));
+  if (isGlass) {
+    let fresnel = 0.04 + 0.96 * pow(1.0 - ndv, 5.0);
+    let alpha = clamp((1.0 - transmission) * baseCol.a + fresnel * 0.38 + 0.12, 0.18, 0.92);
+    return vec4<f32>(mix(color, vec3<f32>(0.90, 0.95, 1.0), fresnel * 0.50), alpha);
+  }
+  return vec4<f32>(color, 1.0);
+}
+
+@fragment
+fn fs_shaded(in: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec4<f32> {
+  // Compute derivatives and shadow sampling in uniform control flow before any discard.
+  let nLen = length(in.normal);
+  var n = select(vec3<f32>(0.0, 0.0, 1.0), in.normal / nLen, nLen > 1e-6);
+  if (!isFront) {
+    n = -n;
+  }
+  let edge = clamp(length(dpdx(n)) + length(dpdy(n)), 0.0, 1.0);
+  let sunDir = normalize(u.sunDir.xyz);
+  let ndlSun = max(dot(n, sunDir), 0.0);
+  var shadow = 1.0;
+  if (u.sunDir.w > 0.5) {
+    shadow = sample_shadow_pcf(in.worldPos, n, ndlSun);
+  }
+
+  if (u.boxMin.w > 0.5) {
+    if (any(in.worldPos < u.boxMin.xyz) || any(in.worldPos > u.boxMax.xyz)) {
+      discard;
+    }
+  }
+
+  let maxMat = max(u32(u.boxMax.w), 1u) - 1u;
+  let mIdx = min(in.matId, maxMat);
+  let baseCol = materials[mIdx * 2u];
+  let pbr = materials[mIdx * 2u + 1u];
+  var roughness = clamp(pbr.x, 0.05, 1.0);
+  var metallic = clamp(pbr.y, 0.0, 1.0);
+  let transmission = clamp(pbr.z, 0.0, 1.0);
+
+  let isGlass = transmission > 0.05 || baseCol.a < 0.98;
+  let passMode = u.eyePos.w;
+  if (passMode > 0.5 && passMode < 1.5 && isGlass) {
+    discard;
+  }
+  if (passMode >= 1.5 && !isGlass) {
+    discard;
+  }
+
+  let style = u.params.x;
+  let quality = u.params.y;
+  var albedo = baseCol.rgb;
+  if (style > 0.5 && style < 1.5) {
+    albedo = select(vec3<f32>(0.76, 0.74, 0.71), vec3<f32>(0.75, 0.77, 0.79), isGlass);
+    roughness = 0.88;
+    metallic = 0.0;
+  } else if (style >= 1.5) {
+    albedo = select(vec3<f32>(0.94, 0.95, 0.96), vec3<f32>(0.86, 0.92, 0.96), isGlass);
+    roughness = 0.95;
+    metallic = 0.0;
+  }
+
+  let v = normalize(u.eyePos.xyz - in.worldPos);
+  let ndv = max(dot(n, v), 0.001);
+  let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+
+  let fillDir = normalize(vec3<f32>(-sunDir.x, -sunDir.y, max(0.35, sunDir.z * 0.85)));
+
+  let hSun = normalize(sunDir + v);
+  let dSun = distribution_ggx(max(dot(n, hSun), 0.0), roughness);
+  let gSun = geometry_smith(ndv, ndlSun, roughness);
+  let fSun = fresnel_schlick(max(dot(hSun, v), 0.0), f0);
+  let specSun = (dSun * gSun * fSun) / max(4.0 * ndv * max(ndlSun, 0.001), 1e-4);
+  let kdSun = (vec3<f32>(1.0) - fSun) * (1.0 - metallic);
+  let sunRad = vec3<f32>(1.18, 1.14, 1.07);
+  let loSun = (kdSun * albedo + specSun * 0.35) * sunRad * ndlSun * shadow;
+
+  let ndlFill = max(dot(n, fillDir), 0.0);
+  let fillRad = vec3<f32>(0.28, 0.31, 0.36);
+  let loFill = albedo * (1.0 - 0.5 * metallic) * fillRad * ndlFill;
+
+  let skyCol = vec3<f32>(0.64, 0.70, 0.78);
+  let gndCol = vec3<f32>(0.36, 0.34, 0.32);
+  let hemi = mix(gndCol, skyCol, n.z * 0.5 + 0.5);
+  let ambient = hemi * albedo * (1.0 - 0.45 * metallic) * 0.54;
+
+  let refl = reflect(-v, n);
+  let envRefl = mix(vec3<f32>(0.35, 0.37, 0.40), vec3<f32>(0.75, 0.82, 0.92), clamp(refl.z * 0.5 + 0.5, 0.0, 1.0));
+  let specAmb = envRefl * f0 * (1.0 - roughness * 0.7) * 0.45;
+
+  var color = ambient + loSun + loFill + specAmb;
+  if (style >= 1.5) {
+    color = mix(color, vec3<f32>(0.10, 0.12, 0.16), smoothstep(0.12, 0.40, edge));
+  } else if (quality > 0.5) {
+    color = color * (1.0 - 0.14 * smoothstep(0.25, 0.65, edge));
+  }
+  color = clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
+
+  if (isGlass) {
+    let fresnel = 0.04 + 0.96 * pow(1.0 - ndv, 5.0);
+    let alpha = clamp((1.0 - transmission) * baseCol.a + fresnel * 0.38 + 0.12, 0.18, 0.92);
+    let glassRgb = mix(color, vec3<f32>(0.90, 0.95, 1.0), fresnel * 0.50);
+    return vec4<f32>(glassRgb, alpha);
+  }
+  return vec4<f32>(color, 1.0);
+}
+
+@fragment
+fn fs_shadow(in: VsOut) {
+  if (u.boxMin.w > 0.5) {
+    if (any(in.worldPos < u.boxMin.xyz) || any(in.worldPos > u.boxMax.xyz)) {
+      discard;
+    }
+  }
+  let maxMat = max(u32(u.boxMax.w), 1u) - 1u;
+  let mIdx = min(in.matId, maxMat);
+  let baseCol = materials[mIdx * 2u];
+  let pbr = materials[mIdx * 2u + 1u];
+  if (pbr.z > 0.05 || baseCol.a < 0.98) {
+    discard;
+  }
 }
 
 @fragment
@@ -799,6 +1324,8 @@ fn fs_box() -> @location(0) vec4<f32> {
 `;
 
 // src/viewport/webgl2.ts
+var SHADOW_SIZE = 1024;
+var REFINE_DELAY_MS = 150;
 function compileShader(gl, type, source) {
   const shader = gl.createShader(type);
   if (!shader) throw new Error("failed to create WebGL2 shader");
@@ -839,6 +1366,9 @@ function createModelProgram(gl, vertSrc, fragSrc) {
     viewProj: gl.getUniformLocation(program, "u_viewProj"),
     triEntity: gl.getUniformLocation(program, "u_triEntity"),
     triWidth: gl.getUniformLocation(program, "u_triWidth"),
+    triMat: gl.getUniformLocation(program, "u_triMat"),
+    triMatWidth: gl.getUniformLocation(program, "u_triMatWidth"),
+    hasTriMat: gl.getUniformLocation(program, "u_hasTriMat"),
     positions: gl.getUniformLocation(program, "u_positions"),
     normals: gl.getUniformLocation(program, "u_normals"),
     indices: gl.getUniformLocation(program, "u_indices"),
@@ -847,7 +1377,18 @@ function createModelProgram(gl, vertSrc, fragSrc) {
     idxWidth: gl.getUniformLocation(program, "u_idxWidth"),
     clipEnabled: gl.getUniformLocation(program, "u_clipEnabled"),
     boxMin: gl.getUniformLocation(program, "u_boxMin"),
-    boxMax: gl.getUniformLocation(program, "u_boxMax")
+    boxMax: gl.getUniformLocation(program, "u_boxMax"),
+    eyePos: gl.getUniformLocation(program, "u_eyePos"),
+    sunDir: gl.getUniformLocation(program, "u_sunDir"),
+    style: gl.getUniformLocation(program, "u_style"),
+    quality: gl.getUniformLocation(program, "u_quality"),
+    passMode: gl.getUniformLocation(program, "u_passMode"),
+    materials: gl.getUniformLocation(program, "u_materials"),
+    matWidth: gl.getUniformLocation(program, "u_matWidth"),
+    matCount: gl.getUniformLocation(program, "u_matCount"),
+    lightViewProj: gl.getUniformLocation(program, "u_lightViewProj"),
+    shadowMap: gl.getUniformLocation(program, "u_shadowMap"),
+    shadowEnabled: gl.getUniformLocation(program, "u_shadowEnabled")
   };
 }
 function createBoxProgram(gl) {
@@ -925,12 +1466,15 @@ function createWebGL2Viewport(canvas, model) {
   }
   const maxTexSize = Math.max(256, gl.getParameter(gl.MAX_TEXTURE_SIZE));
   const fastShaded = createModelProgram(gl, GLSL_VERT_FAST_SHADED, GLSL_FRAG_SHADED);
+  const fastShadow = createModelProgram(gl, GLSL_VERT_FAST_SHADED, GLSL_FRAG_SHADOW);
   const fastStencil = createModelProgram(gl, GLSL_VERT_FAST_SHADED, GLSL_FRAG_EMPTY);
   const fastPick = createModelProgram(gl, GLSL_VERT_FAST, GLSL_FRAG_PICK);
   const idxShaded = createModelProgram(gl, GLSL_VERT_INDEXED, GLSL_FRAG_SHADED);
+  const idxShadow = createModelProgram(gl, GLSL_VERT_INDEXED, GLSL_FRAG_SHADOW);
   const idxStencil = createModelProgram(gl, GLSL_VERT_INDEXED, GLSL_FRAG_EMPTY);
   const idxPick = createModelProgram(gl, GLSL_VERT_INDEXED, GLSL_FRAG_PICK);
   const instShaded = createModelProgram(gl, GLSL_VERT_INSTANCED_SHADED, GLSL_FRAG_SHADED);
+  const instShadow = createModelProgram(gl, GLSL_VERT_INSTANCED_SHADED, GLSL_FRAG_SHADOW);
   const instStencil = createModelProgram(gl, GLSL_VERT_INSTANCED_SHADED, GLSL_FRAG_EMPTY);
   const instPick = createModelProgram(gl, GLSL_VERT_INSTANCED, GLSL_FRAG_PICK);
   const boxProg = createBoxProgram(gl);
@@ -938,7 +1482,11 @@ function createWebGL2Viewport(canvas, model) {
   const normBuf = mustCreateBuffer(gl);
   const idxBuf = mustCreateBuffer(gl);
   const triBuf = mustCreateBuffer(gl);
+  const triMatBuf = mustCreateBuffer(gl);
+  const matBuf = mustCreateBuffer(gl);
   const triTex = mustCreateTexture(gl);
+  const triMatTex = mustCreateTexture(gl);
+  const matTex = mustCreateTexture(gl);
   const posTex = mustCreateTexture(gl);
   const normTex = mustCreateTexture(gl);
   const idxTex = mustCreateTexture(gl);
@@ -952,6 +1500,26 @@ function createWebGL2Viewport(canvas, model) {
   gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
   gl.bindVertexArray(null);
   const emptyVao = mustCreateVao(gl);
+  const shadowFbo = gl.createFramebuffer();
+  if (!shadowFbo) throw new Error("failed to create WebGL2 shadow framebuffer");
+  const shadowTex = mustCreateTexture(gl);
+  configureDataTexture(gl, shadowTex);
+  gl.texImage2D(
+    gl.TEXTURE_2D,
+    0,
+    gl.DEPTH_COMPONENT24,
+    SHADOW_SIZE,
+    SHADOW_SIZE,
+    0,
+    gl.DEPTH_COMPONENT,
+    gl.UNSIGNED_INT,
+    null
+  );
+  gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, shadowTex, 0);
+  gl.drawBuffers([gl.NONE]);
+  gl.readBuffer(gl.NONE);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   const pickFbo = gl.createFramebuffer();
   if (!pickFbo) throw new Error("failed to create WebGL2 pick framebuffer");
   const pickTex = mustCreateTexture(gl);
@@ -960,6 +1528,11 @@ function createWebGL2Viewport(canvas, model) {
   let pickW = 0;
   let pickH = 0;
   let triWidth = 1;
+  let triMatWidth = 1;
+  let hasTriMat = 0;
+  let matWidth = 1;
+  let matCount = 1;
+  let sceneHasGlass = false;
   let posWidth = 1;
   let normWidth = 1;
   let idxWidth = 1;
@@ -967,14 +1540,21 @@ function createWebGL2Viewport(canvas, model) {
   let drawVertexCount = 0;
   let gpuPrototypes = null;
   let uploadedGeneration = -1;
+  let sceneBounds = computeSceneBounds(new Float32Array(0));
   let camera = defaultCamera();
+  let sun = defaultSun();
+  let style = "realistic";
+  let requestedQuality = "presentation";
+  let effectiveQuality = "interactive";
   let sectionBox = null;
   const viewProj = new Float32Array(16);
+  const lightViewProj = new Float32Array(16);
   const frustumPlanes = new Float32Array(24);
   const pickPixel = new Uint8Array(4);
   const timer = new FrameTimer();
   let dirty = true;
   let rafId = 0;
+  let refineTimer = null;
   let disposed = false;
   function disposePrototypes() {
     if (!gpuPrototypes) return;
@@ -984,6 +1564,7 @@ function createWebGL2Viewport(canvas, model) {
       }
       gl.deleteBuffer(proto.posBuf);
       gl.deleteBuffer(proto.normBuf);
+      gl.deleteBuffer(proto.matIdBuf);
       gl.deleteBuffer(proto.instBuf);
     }
     gpuPrototypes = null;
@@ -1005,15 +1586,28 @@ function createWebGL2Viewport(canvas, model) {
       throw new Error(`WebGL2 pick framebuffer incomplete: 0x${status.toString(16)}`);
     }
   }
+  function uploadMaterials(rawMats) {
+    const mats = rawMats && rawMats.length >= 8 ? rawMats : DEFAULT_MATERIAL_DATA;
+    matCount = Math.max(1, Math.floor(mats.length / 8));
+    sceneHasGlass = hasTransmissiveMaterial(mats);
+    gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, matBuf);
+    gl.bufferData(gl.PIXEL_UNPACK_BUFFER, mats, gl.STATIC_DRAW);
+    matWidth = populateTextureFromPbo(gl, matTex, matBuf, mats.length, false, maxTexSize);
+    gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
+  }
   function uploadGeometry() {
     disposePrototypes();
     const positions = model.positions();
     const normals = model.normals();
     const indices = model.indices();
     const triEntity = model.triangleEntity();
+    const triMaterial = model.triangleMaterial?.();
+    const rawMats = model.materials?.();
     gl.bindVertexArray(null);
+    uploadMaterials(rawMats);
+    sceneBounds = computeSceneBounds(positions);
     drawVertexCount = Math.min(triEntity.length * 3, indices.length);
-    const protos = buildInstancedPrototypes(positions, normals, indices, triEntity);
+    const protos = buildInstancedPrototypes(positions, normals, indices, triEntity, triMaterial);
     if (protos !== null) {
       const built = [];
       for (const proto of protos) {
@@ -1023,6 +1617,9 @@ function createWebGL2Viewport(canvas, model) {
         const nBuf = mustCreateBuffer(gl);
         gl.bindBuffer(gl.ARRAY_BUFFER, nBuf);
         gl.bufferData(gl.ARRAY_BUFFER, proto.normals, gl.STATIC_DRAW);
+        const mBuf = mustCreateBuffer(gl);
+        gl.bindBuffer(gl.ARRAY_BUFFER, mBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, proto.matIds, gl.STATIC_DRAW);
         const iBuf = mustCreateBuffer(gl);
         gl.bindBuffer(gl.ARRAY_BUFFER, iBuf);
         gl.bufferData(gl.ARRAY_BUFFER, proto.instanceData, gl.STATIC_DRAW);
@@ -1045,6 +1642,10 @@ function createWebGL2Viewport(canvas, model) {
           gl.enableVertexAttribArray(3);
           gl.vertexAttribIPointer(3, 1, gl.UNSIGNED_INT, 16, byteOffset + 12);
           gl.vertexAttribDivisor(3, 1);
+          gl.bindBuffer(gl.ARRAY_BUFFER, mBuf);
+          gl.enableVertexAttribArray(4);
+          gl.vertexAttribIPointer(4, 1, gl.UNSIGNED_INT, 0, 0);
+          gl.vertexAttribDivisor(4, 0);
           gl.bindVertexArray(null);
           return {
             vao,
@@ -1060,6 +1661,7 @@ function createWebGL2Viewport(canvas, model) {
         built.push({
           posBuf: pBuf,
           normBuf: nBuf,
+          matIdBuf: mBuf,
           instBuf: iBuf,
           vertexCount: proto.vertexCount,
           tiles
@@ -1079,6 +1681,15 @@ function createWebGL2Viewport(canvas, model) {
     gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, triBuf);
     gl.bufferData(gl.PIXEL_UNPACK_BUFFER, triEntity, gl.STATIC_DRAW);
     triWidth = populateTextureFromPbo(gl, triTex, triBuf, triEntity.length, true, maxTexSize);
+    if (triMaterial && triMaterial.length > 0) {
+      gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, triMatBuf);
+      gl.bufferData(gl.PIXEL_UNPACK_BUFFER, triMaterial, gl.STATIC_DRAW);
+      triMatWidth = populateTextureFromPbo(gl, triMatTex, triMatBuf, triMaterial.length, true, maxTexSize);
+      hasTriMat = 1;
+    } else {
+      hasTriMat = 0;
+      triMatWidth = 1;
+    }
     const vertexCount = positions.length / 3;
     useFastPath = isIdentityIndices(indices, vertexCount);
     if (!useFastPath) {
@@ -1100,12 +1711,54 @@ function createWebGL2Viewport(canvas, model) {
       gl.uniform1i(prog.clipEnabled, 0);
     }
   }
-  function drawInstanced(prog, clipEnabled) {
+  function bindShadingUniforms(prog, vpMatrix, clipEnabled, passMode, shadowEnabled) {
+    gl.useProgram(prog.program);
+    gl.uniformMatrix4fv(prog.viewProj, false, vpMatrix);
+    bindClipUniforms(prog, clipEnabled);
+    if (prog.triMat !== null) {
+      gl.activeTexture(gl.TEXTURE4);
+      gl.bindTexture(gl.TEXTURE_2D, triMatTex);
+      gl.uniform1i(prog.triMat, 4);
+      gl.uniform1i(prog.triMatWidth, triMatWidth);
+      gl.uniform1i(prog.hasTriMat, hasTriMat);
+    }
+    if (prog.materials !== null) {
+      gl.activeTexture(gl.TEXTURE5);
+      gl.bindTexture(gl.TEXTURE_2D, matTex);
+      gl.uniform1i(prog.materials, 5);
+      gl.uniform1i(prog.matWidth, matWidth);
+      gl.uniform1i(prog.matCount, matCount);
+    }
+    if (prog.eyePos !== null) {
+      gl.uniform3f(prog.eyePos, camera.eye[0], camera.eye[1], camera.eye[2]);
+    }
+    if (prog.sunDir !== null) {
+      const sd = sunDirection(sun.azimuthDeg, sun.elevationDeg);
+      gl.uniform3f(prog.sunDir, sd[0], sd[1], sd[2]);
+    }
+    if (prog.style !== null) {
+      gl.uniform1i(prog.style, styleToCode(style));
+    }
+    if (prog.quality !== null) {
+      gl.uniform1i(prog.quality, effectiveQuality === "presentation" ? 1 : 0);
+    }
+    if (prog.passMode !== null) {
+      gl.uniform1i(prog.passMode, passMode);
+    }
+    if (prog.lightViewProj !== null) {
+      gl.uniformMatrix4fv(prog.lightViewProj, false, lightViewProj);
+    }
+    if (prog.shadowMap !== null) {
+      gl.activeTexture(gl.TEXTURE6);
+      gl.bindTexture(gl.TEXTURE_2D, shadowEnabled ? shadowTex : null);
+      gl.uniform1i(prog.shadowMap, 6);
+      gl.uniform1i(prog.shadowEnabled, shadowEnabled ? 1 : 0);
+    }
+  }
+  function drawInstanced(prog, vpMatrix, clipEnabled, passMode, shadowEnabled, frustumCull) {
     const protos = gpuPrototypes;
     if (!protos) return;
-    gl.useProgram(prog.program);
-    gl.uniformMatrix4fv(prog.viewProj, false, viewProj);
-    bindClipUniforms(prog, clipEnabled);
+    bindShadingUniforms(prog, vpMatrix, clipEnabled, passMode, shadowEnabled);
     const box = clipEnabled ? sectionBox : null;
     for (let p = 0; p < protos.length; p++) {
       const proto = protos[p];
@@ -1118,7 +1771,7 @@ function createWebGL2Viewport(canvas, model) {
             continue;
           }
         }
-        if (!isAabbInFrustum(frustumPlanes, tile.minX, tile.minY, tile.minZ, tile.maxX, tile.maxY, tile.maxZ)) {
+        if (frustumCull && !isAabbInFrustum(frustumPlanes, tile.minX, tile.minY, tile.minZ, tile.maxX, tile.maxY, tile.maxZ)) {
           continue;
         }
         gl.bindVertexArray(tile.vao);
@@ -1126,9 +1779,8 @@ function createWebGL2Viewport(canvas, model) {
       }
     }
   }
-  function bindModelProgram(prog, clipEnabled) {
-    gl.useProgram(prog.program);
-    gl.uniformMatrix4fv(prog.viewProj, false, viewProj);
+  function bindModelProgram(prog, vpMatrix, clipEnabled, passMode, shadowEnabled) {
+    bindShadingUniforms(prog, vpMatrix, clipEnabled, passMode, shadowEnabled);
     if (prog.triEntity !== null) {
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, triTex);
@@ -1152,7 +1804,6 @@ function createWebGL2Viewport(canvas, model) {
     } else {
       gl.bindVertexArray(fastVao);
     }
-    bindClipUniforms(prog, clipEnabled);
   }
   function bindBoxProgram(box) {
     gl.useProgram(boxProg.program);
@@ -1162,13 +1813,34 @@ function createWebGL2Viewport(canvas, model) {
     gl.uniform4f(boxProg.capColor, CAP_COLOR[0], CAP_COLOR[1], CAP_COLOR[2], CAP_COLOR[3]);
     gl.bindVertexArray(emptyVao);
   }
-  function drawScenePass(shaded, clipEnabled) {
+  function drawScenePass(prog, vpMatrix, clipEnabled, passMode, shadowEnabled, frustumCull = true) {
     if (gpuPrototypes !== null) {
-      drawInstanced(shaded, clipEnabled);
+      drawInstanced(prog, vpMatrix, clipEnabled, passMode, shadowEnabled, frustumCull);
     } else {
-      bindModelProgram(shaded, clipEnabled);
+      bindModelProgram(prog, vpMatrix, clipEnabled, passMode, shadowEnabled);
       gl.drawArrays(gl.TRIANGLES, 0, drawVertexCount);
     }
+  }
+  function renderShadowPass(clipEnabled) {
+    const sd = sunDirection(sun.azimuthDeg, sun.elevationDeg);
+    computeLightViewProj(sceneBounds, sd, false, lightViewProj);
+    gl.activeTexture(gl.TEXTURE6);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFbo);
+    gl.viewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
+    gl.colorMask(false, false, false, false);
+    gl.depthMask(true);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LESS);
+    gl.disable(gl.STENCIL_TEST);
+    gl.disable(gl.BLEND);
+    gl.disable(gl.CULL_FACE);
+    gl.clearDepth(1);
+    gl.clear(gl.DEPTH_BUFFER_BIT);
+    const shadowProg = gpuPrototypes !== null ? instShadow : useFastPath ? fastShadow : idxShadow;
+    drawScenePass(shadowProg, lightViewProj, clipEnabled, 1, false, false);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.colorMask(true, true, true, true);
   }
   function renderFrame() {
     if (disposed) return;
@@ -1180,6 +1852,10 @@ function createWebGL2Viewport(canvas, model) {
     const w = canvas.width;
     const h = canvas.height;
     if (w <= 0 || h <= 0) return;
+    const useShadows = effectiveQuality === "presentation" && drawVertexCount > 0;
+    if (useShadows) {
+      renderShadowPass(sectionBox !== null);
+    }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, w, h);
     gl.frontFace(gl.CCW);
@@ -1200,6 +1876,7 @@ function createWebGL2Viewport(canvas, model) {
       }
       const shaded = gpuPrototypes !== null ? instShaded : useFastPath ? fastShaded : idxShaded;
       const stencil = gpuPrototypes !== null ? instStencil : useFastPath ? fastStencil : idxStencil;
+      const opaquePassMode = sceneHasGlass ? 1 : 0;
       if (sectionBox !== null && !isPointInsideBox(camera.eye, sectionBox)) {
         gl.colorMask(false, false, false, false);
         gl.depthMask(true);
@@ -1218,7 +1895,7 @@ function createWebGL2Viewport(canvas, model) {
         gl.stencilOpSeparate(gl.FRONT, gl.KEEP, gl.KEEP, gl.INCR_WRAP);
         gl.stencilOpSeparate(gl.BACK, gl.KEEP, gl.KEEP, gl.DECR_WRAP);
         gl.disable(gl.CULL_FACE);
-        drawScenePass(stencil, false);
+        drawScenePass(stencil, viewProj, false, 0, false);
         gl.depthMask(true);
         gl.clear(gl.DEPTH_BUFFER_BIT);
         gl.colorMask(true, true, true, true);
@@ -1233,14 +1910,23 @@ function createWebGL2Viewport(canvas, model) {
         gl.disable(gl.STENCIL_TEST);
         gl.stencilMask(255);
         gl.depthFunc(gl.LESS);
-        drawScenePass(shaded, true);
+        drawScenePass(shaded, viewProj, true, opaquePassMode, useShadows);
       } else {
         gl.enable(gl.DEPTH_TEST);
         gl.depthFunc(gl.LESS);
         gl.disable(gl.STENCIL_TEST);
         gl.enable(gl.CULL_FACE);
         gl.cullFace(gl.BACK);
-        drawScenePass(shaded, sectionBox !== null);
+        drawScenePass(shaded, viewProj, sectionBox !== null, opaquePassMode, useShadows);
+      }
+      if (sceneHasGlass) {
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        gl.depthMask(false);
+        gl.disable(gl.CULL_FACE);
+        drawScenePass(shaded, viewProj, sectionBox !== null, 2, useShadows);
+        gl.depthMask(true);
+        gl.disable(gl.BLEND);
       }
     }
     gl.bindVertexArray(null);
@@ -1256,6 +1942,12 @@ function createWebGL2Viewport(canvas, model) {
       }
     });
   }
+  function clearRefineTimer() {
+    if (refineTimer !== null) {
+      clearTimeout(refineTimer);
+      refineTimer = null;
+    }
+  }
   uploadGeometry();
   scheduleRender();
   return {
@@ -1266,10 +1958,43 @@ function createWebGL2Viewport(canvas, model) {
         target: [target[0], target[1], target[2]],
         fovY
       };
+      if (requestedQuality === "presentation") {
+        effectiveQuality = "interactive";
+        clearRefineTimer();
+        refineTimer = setTimeout(() => {
+          refineTimer = null;
+          if (!disposed && requestedQuality === "presentation") {
+            effectiveQuality = "presentation";
+            scheduleRender();
+          }
+        }, REFINE_DELAY_MS);
+      }
       scheduleRender();
     },
     setSectionBox(min, max) {
       sectionBox = normalizeSectionBox(min, max);
+      scheduleRender();
+    },
+    setQuality(mode) {
+      clearRefineTimer();
+      requestedQuality = mode;
+      effectiveQuality = mode;
+      scheduleRender();
+    },
+    setSun(azimuthDeg, elevationDeg) {
+      sun = { azimuthDeg, elevationDeg };
+      scheduleRender();
+    },
+    setStyle(nextStyle) {
+      style = nextStyle;
+      scheduleRender();
+    },
+    setVisibility(mask) {
+      if (disposed) return;
+      model.setVisibility?.(JSON.stringify(mask));
+      if (model.generation() !== uploadedGeneration) {
+        uploadGeometry();
+      }
       scheduleRender();
     },
     async pick(x, y) {
@@ -1301,7 +2026,7 @@ function createWebGL2Viewport(canvas, model) {
       gl.clearDepth(1);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
       const pickProg = gpuPrototypes !== null ? instPick : useFastPath ? fastPick : idxPick;
-      drawScenePass(pickProg, sectionBox !== null);
+      drawScenePass(pickProg, viewProj, sectionBox !== null, 0, false);
       gl.readPixels(coords[0], coords[1], 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pickPixel);
       gl.bindVertexArray(null);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -1322,6 +2047,7 @@ function createWebGL2Viewport(canvas, model) {
     dispose() {
       if (disposed) return;
       disposed = true;
+      clearRefineTimer();
       if (rafId !== 0) {
         cancelAnimationFrame(rafId);
         rafId = 0;
@@ -1331,10 +2057,16 @@ function createWebGL2Viewport(canvas, model) {
       gl.deleteBuffer(normBuf);
       gl.deleteBuffer(idxBuf);
       gl.deleteBuffer(triBuf);
+      gl.deleteBuffer(triMatBuf);
+      gl.deleteBuffer(matBuf);
       gl.deleteTexture(triTex);
+      gl.deleteTexture(triMatTex);
+      gl.deleteTexture(matTex);
       gl.deleteTexture(posTex);
       gl.deleteTexture(normTex);
       gl.deleteTexture(idxTex);
+      gl.deleteTexture(shadowTex);
+      gl.deleteFramebuffer(shadowFbo);
       gl.deleteTexture(pickTex);
       gl.deleteRenderbuffer(pickDepth);
       gl.deleteFramebuffer(pickFbo);
@@ -1342,12 +2074,15 @@ function createWebGL2Viewport(canvas, model) {
       gl.deleteVertexArray(emptyVao);
       for (const p of [
         fastShaded,
+        fastShadow,
         fastStencil,
         fastPick,
         idxShaded,
+        idxShadow,
         idxStencil,
         idxPick,
         instShaded,
+        instShadow,
         instStencil,
         instPick,
         boxProg
@@ -1359,13 +2094,15 @@ function createWebGL2Viewport(canvas, model) {
 }
 
 // src/viewport/webgpu.ts
-var UNIFORM_BYTES = 112;
+var UNIFORM_BYTES = 224;
+var SHADOW_SIZE2 = 1024;
 var READBACK_BYTES_PER_ROW = 256;
+var REFINE_DELAY_MS2 = 150;
 function alignBytesPerRow(width) {
   return Math.ceil(width * 4 / 256) * 256;
 }
 function createStorageBuffer(device, view, label) {
-  const size = Math.max(4, Math.ceil(view.byteLength / 4) * 4);
+  const size = Math.max(16, Math.ceil(view.byteLength / 4) * 4);
   const buffer = device.createBuffer({
     label,
     size,
@@ -1396,80 +2133,180 @@ async function createWebGPUViewport(canvas, model, adapter, useOffscreenPresent 
     gpuCtx.configure({ device, format, alphaMode: "opaque" });
   }
   const shaderModule = device.createShaderModule({ label: "openbim-wgsl", code: WGSL_SHADER });
-  const bindGroupLayout = device.createBindGroupLayout({
-    label: "openbim-bgl",
+  const shadowBindGroupLayout = device.createBindGroupLayout({
+    label: "openbim-shadow-bgl",
     entries: [
       { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
       { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
       { binding: 2, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
       { binding: 3, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
-      { binding: 4, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } }
+      { binding: 4, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+      { binding: 5, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+      { binding: 6, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } }
     ]
   });
-  const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [bindGroupLayout] });
-  const boxDepthPipeline = device.createRenderPipeline({
-    label: "box-depth",
-    layout: pipelineLayout,
-    vertex: { module: shaderModule, entryPoint: "vs_box" },
-    fragment: { module: shaderModule, entryPoint: "fs_empty", targets: [{ format, writeMask: 0 }] },
-    primitive: { topology: "triangle-list", cullMode: "back", frontFace: "ccw" },
-    depthStencil: { format: "depth24plus-stencil8", depthWriteEnabled: true, depthCompare: "always" }
+  const shadowPipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [shadowBindGroupLayout] });
+  const mainBindGroupLayout = device.createBindGroupLayout({
+    label: "openbim-main-bgl",
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+      { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+      { binding: 2, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+      { binding: 3, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+      { binding: 4, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+      { binding: 5, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+      { binding: 6, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
+      { binding: 7, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "depth" } },
+      { binding: 8, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "comparison" } }
+    ]
   });
-  const stencilCountPipeline = device.createRenderPipeline({
-    label: "stencil-count",
-    layout: pipelineLayout,
-    vertex: { module: shaderModule, entryPoint: "vs_main" },
-    fragment: { module: shaderModule, entryPoint: "fs_empty", targets: [{ format, writeMask: 0 }] },
-    primitive: { topology: "triangle-list", cullMode: "none", frontFace: "ccw" },
-    depthStencil: {
-      format: "depth24plus-stencil8",
-      depthWriteEnabled: false,
-      depthCompare: "less",
-      stencilFront: { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "increment-wrap" },
-      stencilBack: { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "decrement-wrap" },
-      stencilReadMask: 255,
-      stencilWriteMask: 255
+  const mainPipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [mainBindGroupLayout] });
+  const [interactivePipeline, pickPipeline] = await Promise.all([
+    device.createRenderPipelineAsync({
+      label: "interactive",
+      layout: shadowPipelineLayout,
+      vertex: { module: shaderModule, entryPoint: "vs_main" },
+      fragment: { module: shaderModule, entryPoint: "fs_interactive", targets: [{ format }] },
+      primitive: { topology: "triangle-list", cullMode: "back", frontFace: "ccw" },
+      depthStencil: { format: "depth24plus-stencil8", depthWriteEnabled: true, depthCompare: "less" }
+    }),
+    device.createRenderPipelineAsync({
+      label: "pick",
+      layout: shadowPipelineLayout,
+      vertex: { module: shaderModule, entryPoint: "vs_main" },
+      fragment: { module: shaderModule, entryPoint: "fs_pick", targets: [{ format: "rgba8unorm" }] },
+      primitive: { topology: "triangle-list", cullMode: "none", frontFace: "ccw" },
+      depthStencil: { format: "depth24plus", depthWriteEnabled: true, depthCompare: "less" }
+    })
+  ]);
+  let shadowPipeline = null;
+  let shadedPipeline = null;
+  let glassPipeline = null;
+  let boxDepthPipeline = null;
+  let stencilCountPipeline = null;
+  let boxCapPipeline = null;
+  function getShadowPipeline() {
+    if (!shadowPipeline) {
+      shadowPipeline = device.createRenderPipeline({
+        label: "shadow",
+        layout: shadowPipelineLayout,
+        vertex: { module: shaderModule, entryPoint: "vs_shadow" },
+        fragment: { module: shaderModule, entryPoint: "fs_shadow", targets: [] },
+        primitive: { topology: "triangle-list", cullMode: "none", frontFace: "ccw" },
+        depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less" }
+      });
     }
-  });
-  const boxCapPipeline = device.createRenderPipeline({
-    label: "box-cap",
-    layout: pipelineLayout,
-    vertex: { module: shaderModule, entryPoint: "vs_box" },
-    fragment: { module: shaderModule, entryPoint: "fs_box", targets: [{ format }] },
-    primitive: { topology: "triangle-list", cullMode: "back", frontFace: "ccw" },
-    depthStencil: {
-      format: "depth24plus-stencil8",
-      depthWriteEnabled: true,
-      depthCompare: "always",
-      stencilFront: { compare: "not-equal", failOp: "keep", depthFailOp: "keep", passOp: "keep" },
-      stencilBack: { compare: "not-equal", failOp: "keep", depthFailOp: "keep", passOp: "keep" },
-      stencilReadMask: 255,
-      stencilWriteMask: 0
+    return shadowPipeline;
+  }
+  function getShadedPipeline() {
+    if (!shadedPipeline) {
+      shadedPipeline = device.createRenderPipeline({
+        label: "shaded",
+        layout: mainPipelineLayout,
+        vertex: { module: shaderModule, entryPoint: "vs_main" },
+        fragment: { module: shaderModule, entryPoint: "fs_shaded", targets: [{ format }] },
+        primitive: { topology: "triangle-list", cullMode: "back", frontFace: "ccw" },
+        depthStencil: { format: "depth24plus-stencil8", depthWriteEnabled: true, depthCompare: "less" }
+      });
     }
+    return shadedPipeline;
+  }
+  function getGlassPipeline() {
+    if (!glassPipeline) {
+      glassPipeline = device.createRenderPipeline({
+        label: "glass",
+        layout: mainPipelineLayout,
+        vertex: { module: shaderModule, entryPoint: "vs_main" },
+        fragment: {
+          module: shaderModule,
+          entryPoint: "fs_shaded",
+          targets: [
+            {
+              format,
+              blend: {
+                color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
+                alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" }
+              }
+            }
+          ]
+        },
+        primitive: { topology: "triangle-list", cullMode: "none", frontFace: "ccw" },
+        depthStencil: { format: "depth24plus-stencil8", depthWriteEnabled: false, depthCompare: "less" }
+      });
+    }
+    return glassPipeline;
+  }
+  function getBoxPipelines() {
+    if (!boxDepthPipeline) {
+      boxDepthPipeline = device.createRenderPipeline({
+        label: "box-depth",
+        layout: shadowPipelineLayout,
+        vertex: { module: shaderModule, entryPoint: "vs_box" },
+        fragment: { module: shaderModule, entryPoint: "fs_empty", targets: [{ format, writeMask: 0 }] },
+        primitive: { topology: "triangle-list", cullMode: "back", frontFace: "ccw" },
+        depthStencil: { format: "depth24plus-stencil8", depthWriteEnabled: true, depthCompare: "always" }
+      });
+      stencilCountPipeline = device.createRenderPipeline({
+        label: "stencil-count",
+        layout: shadowPipelineLayout,
+        vertex: { module: shaderModule, entryPoint: "vs_main" },
+        fragment: { module: shaderModule, entryPoint: "fs_empty", targets: [{ format, writeMask: 0 }] },
+        primitive: { topology: "triangle-list", cullMode: "none", frontFace: "ccw" },
+        depthStencil: {
+          format: "depth24plus-stencil8",
+          depthWriteEnabled: false,
+          depthCompare: "less",
+          stencilFront: { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "increment-wrap" },
+          stencilBack: { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "decrement-wrap" },
+          stencilReadMask: 255,
+          stencilWriteMask: 255
+        }
+      });
+      boxCapPipeline = device.createRenderPipeline({
+        label: "box-cap",
+        layout: shadowPipelineLayout,
+        vertex: { module: shaderModule, entryPoint: "vs_box" },
+        fragment: { module: shaderModule, entryPoint: "fs_box", targets: [{ format }] },
+        primitive: { topology: "triangle-list", cullMode: "back", frontFace: "ccw" },
+        depthStencil: {
+          format: "depth24plus-stencil8",
+          depthWriteEnabled: true,
+          depthCompare: "always",
+          stencilFront: { compare: "not-equal", failOp: "keep", depthFailOp: "keep", passOp: "keep" },
+          stencilBack: { compare: "not-equal", failOp: "keep", depthFailOp: "keep", passOp: "keep" },
+          stencilReadMask: 255,
+          stencilWriteMask: 0
+        }
+      });
+    }
+    return { depth: boxDepthPipeline, stencil: stencilCountPipeline, cap: boxCapPipeline };
+  }
+  const shadowTex = device.createTexture({
+    label: "openbim-shadow-map",
+    size: [SHADOW_SIZE2, SHADOW_SIZE2],
+    format: "depth32float",
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
   });
-  const shadedPipeline = device.createRenderPipeline({
-    label: "shaded",
-    layout: pipelineLayout,
-    vertex: { module: shaderModule, entryPoint: "vs_main" },
-    fragment: { module: shaderModule, entryPoint: "fs_shaded", targets: [{ format }] },
-    primitive: { topology: "triangle-list", cullMode: "back", frontFace: "ccw" },
-    depthStencil: { format: "depth24plus-stencil8", depthWriteEnabled: true, depthCompare: "less" }
+  const shadowTexView = shadowTex.createView();
+  const shadowSampler = device.createSampler({
+    label: "openbim-shadow-sampler",
+    compare: "less-equal",
+    magFilter: "linear",
+    minFilter: "linear"
   });
-  const pickPipeline = device.createRenderPipeline({
-    label: "pick",
-    layout: pipelineLayout,
-    vertex: { module: shaderModule, entryPoint: "vs_main" },
-    fragment: { module: shaderModule, entryPoint: "fs_pick", targets: [{ format: "rgba8unorm" }] },
-    primitive: { topology: "triangle-list", cullMode: "none", frontFace: "ccw" },
-    depthStencil: { format: "depth24plus", depthWriteEnabled: true, depthCompare: "less" }
+  const opaqueUniformBuffer = device.createBuffer({
+    label: "openbim-uniforms-opaque",
+    size: UNIFORM_BYTES,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
   });
-  const uniformBuffer = device.createBuffer({
-    label: "openbim-uniforms",
+  const glassUniformBuffer = device.createBuffer({
+    label: "openbim-uniforms-glass",
     size: UNIFORM_BYTES,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
   });
   const uniformData = new Float32Array(UNIFORM_BYTES / 4);
   const viewProjView = uniformData.subarray(0, 16);
+  const lightViewProjView = uniformData.subarray(16, 32);
   const pickReadbackBuffer = device.createBuffer({
     label: "openbim-pick-readback",
     size: READBACK_BYTES_PER_ROW,
@@ -1479,9 +2316,17 @@ async function createWebGPUViewport(canvas, model, adapter, useOffscreenPresent 
   let normBuf = null;
   let idxBuf = null;
   let triBuf = null;
-  let bindGroup = null;
+  let triMatBuf = null;
+  let matBuf = null;
+  let shadowBindGroup = null;
+  let opaqueBindGroup = null;
+  let glassBindGroup = null;
   let drawVertexCount = 0;
+  let matCount = 1;
+  let hasTriMat = 0;
+  let sceneHasGlass = false;
   let uploadedGeneration = -1;
+  let sceneBounds = computeSceneBounds(new Float32Array(0));
   let dsTex = null;
   let dsW = 0;
   let dsH = 0;
@@ -1496,10 +2341,15 @@ async function createWebGPUViewport(canvas, model, adapter, useOffscreenPresent 
   let pickW = 0;
   let pickH = 0;
   let camera = defaultCamera();
+  let sun = defaultSun();
+  let style = "realistic";
+  let requestedQuality = "presentation";
+  let effectiveQuality = "interactive";
   let sectionBox = null;
   const timer = new FrameTimer();
   let dirty = true;
   let rafId = 0;
+  let refineTimer = null;
   let presenting = false;
   let disposed = false;
   let pickChain = Promise.resolve();
@@ -1508,8 +2358,10 @@ async function createWebGPUViewport(canvas, model, adapter, useOffscreenPresent 
     normBuf?.destroy();
     idxBuf?.destroy();
     triBuf?.destroy();
-    posBuf = normBuf = idxBuf = triBuf = null;
-    bindGroup = null;
+    triMatBuf?.destroy();
+    matBuf?.destroy();
+    posBuf = normBuf = idxBuf = triBuf = triMatBuf = matBuf = null;
+    shadowBindGroup = opaqueBindGroup = glassBindGroup = null;
   }
   function uploadGeometry() {
     destroyGeometryBuffers();
@@ -1517,18 +2369,61 @@ async function createWebGPUViewport(canvas, model, adapter, useOffscreenPresent 
     const normals = model.normals();
     const indices = model.indices();
     const triEntity = model.triangleEntity();
+    const triMaterial = model.triangleMaterial?.();
+    const rawMats = model.materials?.();
+    const mats = rawMats && rawMats.length >= 8 ? rawMats : DEFAULT_MATERIAL_DATA;
+    matCount = Math.max(1, Math.floor(mats.length / 8));
+    sceneHasGlass = hasTransmissiveMaterial(mats);
+    hasTriMat = triMaterial && triMaterial.length > 0 ? 1 : 0;
+    sceneBounds = computeSceneBounds(positions);
     posBuf = createStorageBuffer(device, positions, "positions");
     normBuf = createStorageBuffer(device, normals, "normals");
     idxBuf = createStorageBuffer(device, indices, "indices");
     triBuf = createStorageBuffer(device, triEntity, "triEntity");
-    bindGroup = device.createBindGroup({
-      layout: bindGroupLayout,
+    triMatBuf = createStorageBuffer(
+      device,
+      triMaterial && triMaterial.length > 0 ? triMaterial : new Uint32Array(1),
+      "triMaterial"
+    );
+    matBuf = createStorageBuffer(device, mats, "materials");
+    shadowBindGroup = device.createBindGroup({
+      layout: shadowBindGroupLayout,
       entries: [
-        { binding: 0, resource: { buffer: uniformBuffer } },
+        { binding: 0, resource: { buffer: opaqueUniformBuffer } },
         { binding: 1, resource: { buffer: posBuf } },
         { binding: 2, resource: { buffer: normBuf } },
         { binding: 3, resource: { buffer: idxBuf } },
-        { binding: 4, resource: { buffer: triBuf } }
+        { binding: 4, resource: { buffer: triBuf } },
+        { binding: 5, resource: { buffer: triMatBuf } },
+        { binding: 6, resource: { buffer: matBuf } }
+      ]
+    });
+    opaqueBindGroup = device.createBindGroup({
+      layout: mainBindGroupLayout,
+      entries: [
+        { binding: 0, resource: { buffer: opaqueUniformBuffer } },
+        { binding: 1, resource: { buffer: posBuf } },
+        { binding: 2, resource: { buffer: normBuf } },
+        { binding: 3, resource: { buffer: idxBuf } },
+        { binding: 4, resource: { buffer: triBuf } },
+        { binding: 5, resource: { buffer: triMatBuf } },
+        { binding: 6, resource: { buffer: matBuf } },
+        { binding: 7, resource: shadowTexView },
+        { binding: 8, resource: shadowSampler }
+      ]
+    });
+    glassBindGroup = device.createBindGroup({
+      layout: mainBindGroupLayout,
+      entries: [
+        { binding: 0, resource: { buffer: glassUniformBuffer } },
+        { binding: 1, resource: { buffer: posBuf } },
+        { binding: 2, resource: { buffer: normBuf } },
+        { binding: 3, resource: { buffer: idxBuf } },
+        { binding: 4, resource: { buffer: triBuf } },
+        { binding: 5, resource: { buffer: triMatBuf } },
+        { binding: 6, resource: { buffer: matBuf } },
+        { binding: 7, resource: shadowTexView },
+        { binding: 8, resource: shadowSampler }
       ]
     });
     drawVertexCount = Math.min(triEntity.length * 3, indices.length);
@@ -1597,36 +2492,54 @@ async function createWebGPUViewport(canvas, model, adapter, useOffscreenPresent 
     });
     return { color: pickTex, depth: pickDepthTex };
   }
-  function writeUniforms(w, h) {
+  function writeUniforms(w, h, useShadows) {
     computeViewProj(camera, w, h, true, viewProjView);
+    const sd = sunDirection(sun.azimuthDeg, sun.elevationDeg);
+    computeLightViewProj(sceneBounds, sd, true, lightViewProjView);
     if (sectionBox !== null) {
-      uniformData[16] = sectionBox.min[0];
-      uniformData[17] = sectionBox.min[1];
-      uniformData[18] = sectionBox.min[2];
-      uniformData[19] = 1;
-      uniformData[20] = sectionBox.max[0];
-      uniformData[21] = sectionBox.max[1];
-      uniformData[22] = sectionBox.max[2];
-      uniformData[23] = 0;
+      uniformData[32] = sectionBox.min[0];
+      uniformData[33] = sectionBox.min[1];
+      uniformData[34] = sectionBox.min[2];
+      uniformData[35] = 1;
+      uniformData[36] = sectionBox.max[0];
+      uniformData[37] = sectionBox.max[1];
+      uniformData[38] = sectionBox.max[2];
+      uniformData[39] = matCount;
     } else {
-      uniformData[16] = 0;
-      uniformData[17] = 0;
-      uniformData[18] = 0;
-      uniformData[19] = 0;
-      uniformData[20] = 0;
-      uniformData[21] = 0;
-      uniformData[22] = 0;
-      uniformData[23] = 0;
+      uniformData[32] = 0;
+      uniformData[33] = 0;
+      uniformData[34] = 0;
+      uniformData[35] = 0;
+      uniformData[36] = 0;
+      uniformData[37] = 0;
+      uniformData[38] = 0;
+      uniformData[39] = matCount;
     }
-    uniformData[24] = CAP_COLOR[0];
-    uniformData[25] = CAP_COLOR[1];
-    uniformData[26] = CAP_COLOR[2];
-    uniformData[27] = CAP_COLOR[3];
-    device.queue.writeBuffer(uniformBuffer, 0, uniformData.buffer, uniformData.byteOffset, UNIFORM_BYTES);
+    uniformData[40] = CAP_COLOR[0];
+    uniformData[41] = CAP_COLOR[1];
+    uniformData[42] = CAP_COLOR[2];
+    uniformData[43] = CAP_COLOR[3];
+    uniformData[44] = camera.eye[0];
+    uniformData[45] = camera.eye[1];
+    uniformData[46] = camera.eye[2];
+    uniformData[47] = sceneHasGlass ? 1 : 0;
+    uniformData[48] = sd[0];
+    uniformData[49] = sd[1];
+    uniformData[50] = sd[2];
+    uniformData[51] = useShadows ? 1 : 0;
+    uniformData[52] = styleToCode(style);
+    uniformData[53] = effectiveQuality === "presentation" ? 1 : 0;
+    uniformData[54] = hasTriMat;
+    uniformData[55] = 0;
+    device.queue.writeBuffer(opaqueUniformBuffer, 0, uniformData.buffer, uniformData.byteOffset, UNIFORM_BYTES);
+    if (sceneHasGlass) {
+      uniformData[47] = 2;
+      device.queue.writeBuffer(glassUniformBuffer, 0, uniformData.buffer, uniformData.byteOffset, UNIFORM_BYTES);
+    }
   }
-  function encodeScene(encoder, colorView, dsView) {
+  function encodeScene(encoder, colorView, dsView, useShadows) {
     const clearValue = { r: BG_COLOR[0], g: BG_COLOR[1], b: BG_COLOR[2], a: BG_COLOR[3] };
-    if (drawVertexCount === 0 || !bindGroup) {
+    if (drawVertexCount === 0 || !opaqueBindGroup || !shadowBindGroup) {
       const pass2 = encoder.beginRenderPass({
         colorAttachments: [{ view: colorView, clearValue, loadOp: "clear", storeOp: "store" }],
         depthStencilAttachment: {
@@ -1642,7 +2555,25 @@ async function createWebGPUViewport(canvas, model, adapter, useOffscreenPresent 
       pass2.end();
       return;
     }
+    if (useShadows) {
+      const shadowPass = encoder.beginRenderPass({
+        colorAttachments: [],
+        depthStencilAttachment: {
+          view: shadowTexView,
+          depthClearValue: 1,
+          depthLoadOp: "clear",
+          depthStoreOp: "store"
+        }
+      });
+      shadowPass.setBindGroup(0, shadowBindGroup);
+      shadowPass.setPipeline(getShadowPipeline());
+      shadowPass.draw(drawVertexCount);
+      shadowPass.end();
+    }
+    const activeBindGroup = useShadows ? opaqueBindGroup : shadowBindGroup;
+    const activeOpaquePipeline = useShadows ? getShadedPipeline() : interactivePipeline;
     if (sectionBox !== null && !isPointInsideBox(camera.eye, sectionBox)) {
+      const box = getBoxPipelines();
       const stencilPass = encoder.beginRenderPass({
         colorAttachments: [{ view: colorView, clearValue, loadOp: "clear", storeOp: "store" }],
         depthStencilAttachment: {
@@ -1655,10 +2586,10 @@ async function createWebGPUViewport(canvas, model, adapter, useOffscreenPresent 
           stencilStoreOp: "store"
         }
       });
-      stencilPass.setBindGroup(0, bindGroup);
-      stencilPass.setPipeline(boxDepthPipeline);
+      stencilPass.setBindGroup(0, shadowBindGroup);
+      stencilPass.setPipeline(box.depth);
       stencilPass.draw(36);
-      stencilPass.setPipeline(stencilCountPipeline);
+      stencilPass.setPipeline(box.stencil);
       stencilPass.draw(drawVertexCount);
       stencilPass.end();
       const mainPass = encoder.beginRenderPass({
@@ -1672,12 +2603,18 @@ async function createWebGPUViewport(canvas, model, adapter, useOffscreenPresent 
           stencilStoreOp: "discard"
         }
       });
-      mainPass.setBindGroup(0, bindGroup);
+      mainPass.setBindGroup(0, shadowBindGroup);
       mainPass.setStencilReference(0);
-      mainPass.setPipeline(boxCapPipeline);
+      mainPass.setPipeline(box.cap);
       mainPass.draw(36);
-      mainPass.setPipeline(shadedPipeline);
+      mainPass.setBindGroup(0, activeBindGroup);
+      mainPass.setPipeline(activeOpaquePipeline);
       mainPass.draw(drawVertexCount);
+      if (sceneHasGlass && glassBindGroup) {
+        mainPass.setBindGroup(0, glassBindGroup);
+        mainPass.setPipeline(getGlassPipeline());
+        mainPass.draw(drawVertexCount);
+      }
       mainPass.end();
       return;
     }
@@ -1693,9 +2630,14 @@ async function createWebGPUViewport(canvas, model, adapter, useOffscreenPresent 
         stencilStoreOp: "discard"
       }
     });
-    pass.setBindGroup(0, bindGroup);
-    pass.setPipeline(shadedPipeline);
+    pass.setBindGroup(0, activeBindGroup);
+    pass.setPipeline(activeOpaquePipeline);
     pass.draw(drawVertexCount);
+    if (sceneHasGlass && glassBindGroup) {
+      pass.setBindGroup(0, glassBindGroup);
+      pass.setPipeline(getGlassPipeline());
+      pass.draw(drawVertexCount);
+    }
     pass.end();
   }
   function renderFrame() {
@@ -1711,12 +2653,13 @@ async function createWebGPUViewport(canvas, model, adapter, useOffscreenPresent 
     const w = canvas.width;
     const h = canvas.height;
     if (w <= 0 || h <= 0) return;
+    const useShadows = effectiveQuality === "presentation" && drawVertexCount > 0;
     const dsView = ensureDepthStencil(w, h).createView();
-    writeUniforms(w, h);
+    writeUniforms(w, h, useShadows);
     if (gpuCtx) {
       const colorView = gpuCtx.getCurrentTexture().createView();
       const encoder2 = device.createCommandEncoder();
-      encodeScene(encoder2, colorView, dsView);
+      encodeScene(encoder2, colorView, dsView, useShadows);
       device.queue.submit([encoder2.finish()]);
       timer.record(performance.now() - t0);
       return;
@@ -1724,7 +2667,7 @@ async function createWebGPUViewport(canvas, model, adapter, useOffscreenPresent 
     presenting = true;
     const target = ensurePresentTargets(w, h);
     const encoder = device.createCommandEncoder();
-    encodeScene(encoder, target.texture.createView(), dsView);
+    encodeScene(encoder, target.texture.createView(), dsView, useShadows);
     encoder.copyTextureToBuffer(
       { texture: target.texture },
       { buffer: target.readback, bytesPerRow: target.bytesPerRow },
@@ -1760,6 +2703,12 @@ async function createWebGPUViewport(canvas, model, adapter, useOffscreenPresent 
       }
     });
   }
+  function clearRefineTimer() {
+    if (refineTimer !== null) {
+      clearTimeout(refineTimer);
+      refineTimer = null;
+    }
+  }
   async function doPick(x, y) {
     if (disposed) return null;
     if (model.generation() !== uploadedGeneration) {
@@ -1768,9 +2717,9 @@ async function createWebGPUViewport(canvas, model, adapter, useOffscreenPresent 
     const w = canvas.width;
     const h = canvas.height;
     const coords = cssToCanvasPixel(canvas, x, y, false);
-    if (!coords || drawVertexCount === 0 || !bindGroup) return null;
+    if (!coords || drawVertexCount === 0 || !shadowBindGroup) return null;
     const targets = ensurePickTargets(w, h);
-    writeUniforms(w, h);
+    writeUniforms(w, h, false);
     const encoder = device.createCommandEncoder();
     const pass = encoder.beginRenderPass({
       colorAttachments: [
@@ -1788,7 +2737,7 @@ async function createWebGPUViewport(canvas, model, adapter, useOffscreenPresent 
         depthStoreOp: "discard"
       }
     });
-    pass.setBindGroup(0, bindGroup);
+    pass.setBindGroup(0, shadowBindGroup);
     pass.setPipeline(pickPipeline);
     pass.draw(drawVertexCount);
     pass.end();
@@ -1815,10 +2764,43 @@ async function createWebGPUViewport(canvas, model, adapter, useOffscreenPresent 
         target: [target[0], target[1], target[2]],
         fovY
       };
+      if (requestedQuality === "presentation") {
+        effectiveQuality = "interactive";
+        clearRefineTimer();
+        refineTimer = setTimeout(() => {
+          refineTimer = null;
+          if (!disposed && requestedQuality === "presentation") {
+            effectiveQuality = "presentation";
+            scheduleRender();
+          }
+        }, REFINE_DELAY_MS2);
+      }
       scheduleRender();
     },
     setSectionBox(min, max) {
       sectionBox = normalizeSectionBox(min, max);
+      scheduleRender();
+    },
+    setQuality(mode) {
+      clearRefineTimer();
+      requestedQuality = mode;
+      effectiveQuality = mode;
+      scheduleRender();
+    },
+    setSun(azimuthDeg, elevationDeg) {
+      sun = { azimuthDeg, elevationDeg };
+      scheduleRender();
+    },
+    setStyle(nextStyle) {
+      style = nextStyle;
+      scheduleRender();
+    },
+    setVisibility(mask) {
+      if (disposed) return;
+      model.setVisibility?.(JSON.stringify(mask));
+      if (model.generation() !== uploadedGeneration) {
+        uploadGeometry();
+      }
       scheduleRender();
     },
     pick(x, y) {
@@ -1839,17 +2821,20 @@ async function createWebGPUViewport(canvas, model, adapter, useOffscreenPresent 
     dispose() {
       if (disposed) return;
       disposed = true;
+      clearRefineTimer();
       if (rafId !== 0) {
         cancelAnimationFrame(rafId);
         rafId = 0;
       }
       destroyGeometryBuffers();
+      shadowTex.destroy();
       dsTex?.destroy();
       presentTex?.destroy();
       presentReadback?.destroy();
       pickTex?.destroy();
       pickDepthTex?.destroy();
-      uniformBuffer.destroy();
+      opaqueUniformBuffer.destroy();
+      glassUniformBuffer.destroy();
       pickReadbackBuffer.destroy();
       device.destroy();
     }
@@ -1862,11 +2847,70 @@ function mountThree(model, THREE) {
   const positions = model.positions();
   const normals = model.normals();
   const indices = model.indices();
-  if (positions.length > 0 && indices.length > 0) {
-    const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-    geometry.setAttribute("normal", new THREE.BufferAttribute(normals, 3));
-    geometry.setIndex(new THREE.BufferAttribute(indices, 1));
+  if (positions.length === 0 || indices.length === 0) {
+    return group;
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+  geometry.setAttribute("normal", new THREE.BufferAttribute(normals, 3));
+  geometry.setIndex(new THREE.BufferAttribute(indices, 1));
+  const matTable = model.materials?.();
+  const triMat = model.triangleMaterial?.();
+  const matCount = matTable ? Math.floor(matTable.length / 8) : 0;
+  if (matCount > 0 && matTable && triMat && triMat.length > 0) {
+    const materials = [];
+    for (let m = 0; m < matCount; m++) {
+      const base = m * 8;
+      const r = matTable[base] ?? 0.65;
+      const g = matTable[base + 1] ?? 0.68;
+      const b = matTable[base + 2] ?? 0.72;
+      const a = matTable[base + 3] ?? 1;
+      const roughness = matTable[base + 4] ?? 0.78;
+      const metalness = matTable[base + 5] ?? 0.05;
+      const transmission = matTable[base + 6] ?? 0;
+      const color = new THREE.Color(r, g, b);
+      if (transmission > 0.05 || a < 0.98) {
+        materials.push(
+          new THREE.MeshPhysicalMaterial({
+            color,
+            roughness,
+            metalness,
+            transmission,
+            transparent: true,
+            opacity: Math.max(0.15, Math.min(a, 1 - transmission * 0.75)),
+            side: THREE.DoubleSide,
+            depthWrite: false
+          })
+        );
+      } else {
+        materials.push(
+          new THREE.MeshStandardMaterial({
+            color,
+            roughness,
+            metalness
+          })
+        );
+      }
+    }
+    const triCount = Math.min(triMat.length, Math.floor(indices.length / 3));
+    if (triCount > 0) {
+      let runStart = 0;
+      let curMat = Math.min(triMat[0] ?? 0, matCount - 1);
+      for (let t = 1; t < triCount; t++) {
+        const m = Math.min(triMat[t] ?? 0, matCount - 1);
+        if (m !== curMat) {
+          geometry.addGroup(runStart * 3, (t - runStart) * 3, curMat);
+          runStart = t;
+          curMat = m;
+        }
+      }
+      geometry.addGroup(runStart * 3, (triCount - runStart) * 3, curMat);
+    }
+    const mesh = new THREE.Mesh(geometry, materials.length === 1 ? materials[0] : materials);
+    mesh.name = "openbim-model";
+    mesh.frustumCulled = false;
+    group.add(mesh);
+  } else {
     const material = new THREE.MeshStandardMaterial({
       color: 9213606,
       roughness: 0.78,
