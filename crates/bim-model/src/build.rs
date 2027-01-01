@@ -317,6 +317,11 @@ impl EndJoins {
     }
 }
 
+/// Whether two walls overlap vertically (touching only at a shared horizontal plane does not overlap).
+fn z_overlaps(a: &WallIn, b: &WallIn) -> bool {
+    a.z0.max(b.z0) < (a.z0 + a.h).min(b.z0 + b.h) - JOIN_TOL
+}
+
 /// The joins of every wall of `walls` (in that order, normally by name) at both ends.
 pub(crate) fn find_joins(walls: &[Rc<WallIn>]) -> Vec<[EndJoins; 2]> {
     walls
@@ -327,7 +332,7 @@ pub(crate) fn find_joins(walls: &[Rc<WallIn>]) -> Vec<[EndJoins; 2]> {
                 let p = w.end(k);
                 let mut j = EndJoins::default();
                 for (oi, o) in walls.iter().enumerate() {
-                    if oi == wi {
+                    if oi == wi || !z_overlaps(w, o) {
                         continue;
                     }
                     for ko in 0..2 {

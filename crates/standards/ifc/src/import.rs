@@ -432,6 +432,15 @@ fn wall_strip_from_axis(plan: &[V2], p1: V2, p2: V2) -> Option<WallGeomFit> {
     if !has_edge(w0) || !has_edge(w1) {
         return None;
     }
+    if plan.len() == 4 {
+        let s: Vec<f64> = plan.iter().map(|q| dot2(sub2(*q, p1), u)).collect();
+        let s0 = s.iter().copied().fold(f64::INFINITY, f64::min);
+        let s1 = s.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let area = signed_area(plan).abs();
+        if s0.abs() > LEVEL_TOL || (s1 - len).abs() > LEVEL_TOL || (area - len * t).abs() > LEVEL_TOL * (len + t) {
+            return None;
+        }
+    }
     Some(WallGeomFit { p1, p2, u, len, t, has_axis: true, end_edges: None })
 }
 
@@ -726,7 +735,12 @@ impl FaceSet {
         }
         let pts = |lp: &Vec<usize>, vs: &Vec<V3>| -> Vec<V3> { lp.iter().map(|&i| vs[i]).collect() };
         let outer = pts(&idx[0], &self.vertices);
-        let Some(plane) = Plane::from_loop(&outer) else { return };
+        let Some(plane) = Plane::from_loop(&outer) else {
+            if idx.len() == 1 && idx[0].len() == 3 {
+                self.faces.push(idx);
+            }
+            return;
+        };
         let planar = idx.iter().flatten().all(|&i| plane.dist(self.vertices[i]).abs() <= PLANAR_TOL);
         if planar {
             self.faces.push(idx);
@@ -862,6 +876,7 @@ struct Importer<'a> {
     length: f64,
     area: f64,
     volume: f64,
+    angle: f64,
     placements: HashMap<u64, Xf>,
     container: HashMap<u64, u64>,
     parent: HashMap<u64, u64>,
@@ -933,6 +948,7 @@ impl<'a> Importer<'a> {
             length: 1.0,
             area: 1.0,
             volume: 1.0,
+            angle: 1.0,
             placements: HashMap::new(),
             container: HashMap::new(),
             parent: HashMap::new(),
@@ -1006,6 +1022,7 @@ impl<'a> Importer<'a> {
                 Some((t, x)) if t == "LENGTHUNIT" => self.length = x,
                 Some((t, x)) if t == "AREAUNIT" => self.area = x,
                 Some((t, x)) if t == "VOLUMEUNIT" => self.volume = x,
+                Some((t, x)) if t == "PLANEANGLEUNIT" => self.angle = x,
                 _ => {}
             }
         }
@@ -1245,6 +1262,76 @@ impl<'a> Importer<'a> {
                 }
             }
             return Ok((out, exact));
+        }
+        if e.is_a("IfcCompositeCurve") {
+            let mut out: Vec<V2> = Vec::new();
+            let mut exact = true;
+            for seg in e.get_entities("Segments") {
+                let pc = seg.get_entity("ParentCurve").ok_or("IfcCompositeCurveSegment without a parent curve")?;
+                let (mut pts, seg_exact) = self.curve(&pc)?;
+                exact &= seg_exact;
+                if seg.get_bool("SameSense") == Some(false) {
+                    pts.reverse();
+                }
+                if let (Some(&last), Some(&first)) = (out.last(), pts.first()) {
+                    let d = sub2(first, last);
+                    if dot2(d, d).sqrt() <= LEN_TOL {
+                        pts.remove(0);
+                    }
+                }
+                out.extend(pts);
+            }
+            return Ok((out, exact));
+        }
+        if e.is_a("IfcTrimmedCurve") {
+            let basis = e.get_entity("BasisCurve").ok_or("IfcTrimmedCurve without a basis curve")?;
+            if basis.is_a("IfcCircle") {
+                let r = basis.get_f64("Radius").ok_or("IfcCircle without a radius")? * l;
+                if !(r > 0.0 && r.is_finite()) {
+                    return Err("invalid IfcCircle radius".into());
+                }
+                let pos = self.axis_placement(basis.get_entity("Position"));
+                let inv = pos.inverse().ok_or("degenerate IfcCircle placement")?;
+                let prefer_cart = e.get_enum("MasterRepresentation") == Some("CARTESIAN");
+                let trim_angle = |name: &str| -> Result<f64, String> {
+                    let list = e.get_list(name).ok_or_else(|| format!("IfcTrimmedCurve without {name}"))?;
+                    let mut param = None;
+                    let mut cart = None;
+                    for item in list {
+                        if let Some((ty, inner)) = item.as_typed() {
+                            if ty.eq_ignore_ascii_case("IFCPARAMETERVALUE") {
+                                param = inner.as_f64().map(|a| a * self.angle);
+                            }
+                        } else if let Some(ref_id) = item.as_ref_id() {
+                            if let Some(pt) = self.f.entity(ref_id) {
+                                let q = inv.apply(self.point(&pt));
+                                cart = Some(q[1].atan2(q[0]));
+                            }
+                        }
+                    }
+                    let ang = if prefer_cart { cart.or(param) } else { param.or(cart) };
+                    ang.ok_or_else(|| format!("unsupported {name} on IfcTrimmedCurve"))
+                };
+                let t1 = trim_angle("Trim1")?;
+                let t2 = trim_angle("Trim2")?;
+                let tau = std::f64::consts::TAU;
+                let norm_pos = |a: f64| {
+                    let x = a.rem_euclid(tau);
+                    if x <= 1e-12 { tau } else { x }
+                };
+                let ccw = e.get_bool("SenseAgreement") != Some(false);
+                let sweep = if ccw { norm_pos(t2 - t1) } else { -norm_pos(t1 - t2) };
+                let segs = ((sweep.abs() / (tau / 128.0)).ceil() as usize).clamp(4, 128);
+                let pts = (0..=segs)
+                    .map(|k| {
+                        let t = t1 + sweep * k as f64 / segs as f64;
+                        let p = pos.apply([r * t.cos(), r * t.sin(), 0.0]);
+                        [p[0], p[1]]
+                    })
+                    .collect();
+                return Ok((pts, false));
+            }
+            return Err(format!("unsupported trimmed basis curve {}", basis.type_name()));
         }
         Err(format!("unsupported profile curve {}", e.type_name()))
     }
@@ -3169,5 +3256,104 @@ mod tests {
         let arc_pts = arc([1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], 4);
         assert_eq!(arc_pts.len(), 5);
         assert!(arc_pts.iter().all(|q| close(q[0].hypot(q[1]), 1.0) && q[1] >= -1e-12));
+    }
+
+    #[test]
+    fn composite_curve_trimmed_circle_degrees_and_radians() {
+        // 2×1 rectangle capped on the +x edge by a semicircle of radius 0.5 (area = 2 + π/8),
+        // extruded by 3.0. Tested with DEGREE (SameSense .F. / reversed trim) and RADIAN units.
+        let r = 0.5_f64;
+        let expected_vol = (2.0 + 0.5 * std::f64::consts::PI * r * r) * 3.0;
+        let cases = [
+            (
+                "degree",
+                "#20=IFCSIUNIT(*,.PLANEANGLEUNIT.,$,.RADIAN.);\n#21=IFCDIMENSIONALEXPONENTS(0,0,0,0,0,0,0);\n#22=IFCMEASUREWITHUNIT(IFCRATIOMEASURE(0.017453292519943295),#20);\n#23=IFCCONVERSIONBASEDUNIT(#21,.PLANEANGLEUNIT.,'DEGREE',#22);",
+                "#23",
+                "90.",
+                "270.",
+                ".F.",
+                ".F.",
+            ),
+            (
+                "radian",
+                "#20=IFCSIUNIT(*,.PLANEANGLEUNIT.,$,.RADIAN.);",
+                "#20",
+                "4.71238898038469",
+                "1.5707963267948966",
+                ".T.",
+                ".T.",
+            ),
+        ];
+        for (label, angle_defs, angle_ref, t1, t2, sense, same) in cases {
+            let data = format!(
+                "#1=IFCPROJECT('G1',$,'p',$,$,$,$,$,#10);\n\
+                 #10=IFCUNITASSIGNMENT((#11,{angle_ref}));\n\
+                 #11=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n\
+                 {angle_defs}\n\
+                 #2=IFCBUILDINGSTOREY('G2',$,'L0',$,$,$,$,$,.ELEMENT.,0.);\n\
+                 #3=IFCRELCONTAINEDINSPATIALSTRUCTURE('G3',$,$,$,(#4),#2);\n\
+                 #4=IFCBEAM('G4',$,'B',$,$,$,#30,$,$);\n\
+                 #30=IFCPRODUCTDEFINITIONSHAPE($,$,(#31));\n\
+                 #31=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',(#32));\n\
+                 #32=IFCEXTRUDEDAREASOLID(#33,$,#34,3.);\n\
+                 #33=IFCARBITRARYCLOSEDPROFILEDEF(.AREA.,$,#35);\n\
+                 #34=IFCDIRECTION((0.,0.,1.));\n\
+                 #35=IFCCOMPOSITECURVE((#41,#42,#43,#44),.F.);\n\
+                 #41=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#51);\n\
+                 #42=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,{same},#52);\n\
+                 #43=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#53);\n\
+                 #44=IFCCOMPOSITECURVESEGMENT(.CONTINUOUS.,.T.,#54);\n\
+                 #51=IFCPOLYLINE((#60,#61));\n\
+                 #52=IFCTRIMMEDCURVE(#55,(IFCPARAMETERVALUE({t1})),(IFCPARAMETERVALUE({t2})),{sense},.PARAMETER.);\n\
+                 #53=IFCPOLYLINE((#62,#63));\n\
+                 #54=IFCPOLYLINE((#63,#60));\n\
+                 #55=IFCCIRCLE(#56,0.5);\n\
+                 #56=IFCAXIS2PLACEMENT2D(#64,$);\n\
+                 #60=IFCCARTESIANPOINT((0.,0.));\n\
+                 #61=IFCCARTESIANPOINT((2.,0.));\n\
+                 #62=IFCCARTESIANPOINT((2.,1.));\n\
+                 #63=IFCCARTESIANPOINT((0.,1.));\n\
+                 #64=IFCCARTESIANPOINT((2.,0.5));\n"
+            );
+            let im = import_ifc(&file("IFC4", &data)).unwrap();
+            let b = get(&im, 4);
+            assert_eq!(b.kind, "Shape", "{label}: {:?}", im.warnings);
+            let vol = Shape::from_entity(&doc_entity(b)).unwrap().volume();
+            let rel = (vol - expected_vol).abs() / expected_vol;
+            assert!(rel < 1e-4, "{label}: vol {vol} vs {expected_vol} (rel {rel:.3e})");
+        }
+    }
+
+    #[test]
+    fn collinear_stitching_triangle_stays_closed() {
+        // Unit cube whose top face (z=1) contains a collinear midpoint (0.5, 0, 1) stitched
+        // with a zero-area triangle ((0,0,1), (1,0,1), (0.5,0,1)) so the triangle mesh is closed.
+        let mut set = FaceSet::default();
+        let p = [
+            [0.0, 0.0, 0.0], // 0
+            [1.0, 0.0, 0.0], // 1
+            [1.0, 1.0, 0.0], // 2
+            [0.0, 1.0, 0.0], // 3
+            [0.0, 0.0, 1.0], // 4
+            [1.0, 0.0, 1.0], // 5
+            [1.0, 1.0, 1.0], // 6
+            [0.0, 1.0, 1.0], // 7
+            [0.5, 0.0, 1.0], // 8 (collinear on edge 4-5)
+        ];
+        let tris = [
+            [0, 2, 1], [0, 3, 2], // bottom
+            [4, 8, 6], [8, 5, 6], [4, 6, 7], // top (split at 8)
+            [4, 5, 8], // zero-area stitching triangle closing edge (4,5) against (4,8)+(8,5)
+            [0, 1, 5], [0, 5, 4], // front
+            [1, 2, 6], [1, 6, 5], // right
+            [2, 3, 7], [2, 7, 6], // back
+            [3, 0, 4], [3, 4, 7], // left
+        ];
+        for [a, b, c] in tris {
+            set.add(vec![vec![p[a], p[b], p[c]]]);
+        }
+        assert_eq!(set.faces.len(), tris.len(), "collinear stitching triangle must be kept");
+        let solid = solid_of_set(set).expect("mesh with collinear stitching triangle must remain closed");
+        assert!(close(solid.volume(), 1.0), "{}", solid.volume());
     }
 }

@@ -249,8 +249,8 @@ impl Query for OpeningParams {
     }
 }
 
-/// The joins of every valid wall, found in plan over the walls in name order (spec/schema.md).
-/// The value holds ids only, so edits that leave every wall's plan line unchanged cut off here.
+/// The joins of every valid wall, found over walls with overlapping vertical ranges in name order (spec/schema.md).
+/// The value holds ids only, so edits that leave every wall's plan line and vertical overlap unchanged cut off here.
 pub struct Joins;
 impl Query for Joins {
     type Key = ();

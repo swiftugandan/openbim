@@ -1048,3 +1048,36 @@ fn the_clash_of_an_empty_or_unclashing_model_is_empty() {
     column_at(&mut b, "A", 0.0, 0.0, 1.0, "Z0", "Z3");
     assert_eq!(clashes(&b, 0.5), clash::ClashReport::default());
 }
+
+#[test]
+fn stacked_walls_on_different_levels_do_not_join() {
+    let mut b = B::new();
+    base(&mut b, &[0.4]);
+    b.add("L2", "Level", &[("elevation", n(3.0))]);
+    // Lower wall ends on the interior of upper through wall W2_THROUGH at (4, 0), and shares (0, 0)
+    // with W2_CORNER, touching only at the z = 3.0 horizontal plane.
+    b.add("W1", "Wall", &[
+        ("level", r("L1")), ("type", r("WT")),
+        ("x1", n(0.0)), ("y1", n(0.0)), ("x2", n(4.0)), ("y2", n(0.0)), ("height", n(3.0)),
+    ]);
+    b.add("W2_THROUGH", "Wall", &[
+        ("level", r("L2")), ("type", r("WT")),
+        ("x1", n(0.0)), ("y1", n(0.0)), ("x2", n(8.0)), ("y2", n(0.0)), ("height", n(3.0)),
+    ]);
+    b.add("W2_CORNER", "Wall", &[
+        ("level", r("L2")), ("type", r("WT")),
+        ("x1", n(0.0)), ("y1", n(0.0)), ("x2", n(0.0)), ("y2", n(5.0)), ("height", n(3.0)),
+    ]);
+    let m = Model::compile(&b.0);
+    check_closed(&m);
+    let w1 = m.walls.iter().find(|w| w.name == "W1").unwrap();
+    let w2t = m.walls.iter().find(|w| w.name == "W2_THROUGH").unwrap();
+    let w2c = m.walls.iter().find(|w| w.name == "W2_CORNER").unwrap();
+    assert_eq!(w1.joins, [None, None], "W1 must not join walls on L2");
+    assert!((w1.volume - 4.0 * 0.4 * 3.0).abs() < 1e-9, "W1 vol {}", w1.volume);
+    assert_eq!(w2t.joins[0], Some(Join::L(EntityId::derive("W2_CORNER"))));
+    assert_eq!(w2t.joins[1], None);
+    assert_eq!(w2c.joins[0], Some(Join::L(EntityId::derive("W2_THROUGH"))));
+    assert!((w2t.volume - 8.0 * 0.4 * 3.0).abs() < 1e-9, "W2_THROUGH vol {}", w2t.volume);
+    assert!((w2c.volume - 5.0 * 0.4 * 3.0).abs() < 1e-9, "W2_CORNER vol {}", w2c.volume);
+}
