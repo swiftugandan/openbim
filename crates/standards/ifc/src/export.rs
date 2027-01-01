@@ -6,7 +6,7 @@
 //!
 //! | Entity | IFC | Body | Containment |
 //! |---|---|---|---|
-//! | `Wall` | `IfcWall` + `IfcMaterialLayerSetUsage` of its WallType's `IfcMaterialLayerSet` (left layer first), `Pset_WallCommon` | the wall solid *before* openings (end cuts applied), extruded in the wall frame | its `level` |
+//! | `Wall` | `IfcWall` + `IfcMaterialLayerSetUsage` of its WallType's `IfcMaterialLayerSet` (left layer first), `Pset_WallCommon` | the wall solid *before* openings (end cuts applied), extruded in the wall frame, plus an `Axis` `Curve2D` centreline | its `level` |
 //! | `Opening` | `IfcOpeningElement` voiding its host (`IfcRelVoidsElement`), filled (`IfcRelFillsElement`) by an `IfcDoor` (`Pset_DoorCommon`) or `IfcWindow` (`Pset_WindowCommon`) per `kind` | a box over the opening, through the full wall thickness | filling: the host's storey |
 //! | `Slab` | `IfcSlab` (`Pset_SlabCommon`) | the slab solid (SlabOpenings already removed) | its `level` |
 //! | `Column` | `IfcColumn` (`Pset_ColumnCommon`, its `Material` as `IfcMaterial`) | the column prism | its `base` level |
@@ -255,6 +255,7 @@ struct Exporter<'a> {
     /// Owner of the project / site / building GlobalIds.
     doc_key: u128,
     body_ctx: u64,
+    axis_ctx: u64,
     origin3: u64,
     dir_z: u64,
     dir_x: u64,
@@ -271,6 +272,7 @@ impl<'a> Exporter<'a> {
             f,
             doc_key,
             body_ctx: 0,
+            axis_ctx: 0,
             origin3: 0,
             dir_z: 0,
             dir_x: 0,
@@ -357,6 +359,19 @@ impl<'a> Exporter<'a> {
                 ("TrueNorth", Param::Derived),
                 ("ParentContext", Param::Ref(ctx)),
                 ("TargetView", Param::enumeration("MODEL_VIEW")),
+            ],
+        );
+        self.axis_ctx = self.add(
+            "IfcGeometricRepresentationSubContext",
+            &[
+                ("ContextIdentifier", Param::string("Axis")),
+                ("ContextType", Param::string("Model")),
+                ("CoordinateSpaceDimension", Param::Derived),
+                ("Precision", Param::Derived),
+                ("WorldCoordinateSystem", Param::Derived),
+                ("TrueNorth", Param::Derived),
+                ("ParentContext", Param::Ref(ctx)),
+                ("TargetView", Param::enumeration("GRAPH_VIEW")),
             ],
         );
         let units: Vec<u64> = [("LENGTHUNIT", "METRE"), ("AREAUNIT", "SQUARE_METRE"), ("VOLUMEUNIT", "CUBIC_METRE"), ("PLANEANGLEUNIT", "RADIAN")]
@@ -543,8 +558,8 @@ impl<'a> Exporter<'a> {
         );
     }
 
-    /// The body representation of `body`.
-    fn shape(&mut self, body: Body) -> u64 {
+    /// The `Body` shape representation of `body`.
+    fn body_rep(&mut self, body: Body) -> u64 {
         let (item, kind) = match body {
             Body::Prism { poly, z0, depth } => {
                 let mut pts: Vec<u64> = poly.iter().map(|&p| self.point2(p)).collect();
@@ -601,7 +616,7 @@ impl<'a> Exporter<'a> {
             }
         };
         let ctx = self.body_ctx;
-        let rep = self.add(
+        self.add(
             "IfcShapeRepresentation",
             &[
                 ("ContextOfItems", Param::Ref(ctx)),
@@ -609,8 +624,33 @@ impl<'a> Exporter<'a> {
                 ("RepresentationType", Param::string(kind)),
                 ("Items", Param::refs([item])),
             ],
-        );
+        )
+    }
+
+    /// The body representation of `body`.
+    fn shape(&mut self, body: Body) -> u64 {
+        let rep = self.body_rep(body);
         self.add("IfcProductDefinitionShape", &[("Representations", Param::refs([rep]))])
+    }
+
+    /// The `Body` and `Axis` (`Curve2D` centreline from `(0, 0)` to `(len, 0)` in the wall's
+    /// local frame) representations of a parametric wall.
+    fn wall_shape(&mut self, body: Body, len: f64) -> u64 {
+        let body_rep = self.body_rep(body);
+        let p0 = self.point2([0.0, 0.0]);
+        let p1 = self.point2([len, 0.0]);
+        let line = self.add("IfcPolyline", &[("Points", Param::refs([p0, p1]))]);
+        let ctx = self.axis_ctx;
+        let axis_rep = self.add(
+            "IfcShapeRepresentation",
+            &[
+                ("ContextOfItems", Param::Ref(ctx)),
+                ("RepresentationIdentifier", Param::string("Axis")),
+                ("RepresentationType", Param::string("Curve2D")),
+                ("Items", Param::refs([line])),
+            ],
+        );
+        self.add("IfcProductDefinitionShape", &[("Representations", Param::refs([body_rep, axis_rep]))])
     }
 
     /// A slab, column or beam: placed at its storey, body from its mesh in storey coordinates.
@@ -737,7 +777,7 @@ impl<'a> Exporter<'a> {
             ),
         };
         let pl = self.placement(Some(st_pl), [x1, y1, zb - elev], u);
-        let shape = self.shape(body);
+        let shape = self.wall_shape(body, len);
         let ifc = self.add_rooted(
             "IfcWall",
             entity_guid(e.id),
