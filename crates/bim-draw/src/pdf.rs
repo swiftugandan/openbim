@@ -176,7 +176,7 @@ mod tests {
                 Item { layer: Layer::Hidden, entity: "S".into(), shape: Shape::Lines(vec![[[0.0, 2.0], [4.0, 2.0]]]) },
                 Item { layer: Layer::Dimension, entity: "D".into(), shape: Shape::Dimension { a: [0.0, 0.0], b: [4.0, 0.0], text: "4000".into() } },
             ],
-            symbols: Vec::new(),
+            ..Drawing::default()
         }
     }
 

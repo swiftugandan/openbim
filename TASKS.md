@@ -569,7 +569,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
 
 ## M11 Publication-grade 2D drafting and sheets
 
-- [ ] T11.1: `ViewSpec` bounded view depth, `hidden=on|off`, discipline filters & per-layer wall hatches
+- [x] T11.1: `ViewSpec` bounded view depth, `hidden=on|off`, discipline filters & per-layer wall hatches
   - Files: spec/cli.md, crates/bim-model/src/drawing/, crates/bim-cli/src/geometry.rs
   - Opens: T9.1, T9.3
   - Needs: .oracles/py/bin/python

@@ -216,6 +216,26 @@ pub fn compose_sheet(doc: &Document, model: &Model, spec: &SheetSpec) -> Result<
         let mut hidden_lines: Vec<(String, Vec<[P2; 2]>)> = Vec::new();
         let mut dimensions: Vec<ClippedDimension> = Vec::new();
 
+        let use_drawing_hatches = !drawing.hatch_regions.is_empty();
+        if use_drawing_hatches {
+            for hr in &drawing.hatch_regions {
+                let sheet_rings: Vec<Vec<P2>> = hr
+                    .rings
+                    .iter()
+                    .filter(|r| r.len() >= 3)
+                    .map(|r| r.iter().map(|&p| to_sheet(p)).collect())
+                    .collect();
+                let clipped = clip_region(&sheet_rings, rect);
+                if !clipped.is_empty() {
+                    hatches.push(HatchRegion {
+                        entity: hr.entity.clone(),
+                        pattern: HatchPattern::from_material(&hr.pattern),
+                        rings: clipped,
+                    });
+                }
+            }
+        }
+
         for it in &drawing.items {
             match (it.layer, &it.shape) {
                 (Layer::Cut, Shape::Region(rings)) => {
@@ -227,22 +247,24 @@ pub fn compose_sheet(doc: &Document, model: &Model, spec: &SheetSpec) -> Result<
                     let clipped = clip_region(&sheet_rings, rect);
                     if !clipped.is_empty() {
                         cut_regions.push((it.entity.clone(), clipped.clone()));
-                        cut_entities.insert(it.entity.clone(), true);
-                        let layer_hatches = entity_hatches(
-                            &it.entity,
-                            &clipped,
-                            &view,
-                            model,
-                            &by_name,
-                            &walls,
-                            &joins,
-                            tmax,
-                            &openings,
-                            &wall_idx,
-                            to_sheet,
-                            rect,
-                        );
-                        hatches.extend(layer_hatches);
+                        let first = cut_entities.insert(it.entity.clone(), true).is_none();
+                        if !use_drawing_hatches && first {
+                            let layer_hatches = entity_hatches(
+                                &it.entity,
+                                &clipped,
+                                &view,
+                                model,
+                                &by_name,
+                                &walls,
+                                &joins,
+                                tmax,
+                                &openings,
+                                &wall_idx,
+                                to_sheet,
+                                rect,
+                            );
+                            hatches.extend(layer_hatches);
+                        }
                     }
                 }
                 (Layer::Hatch, Shape::Lines(segs)) => {
