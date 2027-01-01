@@ -25,6 +25,7 @@ bim-mep = { path = "../engines/mep" }
 bim-model = { path = "../bim-model" }
 bim-plugin = { path = "../bim-plugin" }
 bim-query = { path = "../bim-query" }
+bim-render = { path = "../bim-render" }
 bim-schema = { path = "../bim-schema" }
 bim-sketch = { path = "../bim-sketch" }
 bim-store = { path = "../bim-store" }
