@@ -278,6 +278,7 @@ dependencies = [
 name = "bim-model"
 version = "0.1.0"
 dependencies = [
+ "bim-catalog",
  "bim-doc",
  "bim-geom",
  "bim-incr",

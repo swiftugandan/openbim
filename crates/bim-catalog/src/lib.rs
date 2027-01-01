@@ -26,6 +26,53 @@ const MANIFEST: &str = "catalog.json";
 /// Reserved metadata prop keys set on every `Product` entity (spec/catalogs.md).
 const PRODUCT_META_KEYS: [&str; 6] = ["catalog", "catalog_version", "sku", "category", "name", "manufacturer"];
 
+/// The closed vocabulary of parametric product geometry templates (spec/catalogs.md).
+pub const TEMPLATES: [&str; 16] = [
+    "door",
+    "window",
+    "sofa",
+    "armchair",
+    "table",
+    "chair",
+    "desk",
+    "bed",
+    "wardrobe",
+    "kitchen_unit",
+    "bathtub",
+    "wc",
+    "basin",
+    "shower",
+    "radiator",
+    "luminaire",
+];
+
+/// Material props embedded inside a catalogue `geometry.parts[]` entry.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PartMaterial {
+    pub colour: Option<String>,
+    pub roughness: Option<f32>,
+    pub metallic: Option<f32>,
+    pub transmission: Option<f32>,
+}
+
+/// One validated part of an embedded catalogue mesh (`geometry.parts[]`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EmbeddedPart {
+    pub role: String,
+    pub material: PartMaterial,
+    pub vertices: Vec<[f64; 3]>,
+    pub faces: Vec<Vec<usize>>,
+}
+
+/// One validated 2D plan symbol primitive (`geometry.plan_symbol[]`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlanSymbol {
+    Line { x1: f64, y1: f64, x2: f64, y2: f64 },
+    Rect { x: f64, y: f64, width: f64, height: f64 },
+    Circle { cx: f64, cy: f64, r: f64 },
+    Arc { cx: f64, cy: f64, r: f64, start: f64, end: f64 },
+}
+
 /// A validated product catalogue.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Catalog {
@@ -45,6 +92,14 @@ pub struct Product {
     /// Effective manufacturer: product's own if specified, else its catalogue's.
     pub manufacturer: String,
     pub props: BTreeMap<String, Value>,
+    /// Optional parametric template name (one of [`TEMPLATES`]).
+    pub geometry_template: Option<String>,
+    /// Optional serialized JSON object of template parameters.
+    pub geometry_params_json: Option<String>,
+    /// Optional serialized JSON array of embedded mesh parts.
+    pub geometry_parts_json: Option<String>,
+    /// Optional serialized JSON array of 2D plan symbol primitives.
+    pub plan_symbol_json: Option<String>,
 }
 
 impl Product {
@@ -54,7 +109,8 @@ impl Product {
     }
 
     /// All non-reserved props of the `Product` entity (spec/catalogs.md): `catalog`,
-    /// `catalog_version`, `sku`, `category`, `name`, `manufacturer` and each product prop.
+    /// `catalog_version`, `sku`, `category`, `name`, `manufacturer`, optional geometry props,
+    /// and each product prop.
     pub fn entity_props(&self, catalog: &Catalog) -> BTreeMap<String, Value> {
         let mut out = BTreeMap::new();
         out.insert("catalog".to_string(), Value::Text(catalog.catalog.clone()));
@@ -63,10 +119,46 @@ impl Product {
         out.insert("category".to_string(), Value::Text(self.category.clone()));
         out.insert("name".to_string(), Value::Text(self.name.clone()));
         out.insert("manufacturer".to_string(), Value::Text(self.manufacturer.clone()));
+        if let Some(t) = &self.geometry_template {
+            out.insert("geometry_template".to_string(), Value::Text(t.clone()));
+        }
+        if let Some(p) = &self.geometry_params_json {
+            out.insert("geometry_params".to_string(), Value::Text(p.clone()));
+        }
+        if let Some(parts) = &self.geometry_parts_json {
+            out.insert("geometry_parts".to_string(), Value::Text(parts.clone()));
+        }
+        if let Some(sym) = &self.plan_symbol_json {
+            out.insert("plan_symbol".to_string(), Value::Text(sym.clone()));
+        }
         for (k, v) in &self.props {
             out.insert(k.clone(), v.clone());
         }
         out
+    }
+
+    /// Builds the props for a linked `Material` entity when this product has optical, drafting,
+    /// or physical properties (`colour`, `roughness`, `metallic`, `transmission`, `hatch_pattern`,
+    /// `conductivity`, `density`). Returns `None` when none are present.
+    pub fn material_props(&self) -> Option<BTreeMap<String, Value>> {
+        let mut out = BTreeMap::new();
+        let mut has_any = false;
+        if let Some(v) = self.props.get("colour") {
+            out.insert("base_color".to_string(), v.clone());
+            has_any = true;
+        }
+        for key in ["roughness", "metallic", "transmission", "hatch_pattern", "conductivity", "density"] {
+            if let Some(v) = self.props.get(key) {
+                out.insert(key.to_string(), v.clone());
+                has_any = true;
+            }
+        }
+        if has_any {
+            out.insert("name".to_string(), Value::Text(self.name.clone()));
+            Some(out)
+        } else {
+            None
+        }
     }
 }
 
@@ -220,13 +312,268 @@ fn parse_product(v: &Json, default_manufacturer: &str) -> Result<Product, String
 
     check_category_props(category, &props)?;
 
+    let (geometry_template, geometry_params_json, geometry_parts_json, plan_symbol_json) =
+        if let Some(raw_geom) = obj.get("geometry") {
+            parse_geometry(raw_geom)?
+        } else {
+            (None, None, None, None)
+        };
+
     Ok(Product {
         sku: sku.to_string(),
         category: category.to_string(),
         name: name.to_string(),
         manufacturer: manufacturer.to_string(),
         props,
+        geometry_template,
+        geometry_params_json,
+        geometry_parts_json,
+        plan_symbol_json,
     })
+}
+
+fn parse_geometry(v: &Json) -> Result<(Option<String>, Option<String>, Option<String>, Option<String>), String> {
+    let g = Members::new(v, "`geometry`")?;
+    let has_template = g.get("template").is_some();
+    let has_parts = g.get("parts").is_some();
+
+    let (tpl, params_json, parts_json) = match (has_template, has_parts) {
+        (true, true) => {
+            return Err("`geometry` cannot specify both `template` and `parts`".to_string());
+        }
+        (false, false) => {
+            return Err("`geometry` must specify either `template` or `parts`".to_string());
+        }
+        (true, false) => {
+            let t = req_string(&g, "template")?;
+            if !TEMPLATES.contains(&t) {
+                return Err(format!("unknown geometry template `{t}`"));
+            }
+            let params = match g.get("params") {
+                None => None,
+                Some(raw) => {
+                    let pm = Members::new(raw, "`geometry.params`")?;
+                    for (k, val) in pm.members {
+                        parse_prop_value(k, val).map_err(|e| format!("geometry.params: {e}"))?;
+                    }
+                    Some(raw.to_json_string())
+                }
+            };
+            (Some(t.to_string()), params, None)
+        }
+        (false, true) => {
+            let raw_parts = g.require("parts")?;
+            parse_parts_value(raw_parts)?;
+            (None, None, Some(raw_parts.to_json_string()))
+        }
+    };
+
+    let sym_json = match g.get("plan_symbol") {
+        None => None,
+        Some(raw) => {
+            parse_plan_symbols_value(raw)?;
+            Some(raw.to_json_string())
+        }
+    };
+
+    Ok((tpl, params_json, parts_json, sym_json))
+}
+
+/// Parses a serialized `geometry_parts` JSON array string into validated [`EmbeddedPart`]s.
+pub fn parse_parts_json(text: &str) -> Result<Vec<EmbeddedPart>, String> {
+    let v = json::parse(text)?;
+    parse_parts_value(&v)
+}
+
+/// Parses a serialized `plan_symbol` JSON array string into validated [`PlanSymbol`]s.
+pub fn parse_plan_symbols_json(text: &str) -> Result<Vec<PlanSymbol>, String> {
+    let v = json::parse(text)?;
+    parse_plan_symbols_value(&v)
+}
+
+/// Parses a serialized `geometry_params` JSON object string into a prop map.
+pub fn parse_params_json(text: &str) -> Result<BTreeMap<String, Value>, String> {
+    let v = json::parse(text)?;
+    let pm = Members::new(&v, "`geometry.params`")?;
+    let mut out = BTreeMap::new();
+    for (k, val) in pm.members {
+        out.insert(k.clone(), parse_prop_value(k, val)?);
+    }
+    Ok(out)
+}
+
+fn parse_parts_value(v: &Json) -> Result<Vec<EmbeddedPart>, String> {
+    let Json::Array(items) = v else {
+        return Err(format!("`geometry.parts` must be an array, found {}", v.type_name()));
+    };
+    if items.is_empty() {
+        return Err("`geometry.parts` must not be empty".to_string());
+    }
+    let mut parts = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let pm = Members::new(item, &format!("geometry.parts[{idx}]"))?;
+        let role = match pm.get("role") {
+            None => format!("part_{idx}"),
+            Some(Json::Str(s)) if !s.is_empty() => s.clone(),
+            Some(_) => return Err(format!("geometry.parts[{idx}]: `role` must be a non-empty string")),
+        };
+        let material = match pm.get("material") {
+            None => PartMaterial::default(),
+            Some(raw_mat) => parse_part_material(raw_mat, idx)?,
+        };
+        let raw_verts = match pm.require("vertices")? {
+            Json::Array(arr) => arr,
+            other => return Err(format!("geometry.parts[{idx}]: `vertices` must be an array, found {}", other.type_name())),
+        };
+        if raw_verts.len() < 9 || raw_verts.len() % 3 != 0 {
+            return Err(format!(
+                "geometry.parts[{idx}]: `vertices` length {} must be a multiple of 3 and at least 9",
+                raw_verts.len()
+            ));
+        }
+        let mut vertices = Vec::with_capacity(raw_verts.len() / 3);
+        for chunk in raw_verts.chunks_exact(3) {
+            let x = req_num_val(&chunk[0], "vertex x")?;
+            let y = req_num_val(&chunk[1], "vertex y")?;
+            let z = req_num_val(&chunk[2], "vertex z")?;
+            vertices.push([x, y, z]);
+        }
+        let vcount = vertices.len();
+        let raw_faces = match pm.require("faces")? {
+            Json::Array(arr) => arr,
+            other => return Err(format!("geometry.parts[{idx}]: `faces` must be an array, found {}", other.type_name())),
+        };
+        if raw_faces.is_empty() {
+            return Err(format!("geometry.parts[{idx}]: `faces` must not be empty"));
+        }
+        let mut faces = Vec::with_capacity(raw_faces.len());
+        for (fi, fval) in raw_faces.iter().enumerate() {
+            let Json::Array(idxs) = fval else {
+                return Err(format!("geometry.parts[{idx}].faces[{fi}] must be an array of vertex indices"));
+            };
+            if idxs.len() < 3 {
+                return Err(format!("geometry.parts[{idx}].faces[{fi}] must have at least 3 indices"));
+            }
+            let mut face = Vec::with_capacity(idxs.len());
+            for iv in idxs {
+                let Json::Num(x) = iv else {
+                    return Err(format!("geometry.parts[{idx}].faces[{fi}] index must be a number"));
+                };
+                if !x.is_finite() || *x < 0.0 || x.fract() != 0.0 {
+                    return Err(format!("geometry.parts[{idx}].faces[{fi}] index `{x}` must be a non-negative integer"));
+                }
+                let vi = *x as usize;
+                if vi >= vcount {
+                    return Err(format!(
+                        "geometry.parts[{idx}].faces[{fi}] index {vi} out of range (vertex count {vcount})"
+                    ));
+                }
+                face.push(vi);
+            }
+            faces.push(face);
+        }
+        parts.push(EmbeddedPart { role, material, vertices, faces });
+    }
+    Ok(parts)
+}
+
+fn parse_part_material(v: &Json, idx: usize) -> Result<PartMaterial, String> {
+    let mm = Members::new(v, &format!("geometry.parts[{idx}].material"))?;
+    let colour = match mm.get("colour").or_else(|| mm.get("color")) {
+        None => None,
+        Some(Json::Str(s)) => {
+            check_colour(&Value::Text(s.clone()))?;
+            Some(s.clone())
+        }
+        Some(_) => return Err(format!("geometry.parts[{idx}].material.colour must be a string")),
+    };
+    let unit_opt = |key: &str| -> Result<Option<f32>, String> {
+        match mm.get(key) {
+            None => Ok(None),
+            Some(Json::Num(x)) if x.is_finite() && (0.0..=1.0).contains(x) => Ok(Some(*x as f32)),
+            Some(_) => Err(format!("geometry.parts[{idx}].material.{key} must be a number in 0..1")),
+        }
+    };
+    Ok(PartMaterial {
+        colour,
+        roughness: unit_opt("roughness")?,
+        metallic: unit_opt("metallic")?,
+        transmission: unit_opt("transmission")?,
+    })
+}
+
+fn parse_plan_symbols_value(v: &Json) -> Result<Vec<PlanSymbol>, String> {
+    let Json::Array(items) = v else {
+        return Err(format!("`geometry.plan_symbol` must be an array, found {}", v.type_name()));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let sm = Members::new(item, &format!("geometry.plan_symbol[{idx}]"))?;
+        let kind = req_string(&sm, "kind")?;
+        let sym = match kind {
+            "line" => PlanSymbol::Line {
+                x1: req_field_num(&sm, "x1")?,
+                y1: req_field_num(&sm, "y1")?,
+                x2: req_field_num(&sm, "x2")?,
+                y2: req_field_num(&sm, "y2")?,
+            },
+            "rect" => {
+                let width = req_field_num(&sm, "width")?;
+                let height = req_field_num(&sm, "height")?;
+                if !(width > 0.0 && height > 0.0) {
+                    return Err(format!("geometry.plan_symbol[{idx}]: rect width and height must be positive"));
+                }
+                PlanSymbol::Rect {
+                    x: req_field_num(&sm, "x")?,
+                    y: req_field_num(&sm, "y")?,
+                    width,
+                    height,
+                }
+            }
+            "circle" => {
+                let r = req_field_num(&sm, "r")?;
+                if !(r > 0.0) {
+                    return Err(format!("geometry.plan_symbol[{idx}]: circle radius `r` must be positive"));
+                }
+                PlanSymbol::Circle {
+                    cx: req_field_num(&sm, "cx")?,
+                    cy: req_field_num(&sm, "cy")?,
+                    r,
+                }
+            }
+            "arc" => {
+                let r = req_field_num(&sm, "r")?;
+                if !(r > 0.0) {
+                    return Err(format!("geometry.plan_symbol[{idx}]: arc radius `r` must be positive"));
+                }
+                PlanSymbol::Arc {
+                    cx: req_field_num(&sm, "cx")?,
+                    cy: req_field_num(&sm, "cy")?,
+                    r,
+                    start: req_field_num(&sm, "start")?,
+                    end: req_field_num(&sm, "end")?,
+                }
+            }
+            other => {
+                return Err(format!(
+                    "geometry.plan_symbol[{idx}]: unknown kind `{other}` (expected line, rect, arc or circle)"
+                ));
+            }
+        };
+        out.push(sym);
+    }
+    Ok(out)
+}
+
+fn req_num_val(v: &Json, what: &str) -> Result<f64, String> {
+    match v {
+        Json::Num(x) if x.is_finite() => Ok(*x),
+        other => Err(format!("{what} must be a finite number, found {}", other.type_name())),
+    }
+}
+
+fn req_field_num(obj: &Members<'_>, key: &str) -> Result<f64, String> {
+    req_num_val(obj.require(key)?, &format!("`{key}`"))
 }
 
 fn parse_prop_value(key: &str, val: &Json) -> Result<Value, String> {

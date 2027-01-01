@@ -534,7 +534,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Extend `cut_prism` directly so `Wall.top_attach` clips each vertical cell against `z_top(x, y) = min_k(roof_underside_k(x, y))` with zero general 3D CSG booleans, keeping closed 2-manifolds, wall layers, L/T joins, and U-values (emitting a diagnostic if an opening top pierces the roof plane). Implement relational `Roof` → `RoofPlane` with ridge/hip/valley mitres, `fascia_depth`, `soffit_width`, and `gutter`; relational `Stair` → `StairFlight` + `StairLanding` (`waist_slab`, `open_riser`, `solid`); and parametric `Railing` (posts, rails, infill along `path` or attached `StairFlight` edge).
   - Details: `judges/T9.3.sh` verifies gable wall volume/area against closed-form formulas and `manifold3d`, zero ridge/wall overlap, closed 2-manifold topology on gable walls with openings, stair flight+landing continuity, and railing geometry.
 
-- [ ] T9.4: Rich parametric product templates & embedded catalogue meshes with 2D plan symbols
+- [x] T9.4: Rich parametric product templates & embedded catalogue meshes with 2D plan symbols
   - Files: spec/catalogs.md, crates/bim-catalog/, crates/bim-model/src/catalog_geom.rs
   - Opens: T9.1
   - Needs: .oracles/py/bin/python

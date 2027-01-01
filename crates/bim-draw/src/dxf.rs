@@ -582,6 +582,7 @@ mod tests {
                 Item { layer: Layer::Cut, entity: "W".into(), shape: Shape::Region(vec![sq(0.0, 0.0, 4.0), sq(1.0, 1.0, 1.0)]) },
                 Item { layer: Layer::Dimension, entity: "D".into(), shape: Shape::Dimension { a: [0.0, 0.0], b: [4.0, 0.0], text: "4000".into() } },
             ],
+            symbols: Vec::new(),
         }
     }
 
@@ -679,6 +680,7 @@ mod tests {
         let s = to_dxf(&Drawing {
             view: "v".into(),
             items: vec![Item { layer: Layer::Projection, entity: id.clone(), shape: Shape::Lines(vec![[[0.0, 0.0], [1.0, 1.0]]]) }],
+            symbols: Vec::new(),
         });
         assert!(groups(&s).contains(&(1000, id.as_str())));
     }

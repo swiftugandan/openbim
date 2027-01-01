@@ -80,6 +80,24 @@ pub fn to_svg(drawing: &Drawing) -> String {
         }
         s.push_str("</g>\n");
     }
+    if !drawing.symbols.is_empty() {
+        let _ = writeln!(
+            s,
+            "<g id=\"SYMBOL\" fill=\"none\" stroke=\"#000\" stroke-linecap=\"round\" stroke-linejoin=\"round\">"
+        );
+        for (ent_name, segs) in &drawing.symbols {
+            let ent = escape(ent_name);
+            let mut d = String::new();
+            for seg in segs {
+                let (a, b) = (paper(seg[0]), paper(seg[1]));
+                let _ = write!(d, "M{} {} L{} {} ", num(a[0]), num(a[1]), num(b[0]), num(b[1]));
+            }
+            if !d.is_empty() {
+                let _ = writeln!(s, "<path data-entity=\"{ent}\" stroke-width=\"0.18\" d=\"{}\"/>", d.trim_end());
+            }
+        }
+        s.push_str("</g>\n");
+    }
     s.push_str("</svg>\n");
     s
 }

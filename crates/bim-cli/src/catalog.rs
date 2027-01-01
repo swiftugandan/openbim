@@ -59,6 +59,10 @@ fn list(args: &[OsString], out: &mut dyn Write) -> Outcome {
             json::write_str(&mut text, &prod.category);
             text.push_str(",\"name\":");
             json::write_str(&mut text, &prod.name);
+            if let Some(t) = &prod.geometry_template {
+                text.push_str(",\"geometry_template\":");
+                json::write_str(&mut text, t);
+            }
             text.push('}');
         }
         text.push_str("]}");
@@ -66,6 +70,71 @@ fn list(args: &[OsString], out: &mut dyn Write) -> Outcome {
     text.push_str("]}");
     emit(out, &text)?;
     Ok(0)
+}
+
+fn upsert_entity_ops(
+    doc: &bim_doc::Document,
+    seed: &str,
+    kind: &str,
+    desired: &std::collections::BTreeMap<String, Value>,
+    ref_name: &dyn Fn(bim_doc::EntityId) -> String,
+) -> Result<Vec<LineOp>, CliError> {
+    let id = ops::resolve_id(seed);
+    match doc.get(id) {
+        None => {
+            let mut out = Vec::with_capacity(1 + desired.len());
+            out.push(LineOp::Create { seed: seed.to_string(), kind: kind.to_string() });
+            for (key, value) in desired {
+                out.push(LineOp::Set {
+                    seed: seed.to_string(),
+                    key: key.clone(),
+                    value: LineValue::from_value(value, ref_name),
+                });
+            }
+            Ok(out)
+        }
+        Some(existing) if existing.kind != kind => Err(CliError::Input(format!(
+            "entity `{seed}` already exists as a {}",
+            existing.kind
+        ))),
+        Some(existing) => {
+            let has_removed = existing.props.keys().any(|k| {
+                !PROVENANCE_PROPS.contains(&k.as_str())
+                    && k != ops::NAME_PROP
+                    && k != ops::SCHEMA_PROP
+                    && !desired.contains_key(k)
+            });
+            let reserved_mismatch = existing.props.get(ops::NAME_PROP) != Some(&Value::Text(seed.to_string()))
+                || existing.props.get(ops::SCHEMA_PROP) != Some(&Value::Num(f64::from(bim_doc::Document::SCHEMA_VERSION)));
+            if has_removed || reserved_mismatch {
+                // Document has no unset op; delete and recreate atomically in one transaction so
+                // props removed from the catalogue disappear while Refs to `id` stay valid.
+                let mut out = Vec::with_capacity(2 + desired.len());
+                out.push(LineOp::Delete { seed: seed.to_string() });
+                out.push(LineOp::Create { seed: seed.to_string(), kind: kind.to_string() });
+                for (key, value) in desired {
+                    out.push(LineOp::Set {
+                        seed: seed.to_string(),
+                        key: key.clone(),
+                        value: LineValue::from_value(value, ref_name),
+                    });
+                }
+                Ok(out)
+            } else {
+                let mut out = Vec::new();
+                for (key, value) in desired {
+                    if existing.props.get(key) != Some(value) {
+                        out.push(LineOp::Set {
+                            seed: seed.to_string(),
+                            key: key.clone(),
+                            value: LineValue::from_value(value, ref_name),
+                        });
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
 }
 
 fn use_product(args: &[OsString], out: &mut dyn Write) -> Outcome {
@@ -82,65 +151,16 @@ fn use_product(args: &[OsString], out: &mut dyn Write) -> Outcome {
         return Err(CliError::Input(format!("unknown product `{pid}`")));
     };
 
-    let desired = prod.entity_props(cat);
-    let id = ops::resolve_id(pid);
-    let ops = match project.doc.get(id) {
-        None => {
-            let mut ops = Vec::with_capacity(1 + desired.len());
-            ops.push(LineOp::Create { seed: pid.to_string(), kind: "Product".to_string() });
-            for (key, value) in &desired {
-                ops.push(LineOp::Set {
-                    seed: pid.to_string(),
-                    key: key.clone(),
-                    value: LineValue::from_value(value, &|t| t.to_string()),
-                });
-            }
-            ops
-        }
-        Some(existing) if existing.kind != "Product" => {
-            return Err(CliError::Input(format!(
-                "entity `{pid}` already exists as a {}",
-                existing.kind
-            )));
-        }
-        Some(existing) => {
-            let has_removed = existing.props.keys().any(|k| {
-                !PROVENANCE_PROPS.contains(&k.as_str())
-                    && k != ops::NAME_PROP
-                    && k != ops::SCHEMA_PROP
-                    && !desired.contains_key(k)
-            });
-            let reserved_mismatch = existing.props.get(ops::NAME_PROP) != Some(&Value::Text(pid.to_string()))
-                || existing.props.get(ops::SCHEMA_PROP) != Some(&Value::Num(f64::from(bim_doc::Document::SCHEMA_VERSION)));
-            if has_removed || reserved_mismatch {
-                // Document has no unset op; delete and recreate atomically in one transaction so
-                // props removed from the catalogue disappear while Refs to `id` stay valid.
-                let mut ops = Vec::with_capacity(2 + desired.len());
-                ops.push(LineOp::Delete { seed: pid.to_string() });
-                ops.push(LineOp::Create { seed: pid.to_string(), kind: "Product".to_string() });
-                for (key, value) in &desired {
-                    ops.push(LineOp::Set {
-                        seed: pid.to_string(),
-                        key: key.clone(),
-                        value: LineValue::from_value(value, &|t| t.to_string()),
-                    });
-                }
-                ops
-            } else {
-                let mut ops = Vec::new();
-                for (key, value) in &desired {
-                    if existing.props.get(key) != Some(value) {
-                        ops.push(LineOp::Set {
-                            seed: pid.to_string(),
-                            key: key.clone(),
-                            value: LineValue::from_value(value, &|t| t.to_string()),
-                        });
-                    }
-                }
-                ops
-            }
-        }
-    };
+    let mut desired = prod.entity_props(cat);
+    let mut ops = Vec::new();
+    let mat_seed = format!("{pid}:mat");
+    let mat_id = ops::resolve_id(&mat_seed);
+    let ref_name = |t: bim_doc::EntityId| if t == mat_id { mat_seed.clone() } else { t.to_string() };
+    if let Some(mat_props) = prod.material_props() {
+        ops.extend(upsert_entity_ops(&project.doc, &mat_seed, "Material", &mat_props, &ref_name)?);
+        desired.insert("material".to_string(), Value::Ref(mat_id));
+    }
+    ops.extend(upsert_entity_ops(&project.doc, pid, "Product", &desired, &ref_name)?);
 
     if !ops.is_empty() {
         let mut scratch = project.doc.clone();
