@@ -50,7 +50,7 @@ function metrics(d) {
     fire,
     clashes: clash.hard.length,
     // spec/plugins.md built-in metrics; each is 0 when its list is empty
-    maxUtil: Math.max(0, ...struct.members.map((m) => m.utilization)),
+    maxUtil: Math.max(0, ...struct.members.map((m) => m.utilization), ...(struct.lintels ?? []).map((l) => l.utilization)),
     maxDp: Math.max(0, ...mep.segments.map((s) => Math.abs(s.dp))),
     totalArea: arch.rooms.reduce((a, r) => a + r.area, 0),
     violations, conflicts,
