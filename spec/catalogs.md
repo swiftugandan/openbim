@@ -1,8 +1,8 @@
-# Product catalogues
+# Product catalogues (v2)
 
-Frozen contract. A catalogue is a manufacturer's or brand's product list: doors, windows, furniture, wall finishes such
-as paint, floor finishes, ceiling finishes, roof coverings and materials. Catalogues are data, so a new manufacturer
-needs no rebuild.
+Frozen v2 contract. A catalogue is a manufacturer's or brand's product list: doors, windows, furniture,
+sanitaryware, fixtures, wall finishes, floor finishes, ceiling finishes, roof coverings and materials.
+Catalogues are data, so a new manufacturer needs no rebuild.
 
 ## Catalogue files
 
@@ -10,59 +10,67 @@ A catalogue lives in `<dir>/catalogs/<catalog>/catalog.json` (`<catalog>` matche
 `catalog` field):
 
 ```json
-{"catalog": "acme", "version": "2026.1", "manufacturer": "Acme Building Products Ltd",
+{"catalog": "oakridge", "version": "2027.1", "manufacturer": "Oakridge Architectural Supply",
  "products": [
    {"sku": "FD30-926", "category": "door", "name": "Oak fire door 926 x 2040",
-    "props": {"width": 0.926, "height": 2.04, "fire_rating": "FD30", "u_value": 1.8}},
+    "props": {"width": 0.926, "height": 2.04, "fire_rating": "FD30", "u_value": 1.4,
+              "frame_width": 0.06, "swing": "left_in", "colour": "#6b4f35", "roughness": 0.55},
+    "geometry": {"template": "door", "params": {"panels": 4, "glazing_ratio": 0.0}}},
    {"sku": "CW-1210", "category": "window", "name": "Casement window 1210 x 1050",
-    "props": {"width": 1.21, "height": 1.05, "u_value": 1.2, "glazing": "double"}},
+    "props": {"width": 1.21, "height": 1.05, "u_value": 1.1, "glazing": "triple",
+              "mullions_x": 1, "colour": "#475569", "transmission": 0.78},
+    "geometry": {"template": "window", "params": {"sill_projection": 0.06}}},
    {"sku": "SOFA-3", "category": "furniture", "name": "Three-seat sofa",
-    "props": {"size": [2.1, 0.9, 0.85], "colour": "slate"}},
-   {"sku": "EM-WHT", "category": "wall_finish", "name": "Matt emulsion, white", "props": {"colour": "white", "coats": 2}},
-   {"sku": "OAK-14", "category": "floor_finish", "name": "Engineered oak 14 mm", "props": {"thickness": 0.014}},
-   {"sku": "SL-NAT", "category": "roof_covering", "name": "Natural slate", "props": {"mass_per_area": 25}}
+    "props": {"size": [2.2, 0.92, 0.85], "colour": "#4a647c", "roughness": 0.88},
+    "geometry": {"template": "sofa", "params": {"seats": 3}}},
+   {"sku": "EM-WHT", "category": "wall_finish", "name": "Matt emulsion, white",
+    "props": {"colour": "#f5f2eb", "roughness": 0.92, "coats": 2, "hatch_pattern": "solid"}},
+   {"sku": "OAK-18", "category": "floor_finish", "name": "Engineered oak 18 mm",
+    "props": {"thickness": 0.018, "colour": "#b58b60", "roughness": 0.45, "hatch_pattern": "wood"}},
+   {"sku": "SL-NAT", "category": "roof_covering", "name": "Natural slate",
+    "props": {"mass_per_area": 28, "colour": "#3b424c", "roughness": 0.65, "hatch_pattern": "ansi31"}}
  ]}
 ```
 
-- Required at the top level: `catalog`, `version` and `manufacturer`. Required on every product: `sku` (unique in the catalogue, `[A-Za-z0-9._-]+`), `category`, `name`. `manufacturer`
-  defaults to the catalogue's. `props` values are numbers, strings, booleans or lists of numbers. A
-  `colour` prop, where present, is a CSS colour: `#rrggbb` or a CSS named colour.
-- Categories with defined behaviour: `door` and `window` (props `width`, `height` required), `furniture` (`size`
-  required: [width, depth, height] in metres), `wall_finish`, `floor_finish`, `ceiling_finish`, `roof_covering`,
-  `material`. Any other category is allowed and carries no special behaviour.
-- Malformed JSON, a missing required field, a duplicate `sku` or a directory name that differs from `catalog` makes a
-  `bim catalog` command exit 2 naming the file. Engines never read catalogue files; they read `Product` entities.
+- Required at the top level: `catalog`, `version` and `manufacturer`.
+- Required on every product: `sku` (unique in the catalogue, `[A-Za-z0-9._-]+`), `category`, `name`. `manufacturer` defaults to the catalogue's.
+- `props` values are numbers, strings, booleans or lists of numbers.
+- Optical & drafting props recognized across renderers, glTF/GLB, IFC4, and `bim-draw`: `colour` (`#rrggbb` or CSS Color 4 named colour), `roughness` (`0..1`), `metallic` (`0..1`), `transmission` (`0..1`), `hatch_pattern` (`ansi31`/`brick`/`concrete`/`insulation`/`wood`/`glass`/`steel`/`solid`).
+- Categories with defined behaviour: `door` and `window` (`width`, `height` required), `furniture` (`size` required: `[width, depth, height]` in metres), `wall_finish`, `floor_finish`, `ceiling_finish`, `roof_covering`, `material`. Other categories are allowed with no special behaviour.
+- Malformed JSON, a missing required field, a duplicate `sku`, an invalid `geometry` template/part, or a directory name differing from `catalog` makes `bim catalog` exit 2 naming the file. Engines never read catalogue files directly; they read `Product` entities (and synced catalogue metadata via `bim-sync` v2).
 
-## Using a product
+## Product geometry & 2D plan symbols
 
-`bim catalog use <dir> <catalog>:<sku>` copies the product into the document as a `Product` entity whose id is
-`<catalog>:<sku>`, and prints that id as its last line on stdout. An unknown `<catalog>` or `<sku>` exits 2 with
-nothing changed. Running it again replaces the entity's props with the catalogue's current
-values in one atomic apply, so every element that references the product follows the new version.
-`bim catalog list <dir> --json` prints
-`{"catalogs":[{"catalog","version","manufacturer","products":[{"sku","category","name"}]}]}`, catalogues sorted by
-name and products by `sku`.
+Every product may supply an optional `geometry` object, compiled deterministically by `bim-model` into a multi-part `Element` with per-triangle `material_id` and 2D plan symbology:
 
-A `Product` entity (spec/schema.md) holds `catalog`, `catalog_version`, `sku`, `category`, `name`, `manufacturer` and
-each of the product's `props` under its own key.
+1. **Parametric multi-part template:** `{"template": "<name>", "params": {…}}`. Closed vocabulary:
+   - Architectural: `door`, `window`
+   - Living & dining: `sofa`, `armchair`, `table`, `chair`, `desk`
+   - Bedroom & storage: `bed`, `wardrobe`
+   - Kitchen & sanitary: `kitchen_unit`, `bathtub`, `wc`, `basin`, `shower`
+   - Services: `radiator`, `luminaire`
+   Each template fits strictly inside the effective `[width, depth, height]` bounding envelope (with outward-oriented closed 2-manifold parts, distinct material roles such as upholstery/timber/porcelain/chrome/glass, and matching 2D plan symbol lines/arcs).
+2. **Embedded mesh & plan symbol:**
+   `{"parts": [{"role": "body", "material": {"colour": "#...", "roughness": 0.5}, "vertices": [x,y,z,…], "faces": [[i0,i1,i2,…],…]}], "plan_symbol": [{"kind": "line"|"rect"|"arc"|"circle", …}]}`.
+3. When `geometry` is omitted, `furniture` falls back to its category's default template if identifiable, else a cuboid of `size`; `door` and `window` use the default parametric `door`/`window` template.
+
+## Using and syncing products
+
+- `bim catalog use <dir> <catalog>:<sku>` copies the product into the document as a `Product` entity whose id is `<catalog>:<sku>`, creates or updates a linked `Material` entity when optical/drafting/physical props are present, and prints `<catalog>:<sku>` as its last line on stdout. Unknown `<catalog>` or `<sku>` exits 2 with nothing changed. Re-running atomically replaces the entity's props so all referencing elements update.
+- `bim catalog list <dir> --json` prints `{"catalogs":[{"catalog","version","manufacturer","products":[{"sku","category","name","geometry_template"?}]}]}`, catalogues sorted by name and products by `sku`.
+- Over `bim-sync` v2 `Live` sessions (`spec/cli.md`), servers advertise `<dir>/catalogs/` via `CatalogManifest` and serve requested files via `CatalogBlob`, so Studio automatically populates `catalog-products` without manual file re-upload.
 
 ## Elements that reference products
 
-- `Opening.product`: a door or window product. `Furniture.product`: a furniture product.
-- `Wall.finish_left`, `Wall.finish_right`: wall finishes on each face (left looking from (x1,y1) to (x2,y2)).
-- `Slab.finish_top`: a floor finish. `Slab.finish_bottom`: a ceiling finish. `Roof.covering`: a roof covering.
+- `Opening.product`: door or window product. `Furniture.product`: furniture/fixture product.
+- `Wall.finish_left`, `Wall.finish_right`: wall finishes per face (left looking from `(x1,y1)` to `(x2,y2)`).
+- `Slab.finish_top`: floor finish. `Slab.finish_bottom`: ceiling finish. `Roof.covering`: roof covering.
 
-**Effective props.** Where an element has a `product`, each prop the element itself lacks takes the value of the
-product's prop with the same key; the element's own value always wins. Geometry, engines, code rule packs, IFC export and
-the Studio all use effective props. Finishes and coverings have no thickness in geometry.
+**Effective props.** Where an element has a `product`, each prop the element itself lacks takes the value of the product's prop with the same key; the element's own value always wins. Geometry, renderers, glTF/GLB, engines, code rule packs, IFC4 export/import, `bim-draw`, and Studio all use effective props. Finishes and coverings add optical/drafting appearance with zero geometric thickness.
 
 ## Take-off
 
-`bim solve <dir> --trade arch --json` adds
-`"products":[{"id","category","count","area"}]` sorted by id, one entry per Product referenced by any element:
+`bim solve <dir> --trade arch --json` includes `"products":[{"id","category","count","area"}]` sorted by id (one entry per `Product` referenced by any element):
 
-- `count` = number of references to it (a Wall with the same finish on both faces counts twice).
-- `area` = for a wall finish, the wall's `side_area` per referencing face; for a floor or ceiling finish, the slab's
-  net plan area (`slabs[].area`); for a roof covering, the roof's sloped area; 0 for doors, windows and furniture.
-
-and `"roofs":[{"id","area","volume"}]` sorted by id (`area` sloped top area, spec/schema.md Roof rule).
+- `count` = number of references (a `Wall` using the same finish on both faces counts twice).
+- `area` = wall `side_area` per referencing face; slab net plan area (`slabs[].area`) per referencing face; roof total sloped area (`roofs[].area`) for coverings; `0` for doors, windows, and furniture.

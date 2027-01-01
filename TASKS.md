@@ -506,3 +506,166 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Opens: T8.6, T2.11, T8.5
   - Verification: bash judges/T8.7.sh
   - Spec: `tool-move` (M, with Ctrl/Cmd to copy and `x5`, `5x` or `/5` typed after a copy for arrays), `tool-rotate` (Q, typed degrees), `tool-scale` (Shift+S), `tool-offset` (F), `tool-followme`, `tool-tape` (T, creates Guides), `tool-eraser` (E), `tool-paint` (B, applies the selected catalogue product to faces), `make-component` (turns the selection into a component; editing one instance changes all), and `scenes` (save and restore camera views as Scene entities). Every tool uses the inference and `measurements` behaviour of T8.6, and every result equals the corresponding `bim sketch` command. Zero serious/critical axe-core violations; no horizontal overflow at 390 px or 1440 px.
+
+
+## M9 Schema v2, unified materials and parametric building assemblies
+
+- [ ] T9.1: Schema v2: unified `Material`, multi-material single-instance meshes, lazy wall layers, `Site`/`Foundation`/`Grid`, submodule split
+  - Files: spec/schema.md, Cargo.lock, crates/bim-schema/, crates/bim-doc/, crates/bim-model/, crates/bim-cli/
+  - Opens: T4.9, T7.5
+  - Builder: fable
+  - Verification: bash judges/T9.1.sh
+  - Spec: Implement schema version 2 per `spec/schema.md`: unified `Material` entity (physical + thermal + PBR + drafting hatch), `WallType.layer_material` as `Ref Material`, `Site` (`true_north_angle`, `ground_elevation`, `display_units`, optional terrain mesh), `Foundation` (`strip`/`pad`), `Grid`, `LineLoad`, `Discipline`, and `PlanRepr`. Replace single-mesh `Element` with one combined indexed mesh carrying per-triangle `material_id` and `PartRole` sub-ranges (keeping 1 opaque GPU instance per element for 100k budgets), plus lazy memoized per-layer wall solids (`PartRole::WallLayer(i)`). Update `bim clash` to exclude `(Opening, Opening.host)` and intra-element sub-part pairs while retaining foreign clashes.
+  - Details: Establish disjoint builder submodules in `crates/bim-model/src/` (`material.rs`, `fenestration.rs`, `roof_stair.rs`, `catalog_geom.rs`) behind one kind-dispatch table so `T9.2`, `T9.3`, and `T9.4` execute in parallel with zero file collisions. Update v1 ops schema version checks (`_schema = 2`, `"schema": 2`) and affected v1 test fixtures cleanly (no migration shims). `judges/T9.1.sh` verifies closed 2-manifold per wall layer, `sum(layer volumes) == wall volume` within `1e-9`, deterministic `MaterialDef` precedence, `wasm32-unknown-unknown` build, and `T7.5` `incremental_ms < 50`.
+
+- [ ] T9.2: Parametric 3D fenestration assemblies (`Door`, `Window`, `CurtainWall` sub-parts)
+  - Files: crates/bim-model/src/fenestration.rs, crates/bim-model/src/clash.rs, crates/bim-catalog/
+  - Opens: T9.1
+  - Needs: .oracles/py/bin/python
+  - Verification: bash judges/T9.2.sh
+  - Spec: Every `Opening` subtracts its host-wall void AND compiles a multi-material 3D `Element` driven by effective `Product` props: `door` (perimeter frame/jamb, threshold, recessed leaf rotated by `open_angle` per `swing`, handle hardware); `window` (outer frame, projecting external sill, `mullions_x × mullions_y`, recessed transmissive glazing pane); `CurtainWall` assigns distinct `mullion_material` and transmissive `glass_material` per-triangle material ids.
+  - Details: `judges/T9.2.sh` uses `manifold3d` to verify closed submeshes, zero overlap with host wall, glazing area equal to clear opening minus frame/mullions, and verifies `bim clash` excludes `(Opening, Opening.host)` while catching an MEP pipe intersecting window glass or a door frame.
+
+- [ ] T9.3: Half-space roof-attached walls, mitred `RoofPlane` assemblies, multi-flight `Stair` & `Railing`
+  - Files: crates/bim-model/src/roof_stair.rs, crates/bim-model/src/mesh.rs, crates/bim-model/src/arch.rs
+  - Opens: T9.1
+  - Needs: .oracles/py/bin/python
+  - Verification: bash judges/T9.3.sh
+  - Spec: Extend `cut_prism` directly so `Wall.top_attach` clips each vertical cell against `z_top(x, y) = min_k(roof_underside_k(x, y))` with zero general 3D CSG booleans, keeping closed 2-manifolds, wall layers, L/T joins, and U-values (emitting a diagnostic if an opening top pierces the roof plane). Implement relational `Roof` → `RoofPlane` with ridge/hip/valley mitres, `fascia_depth`, `soffit_width`, and `gutter`; relational `Stair` → `StairFlight` + `StairLanding` (`waist_slab`, `open_riser`, `solid`); and parametric `Railing` (posts, rails, infill along `path` or attached `StairFlight` edge).
+  - Details: `judges/T9.3.sh` verifies gable wall volume/area against closed-form formulas and `manifold3d`, zero ridge/wall overlap, closed 2-manifold topology on gable walls with openings, stair flight+landing continuity, and railing geometry.
+
+- [ ] T9.4: Rich parametric product templates & embedded catalogue meshes with 2D plan symbols
+  - Files: spec/catalogs.md, crates/bim-catalog/, crates/bim-model/src/catalog_geom.rs
+  - Opens: T9.1
+  - Needs: .oracles/py/bin/python
+  - Verification: bash judges/T9.4.sh
+  - Spec: Implement all parametric multi-part templates specified in `spec/catalogs.md` (`door`, `window`, `sofa`, `armchair`, `table`, `chair`, `desk`, `bed`, `wardrobe`, `kitchen_unit`, `bathtub`, `wc`, `basin`, `shower`, `radiator`, `luminaire`) plus embedded multi-part `parts[]` mesh and `plan_symbol` definitions. Each template fits strictly inside effective `[width, depth, height]` with closed 2-manifold outward-oriented parts and distinct role materials (upholstery, timber, porcelain, chrome, glass).
+  - Details: `bim catalog use` creates/updates a linked `Material` entity for optical/drafting/physical props idempotently. `judges/T9.4.sh` verifies all 16 templates fit bounds, remain closed manifolds via `trimesh`, expose distinct role materials, and pass `bim catalog` strict validation.
+
+## M10 Physically-based rendering and binary GLB
+
+- [ ] T10.1: Material-indexed `RenderScene`, zero-copy `bim-wasm` material views & `bim render` plugin fix
+  - Files: spec/web.md, Cargo.lock, crates/bim-render/src/lib.rs, crates/bim-render/src/congruence.rs, crates/bim-wasm/, packages/bim-wasm/, crates/bim-cli/src/render.rs
+  - Opens: T9.1, T7.5
+  - Verification: bash judges/T10.1.sh
+  - Spec: Add `BufferKind::TriangleMaterial`, `MaterialUniform[]` PBR table, and visibility filtering (`disciplines`, `hideKinds`, `hideLevels`) to `RenderScene` with minimal dirty-range tracking; congruence instancing keeps 1 opaque instance per element and separates distinct material palettes cleanly. Expose zero-copy `triangleMaterial()`, `materials()`, and `setVisibility()` on `bim-wasm` `Model`. Fix `bim render` to call `Model::compile_with_kinds(&project.doc, &project.kinds)` so trade-package extension geometry renders.
+  - Details: Updates `judges/T7.1.sh` / `judges/T7.2.sh` expectations if buffer counts expand. `judges/T10.1.sh` verifies zero-copy `memory.buffer` identity for `triangleMaterial()` and `materials()`, extension-kind rendering in `bim render`, and preserves `incremental_ms < 50` on the 100k stress scene.
+
+- [ ] T10.2: Native `wgpu` two-tier PBR renderer (`Interactive` & `Presentation`), shadows, MSAA, glass & CLI flags
+  - Files: crates/bim-render/src/gpu.rs, crates/bim-cli/src/render.rs
+  - Opens: T10.1, T9.2
+  - Needs: .oracles/py/bin/python
+  - Verification: bash judges/T10.2.sh
+  - Spec: Implement the two-tier `wgpu` Render Graph per `spec/cli.md`: `interactive` (single-pass Cook-Torrance PBR + hemisphere lighting, 1× MSAA, no shadow pass) and `presentation` (2048² PCF soft shadow map, 4× MSAA, SSAO, sorted alpha-blended transmissive glass pass, subtle crease edge accent, sky gradient/horizon when no `Site` terrain overrides it, per-material section-box cap tints). Add `--fov`, `--ortho`, `--sun az,el`, `--style realistic|clay|technical`, `--quality interactive|presentation`, `--discipline`, `--hide-kinds` to `bim render`.
+  - Details: Intentionally upgrades `judges/T7.3.sh` (which previously asserted a single flat clay color) to verify PBR/clay styles. `judges/T10.2.sh` checks distinct material colours, shadow darkening behind an occluder, glass transparency revealing interior geometry, `--ortho` projection, `--hide-kinds`, `--style clay|technical`, and per-material section caps on Lavapipe Vulkan.
+
+- [ ] T10.3: WebGPU/WebGL2 PBR parity & binary `.glb` / PBR `.gltf` hierarchy exporter
+  - Files: packages/web-viewport/, crates/bim-model/src/gltf.rs, crates/bim-cli/src/geometry.rs
+  - Opens: T10.1, T10.2
+  - Needs: .oracles/node/node_modules/playwright-core, .oracles/node/node_modules/gltf-validator
+  - Verification: bash judges/T10.3.sh
+  - Spec: Upgrade `packages/web-viewport` WebGPU & WebGL2 renderers with `setQuality("interactive"|"presentation")` (~150 ms progressive refinement on settle), `setSun(az, el)`, `setStyle("realistic"|"clay"|"technical")`, `setVisibility(mask)`, PBR materials, shadows, glass transparency, and `mountThree` PBR materials sharing wasm buffers. Upgrade `bim export --format gltf|glb` to write genuine binary `.glb` (magic `glTF`), emit `pbrMetallicRoughness` + `KHR_materials_transmission` materials, split multi-material meshes into primitives, preserve `extras.id`/`extras.kind`, and organise nodes hierarchically `Site → Building → Level → Elements`.
+  - Details: Updates `judges/T8.1.sh` for the v2 `Viewport` interface. `judges/T10.3.sh` runs Khronos `gltf-validator` (0 errors) on both `.glb` and `.gltf`, checks binary GLB header/materials/transmission/`Level` hierarchy, and runs Playwright pixel checks in Chrome for materials, glass, and visibility masking.
+
+## M11 Publication-grade 2D drafting and sheets
+
+- [ ] T11.1: `ViewSpec` bounded view depth, `hidden=on|off`, discipline filters & per-layer wall hatches
+  - Files: spec/cli.md, crates/bim-model/src/drawing/, crates/bim-cli/src/geometry.rs
+  - Opens: T9.1, T9.3
+  - Needs: .oracles/py/bin/python
+  - Verification: bash judges/T11.1.sh
+  - Spec: Replace unbounded plan/elevation cuts with `ViewSpec` per `spec/cli.md`: plans clip to `[level.elevation − 0.05, cut]` with optional `underlay`/`overhead`; elevations & sections accept `depth=<m>`, `hidden=on|off` (default `off` for architectural elevations), and `discipline` filtering. Cut walls emit one closed ring per lazy `WallType` layer with that layer's `Material.hatch_pattern`.
+  - Details: Updates `judges/T2.8.sh` and `judges/T2.9.sh` where v1 assumed unbounded plan projections or X-ray hidden lines on elevations. `judges/T11.1.sh` verifies zero downstairs bleed-through on upper plans, zero interior X-ray on arch elevations, and distinct multi-layer wall hatches.
+
+- [ ] T11.2: Typed `bim-draw` vector IR, architectural symbology, annotations & Unicode PDF fonts
+  - Files: crates/bim-model/src/drawing/, crates/bim-draw/src/lib.rs, crates/bim-draw/src/dxf.rs, crates/bim-draw/src/pdf.rs
+  - Opens: T11.1, T9.2, T9.4
+  - Needs: .oracles/py/bin/python
+  - Verification: bash judges/T11.2.sh
+  - Spec: Define format-agnostic `bim-draw` vector IR (`Path` lines/arcs, `Fill`, `Text` with WinAnsi/Unicode PDF font encoding for `m²`, `°`, `±`, `—`, `Dimension` offset/chain, `Symbol`) honoring `PlanRepr` (`Symbolic2D`/`Hybrid`/`Cut3D` so 3D door leaves suppress under 2D swing arcs). Emit door frames/leaves/90° swing arcs, window frames/mullions/glass, stair diagonal break + `UP` arrow + dashed overhead treads, catalogue `plan_symbol`s, automatic `Space` room name + net area tags (in `Site.display_units`), `Grid` lines/bubbles, elevation `Level` datums, section callouts, and witness-offset/chain `Dimension`s.
+  - Details: Exports structured IR JSON for Studio 2D (`bim-wasm` `drawing2d`). `judges/T11.2.sh` verifies SVG/DXF/PDF coordinate and text parity, `ezdxf` 0 audit errors, `pypdf` Unicode text extraction (`m²`), door arcs, room tags, and zero dimension/wall overlaps.
+
+- [ ] T11.3: Smart sheet composition: viewport headers, scale bars, North arrow, auto-scale & overlap validation
+  - Files: crates/bim-draw/src/sheet.rs, crates/bim-cli/src/sheet.rs
+  - Opens: T11.2
+  - Needs: .oracles/py/bin/python
+  - Verification: bash judges/T11.3.sh
+  - Spec: Upgrade `bim sheet` to render viewport title bars (name + scale + graphic scale bar), True North arrow driven by `Site.true_north_angle`, `"scale": "auto"` fitting, and strict title-block safe-area & viewport-to-viewport overlap validation (exiting 1 with a diagnostic when colliding).
+  - Details: Updates `judges/T7.4.sh` for v2 layers (`GRID`, `SYMBOL`) and sheet chrome. `judges/T11.3.sh` checks `pypdf` + `ezdxf` + SVG bounding boxes ensuring zero collisions and verifies exit-1 rejection on an intentionally overlapping `sheet.json`.
+
+## M12 Complete lossless IFC4 interoperability
+
+- [ ] T12.1: Full IFC4 architectural, structural-shell & site export with 3D openings/spaces/coverings
+  - Files: crates/standards/ifc/src/schema.rs, crates/standards/ifc/src/export.rs, crates/bim-cli/src/geometry.rs
+  - Opens: T9.2, T9.3, T9.4
+  - Needs: .oracles/py/bin/python
+  - Verification: bash judges/T12.1.sh
+  - Spec: Extend IFC4 schema dictionary (incl. `IfcChimney`, `IfcFooting`, `IfcGrid`, `IfcRailing`, `IfcStair`, `IfcStairFlight`, `IfcPipeSegment`, `IfcDuctSegment`, `IfcDistributionSystem`, `IfcDistributionPort`, `IfcRelConnectsPorts`, `IfcElectricalCircuit`, `IfcMapConversion`). Export 3D multi-part `IfcDoor`/`IfcWindow` (`IfcFacetedBrep` + `IfcStyledItem` frame/glass), `IfcStair`+`IfcStairFlight`+`IfcStairLanding`+`IfcRailing`, `IfcRamp`, `IfcCurtainWall`, `IfcRoof`+`IfcRoofPlane`, `IfcFooting`, `IfcGrid`, `IfcSite` (`TrueNorth` + terrain), 3D `IfcSpace` (`IfcExtrudedAreaSolid` + `Qto_SpaceBaseQuantities`), `IfcCovering` geometry, and `IfcChimney`.
+  - Details: Updates `judges/T5.2.sh` / `judges/T5.8.sh` where v1 expected geometry-less doors/windows/spaces/coverings. `judges/T12.1.sh` validates schema conformance and non-empty 3D representations & volumes on every exported class via `ifcopenshell`.
+
+- [ ] T12.2: Full IFC4 MEP export & symmetric parametric round-trip import
+  - Files: crates/standards/ifc/src/export.rs, crates/standards/ifc/src/import.rs, crates/standards/ifc/src/ifcjson.rs, crates/bim-cli/src/geometry.rs
+  - Opens: T12.1, T13.3
+  - Needs: .oracles/py/bin/python
+  - Verification: bash judges/T12.2.sh
+  - Spec: Export `MepSystem` (`IfcDistributionSystem`), `Segment` (`IfcPipeSegment`/`IfcDuctSegment` with routed polyline sweeps), `Port` (`IfcDistributionPort` + `IfcRelConnectsPorts`), and `Circuit` (`IfcElectricalCircuit`). Upgrade `bim import` (IFC4 & ifcJSON) for symmetric parametric round-tripping: restore `Site`, `Grid`, `Material`, `Wall`, `Opening` (dimensions & swing), `Slab`/`SlabOpening`, `Roof`/`RoofPlane`, `Stair`/`StairFlight`/`StairLanding`, `Railing`, `Column`, `Beam`, `Foundation`, `Space`, and `MepSystem`/`Port`/`Segment` (waypoints preserved) instead of degrading them to raw `Shape`s.
+  - Details: Updates `judges/T5.3.sh` and `judges/T5.5.sh` if v2 schema fields expand. `judges/T12.2.sh` exports a full multi-trade house to IFC4, checks `ifcopenshell` port graph connectivity, re-imports into a clean project, and confirms parametric kind counts, room areas, MEP flows, and volumes agree within `1e-4`.
+
+## M13 Multi-trade engineering and real code compliance
+
+- [ ] T13.1: Arch engine: `SlabOpening` room subtraction, `Space.name`, glazing schedules & material BOQ
+  - Files: crates/engines/arch/, crates/bim-model/src/arch.rs
+  - Opens: T9.1, T9.2, T9.3
+  - Needs: .oracles/py/bin/python
+  - Verification: bash judges/T13.1.sh
+  - Spec: Subtract `SlabOpening` polygons lying inside each room on the room's own level from `rooms[].area` and `rooms[].volume` (fixing stairwell void over-counting); populate `rooms[].space_name`, `rooms[].glazing_ratio`, `walls[].u_value` (from `Material.conductivity`), `openings[]` glazing/door schedule, and per-material `boq[]` take-offs per `spec/cli.md`.
+  - Details: Updates `judges/T4.2.sh` / `judges/T4.3.sh` if v1 JSON shapes omitted new required fields. `judges/T13.1.sh` cross-checks landing net area (`17.26 − 5.25 = 12.01 m²`), glazing ratios, and BOQ quantities against `shapely`.
+
+- [ ] T13.2: Structural engine: load snapping, slab-to-wall/beam transfer & opening lintel checks
+  - Files: crates/engines/structural/, crates/bim-model/src/struct_geom.rs
+  - Opens: T9.1, T9.3
+  - Needs: .oracles/py/bin/python
+  - Verification: bash judges/T13.2.sh
+  - Spec: Support `PointLoad.snap_to` (with optional param `t`), `LineLoad` (uniform/distributed line loads along `host` or explicit span), automatic `AreaLoad` transfer onto supporting beams and load-bearing walls, and opening `lintels[]` evaluation over masonry/concrete wall openings (span, shear, moment, utilization).
+  - Details: `judges/T13.2.sh` compares frame displacements, reactions, distributed line-load moments, and lintel bending utilization against `PyNite`.
+
+- [ ] T13.3: MEP engine: multi-waypoint routed `Segment`s, elbow losses & `bim route` orthogonal helper
+  - Files: crates/engines/mep/, crates/bim-model/src/segment.rs, crates/bim-cli/src/route.rs, crates/bim-cli/src/lib.rs, crates/bim-mcp/src/tools.rs
+  - Opens: T9.1
+  - Needs: .oracles/py/bin/python
+  - Verification: bash judges/T13.3.sh
+  - Spec: Support `Segment.waypoints` (routed 3D polyline sweeps with elbow minor losses + total length), `service` classification (`cold_water`, `hot_water`, `drainage`, `supply_air`, `return_air`, `heating`), and `bim route <dir> --system <id> [--chase x,y] [--riser x,y]` (plus MCP `route_mep` and `render_view` PNG / v2 Datalog relations per `spec/mcp.md`) computing collision-free orthogonal cavity/ceiling/riser routes atomically.
+  - Details: `judges/T13.3.sh` compares total routed length, elbow pressure drop, and continuity against `WNTR`, and verifies `bim route` eliminates diagonal room clashes (`bim clash`).
+
+- [ ] T13.4: Real code packs (`ibc`, `eurocode`, `uk-regs`, `accessibility`) & 3D headroom/egress checks
+  - Files: crates/standards/codes/
+  - Opens: T13.1, T13.2, T13.3
+  - Verification: bash judges/T13.4.sh
+  - Spec: Implement all v2 checks in `spec/plugins.md` (`headroom_min` against overlying slabs minus `SlabOpening`s + beams + `RoofPlane`s, `stair_width_min`, `guard_height_min`, `egress_clear_area_min`, `egress_sill_max`, `daylight_ratio_min`, `opening_u_value_max`, `roof_u_value_max`, `utilization_max`) and ship complete `ibc`, `eurocode`, `uk-regs` (Parts B/K/L/M), and `accessibility` packs.
+  - Details: `judges/T13.4.sh` tests both passing and failing fixtures for every new check and every shipped pack (verifying hot-swappable reload without rebuilding).
+
+## M14 Production Studio and pro reference showcase
+
+- [ ] T14.1: `bim-sync` v2 `Live` sessions: push broadcasts, ephemeral presence & catalogue sync
+  - Files: crates/bim-sync/, crates/bim-cli/src/sync.rs, apps/studio/src/sync/
+  - Opens: T10.1
+  - Needs: .oracles/node/node_modules/playwright-core
+  - Verification: bash judges/T14.1.sh
+  - Spec: Upgrade `BIMS` wire protocol to v2 (`SessionMode::OneShot` for CLI `bim sync`; `SessionMode::Live` persistent WebSocket for Studio) with server-pushed `OpsBroadcast` (replacing polling), connection-scoped in-memory `PresenceUpdate` (cleared immediately on disconnect; zero `OpLog` tombstones or `content_hash` changes), and `CatalogManifest`/`CatalogBlob` serving `<dir>/catalogs/`.
+  - Details: Updates `judges/T3.3.sh` for v2 header tag (`PROTOCOL_VERSION = 2`). `judges/T14.1.sh` connects two Playwright peers + disconnects one, asserting instant avatar removal, real-time push convergence, automatic catalogue arrival, and untouched `bim log` / `content_hash`.
+
+- [ ] T14.2: Unified Studio UI: `bim-draw` 2D viewport, auto-fit, full parametric authoring & trade panels
+  - Files: crates/bim-wasm/, packages/bim-wasm/, packages/web-viewport/, apps/studio/
+  - Opens: T10.3, T11.2, T13.1, T13.4, T14.1
+  - Needs: .oracles/node/node_modules/playwright-core, .oracles/node/node_modules/@axe-core/playwright
+  - Verification: bash judges/T14.2.sh
+  - Spec: Add `drawing2d(viewJson)` and `catalogs()` to `bim-wasm`; replace ad-hoc `sheet2d.ts` rendering with unified `bim-draw` vector IR + interactive overlay (100% parity with exported sheets). Add auto-fit for both 3D & 2D on load/initial sync, `fit-2d` button, `units-picker` (`mm`/`m`/`ft-in`), `render-style` selector, full parametric authoring tools (`tool-window`, `tool-roof`, `tool-stair`, `tool-column`, `tool-beam`, `tool-space`, `tool-grid`, `tool-dimension`), and multi-trade inspector panels (`schedules-panel`, `struct-panel` utilization heatmap, `mep-panel`, `visibility-panel`).
+  - Details: Updates `judges/T8.2.sh`, `T8.3.sh`, `T8.4.sh` where v1 hooks/behavior expand. `judges/T14.2.sh` verifies authoring a multi-element room (walls, door, window, roof, stair, column, grid, space, dim) inside Studio with zero Python, 2D sheet parity, auto-fit, trade panels, responsive 390/1440 px layout, and 0 serious/critical `axe-core` violations.
+
+- [ ] T14.3: Pro-grade Oakridge House reference model & golden visual/interop/engineering gate
+  - Files: examples/oakridge-house/, judges/T14.3.sh, judges/T14.3/
+  - Opens: T11.3, T12.2, T13.4, T14.2
+  - Needs: .oracles/py/bin/python, .oracles/node/node_modules/playwright-core, .oracles/node/node_modules/gltf-validator
+  - Verification: bash judges/T14.3.sh
+  - Spec: Author the complete pro-grade **Oakridge House** reference model in `examples/oakridge-house/` showcasing every v2 capability: `Site` terrain + `TrueNorth`, `Grid`, strip/pad `Foundation`s, multi-layer `Material`-linked walls with `top_attach` gables, parametric 3D doors/windows/glazing, mitred gable `Roof`/`RoofPlane` with fascia/soffit/gutters, `waist_slab` `Stair` + `Railing`, masonry chimney breast from foundation through ridge, detailed multi-part furniture & sanitaryware (incl. WC, shower, dining chairs, wall cabinets), structural lintels/joists/rafters/porch frame, and orthogonal cold/hot/foul/HVAC/electrical MEP routed via `bim route`.
+  - Details: `judges/T14.3.sh` asserts 0 violations across `ibc`, `eurocode`, `uk-regs`, and `accessibility`; 0 hard clashes; `ifcopenshell` full export + symmetric round-trip check; Khronos `gltf-validator` 0 errors on `.glb`; `ezdxf`/`pypdf` clean `A101`/`A201` sheets with zero overlaps; PBR/shadow/glass `bim render` stills; and live Studio UI check.
