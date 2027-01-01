@@ -91,6 +91,7 @@ trait DynQuery {
     fn ensure(&self, db: &Db);
     fn executed(&self) -> Executed;
     fn name(&self) -> &'static str;
+    fn key_any(&self) -> &dyn Any;
 }
 
 struct Handle<Q: Query> {
@@ -107,6 +108,9 @@ impl<Q: Query> DynQuery for Handle<Q> {
     fn name(&self) -> &'static str {
         std::any::type_name::<Q>()
     }
+    fn key_any(&self) -> &dyn Any {
+        &self.key
+    }
 }
 
 enum Kind {
@@ -116,12 +120,17 @@ enum Kind {
 
 struct Node {
     kind: Kind,
+    query_type: Option<TypeId>,
     /// The revision at which the value last changed (0: never had a value).
     changed_at: u64,
     /// The revision at which the value was last known to be up to date.
     verified_at: u64,
+    /// Whether an ancestor input changed since this derived node was last verified.
+    maybe_dirty: bool,
     /// Recorded dependencies of the last execution, in read order (derived nodes only).
     deps: Vec<NodeId>,
+    /// Derived nodes whose `deps` currently contain this node (empty for leaves, zero alloc).
+    dependents: HashSet<NodeId>,
     /// The value (`None` for an input that was never set or was set to nothing, and for a
     /// derived node that never executed).
     value: Option<Rc<dyn Any>>,
@@ -140,6 +149,7 @@ struct Inner {
     /// Per input or query type: its key → node table (`HashMap<K, NodeId>`).
     tables: HashMap<TypeId, Box<dyn Any>>,
     nodes: Vec<Node>,
+    dirty_by_type: HashMap<TypeId, Vec<NodeId>>,
     stack: Vec<Frame>,
     log: Vec<Executed>,
 }
@@ -163,7 +173,12 @@ impl Db {
 
     /// The node of `key` in the table of type `T` (an input or a query type), created with
     /// `make` when absent.
-    fn node_of<T: 'static, K: Clone + Eq + Hash + 'static>(&self, key: &K, make: impl FnOnce() -> Kind) -> NodeId {
+    fn node_of<T: 'static, K: Clone + Eq + Hash + 'static>(
+        &self,
+        key: &K,
+        query_type: Option<TypeId>,
+        make: impl FnOnce() -> Kind,
+    ) -> NodeId {
         let mut inner = self.inner.borrow_mut();
         let table = inner
             .tables
@@ -181,14 +196,24 @@ impl Db {
             .and_then(|t| t.downcast_mut::<HashMap<K, NodeId>>())
             .expect("table exists");
         table.insert(key.clone(), id);
-        inner.nodes.push(Node { kind: make(), changed_at: 0, verified_at: 0, deps: Vec::new(), value: None, executing: false });
+        inner.nodes.push(Node {
+            kind: make(),
+            query_type,
+            changed_at: 0,
+            verified_at: 0,
+            maybe_dirty: query_type.is_some(),
+            deps: Vec::new(),
+            dependents: HashSet::new(),
+            value: None,
+            executing: false,
+        });
         id
     }
 
     /// Sets input cell `key` to `value` (`None` clears it). Starts a new revision only when the
     /// value differs from the current one.
     pub fn set<I: Input>(&self, key: &I::Key, value: Option<I::Value>) {
-        let id = self.node_of::<I, I::Key>(key, || Kind::Input);
+        let id = self.node_of::<I, I::Key>(key, None, || Kind::Input);
         let mut inner = self.inner.borrow_mut();
         let same = match (&inner.nodes[id].value, &value) {
             (None, None) => true,
@@ -204,12 +229,13 @@ impl Db {
         node.value = value.map(|v| Rc::new(v) as Rc<dyn Any>);
         node.changed_at = rev;
         node.verified_at = rev;
+        mark_dependents_dirty(&mut inner, id);
     }
 
     /// Reads input cell `key`, recording the dependency of the executing query (if any). `None`
     /// when the cell was never set or was cleared.
     pub fn input<I: Input>(&self, key: &I::Key) -> Option<Rc<I::Value>> {
-        let id = self.node_of::<I, I::Key>(key, || Kind::Input);
+        let id = self.node_of::<I, I::Key>(key, None, || Kind::Input);
         let mut inner = self.inner.borrow_mut();
         let value = inner.nodes[id].value.clone().and_then(|v| Rc::downcast::<I::Value>(v).ok());
         record(&mut inner, id);
@@ -224,16 +250,50 @@ impl Db {
         value
     }
 
+    /// Re-validates every memoized node of query `Q` that may be dirty and whose key passes
+    /// `filter`, without touching unaffected nodes.
+    pub fn ensure_dirty<Q: Query>(&self, mut filter: impl FnMut(&Q::Key) -> bool) {
+        let dirty = {
+            let mut inner = self.inner.borrow_mut();
+            inner.dirty_by_type.remove(&TypeId::of::<Q>()).unwrap_or_default()
+        };
+        for nid in dirty {
+            let handle = {
+                let inner = self.inner.borrow();
+                let node = &inner.nodes[nid];
+                if !node.maybe_dirty {
+                    continue;
+                }
+                match &node.kind {
+                    Kind::Derived(h) => {
+                        let Some(key) = h.key_any().downcast_ref::<Q::Key>() else { continue };
+                        if !filter(key) {
+                            continue;
+                        }
+                        Rc::clone(h)
+                    }
+                    Kind::Input => continue,
+                }
+            };
+            handle.ensure(self);
+        }
+    }
+
     /// Brings the node of `Q`/`key` up to date without recording a dependency on it.
     fn ensure<Q: Query>(&self, key: &Q::Key) -> (NodeId, Rc<Q::Value>) {
-        let id = self.node_of::<Q, Q::Key>(key, || Kind::Derived(Rc::new(Handle::<Q> { key: key.clone() })));
+        let id = self.node_of::<Q, Q::Key>(key, Some(TypeId::of::<Q>()), || Kind::Derived(Rc::new(Handle::<Q> { key: key.clone() })));
         let (fresh, has_value, verified_at, deps) = {
             let inner = self.inner.borrow();
             let node = &inner.nodes[id];
             if node.executing {
                 panic!("bim-incr: query cycle: {} demands itself", std::any::type_name::<Q>());
             }
-            (node.verified_at == inner.revision && node.value.is_some(), node.value.is_some(), node.verified_at, node.deps.clone())
+            let is_fresh = !node.maybe_dirty && node.value.is_some();
+            if is_fresh {
+                (true, true, node.verified_at, Vec::new())
+            } else {
+                (false, node.value.is_some(), node.verified_at, node.deps.clone())
+            }
         };
         if !fresh {
             let mut dirty = !has_value;
@@ -251,7 +311,9 @@ impl Db {
             } else {
                 let mut inner = self.inner.borrow_mut();
                 let rev = inner.revision;
-                inner.nodes[id].verified_at = rev;
+                let node = &mut inner.nodes[id];
+                node.verified_at = rev;
+                node.maybe_dirty = false;
             }
         }
         let value = self.inner.borrow().nodes[id].value.clone().expect("executed query has a value");
@@ -260,9 +322,16 @@ impl Db {
 
     /// Brings any node up to date (inputs are always up to date).
     fn ensure_node(&self, id: NodeId) {
-        let handle = match &self.inner.borrow().nodes[id].kind {
-            Kind::Input => return,
-            Kind::Derived(h) => Rc::clone(h),
+        let handle = {
+            let inner = self.inner.borrow();
+            let node = &inner.nodes[id];
+            if !node.maybe_dirty && node.value.is_some() {
+                return;
+            }
+            match &node.kind {
+                Kind::Input => return,
+                Kind::Derived(h) => Rc::clone(h),
+            }
         };
         handle.ensure(self);
     }
@@ -277,6 +346,24 @@ impl Db {
         let mut inner = self.inner.borrow_mut();
         let frame = inner.stack.pop().expect("frame pushed before execution");
         let rev = inner.revision;
+        let old_deps = std::mem::take(&mut inner.nodes[id].deps);
+        if old_deps.is_empty() {
+            for &d in &frame.deps {
+                inner.nodes[d].dependents.insert(id);
+            }
+        } else if old_deps != frame.deps {
+            let old_set: HashSet<NodeId> = old_deps.iter().copied().collect();
+            for &d in &old_deps {
+                if !frame.seen.contains(&d) {
+                    inner.nodes[d].dependents.remove(&id);
+                }
+            }
+            for &d in &frame.deps {
+                if !old_set.contains(&d) {
+                    inner.nodes[d].dependents.insert(id);
+                }
+            }
+        }
         let node = &mut inner.nodes[id];
         node.executing = false;
         let unchanged = node.value.as_ref().and_then(|old| old.downcast_ref::<Q::Value>()).map_or(false, |old| *old == value);
@@ -284,6 +371,7 @@ impl Db {
             node.changed_at = rev;
         }
         node.verified_at = rev;
+        node.maybe_dirty = false;
         node.value = Some(Rc::new(value));
         node.deps = frame.deps;
         let executed = match &node.kind {
@@ -291,6 +379,21 @@ impl Db {
             Kind::Input => unreachable!("inputs are not executed"),
         };
         inner.log.push(executed);
+    }
+
+    /// Current number of entries in the execution log.
+    pub fn log_len(&self) -> usize {
+        self.inner.borrow().log.len()
+    }
+
+    /// Visits execution log entries starting at `start` without draining the log.
+    pub fn visit_log_from(&self, start: usize, mut f: impl FnMut(&Executed)) {
+        let inner = self.inner.borrow();
+        if start < inner.log.len() {
+            for entry in &inner.log[start..] {
+                f(entry);
+            }
+        }
     }
 
     /// Takes the log of every query execution since the last call, in execution order.
@@ -330,6 +433,30 @@ fn record(inner: &mut Inner, id: NodeId) {
         if frame.seen.insert(id) {
             frame.deps.push(id);
         }
+    }
+}
+
+/// Marks every derived node transitively reachable from `root` as potentially dirty.
+fn mark_dependents_dirty(inner: &mut Inner, root: NodeId) {
+    if inner.nodes[root].dependents.is_empty() {
+        return;
+    }
+    let mut stack: Vec<NodeId> = inner.nodes[root].dependents.iter().copied().collect();
+    while let Some(nid) = stack.pop() {
+        let (qt, next) = {
+            let node = &mut inner.nodes[nid];
+            if node.maybe_dirty {
+                continue;
+            }
+            let Some(qt) = node.query_type else {
+                continue;
+            };
+            node.maybe_dirty = true;
+            let deps: Vec<NodeId> = node.dependents.iter().copied().collect();
+            (qt, deps)
+        };
+        inner.dirty_by_type.entry(qt).or_default().push(nid);
+        stack.extend(next);
     }
 }
 

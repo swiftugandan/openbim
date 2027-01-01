@@ -1,19 +1,25 @@
 //! [`Session`]: the incremental building compiler. It owns a [`Document`], mirrors it into the
-//! `bim-incr` inputs of [`crate::query`] and, after every batch of ops, brings every element solid
-//! and every registered drawing up to date, reporting exactly which solid and drawing queries
-//! re-executed.
+//! `bim-incr` inputs of [`crate::query`] (maintaining entity indices and the spatial wall-join
+//! index incrementally in `O(affected)` work) and, after every batch of ops, brings every affected
+//! element solid and every registered drawing up to date, reporting exactly which solid and
+//! drawing queries re-executed.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
-use bim_doc::{Document, EntityId, Op};
+use bim_doc::{Document, Entity, EntityId, Op, Value};
 use bim_incr::Db;
 use bim_schema::KindRegistry;
+use bim_spatial::{Aabb as SpatialAabb, RStarTree};
 
-use crate::build::{Built, Quantities};
+use crate::build::{self, Built, Quantities, WallPlan};
 use crate::drawing::{self, ViewQuery};
-use crate::query::{extension_geometries, ElementSolid, EntitySet, ExtensionGeometries, Record, SolidIds};
-use crate::{entity_name, Element, Model};
+use crate::query::{
+    extension_geometries, DimensionsForInput, ElementIdsInput, ElementSolid, EntitySet,
+    ExtensionGeometries, IsDefinitionShapeInput, OpeningsOfInput, Record, SlabOpeningsOfInput,
+    SolidIdsInput, WallJoinsOfInput, ELEMENT_KINDS,
+};
+use crate::{entity_name, Element, Model, WallJoins};
 
 /// What one [`Session::apply`] or [`Session::set_kinds`] recomputed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -26,15 +32,392 @@ pub struct RecomputeStats {
     pub views: Vec<String>,
 }
 
+/// Metadata slice that affects [`Session`]'s entity indices (unrelated prop edits leave it equal).
+#[derive(Clone, PartialEq, Eq)]
+struct EntityMeta {
+    name: String,
+    kind: String,
+    opening_host: Option<EntityId>,
+    slab_opening_host: Option<EntityId>,
+    dim_view: Option<String>,
+    comp_def_shape: Option<EntityId>,
+}
+
+impl EntityMeta {
+    fn of(e: &Entity) -> Self {
+        let host = match e.props.get("host") {
+            Some(Value::Ref(h)) => Some(*h),
+            _ => None,
+        };
+        let opening_host = if e.kind == "Opening" { host } else { None };
+        let slab_opening_host = if e.kind == "SlabOpening" { host } else { None };
+        let dim_view = if e.kind == "Dimension" {
+            match e.props.get("view") {
+                Some(Value::Text(v)) => Some(v.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let comp_def_shape = if e.kind == "ComponentDefinition" {
+            match e.props.get("shape") {
+                Some(Value::Ref(s)) => Some(*s),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        Self { name: entity_name(e), kind: e.kind.clone(), opening_host, slab_opening_host, dim_view, comp_def_shape }
+    }
+}
+
+/// Incremental R*-tree index producing exact `WallJoins` in `O(affected log N)` per edit.
+#[derive(Default)]
+struct JoinIndex {
+    plans: HashMap<EntityId, WallPlan>,
+    aabbs: HashMap<EntityId, SpatialAabb>,
+    ends: HashMap<EntityId, [(Option<EntityId>, Vec<(EntityId, usize)>); 2]>,
+    abutters: HashMap<EntityId, BTreeSet<(String, EntityId)>>,
+    tree: RStarTree<EntityId>,
+}
+
+impl JoinIndex {
+    fn is_solid_kind_wall(doc: &Document, id: EntityId) -> bool {
+        doc.get(id).map_or(false, |e| e.kind == "Wall")
+    }
+
+    fn compute_ends(&self, plan: &WallPlan, cands: &mut Vec<EntityId>) -> [(Option<EntityId>, Vec<(EntityId, usize)>); 2] {
+        let mut out: [(Option<EntityId>, Vec<(EntityId, usize)>); 2] = [(None, Vec::new()), (None, Vec::new())];
+        for (k, slot) in out.iter_mut().enumerate() {
+            let p = plan.end(k);
+            let q = plan.end_query_aabb(k);
+            cands.clear();
+            for &oi in self.tree.query_intersects(&q) {
+                if oi != plan.id {
+                    cands.push(oi);
+                }
+            }
+            cands.sort_unstable_by(|a, b| {
+                let pa = &self.plans[a];
+                let pb = &self.plans[b];
+                pa.name.cmp(&pb.name).then(a.cmp(b))
+            });
+            for &oi in cands.iter() {
+                let o = &self.plans[&oi];
+                if !build::z_overlaps_range(plan.z0, plan.h, o.z0, o.h) {
+                    continue;
+                }
+                for ko in 0..2 {
+                    let d = build::sub(o.end(ko), p);
+                    if build::dot(d, d).sqrt() <= crate::JOIN_TOL {
+                        slot.1.push((oi, ko));
+                    }
+                }
+                if slot.0.is_none() && o.on_interior(p) {
+                    slot.0 = Some(oi);
+                }
+            }
+        }
+        out
+    }
+
+    fn write_joins(&self, db: &Db, id: EntityId) {
+        let Some(ends) = self.ends.get(&id) else {
+            db.set::<WallJoinsOfInput>(&id, None);
+            return;
+        };
+        let abutters: Vec<EntityId> = self
+            .abutters
+            .get(&id)
+            .map(|s| s.iter().map(|&(_, aid)| aid).collect())
+            .unwrap_or_default();
+        if ends[0].0.is_none() && ends[0].1.is_empty() && ends[1].0.is_none() && ends[1].1.is_empty() && abutters.is_empty() {
+            db.set::<WallJoinsOfInput>(&id, None);
+        } else {
+            db.set::<WallJoinsOfInput>(&id, Some(Rc::new(WallJoins { ends: ends.clone(), abutters })));
+        }
+    }
+
+    fn sync(&mut self, doc: &Document, dirty_walls: &HashSet<EntityId>, db: &Db) {
+        if dirty_walls.is_empty() {
+            return;
+        }
+        let mut updates: Vec<(EntityId, Option<WallPlan>)> = Vec::with_capacity(dirty_walls.len());
+        for &id in dirty_walls {
+            let new_plan = if Self::is_solid_kind_wall(doc, id) { build::wall_plan_from_doc(doc, id) } else { None };
+            let old_plan = self.plans.get(&id);
+            if old_plan == new_plan.as_ref() {
+                continue;
+            }
+            updates.push((id, new_plan));
+        }
+        if updates.is_empty() {
+            return;
+        }
+
+        let bulk = self.plans.is_empty() || updates.len() > self.plans.len() / 8 + 64;
+        if bulk {
+            let mut cleared = Vec::new();
+            for (id, new_plan) in updates {
+                match new_plan {
+                    Some(p) => {
+                        self.aabbs.insert(id, p.aabb());
+                        self.plans.insert(id, p);
+                    }
+                    None => {
+                        self.plans.remove(&id);
+                        self.aabbs.remove(&id);
+                        self.ends.remove(&id);
+                        cleared.push(id);
+                    }
+                }
+            }
+            let entries: Vec<(SpatialAabb, EntityId)> = self.aabbs.iter().map(|(&id, &b)| (b, id)).collect();
+            self.tree = RStarTree::bulk_load(entries);
+            self.ends.clear();
+            self.abutters.clear();
+            let mut cands = Vec::new();
+            let all_ids: Vec<EntityId> = self.plans.keys().copied().collect();
+            for &id in &all_ids {
+                let p = &self.plans[&id];
+                let e = self.compute_ends(p, &mut cands);
+                for (t, _) in &e {
+                    if let Some(tid) = *t {
+                        self.abutters.entry(tid).or_default().insert((p.name.clone(), id));
+                    }
+                }
+                self.ends.insert(id, e);
+            }
+            for &id in &all_ids {
+                self.write_joins(db, id);
+            }
+            for id in cleared {
+                db.set::<WallJoinsOfInput>(&id, None);
+            }
+            return;
+        }
+
+        // Incremental path: remove/insert only changed wall plans and recompute only local neighbors.
+        let mut affected: HashSet<EntityId> = HashSet::new();
+        let mut query_boxes: Vec<SpatialAabb> = Vec::new();
+        let mut deleted: Vec<EntityId> = Vec::new();
+        let mut old_names: HashMap<EntityId, String> = HashMap::new();
+        let mut changed_abutters: HashSet<EntityId> = HashSet::new();
+
+        for (id, new_plan) in updates {
+            if let Some(old_p) = self.plans.remove(&id) {
+                old_names.insert(id, old_p.name.clone());
+                query_boxes.push(old_p.query_aabb());
+                if let Some(old_b) = self.aabbs.remove(&id) {
+                    self.tree.remove(&old_b, &id);
+                }
+                if let Some(old_e) = self.ends.get(&id) {
+                    for (t, l) in old_e {
+                        if let Some(tid) = *t {
+                            affected.insert(tid);
+                            if let Some(set) = self.abutters.get_mut(&tid) {
+                                set.remove(&(old_p.name.clone(), id));
+                            }
+                            changed_abutters.insert(tid);
+                        }
+                        for &(oid, _) in l {
+                            affected.insert(oid);
+                        }
+                    }
+                }
+                if let Some(abs) = self.abutters.get(&id) {
+                    for &(_, aid) in abs {
+                        affected.insert(aid);
+                    }
+                }
+            }
+            match new_plan {
+                Some(p) => {
+                    let b = p.aabb();
+                    query_boxes.push(p.query_aabb());
+                    self.tree.insert(b, id);
+                    self.aabbs.insert(id, b);
+                    self.plans.insert(id, p);
+                    affected.insert(id);
+                }
+                None => {
+                    self.ends.remove(&id);
+                    self.abutters.remove(&id);
+                    deleted.push(id);
+                }
+            }
+        }
+
+        for q in &query_boxes {
+            for &cid in self.tree.query_intersects(q) {
+                affected.insert(cid);
+            }
+        }
+
+        // Remove old T-join registrations for every wall about to be recomputed.
+        for &id in &affected {
+            if let Some(old_e) = self.ends.get(&id) {
+                let nm = old_names.get(&id).or_else(|| self.plans.get(&id).map(|p| &p.name));
+                if let Some(nm) = nm {
+                    for (t, _) in old_e {
+                        if let Some(tid) = *t {
+                            if let Some(set) = self.abutters.get_mut(&tid) {
+                                set.remove(&(nm.clone(), id));
+                            }
+                            changed_abutters.insert(tid);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut cands = Vec::new();
+        for &id in &affected {
+            let Some(p) = self.plans.get(&id) else {
+                self.ends.remove(&id);
+                continue;
+            };
+            let new_e = self.compute_ends(p, &mut cands);
+            for (t, _) in &new_e {
+                if let Some(tid) = *t {
+                    self.abutters.entry(tid).or_default().insert((p.name.clone(), id));
+                    changed_abutters.insert(tid);
+                }
+            }
+            self.ends.insert(id, new_e);
+        }
+
+        let mut to_write: HashSet<EntityId> = affected;
+        to_write.extend(changed_abutters);
+        to_write.extend(deleted);
+        for id in to_write {
+            self.write_joins(db, id);
+        }
+    }
+
+    fn joined_wall_pairs(&self) -> HashSet<(EntityId, EntityId)> {
+        let mut pairs = HashSet::new();
+        for (&wall_id, ends) in &self.ends {
+            for (t, l) in ends {
+                for other in l.iter().map(|&(oi, _)| oi).chain(*t) {
+                    pairs.insert((wall_id.min(other), wall_id.max(other)));
+                }
+            }
+        }
+        pairs
+    }
+}
+
+/// Reverse references tracked solely to find which walls' `WallPlan` might change on an edit.
+#[derive(Default)]
+struct WallDeps {
+    wall_level: HashMap<EntityId, EntityId>,
+    level_to_walls: HashMap<EntityId, HashSet<EntityId>>,
+    wall_type: HashMap<EntityId, EntityId>,
+    walltype_to_walls: HashMap<EntityId, HashSet<EntityId>>,
+    wall_product: HashMap<EntityId, EntityId>,
+    product_to_walls: HashMap<EntityId, HashSet<EntityId>>,
+    level_product: HashMap<EntityId, EntityId>,
+    product_to_levels: HashMap<EntityId, HashSet<EntityId>>,
+}
+
+impl WallDeps {
+    fn ref_of(e: &Entity, key: &str) -> Option<EntityId> {
+        match e.props.get(key) {
+            Some(Value::Ref(id)) => Some(*id),
+            _ => None,
+        }
+    }
+
+    fn set_edge(
+        owner: EntityId,
+        new_target: Option<EntityId>,
+        fwd: &mut HashMap<EntityId, EntityId>,
+        rev: &mut HashMap<EntityId, HashSet<EntityId>>,
+    ) {
+        let old_target = fwd.get(&owner).copied();
+        if old_target == new_target {
+            return;
+        }
+        if let Some(old) = old_target {
+            if let Some(set) = rev.get_mut(&old) {
+                set.remove(&owner);
+                if set.is_empty() {
+                    rev.remove(&old);
+                }
+            }
+        }
+        if let Some(new) = new_target {
+            fwd.insert(owner, new);
+            rev.entry(new).or_default().insert(owner);
+        } else {
+            fwd.remove(&owner);
+        }
+    }
+
+    fn update_entity(&mut self, id: EntityId, entity: Option<&Entity>, dirty_walls: &mut HashSet<EntityId>) {
+        let is_wall = entity.map_or(false, |e| e.kind == "Wall");
+        let is_level = entity.map_or(false, |e| e.kind == "Level");
+
+        let new_level = if is_wall { entity.and_then(|e| Self::ref_of(e, "level")) } else { None };
+        let new_type = if is_wall { entity.and_then(|e| Self::ref_of(e, "type")) } else { None };
+        let new_wprod = if is_wall { entity.and_then(|e| Self::ref_of(e, "product")) } else { None };
+        let new_lprod = if is_level { entity.and_then(|e| Self::ref_of(e, "product")) } else { None };
+
+        let was_wall = self.wall_level.contains_key(&id) || self.wall_type.contains_key(&id) || self.wall_product.contains_key(&id);
+        let was_level = self.level_product.contains_key(&id) || self.level_to_walls.contains_key(&id);
+
+        Self::set_edge(id, new_level, &mut self.wall_level, &mut self.level_to_walls);
+        Self::set_edge(id, new_type, &mut self.wall_type, &mut self.walltype_to_walls);
+        Self::set_edge(id, new_wprod, &mut self.wall_product, &mut self.product_to_walls);
+        Self::set_edge(id, new_lprod, &mut self.level_product, &mut self.product_to_levels);
+
+        if is_wall || was_wall {
+            dirty_walls.insert(id);
+        }
+        if is_level || was_level {
+            if let Some(ws) = self.level_to_walls.get(&id) {
+                dirty_walls.extend(ws.iter().copied());
+            }
+        }
+        if let Some(ws) = self.walltype_to_walls.get(&id) {
+            dirty_walls.extend(ws.iter().copied());
+        }
+        if let Some(ws) = self.product_to_walls.get(&id) {
+            dirty_walls.extend(ws.iter().copied());
+        }
+        if let Some(lvls) = self.product_to_levels.get(&id) {
+            for lvl in lvls {
+                if let Some(ws) = self.level_to_walls.get(lvl) {
+                    dirty_walls.extend(ws.iter().copied());
+                }
+            }
+        }
+    }
+}
+
 /// An incrementally compiled building: a document plus the memoized solids and drawings over it.
 pub struct Session {
     doc: Document,
     db: Db,
+    ext_kinds: BTreeSet<String>,
     views: Vec<String>,
+    /// Incrementally maintained entity metadata and sorted indices.
+    meta: HashMap<EntityId, EntityMeta>,
+    by_kind: BTreeMap<String, BTreeSet<(String, EntityId)>>,
+    openings: HashMap<EntityId, BTreeSet<(String, EntityId)>>,
+    slab_openings: HashMap<EntityId, BTreeSet<(String, EntityId)>>,
+    dimensions: HashMap<String, BTreeSet<(String, EntityId)>>,
+    def_shapes: HashMap<EntityId, usize>,
+    /// Incrementally maintained wall plan dependencies and spatial join index.
+    wall_deps: WallDeps,
+    joins: JoinIndex,
     /// The current solid of every entity that has one (non-empty mesh), by id.
     built: HashMap<EntityId, Rc<Built>>,
     /// Every entity with a solid query, `(name, id)` sorted by name then id.
     ids: Vec<(String, EntityId)>,
+    /// Set mirror of `ids` for O(1) liveness checks.
+    solid_id_set: HashSet<EntityId>,
     /// `_name` → id for every entity with a solid query (the first id for a repeated name).
     names: HashMap<String, EntityId>,
 }
@@ -51,7 +434,26 @@ impl Session {
         let db = Db::new();
         db.set::<EntitySet>(&(), Some(BTreeSet::new()));
         db.set::<ExtensionGeometries>(&(), Some(Default::default()));
-        Session { doc: Document::new(), db, views: Vec::new(), built: HashMap::new(), ids: Vec::new(), names: HashMap::new() }
+        db.set::<ElementIdsInput>(&(), Some(Vec::new()));
+        db.set::<SolidIdsInput>(&(), Some(Vec::new()));
+        Session {
+            doc: Document::new(),
+            db,
+            ext_kinds: BTreeSet::new(),
+            views: Vec::new(),
+            meta: HashMap::new(),
+            by_kind: BTreeMap::new(),
+            openings: HashMap::new(),
+            slab_openings: HashMap::new(),
+            dimensions: HashMap::new(),
+            def_shapes: HashMap::new(),
+            wall_deps: WallDeps::default(),
+            joins: JoinIndex::default(),
+            built: HashMap::new(),
+            ids: Vec::new(),
+            solid_id_set: HashSet::new(),
+            names: HashMap::new(),
+        }
     }
 
     /// A session holding a copy of `doc`'s entities (its op log is not replayed), with every
@@ -64,13 +466,17 @@ impl Session {
     /// from `kinds`, with every solid computed.
     pub fn from_document_with_kinds(doc: &Document, kinds: &KindRegistry) -> Session {
         let mut s = Session::new();
+        let ext = extension_geometries(kinds);
+        s.ext_kinds = ext.keys().cloned().collect();
+        s.db.set::<ExtensionGeometries>(&(), Some(ext));
         s.doc = doc.clone();
+        let mut touched: BTreeSet<EntityId> = BTreeSet::new();
         for e in doc.entities() {
             s.db.set::<Record>(&e.id, Some(e.clone()));
+            touched.insert(e.id);
         }
-        s.db.set::<EntitySet>(&(), Some(doc.entities().map(|e| e.id).collect()));
-        s.db.set::<ExtensionGeometries>(&(), Some(extension_geometries(kinds)));
-        s.refresh();
+        let added = s.update_indices(&touched, false);
+        s.refresh(added.0, added.1);
         s.db.take_log();
         s
     }
@@ -79,8 +485,13 @@ impl Session {
     /// and registered view up to date, and returns what re-executed.
     pub fn set_kinds(&mut self, kinds: &KindRegistry) -> RecomputeStats {
         self.db.take_log();
-        self.db.set::<ExtensionGeometries>(&(), Some(extension_geometries(kinds)));
-        self.refresh();
+        let ext = extension_geometries(kinds);
+        let new_ext_kinds: BTreeSet<String> = ext.keys().cloned().collect();
+        let kinds_changed = new_ext_kinds != self.ext_kinds;
+        self.ext_kinds = new_ext_kinds;
+        self.db.set::<ExtensionGeometries>(&(), Some(ext));
+        let (added, removed) = if kinds_changed { self.rebuild_id_lists() } else { (Vec::new(), Vec::new()) };
+        self.refresh(added, removed);
         self.collect_stats()
     }
 
@@ -90,25 +501,197 @@ impl Session {
     pub fn apply(&mut self, ops: Vec<Op>) -> RecomputeStats {
         self.db.take_log();
         let mut touched: BTreeSet<EntityId> = BTreeSet::new();
-        let mut membership = false;
         for op in ops {
-            let (id, changes_set) = match &op {
-                Op::Create { id, .. } | Op::Delete { id } => (*id, true),
-                Op::Set { id, .. } => (*id, false),
+            let id = match &op {
+                Op::Create { id, .. } | Op::Delete { id } | Op::Set { id, .. } => *id,
             };
             if self.doc.apply(op).is_ok() {
                 touched.insert(id);
-                membership |= changes_set;
             }
         }
         for id in &touched {
             self.db.set::<Record>(id, self.doc.get(*id).cloned());
         }
-        if membership {
+        let (added, removed) = self.update_indices(&touched, false);
+        self.refresh(added, removed);
+        self.collect_stats()
+    }
+
+    fn is_element_kind(&self, kind: &str) -> bool {
+        ELEMENT_KINDS.contains(&kind) || self.ext_kinds.contains(kind)
+    }
+
+    fn is_solid_kind(&self, kind: &str) -> bool {
+        kind == "Opening" || self.is_element_kind(kind)
+    }
+
+    fn rebuild_id_lists(&mut self) -> (Vec<EntityId>, Vec<EntityId>) {
+        let mut elem_ids: Vec<(String, EntityId)> = ELEMENT_KINDS
+            .iter()
+            .filter_map(|k| self.by_kind.get(*k))
+            .chain(self.ext_kinds.iter().filter(|k| !ELEMENT_KINDS.contains(&k.as_str())).filter_map(|k| self.by_kind.get(k)))
+            .flatten()
+            .cloned()
+            .collect();
+        elem_ids.sort();
+        self.db.set::<ElementIdsInput>(&(), Some(elem_ids));
+
+        let mut solid_ids: Vec<(String, EntityId)> = ELEMENT_KINDS
+            .iter()
+            .copied()
+            .chain(std::iter::once("Opening"))
+            .filter_map(|k| self.by_kind.get(k))
+            .chain(
+                self.ext_kinds
+                    .iter()
+                    .filter(|k| k.as_str() != "Opening" && !ELEMENT_KINDS.contains(&k.as_str()))
+                    .filter_map(|k| self.by_kind.get(k)),
+            )
+            .flatten()
+            .cloned()
+            .collect();
+        solid_ids.sort();
+
+        let new_set: HashSet<EntityId> = solid_ids.iter().map(|&(_, id)| id).collect();
+        let added: Vec<EntityId> = new_set.iter().copied().filter(|id| !self.solid_id_set.contains(id)).collect();
+        let removed: Vec<EntityId> = self.solid_id_set.iter().copied().filter(|id| !new_set.contains(id)).collect();
+
+        let mut names = HashMap::with_capacity(solid_ids.len());
+        for (name, id) in &solid_ids {
+            names.entry(name.clone()).or_insert(*id);
+        }
+        self.ids = solid_ids.clone();
+        self.solid_id_set = new_set;
+        self.names = names;
+        self.db.set::<SolidIdsInput>(&(), Some(solid_ids));
+        (added, removed)
+    }
+
+    /// Updates entity indices and wall joins only for touched entities and their reverse deps.
+    fn update_indices(&mut self, touched: &BTreeSet<EntityId>, force_ids: bool) -> (Vec<EntityId>, Vec<EntityId>) {
+        if touched.is_empty() && !force_ids {
+            return (Vec::new(), Vec::new());
+        }
+        let mut dirty_openings: HashSet<EntityId> = HashSet::new();
+        let mut dirty_slab_openings: HashSet<EntityId> = HashSet::new();
+        let mut dirty_dims: HashSet<String> = HashSet::new();
+        let mut dirty_def_shapes: HashSet<EntityId> = HashSet::new();
+        let mut dirty_walls: HashSet<EntityId> = HashSet::new();
+        let mut ids_dirty = force_ids;
+        let mut membership_dirty = false;
+
+        for &id in touched {
+            let entity = self.doc.get(id);
+            self.wall_deps.update_entity(id, entity, &mut dirty_walls);
+
+            let new_meta = entity.map(EntityMeta::of);
+            let old_meta = self.meta.get(&id).cloned();
+            if old_meta == new_meta {
+                continue;
+            }
+            if old_meta.is_some() != new_meta.is_some() {
+                membership_dirty = true;
+            }
+
+            if let Some(old) = old_meta {
+                if let Some(set) = self.by_kind.get_mut(&old.kind) {
+                    set.remove(&(old.name.clone(), id));
+                }
+                if let Some(h) = old.opening_host {
+                    if let Some(set) = self.openings.get_mut(&h) {
+                        set.remove(&(old.name.clone(), id));
+                        if set.is_empty() {
+                            self.openings.remove(&h);
+                        }
+                    }
+                    dirty_openings.insert(h);
+                }
+                if let Some(h) = old.slab_opening_host {
+                    if let Some(set) = self.slab_openings.get_mut(&h) {
+                        set.remove(&(old.name.clone(), id));
+                        if set.is_empty() {
+                            self.slab_openings.remove(&h);
+                        }
+                    }
+                    dirty_slab_openings.insert(h);
+                }
+                if let Some(v) = old.dim_view {
+                    if let Some(set) = self.dimensions.get_mut(&v) {
+                        set.remove(&(old.name.clone(), id));
+                        if set.is_empty() {
+                            self.dimensions.remove(&v);
+                        }
+                    }
+                    dirty_dims.insert(v);
+                }
+                if let Some(s) = old.comp_def_shape {
+                    if let Some(cnt) = self.def_shapes.get_mut(&s) {
+                        *cnt -= 1;
+                        if *cnt == 0 {
+                            self.def_shapes.remove(&s);
+                        }
+                    }
+                    dirty_def_shapes.insert(s);
+                }
+                if self.is_solid_kind(&old.kind) {
+                    ids_dirty = true;
+                }
+            }
+
+            if let Some(new) = new_meta {
+                self.by_kind.entry(new.kind.clone()).or_default().insert((new.name.clone(), id));
+                if let Some(h) = new.opening_host {
+                    self.openings.entry(h).or_default().insert((new.name.clone(), id));
+                    dirty_openings.insert(h);
+                }
+                if let Some(h) = new.slab_opening_host {
+                    self.slab_openings.entry(h).or_default().insert((new.name.clone(), id));
+                    dirty_slab_openings.insert(h);
+                }
+                if let Some(v) = new.dim_view.clone() {
+                    self.dimensions.entry(v.clone()).or_default().insert((new.name.clone(), id));
+                    dirty_dims.insert(v);
+                }
+                if let Some(s) = new.comp_def_shape {
+                    *self.def_shapes.entry(s).or_insert(0) += 1;
+                    dirty_def_shapes.insert(s);
+                }
+                if self.is_solid_kind(&new.kind) {
+                    ids_dirty = true;
+                }
+                self.meta.insert(id, new);
+            } else {
+                self.meta.remove(&id);
+            }
+        }
+
+        if membership_dirty {
             self.db.set::<EntitySet>(&(), Some(self.doc.entities().map(|e| e.id).collect()));
         }
-        self.refresh();
-        self.collect_stats()
+        for h in dirty_openings {
+            let v = self.openings.get(&h).map(|s| s.iter().map(|&(_, id)| id).collect());
+            self.db.set::<OpeningsOfInput>(&h, v);
+        }
+        for h in dirty_slab_openings {
+            let v = self.slab_openings.get(&h).map(|s| s.iter().map(|&(_, id)| id).collect());
+            self.db.set::<SlabOpeningsOfInput>(&h, v);
+        }
+        for view in dirty_dims {
+            let v = self.dimensions.get(&view).map(|s| s.iter().map(|&(_, id)| id).collect());
+            self.db.set::<DimensionsForInput>(&view, v);
+        }
+        for s in dirty_def_shapes {
+            let flag = self.def_shapes.contains_key(&s);
+            self.db.set::<IsDefinitionShapeInput>(&s, if flag { Some(true) } else { None });
+        }
+
+        self.joins.sync(&self.doc, &dirty_walls, &self.db);
+
+        if ids_dirty {
+            self.rebuild_id_lists()
+        } else {
+            (Vec::new(), Vec::new())
+        }
     }
 
     fn collect_stats(&mut self) -> RecomputeStats {
@@ -140,22 +723,38 @@ impl Session {
         self.db.take_log();
     }
 
-    /// Demands every solid and every registered drawing, then materializes the solids.
-    fn refresh(&mut self) {
-        let ids = self.db.get::<SolidIds>(&());
-        let mut built = HashMap::with_capacity(ids.len());
-        let mut names = HashMap::with_capacity(ids.len());
-        for (name, id) in ids.iter() {
-            if let Some(b) = self.db.get::<ElementSolid>(id).as_ref() {
+    /// Demands added solids and any dirty memoized solids, updates `self.built`, and updates
+    /// registered views.
+    fn refresh(&mut self, added: Vec<EntityId>, removed: Vec<EntityId>) {
+        for id in removed {
+            self.built.remove(&id);
+        }
+        let log_start = self.db.log_len();
+        for id in added {
+            let _ = self.db.get::<ElementSolid>(&id);
+        }
+        let solid_id_set = &self.solid_id_set;
+        self.db.ensure_dirty::<ElementSolid>(|id| solid_id_set.contains(id));
+
+        let mut updated_ids: Vec<EntityId> = Vec::new();
+        self.db.visit_log_from(log_start, |entry| {
+            if let Some(&id) = entry.key::<ElementSolid>() {
+                updated_ids.push(id);
+            }
+        });
+        for id in updated_ids {
+            if !self.solid_id_set.contains(&id) {
+                self.built.remove(&id);
+                continue;
+            }
+            if let Some(b) = self.db.get::<ElementSolid>(&id).as_ref() {
                 if !b.mesh.triangles.is_empty() {
-                    built.insert(*id, Rc::clone(b));
+                    self.built.insert(id, Rc::clone(b));
+                    continue;
                 }
             }
-            names.entry(name.clone()).or_insert(*id);
+            self.built.remove(&id);
         }
-        self.ids = (*ids).clone();
-        self.built = built;
-        self.names = names;
         for v in &self.views {
             self.db.get::<ViewQuery>(v);
         }
@@ -181,14 +780,39 @@ impl Session {
         EntityId::derive(name)
     }
 
+    /// Every unordered pair of joined walls, as `(min, max)` of their ids.
+    pub(crate) fn joined_wall_pairs(&self) -> HashSet<(EntityId, EntityId)> {
+        self.joins.joined_wall_pairs()
+    }
+
     /// The current solid of entity `id` (its `_name` or id string), when it has one.
     pub fn solid(&self, id: &str) -> Option<&bim_geom::Solid> {
-        self.built.get(&self.resolve(id)).map(|b| &b.solid)
+        self.built.get(&self.resolve(id)).map(|b| b.solid())
+    }
+
+    /// The current solid of entity `id` by exact `EntityId`, when it has one.
+    pub fn solid_by_id(&self, id: EntityId) -> Option<&bim_geom::Solid> {
+        self.built.get(&id).map(|b| b.solid())
     }
 
     /// The current mesh of entity `id` (its `_name` or id string), when it has one.
     pub fn mesh(&self, id: &str) -> Option<&crate::Mesh> {
         self.built.get(&self.resolve(id)).map(|b| &b.mesh)
+    }
+
+    /// The current mesh of entity `id` by exact `EntityId`, when it has one.
+    pub fn mesh_by_id(&self, id: EntityId) -> Option<&crate::Mesh> {
+        self.built.get(&id).map(|b| &b.mesh)
+    }
+
+    /// `(name, id)` of every entity with a solid query, sorted by name then id.
+    pub fn solid_ids(&self) -> &[(String, EntityId)] {
+        &self.ids
+    }
+
+    /// Iterates over every currently built element with a non-empty mesh.
+    pub fn built_elements(&self) -> impl Iterator<Item = (&EntityId, &Rc<Built>)> {
+        self.built.iter()
     }
 
     /// The SVG of a registered view, equal to `bim export --format svg --view <view>` of the

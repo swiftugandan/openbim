@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 bim-arch = { path = "../engines/arch" }
 bim-bcf = { path = "../standards/bcf" }
+bim-bench = { path = "../bim-bench" }
 bim-catalog = { path = "../bim-catalog" }
 bim-codes = { path = "../standards/codes" }
 bim-doc = { path = "../bim-doc" }

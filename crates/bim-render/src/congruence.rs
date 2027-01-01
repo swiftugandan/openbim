@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use bim_geom::{Solid, Vec3};
+use bim_geom::{Point3, Solid, Vec3};
 
 /// Relative position tolerance for proper-rigid congruence matching.
 pub(crate) const CONGRUENCE_TOL: f64 = 1e-6;
@@ -445,6 +445,17 @@ impl PreparedSolid {
 
     fn into_family(self) -> Family {
         let mesh = self.mesh;
+        let is_tri_only = self.faces.iter().all(|f| f.holes.is_empty() && f.outer.len() == 3);
+        let tri_map = if is_tri_only {
+            let mut m = HashMap::with_capacity(self.faces.len());
+            for (i, f) in self.faces.iter().enumerate() {
+                let c = &f.canon_outer;
+                m.insert([c[0], c[1], c[2]], i);
+            }
+            m
+        } else {
+            HashMap::new()
+        };
         Family {
             shape: FamilyShape {
                 scale: self.scale,
@@ -454,6 +465,8 @@ impl PreparedSolid {
                 sorted_radii: self.sorted_radii,
                 sorted_edge_lens: self.sorted_edge_lens,
                 faces: self.faces,
+                is_tri_only,
+                tri_map,
                 total_loops: self.total_loops,
                 edge_sigs: self.edge_sigs,
                 anchor_edge: self.anchor_edge,
@@ -461,7 +474,262 @@ impl PreparedSolid {
             mesh,
         }
     }
+
+    /// Builds a [`PreparedSolid`] directly from an indexed triangle mesh (skipping half-edge `Solid` construction).
+    pub(crate) fn from_mesh(positions: &[Point3], triangles: &[[u32; 3]]) -> Self {
+        let mut valid_tris: Vec<([usize; 3], Vec3, f64)> = Vec::with_capacity(triangles.len());
+        let mut remap = vec![usize::MAX; positions.len()];
+        let mut raw_points: Vec<Vec3> = Vec::with_capacity(positions.len());
+
+        for t in triangles {
+            let (i0, i1, i2) = (t[0] as usize, t[1] as usize, t[2] as usize);
+            if i0 >= positions.len() || i1 >= positions.len() || i2 >= positions.len() {
+                continue;
+            }
+            let a = positions[i0].to_vec();
+            let b = positions[i1].to_vec();
+            let c = positions[i2].to_vec();
+            let n_sum = (b - a).cross(c - a);
+            let n_norm = n_sum.norm();
+            let Some(normal) = n_sum.normalized() else {
+                continue;
+            };
+            let mut map_v = |orig: usize| {
+                let cur = remap[orig];
+                if cur != usize::MAX {
+                    cur
+                } else {
+                    let idx = raw_points.len();
+                    raw_points.push(positions[orig].to_vec());
+                    remap[orig] = idx;
+                    idx
+                }
+            };
+            let v0 = map_v(i0);
+            let v1 = map_v(i1);
+            let v2 = map_v(i2);
+            valid_tris.push(([v0, v1, v2], normal, 0.5 * n_norm));
+        }
+
+        if valid_tris.is_empty() {
+            return empty_prepared();
+        }
+
+        let (center, volume, total_area) = compute_mesh_mass_props(&raw_points, &valid_tris);
+        let verts: Vec<Vec3> = raw_points.iter().map(|&p| p - center).collect();
+        let mut sorted_radii: Vec<f64> = verts.iter().map(|v| v.norm()).collect();
+        sorted_radii.sort_by(f64::total_cmp);
+        let scale = sorted_radii.last().copied().unwrap_or(1.0).max(1.0);
+        let mut verts_sorted_x: Vec<(f64, usize)> = verts.iter().enumerate().map(|(i, v)| (v.x, i)).collect();
+        verts_sorted_x.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        let nt = valid_tris.len();
+        let mut faces = Vec::with_capacity(nt);
+        let mut face_map = HashMap::with_capacity(nt);
+        let mut positions_f64 = Vec::with_capacity(nt * 3);
+        let mut normals_f64 = Vec::with_capacity(nt * 3);
+        let mut positions_f32 = Vec::with_capacity(nt * 9);
+        let mut indices = Vec::with_capacity(nt * 3);
+
+        struct RawEdge {
+            origin: usize,
+            dest: usize,
+            dir: Vec3,
+            len: f64,
+            prev_dir: Vec3,
+            prev_len: f64,
+            face_area: f64,
+            normal: Vec3,
+        }
+        let mut raw_edges = Vec::with_capacity(nt * 3);
+        let mut directed_map: HashMap<(usize, usize), usize> = HashMap::with_capacity(nt * 3);
+        let mut flat_cache: Vec<Vec<(u32, Vec3)>> = vec![Vec::new(); raw_points.len()];
+
+        for (local_fi, &(lp, normal, f_area)) in valid_tris.iter().enumerate() {
+            let canon_outer = canonical_tri(lp);
+            face_map.insert((canon_outer.to_vec(), Vec::new()), local_fi);
+            faces.push(CanonFace {
+                normal,
+                outer: lp.to_vec(),
+                holes: Vec::new(),
+                canon_outer: canon_outer.to_vec(),
+                canon_holes: Vec::new(),
+            });
+            for k in 0..3 {
+                let prev_v = lp[(k + 2) % 3];
+                let origin = lp[k];
+                let dest = lp[(k + 1) % 3];
+                let e_vec = verts[dest] - verts[origin];
+                let p_vec = verts[origin] - verts[prev_v];
+                let len = e_vec.norm();
+                let prev_len = p_vec.norm();
+                if let (Some(dir), Some(prev_dir)) = (e_vec.normalized(), p_vec.normalized()) {
+                    let idx = raw_edges.len();
+                    directed_map.entry((origin, dest)).or_insert(idx);
+                    raw_edges.push(RawEdge {
+                        origin,
+                        dest,
+                        dir,
+                        len,
+                        prev_dir,
+                        prev_len,
+                        face_area: f_area,
+                        normal,
+                    });
+                }
+                let lv = match flat_cache[origin].iter().find(|&&(_, n)| n.dot(normal) > 1.0 - 1e-12) {
+                    Some(&(cached, _)) => cached,
+                    None => {
+                        let idx = positions_f64.len() as u32;
+                        let p = verts[origin];
+                        positions_f64.push(p);
+                        normals_f64.push(normal);
+                        positions_f32.push(p.x as f32);
+                        positions_f32.push(p.y as f32);
+                        positions_f32.push(p.z as f32);
+                        flat_cache[origin].push((idx, normal));
+                        idx
+                    }
+                };
+                indices.push(lv);
+            }
+        }
+
+        let mut edge_sigs = Vec::with_capacity(raw_edges.len());
+        let mut sorted_edge_lens = Vec::with_capacity(raw_edges.len());
+        let mut anchor_edge = 0usize;
+        let mut best_anchor = (-1.0f64, -1.0f64, 0usize);
+
+        for re in &raw_edges {
+            let Some(v_axis) = re.normal.cross(re.dir).normalized() else { continue };
+            let w_axis = re.dir.cross(v_axis);
+            let frame = mat3_from_cols(re.dir, v_axis, w_axis);
+            let (has_twin, twin_area, dihedral_cos, dihedral_sin) = match directed_map.get(&(re.dest, re.origin)) {
+                Some(&ti) => {
+                    let tw = &raw_edges[ti];
+                    (true, tw.face_area, re.normal.dot(tw.normal), re.normal.cross(tw.normal).dot(re.dir))
+                }
+                None => (false, 0.0, 0.0, 0.0),
+            };
+            let back = -re.prev_dir;
+            let corner_cos = back.dot(re.dir);
+            let corner_sin = back.cross(re.dir).dot(re.normal);
+            let key = (re.len, re.face_area, 3usize);
+            if key.0 > best_anchor.0
+                || (key.0 == best_anchor.0 && key.1 > best_anchor.1)
+                || (key.0 == best_anchor.0 && key.1 == best_anchor.1 && key.2 > best_anchor.2)
+            {
+                best_anchor = key;
+                anchor_edge = edge_sigs.len();
+            }
+            sorted_edge_lens.push(re.len);
+            edge_sigs.push(EdgeSig {
+                frame,
+                len: re.len,
+                prev_len: re.prev_len,
+                face_area: re.face_area,
+                has_twin,
+                twin_area,
+                corner_cos,
+                corner_sin,
+                dihedral_cos,
+                dihedral_sin,
+            });
+        }
+        sorted_edge_lens.sort_by(f64::total_cmp);
+
+        PreparedSolid {
+            center,
+            scale,
+            volume,
+            area: total_area,
+            verts,
+            verts_sorted_x,
+            sorted_radii,
+            sorted_edge_lens,
+            faces,
+            face_map,
+            total_loops: nt,
+            edge_sigs,
+            anchor_edge,
+            mesh: FamilyMesh { positions_f64, normals_f64, positions_f32, indices },
+        }
+    }
 }
+
+fn empty_prepared() -> PreparedSolid {
+    PreparedSolid {
+        center: Vec3::ZERO,
+        scale: 1.0,
+        volume: 0.0,
+        area: 0.0,
+        verts: Vec::new(),
+        verts_sorted_x: Vec::new(),
+        sorted_radii: Vec::new(),
+        sorted_edge_lens: Vec::new(),
+        faces: Vec::new(),
+        face_map: HashMap::new(),
+        total_loops: 0,
+        edge_sigs: Vec::new(),
+        anchor_edge: 0,
+        mesh: FamilyMesh {
+            positions_f64: Vec::new(),
+            normals_f64: Vec::new(),
+            positions_f32: Vec::new(),
+            indices: Vec::new(),
+        },
+    }
+}
+
+#[inline]
+fn canonical_tri(t: [usize; 3]) -> [usize; 3] {
+    if t[0] <= t[1] && t[0] <= t[2] {
+        t
+    } else if t[1] <= t[2] {
+        [t[1], t[2], t[0]]
+    } else {
+        [t[2], t[0], t[1]]
+    }
+}
+
+fn compute_mesh_mass_props(raw_points: &[Vec3], valid_tris: &[([usize; 3], Vec3, f64)]) -> (Vec3, f64, f64) {
+    let v_avg = raw_points.iter().fold(Vec3::ZERO, |acc, &p| acc + p) / raw_points.len() as f64;
+    let mut vol6 = 0.0;
+    let mut area2 = 0.0;
+    let mut vol_moment = Vec3::ZERO;
+    let mut area_moment = Vec3::ZERO;
+    for &(lp, _, _) in valid_tris {
+        let a = raw_points[lp[0]] - v_avg;
+        let b = raw_points[lp[1]] - v_avg;
+        let c = raw_points[lp[2]] - v_avg;
+        let n = (b - a).cross(c - a);
+        let tri_area2 = n.norm();
+        vol6 += a.dot(n);
+        area2 += tri_area2;
+        let f2 = |w0: f64, w1: f64, w2: f64| w0 * w0 + w0 * w1 + w1 * w1 + w1 * w2 + w2 * w2 + w2 * w0;
+        vol_moment.x += n.x * f2(a.x, b.x, c.x);
+        vol_moment.y += n.y * f2(a.y, b.y, c.y);
+        vol_moment.z += n.z * f2(a.z, b.z, c.z);
+        area_moment += (a + b + c) * (tri_area2 / 3.0);
+    }
+    let volume = vol6 / 6.0;
+    let total_area = area2 / 2.0;
+    let center = if volume.abs() > 1e-15 {
+        v_avg + (vol_moment / 24.0) / volume
+    } else if area2 > 1e-15 {
+        v_avg + area_moment / area2
+    } else {
+        v_avg
+    };
+    (center, volume, total_area)
+}
+
+const CARDINAL_Z_ROTS: [Mat3; 4] = [
+    MAT3_IDENTITY,
+    [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+    [[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]],
+    [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+];
 
 #[derive(Clone, Debug)]
 struct FamilyShape {
@@ -472,6 +740,8 @@ struct FamilyShape {
     sorted_radii: Vec<f64>,
     sorted_edge_lens: Vec<f64>,
     faces: Vec<CanonFace>,
+    is_tri_only: bool,
+    tri_map: HashMap<[usize; 3], usize>,
     total_loops: usize,
     edge_sigs: Vec<EdgeSig>,
     anchor_edge: usize,
@@ -494,6 +764,177 @@ pub(crate) struct FamilyRegistry {
 impl FamilyRegistry {
     pub(crate) fn get_mesh(&self, fam: u32) -> &FamilyMesh {
         &self.families[fam as usize].mesh
+    }
+
+    /// Fast exact check for whether `(positions, triangles)` equals family `fam` rotated by `rot`
+    /// plus a pure translation (avoids congruence search during vertical level shifts).
+    pub(crate) fn try_match_translation(
+        &self,
+        fam: u32,
+        rot: Mat3,
+        positions: &[Point3],
+        triangles: &[[u32; 3]],
+    ) -> Option<Vec3> {
+        let shape = &self.families[fam as usize].shape;
+        if !shape.is_tri_only || shape.verts.is_empty() || positions.len() != shape.verts.len() || triangles.len() != shape.faces.len() {
+            return None;
+        }
+        let first_p = positions[0].to_vec();
+        let trans = first_p - mul_mat3_vec(rot, shape.verts[0]);
+        let tol = CONGRUENCE_TOL * shape.scale;
+        let tol2 = tol * tol;
+        for (i, &lv) in shape.verts.iter().enumerate() {
+            let expected = mul_mat3_vec(rot, lv) + trans;
+            if (positions[i].to_vec() - expected).norm2() > tol2 {
+                return None;
+            }
+        }
+        for (i, t) in triangles.iter().enumerate() {
+            let fo = &shape.faces[i].outer;
+            if t[0] as usize != fo[0] || t[1] as usize != fo[1] || t[2] as usize != fo[2] {
+                return None;
+            }
+        }
+        Some(trans)
+    }
+
+    /// Fast path for indexed triangle meshes: checks cardinal Z-rotations (`0, 90, 180, 270 deg`)
+    /// without building `edge_sigs` or `FamilyMesh`, falling back to full congruence matching on miss.
+    pub(crate) fn find_or_insert_mesh(&mut self, positions: &[Point3], triangles: &[[u32; 3]]) -> (u32, Mat3, Vec3) {
+        if triangles.is_empty() || positions.is_empty() {
+            return self.find_or_insert(empty_prepared());
+        }
+        if !self.families.is_empty() {
+            let mut valid_tris: Vec<([usize; 3], Vec3, f64)> = Vec::with_capacity(triangles.len());
+            let mut remap = vec![usize::MAX; positions.len()];
+            let mut raw_points: Vec<Vec3> = Vec::with_capacity(positions.len());
+            for t in triangles {
+                let (i0, i1, i2) = (t[0] as usize, t[1] as usize, t[2] as usize);
+                if i0 >= positions.len() || i1 >= positions.len() || i2 >= positions.len() {
+                    continue;
+                }
+                let a = positions[i0].to_vec();
+                let b = positions[i1].to_vec();
+                let c = positions[i2].to_vec();
+                let n_sum = (b - a).cross(c - a);
+                let n_norm = n_sum.norm();
+                let Some(normal) = n_sum.normalized() else { continue };
+                let mut map_v = |orig: usize| {
+                    let cur = remap[orig];
+                    if cur != usize::MAX {
+                        cur
+                    } else {
+                        let idx = raw_points.len();
+                        raw_points.push(positions[orig].to_vec());
+                        remap[orig] = idx;
+                        idx
+                    }
+                };
+                valid_tris.push(([map_v(i0), map_v(i1), map_v(i2)], normal, 0.5 * n_norm));
+            }
+            if valid_tris.is_empty() {
+                return self.find_or_insert(empty_prepared());
+            }
+            let (center, volume, total_area) = compute_mesh_mass_props(&raw_points, &valid_tris);
+            let verts: Vec<Vec3> = raw_points.iter().map(|&p| p - center).collect();
+            let scale = verts.iter().map(|v| v.norm()).fold(1.0f64, f64::max);
+            let area = total_area.max(0.0);
+            let area_window = (1e-4 * area).max(1e-4 * scale * CONGRUENCE_TOL * scale).max(1e-5);
+            let lo = (area - area_window).max(0.0).to_bits();
+            let hi = (area + area_window).to_bits();
+
+            let mut matched = Vec::new();
+            let mut v_map = Vec::new();
+            let mut inv_map = Vec::new();
+            let mut sorted_x: Vec<(f64, usize)> = Vec::new();
+            for &(_, fam_id) in self.by_area.range((lo, 0)..=(hi, u32::MAX)).map(|(k, _)| k) {
+                let rep = &self.families[fam_id as usize].shape;
+                if !rep.is_tri_only || rep.verts.len() != verts.len() || rep.faces.len() != valid_tris.len() {
+                    continue;
+                }
+                let tol = CONGRUENCE_TOL * rep.scale;
+                let vol_tol = (1e-4 * rep.volume.abs()).max(1e-4 * rep.scale * rep.scale * tol).max(1e-7);
+                let area_tol = (1e-4 * rep.area).max(1e-4 * rep.scale * tol).max(1e-7);
+                if (rep.volume - volume).abs() > vol_tol || (rep.area - total_area).abs() > area_tol {
+                    continue;
+                }
+                if sorted_x.is_empty() {
+                    sorted_x.extend(verts.iter().enumerate().map(|(i, v)| (v.x, i)));
+                    sorted_x.sort_by(|a, b| a.0.total_cmp(&b.0));
+                }
+                matched.resize(verts.len(), false);
+                v_map.resize(verts.len(), 0);
+                inv_map.resize(verts.len(), 0);
+                let tol2 = tol * tol;
+                for &r in &CARDINAL_Z_ROTS {
+                    // Map other -> rep by checking vertex bijection under r^T (fast, zero alloc).
+                    let rt = transpose_mat3(r);
+                    let mut ok = true;
+                    // Fast ordered-vertex check before sorted_x search (covers identical vertex ordering).
+                    for (i, &p) in rep.verts.iter().enumerate() {
+                        let q = mul_mat3_vec(r, p);
+                        if (q - verts[i]).norm2() > tol2 {
+                            ok = false;
+                            break;
+                        }
+                        v_map[i] = i;
+                        inv_map[i] = i;
+                    }
+                    if !ok {
+                        matched.fill(false);
+                        ok = true;
+                        for (i, &p) in rep.verts.iter().enumerate() {
+                            let q = mul_mat3_vec(r, p);
+                            let idx_lo = sorted_x.partition_point(|&(x, _)| x < q.x - tol);
+                            let mut best: Option<(f64, usize)> = None;
+                            for &(x, j) in &sorted_x[idx_lo..] {
+                                if x > q.x + tol {
+                                    break;
+                                }
+                                if matched[j] {
+                                    continue;
+                                }
+                                let d2 = (q - verts[j]).norm2();
+                                if d2 <= tol2 && best.map_or(true, |(bd, _)| d2 < bd) {
+                                    best = Some((d2, j));
+                                }
+                            }
+                            match best {
+                                Some((_, j)) => {
+                                    matched[j] = true;
+                                    v_map[i] = j;
+                                    inv_map[j] = i;
+                                }
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    // Verify triangle bijection + outward normals using `rep.tri_map` (zero alloc!).
+                    let mut faces_ok = true;
+                    for &(lp, onorm, _) in &valid_tris {
+                        let mapped = canonical_tri([inv_map[lp[0]], inv_map[lp[1]], inv_map[lp[2]]]);
+                        let Some(&rep_fi) = rep.tri_map.get(&mapped) else {
+                            faces_ok = false;
+                            break;
+                        };
+                        if mul_mat3_vec(rt, onorm).dot(rep.faces[rep_fi].normal) < 1.0 - 1e-4 {
+                            faces_ok = false;
+                            break;
+                        }
+                    }
+                    if faces_ok {
+                        return (fam_id, r, center);
+                    }
+                }
+            }
+        }
+        self.find_or_insert(PreparedSolid::from_mesh(positions, triangles))
     }
 
     /// Finds an existing family congruent to `solid` under a proper rigid motion (`det(R) = +1`),

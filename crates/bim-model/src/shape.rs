@@ -17,7 +17,7 @@ use bim_sketch::geom::Plane;
 use bim_sketch::Shape;
 
 use crate::build::Cx;
-use crate::query::IsDefinitionShape;
+use crate::query::IsDefinitionShapeInput;
 use crate::{Element, Mesh, Session};
 
 /// A 4×4 transform as 16 column-major numbers.
@@ -109,7 +109,7 @@ pub fn shape_mesh(shape: &Shape, m: &Mat4) -> Option<Mesh> {
 pub(crate) fn shape_element(cx: &Cx, e: &Entity) -> Option<Mesh> {
     match e.kind.as_str() {
         "Shape" => {
-            if *cx.db.get::<IsDefinitionShape>(&e.id) {
+            if cx.db.input::<IsDefinitionShapeInput>(&e.id).map_or(false, |v| *v) {
                 return None;
             }
             let (Ok(shape), Some(m)) = (Shape::from_entity(e), transform(e)) else { return None };

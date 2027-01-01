@@ -53,7 +53,7 @@ use bim_geom::{hlr, section, OrthoView, Plane3, Point3, Polygon3, Solid, Vec3};
 use bim_incr::{Db, Query};
 
 use crate::build::Cx;
-use crate::query::{DimensionsFor, ElementIds, ElementSolid, Record};
+use crate::query::{DimensionsForInput, ElementIdsInput, ElementSolid, Record};
 use crate::{entity_name, Mesh, Model};
 
 /// Paper millimetres per model metre at the default scale 1:100.
@@ -470,7 +470,7 @@ impl Query for ElementCut {
     fn execute(db: &Db, (view, id): &(String, EntityId)) -> Self::Value {
         let view = db.get::<ViewGeometry>(view).as_ref().clone()?;
         let built = db.get::<ElementSolid>(id).as_ref().clone()?;
-        element_cut(&view, &built.name, &built.mesh, &built.solid).map(Rc::new)
+        element_cut(&view, &built.name, &built.mesh, built.solid()).map(Rc::new)
     }
 }
 
@@ -483,10 +483,12 @@ impl Query for ViewQuery {
     type Value = Option<Rc<Drawing>>;
     fn execute(db: &Db, text: &String) -> Self::Value {
         let view = db.get::<ViewGeometry>(text).as_ref().clone()?;
+        let elem_ids = db.input::<ElementIdsInput>(&()).unwrap_or_default();
         let parts: Vec<Rc<Cut>> =
-            db.get::<ElementIds>(&()).iter().filter_map(|(_, id)| db.get::<ElementCut>(&(text.clone(), *id)).as_ref().clone()).collect();
+            elem_ids.iter().filter_map(|(_, id)| db.get::<ElementCut>(&(text.clone(), *id)).as_ref().clone()).collect();
         let cx = Cx { db };
-        let dims = dimension_items(&view, db.get::<DimensionsFor>(text).iter().copied(), |id| cx.get(id));
+        let dim_ids = db.input::<DimensionsForInput>(text).unwrap_or_default();
+        let dims = dimension_items(&view, dim_ids.iter().copied(), |id| cx.get(id));
         Some(Rc::new(compose(&view, &parts, dims)))
     }
 }

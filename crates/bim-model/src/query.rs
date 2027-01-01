@@ -49,6 +49,55 @@ impl Input for ExtensionGeometries {
     type Value = BTreeMap<String, Geometry>;
 }
 
+/// Input: the Openings hosted by a wall, in name order (maintained incrementally by `Session`).
+pub struct OpeningsOfInput;
+impl Input for OpeningsOfInput {
+    type Key = EntityId;
+    type Value = Vec<EntityId>;
+}
+
+/// Input: the SlabOpenings hosted by a slab, in name order (maintained incrementally by `Session`).
+pub struct SlabOpeningsOfInput;
+impl Input for SlabOpeningsOfInput {
+    type Key = EntityId;
+    type Value = Vec<EntityId>;
+}
+
+/// Input: the Dimensions whose `view` prop equals a view string, in name order.
+pub struct DimensionsForInput;
+impl Input for DimensionsForInput {
+    type Key = String;
+    type Value = Vec<EntityId>;
+}
+
+/// Input: whether a Shape is referenced by a ComponentDefinition.
+pub struct IsDefinitionShapeInput;
+impl Input for IsDefinitionShapeInput {
+    type Key = EntityId;
+    type Value = bool;
+}
+
+/// Input: `(name, id)` of every drawable element, sorted by name then id.
+pub struct ElementIdsInput;
+impl Input for ElementIdsInput {
+    type Key = ();
+    type Value = Vec<(String, EntityId)>;
+}
+
+/// Input: `(name, id)` of every entity with a solid query (elements + Openings), sorted by name then id.
+pub struct SolidIdsInput;
+impl Input for SolidIdsInput {
+    type Key = ();
+    type Value = Vec<(String, EntityId)>;
+}
+
+/// Input: one wall's joins (maintained incrementally by `Session`'s spatial join index).
+pub struct WallJoinsOfInput;
+impl Input for WallJoinsOfInput {
+    type Key = EntityId;
+    type Value = Rc<WallJoins>;
+}
+
 /// Extracts the geometry templates of all extension kinds from `kinds`.
 pub(crate) fn extension_geometries(kinds: &KindRegistry) -> BTreeMap<String, Geometry> {
     kinds
