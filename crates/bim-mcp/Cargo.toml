@@ -18,10 +18,13 @@ path = "src/main.rs"
 bim-arch = { path = "../engines/arch" }
 bim-cli = { path = "../bim-cli" }
 bim-codes = { path = "../standards/codes" }
+bim-doc = { path = "../bim-doc" }
 bim-draw = { path = "../bim-draw" }
 bim-mep = { path = "../engines/mep" }
 bim-model = { path = "../bim-model" }
 bim-plugin = { path = "../bim-plugin" }
 bim-query = { path = "../bim-query" }
+bim-schema = { path = "../bim-schema" }
+bim-solver = { path = "../bim-solver" }
 bim-struct = { path = "../engines/structural", features = ["engine"] }
 serde_json = { version = "=1.0.140", features = ["preserve_order"] }

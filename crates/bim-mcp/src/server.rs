@@ -6,19 +6,21 @@ use std::path::PathBuf;
 use serde_json::{json, Value};
 
 use crate::rpc::{self, IncomingMessage, RpcError};
+use crate::tx::TxStore;
 use crate::{resources, tools, PROTOCOL_VERSION, SERVER_NAME, SERVER_VERSION};
 
 /// MCP server bound to a project directory.
 ///
-/// The directory is re-read on every request; no document state is cached here.
+/// The directory is re-read on every request; only uncommitted transaction proposals live here.
 pub struct Server {
     dir: PathBuf,
+    tx: TxStore,
 }
 
 impl Server {
     /// Creates a new server serving the project at `dir`.
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        Self { dir, tx: TxStore::new() }
     }
 
     /// Reads newline-delimited JSON-RPC messages from `reader` and writes responses to `writer`.
@@ -88,7 +90,7 @@ impl Server {
                     None | Some(Value::Null) => &empty,
                     Some(v) => v,
                 };
-                tools::call_tool(&self.dir, name, args)
+                tools::call_tool(&self.dir, &mut self.tx, name, args)
             }
             "resources/list" => Ok(resources::list_resources()),
             "resources/templates/list" => Ok(resources::list_templates()),

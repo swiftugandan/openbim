@@ -404,7 +404,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Binary `bim-mcp` implementing spec/mcp.md tools `query`, `get_entity`, `render_view`, `clash_matrix`, `structural_utilization` and the resources. Judge drives it with the official MCP TypeScript SDK client: initialize, list tools (schemas valid JSON Schema), call each tool, read each resource, malformed input → `isError`, server survives.
   - Details: Resource naming, query rows and error conventions are in spec/mcp.md.
 
-- [ ] T6.3: transactional mutations: propose_transaction / commit_transaction
+- [x] T6.3: transactional mutations: propose_transaction / commit_transaction
   - Files: Cargo.lock, crates/bim-mcp/
   - Opens: T6.2, T4.8
   - Needs: .oracles/node/node_modules/@modelcontextprotocol/sdk

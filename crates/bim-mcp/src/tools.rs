@@ -14,6 +14,7 @@ use serde_json::{json, Map, Value};
 
 use crate::project;
 use crate::rpc::RpcError;
+use crate::tx::{self, TxStore};
 
 /// Returns the `tools/list` payload with JSON Schema `inputSchema` definitions.
 pub fn list_tools() -> Value {
@@ -50,6 +51,37 @@ pub fn list_tools() -> Value {
                         }
                     },
                     "required": ["id"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "propose_transaction",
+                "description": "Validate JSON ops without modifying the project and return solver, per-trade metric, clash, violation, and conflict diffs.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "ops": {
+                            "type": "array",
+                            "items": { "type": "object" },
+                            "description": "List of JSON ops in the spec/cli.md format."
+                        }
+                    },
+                    "required": ["ops"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "commit_transaction",
+                "description": "Atomically apply a previously proposed transaction if the document has not changed since proposal.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "tx": {
+                            "type": "string",
+                            "description": "Transaction id returned by `propose_transaction`."
+                        }
+                    },
+                    "required": ["tx"],
                     "additionalProperties": false
                 }
             },
@@ -105,10 +137,12 @@ pub fn list_tools() -> Value {
 ///
 /// Only an unknown tool name returns `Err(RpcError::invalid_params(_))`; all argument validation
 /// and execution failures return `Ok(tool_err(_))` with `isError: true`.
-pub fn call_tool(dir: &Path, name: &str, args: &Value) -> Result<Value, RpcError> {
+pub fn call_tool(dir: &Path, tx_store: &mut TxStore, name: &str, args: &Value) -> Result<Value, RpcError> {
     let result = match name {
         "query" => run_guarded(|| tool_query(dir, args)),
         "get_entity" => run_guarded(|| tool_get_entity(dir, args)),
+        "propose_transaction" => run_guarded(|| tool_propose_transaction(dir, tx_store, args)),
+        "commit_transaction" => run_guarded(|| tool_commit_transaction(dir, tx_store, args)),
         "render_view" => run_guarded(|| tool_render_view(dir, args)),
         "clash_matrix" => run_guarded(|| tool_clash_matrix(dir, args)),
         "structural_utilization" => run_guarded(|| tool_structural_utilization(dir, args)),
@@ -205,6 +239,20 @@ fn tool_get_entity(dir: &Path, args: &Value) -> Result<Value, String> {
     let id = require_string(obj, "id")?;
     let project = project::open(dir)?;
     project::entity_json(&project, id)
+}
+
+fn tool_propose_transaction(dir: &Path, tx_store: &mut TxStore, args: &Value) -> Result<Value, String> {
+    let obj = expect_object(args, &["ops"])?;
+    let ops = obj
+        .get("ops")
+        .ok_or_else(|| "missing required argument `ops`".to_string())?;
+    tx::propose(dir, tx_store, ops)
+}
+
+fn tool_commit_transaction(dir: &Path, tx_store: &mut TxStore, args: &Value) -> Result<Value, String> {
+    let obj = expect_object(args, &["tx"])?;
+    let tx_id = require_string(obj, "tx")?;
+    tx::commit(dir, tx_store, tx_id)
 }
 
 fn tool_render_view(dir: &Path, args: &Value) -> Result<Value, String> {
