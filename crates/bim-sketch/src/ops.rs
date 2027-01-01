@@ -114,7 +114,7 @@ pub fn circle(shape: &mut Shape, centre: V3, normal: V3, radius: f64, segments: 
     let pts: Vec<V3> = (0..segments)
         .map(|i| {
             let th = std::f64::consts::TAU * i as f64 / segments as f64;
-            add(centre, add(scale(f, radius * th.cos()), scale(t, radius * th.sin())))
+            add(centre, add(scale(f, radius * libm::cos(th)), scale(t, radius * libm::sin(th))))
         })
         .collect();
     for i in 0..segments {
@@ -145,7 +145,7 @@ pub fn arc(shape: &mut Shape, centre: V3, start: V3, normal: V3, angle: f64, seg
     let pts: Vec<V3> = (0..=segments)
         .map(|i| {
             let th = angle * i as f64 / segments as f64;
-            add(centre, add(scale(f, radius * th.cos()), scale(t, radius * th.sin())))
+            add(centre, add(scale(f, radius * libm::cos(th)), scale(t, radius * libm::sin(th))))
         })
         .collect();
     for w in pts.windows(2) {

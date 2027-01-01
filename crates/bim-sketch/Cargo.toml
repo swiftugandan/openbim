@@ -9,3 +9,4 @@ publish.workspace = true
 [dependencies]
 bim-doc = { path = "../bim-doc" }
 bim-geom = { path = "../bim-geom" }
+libm = "0.2"

@@ -94,7 +94,7 @@ impl Camera {
         let up = if (f[0] * f[0] + f[1] * f[1]).sqrt() < 1e-12 { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] };
         let r = unit(cross(f, up));
         let u = cross(r, f);
-        Ok(View { eye: self.eye, f, r, u, t: (self.fov / 2.0).tan(), w: self.width, h: self.height })
+        Ok(View { eye: self.eye, f, r, u, t: libm::tan(self.fov / 2.0), w: self.width, h: self.height })
     }
 }
 
