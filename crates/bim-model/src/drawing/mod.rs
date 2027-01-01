@@ -51,10 +51,11 @@ use std::rc::Rc;
 use bim_doc::{Document, Entity, EntityId, Value};
 use bim_geom::{hlr, section, OrthoView, Plane3, Point3, Polygon3, Solid, Vec3};
 use bim_incr::{Db, Query};
+use bim_schema::{kind_discipline, Discipline};
 
 use crate::build::Cx;
-use crate::query::{DimensionsForInput, ElementIdsInput, ElementSolid, Record, SolidIdsInput};
-use crate::{entity_name, Mesh, Model};
+use crate::query::{DimensionsForInput, ElementIdsInput, ElementSolid, Record, SolidIdsInput, WallLayers};
+use crate::{entity_name, Mesh, Model, Session};
 
 /// Paper millimetres per model metre at the default scale 1:100.
 pub const SCALE: f64 = 10.0;
@@ -126,34 +127,76 @@ pub struct Item {
     pub shape: Shape,
 }
 
+/// One closed cut region carrying a named material hatch pattern (e.g. one layer of a cut wall).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HatchRegion {
+    /// The id (`_name`) of the entity shown.
+    pub entity: String,
+    /// Normalized hatch pattern name (`brick`, `insulation`, `concrete`, `wood`, `glass`, `steel`, `solid`, `ansi31`).
+    pub pattern: String,
+    /// Closed rings in model `(u, v)` metres (outer loop + optional holes, even-odd).
+    pub rings: Vec<Vec<P2>>,
+}
+
 /// A drawing of one view.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Drawing {
     /// The view string it was drawn for.
     pub view: String,
     pub items: Vec<Item>,
     /// Optional 2D plan symbols: `(entity_name, model_space_line_segments)`.
     pub symbols: Vec<(String, Vec<[P2; 2]>)>,
+    /// Per-region / per-layer hatch fills carrying material hatch pattern names.
+    pub hatch_regions: Vec<HatchRegion>,
+    /// Paper millimetres per model metre (default [`SCALE`] = 10.0 for 1:100).
+    pub scale: f64,
+}
+
+impl Default for Drawing {
+    fn default() -> Self {
+        Self {
+            view: String::new(),
+            items: Vec::new(),
+            symbols: Vec::new(),
+            hatch_regions: Vec::new(),
+            scale: SCALE,
+        }
+    }
 }
 
 /// The kind of a view, with its resolved parameters.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ViewKind {
-    /// Plan of a level, cut at absolute height `z`.
-    Plan { level: EntityId, z: f64 },
+    /// Plan of a level, cut at absolute height `z` (level datum at `level_z`).
+    Plan { level: EntityId, z: f64, level_z: f64 },
     /// Vertical section through the line from `p0` along the unit direction `d`.
     Section { p0: P2, d: P2 },
     /// Elevation looking from the side `side` (`'n'`, `'s'`, `'e'` or `'w'`).
     Elevation { side: char },
 }
 
-/// A parsed `--view`.
+/// A parsed `--view` specification (with optional depth, hidden-line, discipline, underlay, overhead, scale).
 #[derive(Debug, Clone, PartialEq)]
-pub struct View {
-    /// The view string as given (Dimensions are matched against it).
+pub struct ViewSpec {
+    /// The base view string (`plan:<level>@<h>`, `section:...`, `elevation:...`) for Dimension matching.
     pub text: String,
     pub kind: ViewKind,
+    /// Optional far clip depth in metres beyond the cut plane (or front-most model point for elevations).
+    pub depth: Option<f64>,
+    /// Explicit hidden-line override (`Some(true)` = on, `Some(false)` = off, `None` = spec default).
+    pub hidden: Option<bool>,
+    /// Optional discipline filter (`None` or empty = all disciplines).
+    pub disciplines: Option<Vec<Discipline>>,
+    /// Optional underlay level for plan views (`underlay=<level>`): `(level_id, elevation)`.
+    pub underlay: Option<(EntityId, f64)>,
+    /// Optional overhead projection toggle for plan views (`overhead=on`).
+    pub overhead: bool,
+    /// Optional drawing scale denominator (default 100.0 for 1:100).
+    pub scale_denom: Option<f64>,
 }
+
+/// Alias for [`ViewSpec`] preserving existing callers.
+pub type View = ViewSpec;
 
 /// Why a view string is invalid.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,24 +243,28 @@ impl LevelLookup {
     }
 }
 
-impl View {
-    /// Parses `plan:<level>@<h>`, `section:<x0>,<y0>,<x1>,<y1>` or `elevation:<n|s|e|w>`. The
-    /// level must name a `Level` of `doc` with a numeric elevation; the section line must have
-    /// non-zero length; all numbers must be finite.
-    pub fn parse(doc: &Document, text: &str) -> Result<View, ViewError> {
-        View::parse_with(text, |id| LevelLookup::in_document(doc, id))
+impl ViewSpec {
+    /// Parses `plan:<level>@<h>`, `section:<x0>,<y0>,<x1>,<y1>` or `elevation:<n|s|e|w>`, with
+    /// optional inline parameters separated by `;` (or trailing `,key=val`): `depth=<m>`,
+    /// `hidden=on|off`, `discipline=<list>`, `underlay=<level>`, `overhead=on|off`, `scale=<n>`.
+    pub fn parse(doc: &Document, text: &str) -> Result<ViewSpec, ViewError> {
+        ViewSpec::parse_with(text, |id| LevelLookup::in_document(doc, id))
     }
 
-    /// [`View::parse`] with the level looked up by `level` (the id is the level name as written,
+    /// [`ViewSpec::parse`] with the level looked up by `level` (the id is the level name as written,
     /// [`EntityId::parse`]).
-    pub fn parse_with(text: &str, level: impl Fn(EntityId) -> LevelLookup) -> Result<View, ViewError> {
+    pub fn parse_with(text: &str, level: impl Fn(EntityId) -> LevelLookup) -> Result<ViewSpec, ViewError> {
         let err = |m: String| Err(ViewError(format!("invalid view `{text}`: {m}")));
-        let Some((kind, arg)) = text.split_once(':') else {
+        let (base_part, inline_opts) = split_view_options(text);
+        let Some((kind_str, arg)) = base_part.split_once(':') else {
             return err("expected plan:<level>@<h>, section:<x0>,<y0>,<x1>,<y1> or elevation:<n|s|e|w>".into());
         };
-        let kind = match kind {
+        let mut opts: Vec<&str> = inline_opts;
+        let (base_arg, kind) = match kind_str {
             "plan" => {
-                let Some((name, h)) = arg.rsplit_once('@') else {
+                let (head, extra) = split_comma_options(arg);
+                opts.extend(extra);
+                let Some((name, h)) = head.rsplit_once('@') else {
                     return err("a plan view is plan:<level>@<cut height>".into());
                 };
                 let Some(h) = finite(h) else {
@@ -229,10 +276,12 @@ impl View {
                     LevelLookup::NoElevation => return err(format!("level `{name}` has no numeric elevation")),
                     LevelLookup::Missing => return err(format!("`{name}` is not a Level of the document")),
                 };
-                ViewKind::Plan { level: level_id, z: elevation + h }
+                (head, ViewKind::Plan { level: level_id, z: elevation + h, level_z: elevation })
             }
             "section" => {
-                let parts: Vec<&str> = arg.split(',').collect();
+                let (head, extra) = split_comma_options(arg);
+                opts.extend(extra);
+                let parts: Vec<&str> = head.split(',').collect();
                 let nums: Option<Vec<f64>> = parts.iter().map(|s| finite(s)).collect();
                 let Some(n) = nums.filter(|n| n.len() == 4) else {
                     return err("a section view is section:<x0>,<y0>,<x1>,<y1> (four finite numbers)".into());
@@ -245,15 +294,83 @@ impl View {
                 if !(len > 0.0) {
                     return err("the section line has zero length".into());
                 }
-                ViewKind::Section { p0: [n[0], n[1]], d: [dx / len, dy / len] }
+                (head, ViewKind::Section { p0: [n[0], n[1]], d: [dx / len, dy / len] })
             }
-            "elevation" => match arg {
-                "n" | "s" | "e" | "w" => ViewKind::Elevation { side: arg.chars().next().unwrap_or('s') },
-                _ => return err("an elevation view is elevation:<n|s|e|w>".into()),
-            },
-            _ => return err(format!("unknown view kind `{kind}`")),
+            "elevation" => {
+                let (head, extra) = split_comma_options(arg);
+                opts.extend(extra);
+                let vk = match head {
+                    "n" | "s" | "e" | "w" => ViewKind::Elevation { side: head.chars().next().unwrap_or('s') },
+                    _ => return err("an elevation view is elevation:<n|s|e|w>".into()),
+                };
+                (head, vk)
+            }
+            _ => return err(format!("unknown view kind `{kind_str}`")),
         };
-        Ok(View { text: text.to_string(), kind })
+
+        let mut spec = ViewSpec {
+            text: format!("{kind_str}:{base_arg}"),
+            kind,
+            depth: None,
+            hidden: None,
+            disciplines: None,
+            underlay: None,
+            overhead: false,
+            scale_denom: None,
+        };
+
+        for opt in opts {
+            let Some((k, v)) = opt.split_once('=') else {
+                return err(format!("expected `key=value` option, got `{opt}`"));
+            };
+            match k {
+                "depth" => {
+                    let Some(d) = finite(v).filter(|d| *d > 0.0) else {
+                        return err(format!("depth `{v}` must be a positive finite number"));
+                    };
+                    spec.depth = Some(d);
+                }
+                "hidden" => {
+                    spec.hidden = Some(match v {
+                        "on" => true,
+                        "off" => false,
+                        _ => return err(format!("hidden `{v}` must be `on` or `off`")),
+                    });
+                }
+                "discipline" => {
+                    let ds = parse_disciplines(v).map_err(|m| ViewError(format!("invalid view `{text}`: {m}")))?;
+                    spec.disciplines = Some(ds);
+                }
+                "underlay" => {
+                    if !matches!(spec.kind, ViewKind::Plan { .. }) {
+                        return err("`underlay` applies to plan views only".into());
+                    }
+                    let uid = EntityId::parse(v);
+                    let uelev = match level(uid) {
+                        LevelLookup::Elevation(z) => z,
+                        LevelLookup::NoElevation => return err(format!("underlay level `{v}` has no numeric elevation")),
+                        LevelLookup::Missing => return err(format!("underlay `{v}` is not a Level of the document")),
+                    };
+                    spec.underlay = Some((uid, uelev));
+                }
+                "overhead" => {
+                    if !matches!(spec.kind, ViewKind::Plan { .. }) {
+                        return err("`overhead` applies to plan views only".into());
+                    }
+                    spec.overhead = match v {
+                        "on" => true,
+                        "off" => false,
+                        _ => return err(format!("overhead `{v}` must be `on` or `off`")),
+                    };
+                }
+                "scale" => {
+                    let s = parse_scale_denom(v).map_err(|m| ViewError(format!("invalid view `{text}`: {m}")))?;
+                    spec.scale_denom = Some(s);
+                }
+                _ => return err(format!("unknown view option `{k}`")),
+            }
+        }
+        Ok(spec)
     }
 
     /// The orthographic view (direction into the scene and up hint).
@@ -273,8 +390,7 @@ impl View {
         }
     }
 
-    /// The depth `c` of the cut plane `p·f = c` (`f` the unit viewing direction), if the view
-    /// cuts.
+    /// The depth `c` of the cut plane `p·f = c` (`f` the unit viewing direction), if the view cuts.
     pub fn cut_depth(&self) -> Option<f64> {
         match self.kind {
             ViewKind::Plan { z, .. } => Some(-z),
@@ -283,11 +399,144 @@ impl View {
         }
     }
 
+    /// The far clip depth `c_far` (`p·f ≤ c_far`), if bounded.
+    /// For plans, defaults to `[level.elevation - 0.05, cut]` unless `depth` is explicitly set.
+    /// For elevations, `depth` is measured from `model_min_depth` along `f`.
+    pub fn far_depth(&self, model_min_depth: Option<f64>) -> Option<f64> {
+        match self.kind {
+            ViewKind::Plan { z, level_z, .. } => {
+                if let Some(d) = self.depth {
+                    Some(-z + d)
+                } else {
+                    let z_min = (level_z - 0.05).min(z);
+                    Some(-z_min)
+                }
+            }
+            ViewKind::Section { p0, d } => self.depth.map(|dep| (-d[1] * p0[0] + d[0] * p0[1]) + dep),
+            ViewKind::Elevation { .. } => self.depth.and_then(|dep| model_min_depth.map(|m| m + dep)),
+        }
+    }
+
+    /// Whether `HIDDEN` lines are emitted for this view (spec/cli.md: default `off` for
+    /// architectural elevations, `on` for structural/MEP coordination elevations and plans/sections).
+    pub fn effective_hidden(&self) -> bool {
+        if let Some(h) = self.hidden {
+            return h;
+        }
+        match self.kind {
+            ViewKind::Elevation { .. } => match &self.disciplines {
+                Some(ds)
+                    if !ds.is_empty()
+                        && !ds.contains(&Discipline::Arch)
+                        && (ds.contains(&Discipline::Struct) || ds.contains(&Discipline::Mep)) =>
+                {
+                    true
+                }
+                _ => false,
+            },
+            ViewKind::Plan { .. } | ViewKind::Section { .. } => true,
+        }
+    }
+
+    /// Whether an entity of `kind` passes this view's discipline filter.
+    pub fn allows_kind(&self, kind: &str) -> bool {
+        match &self.disciplines {
+            None => true,
+            Some(ds) if ds.is_empty() => true,
+            Some(ds) => ds.contains(&kind_discipline(kind)),
+        }
+    }
+
+    /// Paper millimetres per model metre (default `10.0` for 1:100).
+    pub fn paper_scale(&self) -> f64 {
+        match self.scale_denom {
+            Some(s) if s > 0.0 && s.is_finite() => 1000.0 / s,
+            _ => SCALE,
+        }
+    }
+
+    /// Whether an element with vertical span `[lo_z, hi_z]` belongs to a plan view's default depth
+    /// range `[level.elevation - 0.05, cut]`. Excludes downstairs vertical elements whose top
+    /// terminates at or below `level.elevation` (while retaining floor slabs/landings/foundations/beams
+    /// belonging to the level itself).
+    pub fn in_plan_range(&self, kind: &str, lo_z: f64, hi_z: f64) -> bool {
+        let ViewKind::Plan { z, level_z, .. } = self.kind else {
+            return true;
+        };
+        if let Some(d) = self.depth {
+            let z_min = z - d;
+            return hi_z >= z_min - 1e-6 && lo_z <= z + 1e-6;
+        }
+        let z_min = (level_z - 0.05).min(z);
+        if hi_z < z_min - 1e-6 || lo_z > z + 1e-6 {
+            return false;
+        }
+        if hi_z <= level_z + 1e-6 && z >= level_z - 1e-6 {
+            return matches!(kind, "Slab" | "StairLanding" | "Foundation" | "Beam" | "Site");
+        }
+        true
+    }
+
     /// The paper coordinates `(u, v)` of a model point, in metres.
     pub fn project(&self, p: Point3) -> P2 {
         let [_, r, v] = frame(&self.ortho());
         [p.to_vec().dot(r), p.to_vec().dot(v)]
     }
+}
+
+/// Parses a comma-separated list of disciplines (`arch`, `struct`, `mep`, `site`, `annotation`).
+pub fn parse_disciplines(s: &str) -> Result<Vec<Discipline>, String> {
+    let mut out = Vec::new();
+    for part in s.split(',') {
+        let Some(d) = Discipline::parse(part) else {
+            return Err(format!("unknown discipline `{part}` (expected arch, struct, mep, site, annotation)"));
+        };
+        if !out.contains(&d) {
+            out.push(d);
+        }
+    }
+    if out.is_empty() {
+        return Err("discipline list must not be empty".into());
+    }
+    Ok(out)
+}
+
+/// Parses a scale denominator (`"100"` or `"1:100"` -> `100.0`).
+pub fn parse_scale_denom(s: &str) -> Result<f64, String> {
+    let raw = s.strip_prefix("1:").unwrap_or(s);
+    finite(raw)
+        .filter(|x| *x > 0.0)
+        .ok_or_else(|| format!("scale `{s}` must be a positive finite number (e.g. 100 or 1:100)"))
+}
+
+fn split_view_options(text: &str) -> (&str, Vec<&str>) {
+    let mut parts = text.split(';');
+    let base = parts.next().unwrap_or(text);
+    let opts: Vec<&str> = parts.collect();
+    (base, opts)
+}
+
+fn split_comma_options(arg: &str) -> (&str, Vec<&str>) {
+    let mut first_opt = None;
+    for (idx, part) in arg.split(',').enumerate() {
+        if part.contains('=') {
+            first_opt = Some(idx);
+            break;
+        }
+    }
+    let Some(idx) = first_opt else {
+        return (arg, Vec::new());
+    };
+    let mut split_byte = 0;
+    for (i, part) in arg.split(',').enumerate() {
+        if i == idx {
+            let head = if split_byte > 0 { &arg[..split_byte - 1] } else { "" };
+            let opts: Vec<&str> = arg[split_byte..].split(',').collect();
+            return (head, opts);
+        }
+        split_byte += part.len() + 1;
+    }
+    (arg, Vec::new())
 }
 
 fn frame(o: &OrthoView) -> [Vec3; 3] {
@@ -298,14 +547,119 @@ fn frame(o: &OrthoView) -> [Vec3; 3] {
 /// Hatch line spacing in model metres (1.5 mm on paper at 1:100).
 pub const HATCH_SPACING: f64 = 0.15;
 
+/// Resolves a normalized hatch pattern name (`brick`, `insulation`, `concrete`, `wood`, `glass`,
+/// `steel`, `solid`, `ansi31`) from a material's `hatch_pattern` or `name`.
+pub fn normalize_hatch_pattern(s: &str) -> &'static str {
+    let lower = s.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return "ansi31";
+    }
+    if lower == "solid" || lower.contains("solid") {
+        "solid"
+    } else if lower.contains("brick") || lower.contains("masonry") {
+        "brick"
+    } else if lower.contains("insul") {
+        "insulation"
+    } else if lower.contains("conc") {
+        "concrete"
+    } else if lower.contains("wood") || lower.contains("timber") {
+        "wood"
+    } else if lower.contains("glass") || lower.contains("glaz") {
+        "glass"
+    } else if lower.contains("steel") || lower.contains("metal") {
+        "steel"
+    } else if lower == "ansi31" {
+        "ansi31"
+    } else {
+        "ansi31"
+    }
+}
+
+fn material_hatch_from_entity(mat: Option<&Entity>, fallback_name: &str) -> String {
+    if let Some(m) = mat.filter(|m| m.kind == "Material") {
+        if let Some(Value::Text(hp)) = m.props.get("hatch_pattern") {
+            if !hp.trim().is_empty() {
+                return normalize_hatch_pattern(hp).to_string();
+            }
+        }
+        if let Some(Value::Text(name)) = m.props.get("name") {
+            if !name.trim().is_empty() {
+                return normalize_hatch_pattern(name).to_string();
+            }
+        }
+    }
+    normalize_hatch_pattern(fallback_name).to_string()
+}
+
+fn element_default_hatch(e: Option<&Entity>, get: impl Fn(EntityId) -> Option<Rc<Entity>>) -> String {
+    let Some(e) = e else { return "ansi31".into() };
+    if let Some(Value::Ref(mid)) = e.props.get("material") {
+        return material_hatch_from_entity(get(*mid).as_deref(), "");
+    }
+    "ansi31".into()
+}
+
 /// Builds the drawing of `view` from `doc` and its compiled `model` (see the module docs).
 pub fn draw(doc: &Document, model: &Model, view: &View) -> Drawing {
+    let [f, _, _] = frame(&view.ortho());
+    // Compute front-most model depth along `f` when an elevation has explicit `depth`.
+    let model_min_depth = if matches!(view.kind, ViewKind::Elevation { .. }) && view.depth.is_some() {
+        let mut min_d = f64::INFINITY;
+        for e in &model.elements {
+            if e.kind == "Opening" || e.kind == "Site" || !view.allows_kind(&e.kind) {
+                continue;
+            }
+            for p in &e.mesh.positions {
+                min_d = min_d.min(p.to_vec().dot(f));
+            }
+        }
+        min_d.is_finite().then_some(min_d)
+    } else {
+        None
+    };
+    let far_depth = view.far_depth(model_min_depth);
+
+    // Lazily construct a Session only if this view cuts and there is at least one visible Wall,
+    // so per-layer wall hatches use `Session::wall_layers_by_id` without eager overhead.
+    let mut layer_session: Option<Session> = None;
     let parts: Vec<Rc<Cut>> = model
         .elements
         .iter()
-        .filter(|e| e.kind != "Opening" && e.kind != "Site")
-        .filter_map(|e| element_cut(view, &e.name, &e.mesh, &e.mesh.to_solid()).map(Rc::new))
+        .filter(|e| e.kind != "Opening" && e.kind != "Site" && view.allows_kind(&e.kind))
+        .filter_map(|e| {
+            let default_pat = element_default_hatch(doc.get(e.id), |id| doc.get(id).cloned().map(Rc::new));
+            let wall_layers_data = if view.cut_depth().is_some() && e.kind == "Wall" {
+                let sess = layer_session.get_or_insert_with(|| Session::from_document(doc));
+                sess.wall_layers_by_id(e.id)
+            } else {
+                None
+            };
+            let layer_refs: Option<Vec<(String, &Mesh)>> = wall_layers_data.as_ref().map(|ls| {
+                ls.iter()
+                    .map(|l| {
+                        let pat = if !l.material.hatch_pattern.trim().is_empty() && l.material.hatch_pattern != "ansi31" {
+                            normalize_hatch_pattern(&l.material.hatch_pattern).to_string()
+                        } else {
+                            material_hatch_from_entity(l.material_id.and_then(|id| doc.get(id)), &l.material.name)
+                        };
+                        (pat, &l.mesh)
+                    })
+                    .collect()
+            });
+            element_cut_with_layers(
+                view,
+                &e.name,
+                &e.kind,
+                &e.mesh,
+                &e.mesh.to_solid(),
+                far_depth,
+                layer_refs.as_deref(),
+                &default_pat,
+            )
+            .map(Rc::new)
+        })
         .collect();
+
     let mut dims: Vec<(String, EntityId)> = doc
         .entities()
         .filter(|e| e.kind == "Dimension" && matches!(e.props.get("view"), Some(Value::Text(t)) if *t == view.text))
@@ -314,20 +668,95 @@ pub fn draw(doc: &Document, model: &Model, view: &View) -> Drawing {
     dims.sort();
     let items = dimension_items(view, dims.iter().map(|(_, id)| *id), |id| doc.get(id).cloned().map(Rc::new));
     let mut drawing = compose(view, &parts, items);
-    if matches!(view.kind, ViewKind::Plan { .. }) {
+
+    // Plan extras: overhead dashed outlines, underlay dashed outlines, and level-scoped plan symbols.
+    if let ViewKind::Plan { z, level_z, .. } = view.kind {
+        if view.overhead {
+            add_plan_dashed_band(
+                view,
+                &mut drawing,
+                model.elements.iter().filter(|e| e.kind != "Opening" && e.kind != "Site" && view.allows_kind(&e.kind)).map(|e| (e.name.as_str(), &e.mesh)),
+                z + 1e-4,
+                f64::INFINITY,
+            );
+        }
+        if let Some((_, underlay_z)) = view.underlay {
+            add_plan_dashed_band(
+                view,
+                &mut drawing,
+                model.elements.iter().filter(|e| e.kind != "Opening" && e.kind != "Site" && view.allows_kind(&e.kind)).map(|e| (e.name.as_str(), &e.mesh)),
+                underlay_z - 0.05,
+                level_z - 1e-4,
+            );
+        }
         let mut ents: Vec<Rc<Entity>> = doc
             .entities()
-            .filter(|e| e.kind == "Furniture" || e.kind == "Opening")
+            .filter(|e| (e.kind == "Furniture" || e.kind == "Opening") && view.allows_kind(&e.kind))
             .cloned()
             .map(Rc::new)
             .collect();
         ents.sort_by(|a, b| entity_name(a).cmp(&entity_name(b)).then_with(|| a.id.cmp(&b.id)));
-        drawing.symbols = collect_plan_symbols_with(&ents, |id| doc.get(id).cloned().map(Rc::new));
+        drawing.symbols = collect_plan_symbols_with(view, &ents, |id| doc.get(id).cloned().map(Rc::new));
     }
     drawing
 }
 
+fn add_plan_dashed_band<'a>(
+    view: &ViewSpec,
+    drawing: &mut Drawing,
+    elements: impl Iterator<Item = (&'a str, &'a Mesh)>,
+    z_lo: f64,
+    z_hi: f64,
+) {
+    let ortho = view.ortho();
+    let [f, _, _] = frame(&ortho);
+    let c_near = if z_hi.is_finite() { Some(-z_hi) } else { None };
+    let c_far = if z_lo.is_finite() { Some(-z_lo) } else { None };
+    let mut scene: Vec<(&str, Solid)> = Vec::new();
+    for (name, mesh) in elements {
+        let Some((lo, hi)) = mesh.bounds() else { continue };
+        if hi.z < z_lo - 1e-6 || lo.z > z_hi + 1e-6 {
+            continue;
+        }
+        let solid = mesh.to_solid();
+        let near_cap = c_near.map(|cn| section(&solid, &Plane3 { normal: -f, offset: -cn })).unwrap_or_default();
+        let far_cap = c_far.map(|cf| section(&solid, &Plane3 { normal: f, offset: cf })).unwrap_or_default();
+        if let Some(clipped) = clip::clip_slab(mesh, f, c_near, c_far, &near_cap, &far_cap) {
+            scene.push((name, clipped));
+        }
+    }
+    if scene.is_empty() {
+        return;
+    }
+    let bodies: Vec<Solid> = scene.iter().map(|(_, s)| s.clone()).collect();
+    let res = hlr(&bodies, &ortho);
+    let mut per: Vec<Vec<[P2; 2]>> = vec![Vec::new(); scene.len()];
+    let mut seen = std::collections::HashSet::new();
+    for s in &res.visible {
+        let seg = [[s.a.x, s.a.y], [s.b.x, s.b.y]];
+        let key = |p: P2| [(p[0] * 1e7).round() as i64, (p[1] * 1e7).round() as i64];
+        let (ka, kb) = (key(seg[0]), key(seg[1]));
+        let edge_key = if ka <= kb { (s.solid, ka, kb) } else { (s.solid, kb, ka) };
+        if !seen.insert(edge_key) {
+            continue;
+        }
+        if let Some(list) = per.get_mut(s.solid) {
+            list.push(seg);
+        }
+    }
+    for (k, lines) in per.into_iter().enumerate() {
+        if !lines.is_empty() {
+            drawing.items.push(Item {
+                layer: Layer::Hidden,
+                entity: scene[k].0.to_string(),
+                shape: Shape::Lines(lines),
+            });
+        }
+    }
+}
+
 fn collect_plan_symbols_with(
+    view: &ViewSpec,
     ents: &[Rc<Entity>],
     get: impl Fn(EntityId) -> Option<Rc<Entity>>,
 ) -> Vec<(String, Vec<[P2; 2]>)> {
@@ -343,11 +772,35 @@ fn collect_plan_symbols_with(
             _ => None,
         }
     };
+    let level_elev = |e: &Entity| -> Option<f64> {
+        let Some(Value::Ref(lid)) = e.props.get("level") else { return None };
+        let l = get(*lid)?;
+        if l.kind != "Level" {
+            return None;
+        }
+        match l.props.get("elevation") {
+            Some(Value::Num(z)) if z.is_finite() => Some(*z),
+            _ => None,
+        }
+    };
     let mut out = Vec::new();
     for e in ents {
         let name = entity_name(e);
         match e.kind.as_str() {
             "Furniture" => {
+                if let Some(le) = level_elev(e) {
+                    let z0 = le + eff_num(e, "z_offset").unwrap_or(0.0);
+                    let h = match eff_prop(e, "size") {
+                        Some(Value::List(items)) if items.len() == 3 => match &items[2] {
+                            Value::Num(v) if v.is_finite() && *v > 0.0 => *v,
+                            _ => 0.8,
+                        },
+                        _ => 0.8,
+                    };
+                    if !view.in_plan_range("Furniture", z0, z0 + h) {
+                        continue;
+                    }
+                }
                 let (Some(x), Some(y), Some(angle)) = (eff_num(e, "x"), eff_num(e, "y"), eff_num(e, "angle")) else {
                     continue;
                 };
@@ -384,6 +837,13 @@ fn collect_plan_symbols_with(
             "Opening" => {
                 let Some(Value::Ref(host_id)) = e.props.get("host") else { continue };
                 let Some(host) = get(*host_id).filter(|h| h.kind == "Wall") else { continue };
+                if let Some(le) = level_elev(&host) {
+                    let z0 = le + eff_num(&host, "base_offset").unwrap_or(0.0);
+                    let wh = eff_num(&host, "height").unwrap_or(3.0);
+                    if !view.in_plan_range("Wall", z0, z0 + wh) {
+                        continue;
+                    }
+                }
                 let (Some(x1), Some(y1), Some(x2), Some(y2)) =
                     (eff_num(&host, "x1"), eff_num(&host, "y1"), eff_num(&host, "x2"), eff_num(&host, "y2"))
                 else {
@@ -513,35 +973,95 @@ fn template_symbol(tpl: &str, w: f64, d: f64, xform: impl Fn(f64, f64) -> P2, ou
     }
 }
 
-/// What one element contributes to a view: in a plan or section its cut (region and hatch), the
-/// rings of its section (slivers included, they still hide coincident projected edges) and the
-/// part beyond the cut plane; in an elevation the whole solid.
+/// One cut region of an element (e.g. a single `WallType` layer) with its hatch lines and pattern.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CutRegion {
+    pub rings: Vec<Vec<P2>>,
+    pub hatch: Vec<[P2; 2]>,
+    pub pattern: String,
+}
+
+/// What one element contributes to a view: in a plan or section its cut regions (one per wall
+/// layer for multi-layer walls) and hatches, the rings of its section (slivers included, they still
+/// hide coincident projected edges) and the part within the depth slab beyond the cut plane; in an
+/// elevation the solid clipped to the optional depth slab.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Cut {
     /// The id (`_name`) of the element.
     pub entity: String,
-    /// The CUT region and its HATCH lines, when the section has area.
-    pub region: Option<(Vec<Vec<P2>>, Vec<[P2; 2]>)>,
+    /// The CUT regions and their HATCH lines & patterns, when the section has area.
+    pub regions: Vec<CutRegion>,
     /// Every ring of the section, projected (the CUT outlines PROJECTION/HIDDEN edges must not
     /// repeat).
     pub rings: Vec<Vec<P2>>,
-    /// The part of the solid beyond the cut plane, capped (the whole solid in an elevation).
+    /// The part of the solid within the view depth slab beyond the cut plane, capped.
     pub far: Option<Solid>,
 }
 
 /// The contribution of one element's solid to `view`; `None` when it has none (an empty mesh, or
-/// a solid entirely on the viewer's side of the cut plane), so that a drawing composed of the
-/// `Some` parts equals one composed of every element.
+/// a solid entirely outside the view's depth slab).
 pub fn element_cut(view: &View, entity: &str, mesh: &Mesh, solid: &Solid) -> Option<Cut> {
+    element_cut_with_layers(view, entity, "", mesh, solid, view.far_depth(None), None, "ansi31")
+}
+
+/// Full element cut computation with discipline filtering, bounded far depth, and optional
+/// per-layer solids (for cut walls).
+#[allow(clippy::too_many_arguments)]
+pub fn element_cut_with_layers(
+    view: &ViewSpec,
+    entity: &str,
+    kind: &str,
+    mesh: &Mesh,
+    solid: &Solid,
+    far_depth: Option<f64>,
+    layers: Option<&[(String, &Mesh)]>,
+    default_pattern: &str,
+) -> Option<Cut> {
     if mesh.triangles.is_empty() {
         return None;
+    }
+    if !kind.is_empty() && !view.allows_kind(kind) {
+        return None;
+    }
+    if let Some((lo, hi)) = mesh.bounds() {
+        if !view.in_plan_range(kind, lo.z, hi.z) {
+            return None;
+        }
     }
     let ortho = view.ortho();
     let [f, r, v] = frame(&ortho);
     let proj = |p: Point3| -> P2 { [p.to_vec().dot(r), p.to_vec().dot(v)] };
-    let Some(c) = view.cut_depth() else {
-        return Some(Cut { entity: entity.to_string(), region: None, rings: Vec::new(), far: Some(solid.clone()) });
+    let mesh_depth_range = |m: &Mesh| -> (f64, f64) {
+        let (mut mn, mut mx) = (f64::INFINITY, f64::NEG_INFINITY);
+        for p in &m.positions {
+            let d = p.to_vec().dot(f);
+            mn = mn.min(d);
+            mx = mx.max(d);
+        }
+        (mn, mx)
     };
+    let (min_d, max_d) = mesh_depth_range(mesh);
+    if let Some(cf) = far_depth {
+        if min_d > cf + 1e-6 {
+            return None;
+        }
+    }
+
+    let Some(c) = view.cut_depth() else {
+        // Elevation: no cut plane, optional far clip plane.
+        let far = if let Some(cf) = far_depth {
+            let far_cap = if max_d > cf + 1e-6 {
+                section(solid, &Plane3 { normal: f, offset: cf })
+            } else {
+                Vec::new()
+            };
+            clip::clip_slab(mesh, f, None, Some(cf), &[], &far_cap)
+        } else {
+            Some(solid.clone())
+        };
+        return far.map(|far| Cut { entity: entity.to_string(), regions: Vec::new(), rings: Vec::new(), far: Some(far) });
+    };
+
     // The plane with its normal towards the viewer: section outer loops are then
     // counter-clockwise about the outward normal of the far part's cap.
     let (c, shift) = cut_depth_for(mesh, f, c);
@@ -566,29 +1086,86 @@ pub fn element_cut(view: &View, entity: &str, mesh: &Mesh, solid: &Solid) -> Opt
         area += a;
         rings.extend(rs);
     }
-    let region = if area > 1e-12 && !rings.is_empty() { Some((rings.clone(), hatch_lines(&rings, HATCH_SPACING))) } else { None };
+
+    let mut regions: Vec<CutRegion> = Vec::new();
+    if area > 1e-12 && !rings.is_empty() {
+        if let Some(wall_layers) = layers.filter(|ls| !ls.is_empty()) {
+            for (pat, lmesh) in wall_layers {
+                if lmesh.triangles.is_empty() {
+                    continue;
+                }
+                let lsolid = lmesh.to_solid();
+                let lpolys = section(&lsolid, &plane);
+                let mut lrings: Vec<Vec<P2>> = Vec::new();
+                let mut larea = 0.0;
+                for lp in &lpolys {
+                    let rs = to_rings(lp);
+                    let a = lp.area(-f).abs();
+                    let perimeter: f64 = rs.iter().map(|r| ring_length(r)).sum();
+                    if shift > 0.0 && a < 10.0 * shift * perimeter {
+                        continue;
+                    }
+                    larea += a;
+                    lrings.extend(rs);
+                }
+                if larea > 1e-12 && !lrings.is_empty() {
+                    let hatch = hatch_lines_for_pattern(&lrings, HATCH_SPACING, pat);
+                    all_rings.extend(lrings.iter().cloned());
+                    regions.push(CutRegion { rings: lrings, hatch, pattern: pat.clone() });
+                }
+            }
+        }
+        if regions.is_empty() {
+            let hatch = hatch_lines_for_pattern(&rings, HATCH_SPACING, default_pattern);
+            regions.push(CutRegion { rings: rings.clone(), hatch, pattern: default_pattern.to_string() });
+        }
+    }
     all_rings.extend(rings);
-    let far = clip::clip_far(mesh, f, c, &polys);
-    if region.is_none() && all_rings.is_empty() && far.is_none() {
+
+    let far_cap = match far_depth {
+        Some(cf) if max_d > cf + 1e-6 && min_d <= cf + 1e-6 => section(solid, &Plane3 { normal: f, offset: cf }),
+        _ => Vec::new(),
+    };
+    let far = clip::clip_slab(mesh, f, Some(c), far_depth, &polys, &far_cap);
+    if regions.is_empty() && all_rings.is_empty() && far.is_none() {
         return None;
     }
-    Some(Cut { entity: entity.to_string(), region, rings: all_rings, far })
+    Some(Cut { entity: entity.to_string(), regions, rings: all_rings, far })
 }
 
 /// Assembles the drawing of `view` from its elements' contributions (in element order: by name
-/// then id) and its dimension items: CUT and HATCH per part, then the visible and hidden edges of
-/// the hidden-line removal over the far parts, then the dimensions.
+/// then id) and its dimension items: CUT and HATCH per part, then the visible (and optionally
+/// hidden) edges of the hidden-line removal over the far parts, then the dimensions.
 pub fn compose(view: &View, parts: &[Rc<Cut>], dims: Vec<Item>) -> Drawing {
     let ortho = view.ortho();
-    let mut drawing = Drawing { view: view.text.clone(), items: Vec::new(), symbols: Vec::new() };
+    let mut drawing = Drawing {
+        view: view.text.clone(),
+        items: Vec::new(),
+        symbols: Vec::new(),
+        hatch_regions: Vec::new(),
+        scale: view.paper_scale(),
+    };
     let mut scene: Vec<(&str, &Solid)> = Vec::new();
     let mut cut_rings: Vec<&Vec<P2>> = Vec::new();
     for part in parts {
-        if let Some((rings, hatch)) = &part.region {
-            drawing.items.push(Item { layer: Layer::Cut, entity: part.entity.clone(), shape: Shape::Region(rings.clone()) });
-            if !hatch.is_empty() {
-                drawing.items.push(Item { layer: Layer::Hatch, entity: part.entity.clone(), shape: Shape::Lines(hatch.clone()) });
+        for reg in &part.regions {
+            drawing.items.push(Item {
+                layer: Layer::Cut,
+                entity: part.entity.clone(),
+                shape: Shape::Region(reg.rings.clone()),
+            });
+            if !reg.hatch.is_empty() {
+                drawing.items.push(Item {
+                    layer: Layer::Hatch,
+                    entity: part.entity.clone(),
+                    shape: Shape::Lines(reg.hatch.clone()),
+                });
             }
+            drawing.hatch_regions.push(HatchRegion {
+                entity: part.entity.clone(),
+                pattern: reg.pattern.clone(),
+                rings: reg.rings.clone(),
+            });
         }
         cut_rings.extend(part.rings.iter());
         if let Some(s) = &part.far {
@@ -598,7 +1175,13 @@ pub fn compose(view: &View, parts: &[Rc<Cut>], dims: Vec<Item>) -> Drawing {
 
     let bodies: Vec<Solid> = scene.iter().map(|(_, s)| (*s).clone()).collect();
     let res = hlr(&bodies, &ortho);
-    for (layer, segs) in [(Layer::Projection, &res.visible), (Layer::Hidden, &res.hidden)] {
+    let include_hidden = view.effective_hidden();
+    let passes = if include_hidden {
+        vec![(Layer::Projection, &res.visible), (Layer::Hidden, &res.hidden)]
+    } else {
+        vec![(Layer::Projection, &res.visible)]
+    };
+    for (layer, segs) in passes {
         let mut per: Vec<Vec<[P2; 2]>> = vec![Vec::new(); scene.len()];
         // Edges at different depths can project onto the same segment: drawn once per layer.
         let mut seen = std::collections::HashSet::new();
@@ -664,17 +1247,49 @@ impl Query for ViewGeometry {
     }
 }
 
-/// What one element contributes to one view ([`element_cut`]); reads the view's geometry and
-/// that element's solid only, so an edit elsewhere never reaches it, and an edit to the element
-/// that leaves its contribution unchanged (still nothing, typically) stops here.
+/// What one element contributes to one view ([`element_cut_with_layers`]); reads the view's
+/// geometry and that element's solid (plus lazy [`WallLayers`] for cut walls) only, so an edit
+/// elsewhere never reaches it, and an edit to the element that leaves its contribution unchanged
+/// stops here.
 pub struct ElementCut;
 impl Query for ElementCut {
     type Key = (String, EntityId);
     type Value = Option<Rc<Cut>>;
-    fn execute(db: &Db, (view, id): &(String, EntityId)) -> Self::Value {
-        let view = db.get::<ViewGeometry>(view).as_ref().clone()?;
+    fn execute(db: &Db, (view_str, id): &(String, EntityId)) -> Self::Value {
+        let view = db.get::<ViewGeometry>(view_str).as_ref().clone()?;
         let built = db.get::<ElementSolid>(id).as_ref().clone()?;
-        element_cut(&view, &built.name, &built.mesh, built.solid()).map(Rc::new)
+        let cx = Cx { db };
+        let rec = cx.get(*id);
+        let kind = rec.as_ref().map(|e| e.kind.as_str()).unwrap_or(&built.kind);
+        let default_pat = element_default_hatch(rec.as_deref(), |rid| cx.get(rid));
+        let wall_layers_data = if view.cut_depth().is_some() && kind == "Wall" {
+            db.get::<WallLayers>(id).as_ref().clone()
+        } else {
+            None
+        };
+        let layer_refs: Option<Vec<(String, &Mesh)>> = wall_layers_data.as_ref().map(|ls| {
+            ls.iter()
+                .map(|l| {
+                    let pat = if !l.material.hatch_pattern.trim().is_empty() && l.material.hatch_pattern != "ansi31" {
+                        normalize_hatch_pattern(&l.material.hatch_pattern).to_string()
+                    } else {
+                        material_hatch_from_entity(l.material_id.and_then(|mid| cx.get(mid)).as_deref(), &l.material.name)
+                    };
+                    (pat, &l.mesh)
+                })
+                .collect()
+        });
+        element_cut_with_layers(
+            &view,
+            &built.name,
+            kind,
+            &built.mesh,
+            built.solid(),
+            view.far_depth(None),
+            layer_refs.as_deref(),
+            &default_pat,
+        )
+        .map(Rc::new)
     }
 }
 
@@ -691,7 +1306,7 @@ impl Query for ViewQuery {
         let parts: Vec<Rc<Cut>> =
             elem_ids.iter().filter_map(|(_, id)| db.get::<ElementCut>(&(text.clone(), *id)).as_ref().clone()).collect();
         let cx = Cx { db };
-        let dim_ids = db.input::<DimensionsForInput>(text).unwrap_or_default();
+        let dim_ids = db.input::<DimensionsForInput>(&view.text).unwrap_or_default();
         let dims = dimension_items(&view, dim_ids.iter().copied(), |id| cx.get(id));
         let mut drawing = compose(&view, &parts, dims);
         if matches!(view.kind, ViewKind::Plan { .. }) {
@@ -699,10 +1314,10 @@ impl Query for ViewQuery {
             let mut ents: Vec<Rc<Entity>> = solid_ids
                 .iter()
                 .filter_map(|(_, id)| cx.get(*id))
-                .filter(|e| e.kind == "Furniture" || e.kind == "Opening")
+                .filter(|e| (e.kind == "Furniture" || e.kind == "Opening") && view.allows_kind(&e.kind))
                 .collect();
             ents.sort_by(|a, b| entity_name(a).cmp(&entity_name(b)).then_with(|| a.id.cmp(&b.id)));
-            drawing.symbols = collect_plan_symbols_with(&ents, |id| cx.get(id));
+            drawing.symbols = collect_plan_symbols_with(&view, &ents, |id| cx.get(id));
         }
         Some(Rc::new(drawing))
     }
@@ -801,40 +1416,72 @@ pub fn inside(rings: &[Vec<P2>], p: P2) -> bool {
 /// origin so neighbouring regions line up). A region too small for one line at that spacing gets
 /// lines at a quarter of its own width instead, so every region with area is hatched.
 pub fn hatch_lines(rings: &[Vec<P2>], spacing: f64) -> Vec<[P2; 2]> {
-    let h = std::f64::consts::FRAC_1_SQRT_2;
-    let n = [-h, h];
-    let t = [h, h];
+    hatch_lines_at_angle(rings, spacing, std::f64::consts::FRAC_PI_4, 0.0)
+}
+
+/// Hatch lines at `angle_rad` clipped to the even-odd region of `rings`, `spacing` apart,
+/// shifted by `anchor`.
+fn hatch_lines_at_angle(rings: &[Vec<P2>], spacing: f64, angle_rad: f64, anchor: f64) -> Vec<[P2; 2]> {
+    let (s, c) = angle_rad.sin_cos();
+    let n = [-s, c];
+    let t = [c, s];
     let dot = |a: P2, b: P2| a[0] * b[0] + a[1] * b[1];
     let (mut smin, mut smax) = (f64::INFINITY, f64::NEG_INFINITY);
     for p in rings.iter().flatten() {
-        let s = dot(*p, n);
-        smin = smin.min(s);
-        smax = smax.max(s);
+        let proj = dot(*p, n);
+        smin = smin.min(proj);
+        smax = smax.max(proj);
     }
     if !(smax > smin) {
         return Vec::new();
     }
-    let lines = |anchor: f64, sp: f64| -> Vec<[P2; 2]> {
+    let lines = |anch: f64, sp: f64| -> Vec<[P2; 2]> {
         let mut out = Vec::new();
-        let mut k = ((smin - anchor) / sp).ceil();
+        let mut k = ((smin - anch) / sp).ceil();
         loop {
-            let s = anchor + k * sp;
-            if s >= smax {
+            let v = anch + k * sp;
+            if v >= smax {
                 break;
             }
-            if s > smin {
-                out.extend(clip_line(rings, n, t, s));
+            if v > smin {
+                out.extend(clip_line(rings, n, t, v));
             }
             k += 1.0;
         }
         out
     };
-    let out = if (smax - smin) / spacing < 1e5 { lines(0.0, spacing) } else { Vec::new() };
+    let out = if (smax - smin) / spacing < 1e5 { lines(anchor, spacing) } else { Vec::new() };
     if !out.is_empty() {
         return out;
     }
     let sp = (smax - smin) / 4.0;
     lines(smin + sp / 2.0, sp)
+}
+
+/// Pattern-aware hatch lines clipped strictly inside `rings`.
+pub fn hatch_lines_for_pattern(rings: &[Vec<P2>], spacing: f64, pattern: &str) -> Vec<[P2; 2]> {
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_4};
+    match normalize_hatch_pattern(pattern) {
+        "concrete" => {
+            let mut out = hatch_lines_at_angle(rings, spacing, FRAC_PI_4, 0.0);
+            out.extend(hatch_lines_at_angle(rings, spacing * 1.5, -FRAC_PI_4, 0.0));
+            out
+        }
+        "insulation" => {
+            let mut out = hatch_lines_at_angle(rings, spacing, 0.0, 0.0);
+            out.extend(hatch_lines_at_angle(rings, spacing, FRAC_PI_2, 0.0));
+            out
+        }
+        "brick" | "steel" => {
+            let mut out = hatch_lines_at_angle(rings, spacing, FRAC_PI_4, 0.0);
+            out.extend(hatch_lines_at_angle(rings, spacing, FRAC_PI_4, spacing * 0.25));
+            out
+        }
+        "wood" => hatch_lines_at_angle(rings, spacing * 0.75, 0.0, 0.0),
+        "glass" => hatch_lines_at_angle(rings, spacing, FRAC_PI_3, 0.0),
+        "solid" => hatch_lines_at_angle(rings, spacing * 0.5, FRAC_PI_4, 0.0),
+        _ => hatch_lines(rings, spacing),
+    }
 }
 
 /// The pieces of the line `n·p = s` (direction `t`) inside the even-odd region of `rings`.

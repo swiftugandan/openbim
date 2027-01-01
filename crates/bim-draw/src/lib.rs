@@ -15,7 +15,10 @@ pub mod sheet;
 
 use std::rc::Rc;
 
-pub use bim_model::drawing::{draw, hatch_lines, inside, Drawing, Item, Layer, Shape, View, ViewError, ViewKind, P2, SCALE};
+pub use bim_model::drawing::{
+    draw, hatch_lines, hatch_lines_for_pattern, inside, normalize_hatch_pattern, parse_disciplines, parse_scale_denom,
+    Drawing, HatchRegion, Item, Layer, Shape, View, ViewError, ViewKind, ViewSpec, P2, SCALE,
+};
 pub(crate) use bim_model::drawing::HATCH_SPACING;
 
 /// The paper frame shared by the writers ([`bim_model::drawing::paper`]).

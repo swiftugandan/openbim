@@ -142,16 +142,18 @@ def main():
     # plan or section on the far side of the cut plane (what the cut removes is not drawn).
     scene = views.Scene(solids, v)
     proj = [it for it in by_layer["PROJECTION"] if it.tag != "text"]
-    if not proj:
+    hidden_items = [it for it in by_layer["HIDDEN"] if it.tag != "text"]
+    if v["kind"] != "plan" and not proj:
         fail(f"{tag} nothing on PROJECTION")
     exact = v["kind"] == "elevation"
+    hidden_on = "hidden=on" in view
     if v["kind"] == "plan":
         cut_depth = -v["z"]                                  # depth = p . f with f = (0, 0, -1)
     elif v["kind"] == "section":
         cut_depth = float(np.r_[v["p0"], 0.0] @ v["f"])      # the plane through p0, normal f
     else:
         cut_depth = None
-    for it in proj + [x for x in by_layer["HIDDEN"] if x.tag != "text"]:
+    for it in proj + hidden_items:
         for a, b in it.segments():
             (a, b) = to_model([a, b])
             a, b = np.array(a), np.array(b)
@@ -174,7 +176,11 @@ def main():
                     if it.layer == "HIDDEN" and not any(x is not True for x in vis):
                         fail(f"{tag} HIDDEN stroke at {q.round(4)} draws a visible edge")
     if exact:
-        # Completeness: every unambiguous edge point is drawn on the layer of its visibility.
+        # v2 spec/cli.md: architectural elevations default to hidden=off (no X-ray interior lines).
+        if not hidden_on and hidden_items:
+            fail(f"{tag} default arch elevation (hidden=off) emitted {len(hidden_items)} HIDDEN elements")
+        # Completeness: every unambiguous visible edge point is drawn on PROJECTION (and hidden
+        # edges on HIDDEN when hidden=on).
         segs = {L: [] for L in ("PROJECTION", "HIDDEN")}
         for L in segs:
             for it in by_layer[L]:
@@ -191,7 +197,10 @@ def main():
                 vis = {scene.visible(j, tt) for j, tt in m}
                 if len(vis) != 1 or None in vis:
                     continue
-                L = "PROJECTION" if vis.pop() else "HIDDEN"
+                is_vis = vis.pop()
+                if not is_vis and not hidden_on:
+                    continue
+                L = "PROJECTION" if is_vis else "HIDDEN"
                 if lines[L].distance(Point(q)) > TOL:
                     fail(f"{tag} edge of {eid} at {q.round(4)} should be drawn on {L}")
 

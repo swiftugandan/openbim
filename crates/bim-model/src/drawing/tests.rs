@@ -207,20 +207,25 @@ fn plan_of_a_column_room_shows_what_lies_below() {
 
 #[test]
 fn elevation_has_visible_and_hidden_edges() {
-    // The column moved behind the wall (seen from the south): the wall is visible, the column's
-    // edges below the wall top are hidden; seen from the north the column is in front.
+    // The column moved behind the wall (seen from the south): default arch elevation hides
+    // occluded edges (hidden=off); with hidden=on, the column's edges below the wall top appear
+    // on HIDDEN; seen from the north the column is in front.
     let mut b = sample();
     b.set("C", "x", n(2.0));
     b.set("C", "top", r("L1"));
     b.add("L3", "Level", &[("elevation", n(5.0))]);
     b.set("C", "top", r("L3"));
     let model = Model::compile(&b.0);
-    let d = draw(&b.0, &model, &View::parse(&b.0, "elevation:s").unwrap());
-    assert!(d.items.iter().any(|i| i.layer == Layer::Projection && i.entity == "W"));
-    assert!(d.items.iter().any(|i| i.layer == Layer::Hidden && i.entity == "C"));
-    assert!(d.items.iter().any(|i| i.layer == Layer::Projection && i.entity == "C"));
-    let d = draw(&b.0, &model, &View::parse(&b.0, "elevation:n").unwrap());
-    assert!(d.items.iter().all(|i| !(i.layer == Layer::Hidden && i.entity == "C")));
+    let d_off = draw(&b.0, &model, &View::parse(&b.0, "elevation:s").unwrap());
+    assert!(d_off.items.iter().any(|i| i.layer == Layer::Projection && i.entity == "W"));
+    assert!(d_off.items.iter().all(|i| i.layer != Layer::Hidden));
+    assert!(d_off.items.iter().any(|i| i.layer == Layer::Projection && i.entity == "C"));
+    let d_on = draw(&b.0, &model, &View::parse(&b.0, "elevation:s;hidden=on").unwrap());
+    assert!(d_on.items.iter().any(|i| i.layer == Layer::Projection && i.entity == "W"));
+    assert!(d_on.items.iter().any(|i| i.layer == Layer::Hidden && i.entity == "C"));
+    assert!(d_on.items.iter().any(|i| i.layer == Layer::Projection && i.entity == "C"));
+    let d_n = draw(&b.0, &model, &View::parse(&b.0, "elevation:n;hidden=on").unwrap());
+    assert!(d_n.items.iter().all(|i| !(i.layer == Layer::Hidden && i.entity == "C")));
 }
 
 #[test]
@@ -285,3 +290,70 @@ fn faces_in_the_cut_plane_are_beyond_it() {
     assert!(d.items.iter().all(|i| !(i.layer == Layer::Cut && i.entity == "W")));
     assert!(d.items.iter().any(|i| i.layer == Layer::Projection && i.entity == "W"));
 }
+
+#[test]
+fn viewspec_bounded_depth_discipline_overhead_and_per_layer_hatches() {
+    let mut b = B(Document::new());
+    b.add("L0", "Level", &[("elevation", n(0.0))]);
+    b.add("L1", "Level", &[("elevation", n(3.0))]);
+    b.add("M_BRICK", "Material", &[("name", Value::Text("brick".into())), ("hatch_pattern", Value::Text("brick".into()))]);
+    b.add("M_INS", "Material", &[("name", Value::Text("insulation".into())), ("hatch_pattern", Value::Text("insulation".into()))]);
+    b.add("M_CONC", "Material", &[("name", Value::Text("concrete".into())), ("hatch_pattern", Value::Text("concrete".into()))]);
+    b.add("WT", "WallType", &[
+        ("layer_thickness", Value::List(vec![n(0.1), n(0.12), n(0.15)])),
+        ("layer_material", Value::List(vec![r("M_BRICK"), r("M_INS"), r("M_CONC")])),
+    ]);
+    b.add("W0", "Wall", &[
+        ("level", r("L0")), ("type", r("WT")),
+        ("x1", n(0.0)), ("y1", n(0.0)), ("x2", n(6.0)), ("y2", n(0.0)), ("height", n(3.0)),
+    ]);
+    b.add("W0_INT", "Wall", &[
+        ("level", r("L0")), ("type", r("WT")),
+        ("x1", n(1.0)), ("y1", n(3.0)), ("x2", n(5.0)), ("y2", n(3.0)), ("height", n(2.5)),
+    ]);
+    b.add("W1", "Wall", &[
+        ("level", r("L1")), ("type", r("WT")),
+        ("x1", n(0.0)), ("y1", n(0.0)), ("x2", n(6.0)), ("y2", n(0.0)), ("height", n(3.0)),
+    ]);
+    b.add("COL0", "Column", &[
+        ("x", n(3.0)), ("y", n(1.5)), ("base", r("L0")), ("top", r("L1")),
+        ("section_b", n(0.4)), ("section_h", n(0.4)),
+    ]);
+    let model = Model::compile(&b.0);
+
+    // 1. Bounded upper-floor plan: zero downstairs bleed-through.
+    let v_l1 = ViewSpec::parse(&b.0, "plan:L1@1.2").unwrap();
+    let d_l1 = draw(&b.0, &model, &v_l1);
+    assert!(d_l1.items.iter().all(|i| i.entity != "W0" && i.entity != "W0_INT" && i.entity != "COL0"));
+    assert!(d_l1.items.iter().any(|i| i.entity == "W1" && i.layer == Layer::Cut));
+
+    // 2. Per-layer wall hatches: 3-layer wall W1 produces 3 HatchRegions with 3 distinct patterns.
+    let w1_hatches: Vec<&str> = d_l1.hatch_regions.iter().filter(|h| h.entity == "W1").map(|h| h.pattern.as_str()).collect();
+    assert_eq!(w1_hatches, ["brick", "insulation", "concrete"]);
+
+    // 3. Underlay on upper-floor plan draws downstairs geometry on HIDDEN.
+    let v_under = ViewSpec::parse(&b.0, "plan:L1@1.2;underlay=L0").unwrap();
+    let d_under = draw(&b.0, &model, &v_under);
+    assert!(d_under.items.iter().any(|i| i.layer == Layer::Hidden && i.entity == "W0_INT"));
+
+    // 4. Overhead on lower-floor plan draws upper-floor W1 on HIDDEN.
+    let v_over = ViewSpec::parse(&b.0, "plan:L0@1.2;overhead=on").unwrap();
+    let d_over = draw(&b.0, &model, &v_over);
+    assert!(d_over.items.iter().any(|i| i.layer == Layer::Hidden && i.entity == "W1"));
+
+    // 5. Discipline filter excludes structural COL0 when discipline=arch, and struct elevation defaults hidden=on.
+    let v_arch = ViewSpec::parse(&b.0, "plan:L0@1.2;discipline=arch").unwrap();
+    let d_arch = draw(&b.0, &model, &v_arch);
+    assert!(d_arch.items.iter().all(|i| i.entity != "COL0"));
+    let v_struct_elev = ViewSpec::parse(&b.0, "elevation:s;discipline=struct").unwrap();
+    assert!(v_struct_elev.effective_hidden());
+    let v_arch_elev = ViewSpec::parse(&b.0, "elevation:s").unwrap();
+    assert!(!v_arch_elev.effective_hidden());
+
+    // 6. Section depth clipping excludes W0_INT at y=3.0 when depth=1.5 from y=-0.5.
+    let v_sec = ViewSpec::parse(&b.0, "section:-1,-0.5,7,-0.5;depth=1.5").unwrap();
+    let d_sec = draw(&b.0, &model, &v_sec);
+    assert!(d_sec.items.iter().all(|i| i.entity != "W0_INT"));
+    assert!(d_sec.items.iter().any(|i| i.entity == "W0"));
+}
+

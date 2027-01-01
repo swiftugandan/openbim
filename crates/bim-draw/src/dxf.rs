@@ -371,19 +371,46 @@ pub(crate) fn closed_polyline(o: &mut Out, fx: &Fixed, layer: Layer, entity: &st
 
 fn entities(o: &mut Out, fx: &Fixed, frame: &Frame, drawing: &Drawing) {
     let up = |p: P2| frame.up(p);
-    // The cut region of every cut entity, for its HATCH: rings in item order.
+    // When `drawing.hatch_regions` is populated (every `draw()` call), emit one HATCH per
+    // region/layer carrying that layer's material hatch pattern. Otherwise (legacy/manual
+    // `Drawing` structs in unit tests), fall back to one `_USER` HATCH per cut entity.
+    let use_regions = !drawing.hatch_regions.is_empty();
+    let mut hatched_entities: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     let mut cut: BTreeMap<&str, Vec<Vec<P2>>> = BTreeMap::new();
-    for it in &drawing.items {
-        if let (Layer::Cut, Shape::Region(rings)) = (it.layer, &it.shape) {
-            let rings = rings.iter().filter(|r| r.len() >= 3).map(|r| r.iter().map(|&p| up(p)).collect());
-            cut.entry(it.entity.as_str()).or_default().extend(rings);
+    if use_regions {
+        for hr in &drawing.hatch_regions {
+            if hr.rings.iter().any(|r| r.len() >= 3) {
+                hatched_entities.insert(hr.entity.as_str());
+            }
+        }
+    } else {
+        for it in &drawing.items {
+            if let (Layer::Cut, Shape::Region(rings)) = (it.layer, &it.shape) {
+                let rings = rings.iter().filter(|r| r.len() >= 3).map(|r| r.iter().map(|&p| up(p)).collect());
+                cut.entry(it.entity.as_str()).or_default().extend(rings);
+            }
+        }
+        for (entity, rings) in &cut {
+            if !rings.is_empty() {
+                hatched_entities.insert(*entity);
+            }
         }
     }
     for layer in Layer::ALL {
         if layer == Layer::Hatch {
-            for (entity, rings) in &cut {
-                if !rings.is_empty() {
-                    hatch(o, fx, frame, entity, rings);
+            if use_regions {
+                for hr in &drawing.hatch_regions {
+                    let rings: Vec<Vec<P2>> =
+                        hr.rings.iter().filter(|r| r.len() >= 3).map(|r| r.iter().map(|&p| up(p)).collect()).collect();
+                    if !rings.is_empty() {
+                        patterned_hatch(o, fx, &hr.entity, &hr.pattern, &rings);
+                    }
+                }
+            } else {
+                for (entity, rings) in &cut {
+                    if !rings.is_empty() {
+                        hatch(o, fx, frame, entity, rings);
+                    }
                 }
             }
         }
@@ -396,7 +423,7 @@ fn entities(o: &mut Out, fx: &Fixed, frame: &Frame, drawing: &Drawing) {
                     }
                 }
                 // The HATCH entity of a cut entity carries its hatch pattern.
-                Shape::Lines(_) if layer == Layer::Hatch && cut.get(it.entity.as_str()).is_some_and(|r| !r.is_empty()) => {}
+                Shape::Lines(_) if layer == Layer::Hatch && hatched_entities.contains(it.entity.as_str()) => {}
                 Shape::Lines(segs) => {
                     for seg in segs {
                         line(o, fx, layer, &it.entity, up(seg[0]), up(seg[1]));
@@ -422,6 +449,95 @@ fn entities(o: &mut Out, fx: &Fixed, frame: &Frame, drawing: &Drawing) {
             }
         }
     }
+}
+
+/// DXF pattern metadata: `(pattern_name, is_solid, pattern_lines)` where each line is
+/// `(angle_deg, base_xy, offset_xy, dashes)`.
+fn dxf_pattern_spec(pattern: &str) -> (&'static str, bool, &'static [(f64, [f64; 2], [f64; 2], &'static [f64])]) {
+    match crate::normalize_hatch_pattern(pattern) {
+        "solid" => ("SOLID", true, &[]),
+        "brick" => (
+            "BRICK",
+            false,
+            &[
+                (45.0, [0.0, 0.0], [-2.2450640303, 2.2450640303], &[]),
+                (45.0, [0.75, 0.0], [-2.2450640303, 2.2450640303], &[]),
+            ],
+        ),
+        "insulation" => (
+            "INSUL",
+            false,
+            &[
+                (0.0, [0.0, 0.0], [0.0, 9.525], &[]),
+                (0.0, [0.0, 3.175], [0.0, 9.525], &[3.175, -3.175]),
+                (0.0, [0.0, 6.35], [0.0, 9.525], &[3.175, -3.175]),
+            ],
+        ),
+        "concrete" => (
+            "CONC_PRECAST",
+            false,
+            &[
+                (45.0, [0.0, 0.0], [-2.6940768363, 2.6940768363], &[]),
+                (-45.0, [0.0, 0.0], [5.3881536726, 5.3881536726], &[]),
+            ],
+        ),
+        "wood" => ("WOOD", false, &[(0.0, [0.0, 0.0], [0.0, 1.5], &[])]),
+        "glass" => ("GLASS", false, &[(60.0, [0.0, 0.0], [-1.5, 2.5980762114], &[])]),
+        "steel" => (
+            "ANSI32",
+            false,
+            &[
+                (45.0, [0.0, 0.0], [-2.2450640303, 2.2450640303], &[]),
+                (45.0, [0.5, 0.0], [-2.2450640303, 2.2450640303], &[]),
+            ],
+        ),
+        _ => ("ANSI31", false, &[(45.0, [0.0, 0.0], [-2.2450640303, 2.2450640303], &[])]),
+    }
+}
+
+/// A predefined-pattern HATCH filling `rings` (odd parity) on `Layer::Hatch`.
+fn patterned_hatch(o: &mut Out, fx: &Fixed, entity: &str, pattern: &str, rings: &[Vec<P2>]) {
+    let (dxf_name, is_solid, lines) = dxf_pattern_spec(pattern);
+    entity_head(o, fx, "HATCH", Layer::Hatch, "AcDbHatch");
+    o.point(10, [0.0, 0.0]);
+    o.f(210, 0.0);
+    o.f(220, 0.0);
+    o.f(230, 1.0);
+    o.g(2, dxf_name);
+    o.g(70, if is_solid { 1 } else { 0 });
+    o.g(71, 0); // not associative
+    o.g(91, rings.len());
+    for (i, ring) in rings.iter().enumerate() {
+        o.g(92, if i == 0 { 2 | 1 } else { 2 });
+        o.g(72, 0);
+        o.g(73, 1);
+        o.g(93, ring.len());
+        for &p in ring {
+            o.xy(10, p);
+        }
+        o.g(97, 0);
+    }
+    o.g(75, 0); // odd parity
+    o.g(76, 1); // predefined pattern
+    if !is_solid {
+        o.f(52, 0.0);
+        o.f(41, 1.0);
+        o.g(77, 0);
+        o.g(78, lines.len());
+        for &(angle, base, off, dashes) in lines {
+            o.f(53, angle);
+            o.g(43, format_args!("{:.10}", base[0]));
+            o.g(44, format_args!("{:.10}", base[1]));
+            o.g(45, format_args!("{:.10}", off[0]));
+            o.g(46, format_args!("{:.10}", off[1]));
+            o.g(79, dashes.len());
+            for &d in dashes {
+                o.g(49, format_args!("{:.10}", d));
+            }
+        }
+    }
+    o.g(98, 0);
+    xdata(o, entity);
 }
 
 /// A HATCH of 45° lines filling the rings (odd parity) on HATCH.
@@ -582,7 +698,7 @@ mod tests {
                 Item { layer: Layer::Cut, entity: "W".into(), shape: Shape::Region(vec![sq(0.0, 0.0, 4.0), sq(1.0, 1.0, 1.0)]) },
                 Item { layer: Layer::Dimension, entity: "D".into(), shape: Shape::Dimension { a: [0.0, 0.0], b: [4.0, 0.0], text: "4000".into() } },
             ],
-            symbols: Vec::new(),
+            ..Drawing::default()
         }
     }
 
@@ -680,7 +796,7 @@ mod tests {
         let s = to_dxf(&Drawing {
             view: "v".into(),
             items: vec![Item { layer: Layer::Projection, entity: id.clone(), shape: Shape::Lines(vec![[[0.0, 0.0], [1.0, 1.0]]]) }],
-            symbols: Vec::new(),
+            ..Drawing::default()
         });
         assert!(groups(&s).contains(&(1000, id.as_str())));
     }

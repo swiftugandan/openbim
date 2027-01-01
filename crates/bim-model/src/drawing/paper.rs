@@ -21,6 +21,8 @@ pub const TICK: f64 = 1.0;
 pub struct Frame {
     lo: P2,
     hi: P2,
+    /// Paper millimetres per model metre (default `SCALE` = 10.0 for 1:100).
+    pub scale: f64,
     /// Sheet width, paper mm.
     pub width: f64,
     /// Sheet height, paper mm.
@@ -31,6 +33,7 @@ impl Frame {
     /// The frame of `drawing`: its bounding box plus [`MARGIN`] (an empty drawing is a
     /// `2·MARGIN` square).
     pub fn of(drawing: &Drawing) -> Frame {
+        let scale = if drawing.scale > 0.0 && drawing.scale.is_finite() { drawing.scale } else { SCALE };
         let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
         let mut grow = |p: P2| {
             for k in 0..2 {
@@ -55,17 +58,23 @@ impl Frame {
             lo = [0.0, 0.0];
             hi = [0.0, 0.0];
         }
-        Frame { lo, hi, width: (hi[0] - lo[0]) * SCALE + 2.0 * MARGIN, height: (hi[1] - lo[1]) * SCALE + 2.0 * MARGIN }
+        Frame {
+            lo,
+            hi,
+            scale,
+            width: (hi[0] - lo[0]) * scale + 2.0 * MARGIN,
+            height: (hi[1] - lo[1]) * scale + 2.0 * MARGIN,
+        }
     }
 
     /// A model point on paper, y down (SVG).
     pub fn down(&self, p: P2) -> P2 {
-        [(p[0] - self.lo[0]) * SCALE + MARGIN, (self.hi[1] - p[1]) * SCALE + MARGIN]
+        [(p[0] - self.lo[0]) * self.scale + MARGIN, (self.hi[1] - p[1]) * self.scale + MARGIN]
     }
 
     /// A model point on paper, y up (DXF, PDF).
     pub fn up(&self, p: P2) -> P2 {
-        [(p[0] - self.lo[0]) * SCALE + MARGIN, (p[1] - self.lo[1]) * SCALE + MARGIN]
+        [(p[0] - self.lo[0]) * self.scale + MARGIN, (p[1] - self.lo[1]) * self.scale + MARGIN]
     }
 }
 
@@ -137,7 +146,7 @@ mod tests {
         let d = Drawing {
             view: "v".into(),
             items: vec![Item { layer: Layer::Cut, entity: "W".into(), shape: Shape::Lines(vec![[[1.0, 2.0], [3.0, 7.0]]]) }],
-            symbols: Vec::new(),
+            ..Drawing::default()
         };
         let f = Frame::of(&d);
         assert_eq!((f.width, f.height), (40.0, 70.0));

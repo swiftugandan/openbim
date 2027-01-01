@@ -69,10 +69,10 @@ impl Parsed<'_> {
 }
 
 /// `bim export <dir> --format gltf|ifc|ifcjson --out <file>` and
-/// `bim export <dir> --format svg|dxf|pdf --view <view> --out <file>`.
+/// `bim export <dir> --format svg|dxf|pdf --view <view> [--depth <m>] [--hidden on|off] [--discipline <list>] [--scale <n>] --out <file>`.
 pub(crate) fn export(args: &[OsString], _out: &mut dyn Write, err: &mut dyn Write) -> Outcome {
-    let form = "export <dir> --format <format> [--view <view>] --out <file>";
-    let p = parse(args, &["--format", "--out", "--view"], form)?;
+    let form = "export <dir> --format <format> [--view <view>] [--depth <m>] [--hidden on|off] [--discipline <list>] [--scale <n>] --out <file>";
+    let p = parse(args, &["--format", "--out", "--view", "--depth", "--hidden", "--discipline", "--scale"], form)?;
     if p.json {
         return Err(CliError::Usage(format!("`bim {form}`: `--json` is not an option of export")));
     }
@@ -86,9 +86,54 @@ pub(crate) fn export(args: &[OsString], _out: &mut dyn Write, err: &mut dyn Writ
     if drawing_format && view.is_none() {
         return Err(CliError::Usage(format!("`bim {form}`: `--view` is required for a drawing format")));
     }
-    if !drawing_format && view.is_some() {
-        return Err(CliError::Usage(format!("`bim {form}`: `--view` applies to drawing formats only")));
+    if !drawing_format {
+        for flag in ["--view", "--depth", "--hidden", "--discipline", "--scale"] {
+            if p.value(flag).is_some() {
+                return Err(CliError::Usage(format!("`bim {form}`: `{flag}` applies to drawing formats only")));
+            }
+        }
     }
+    let depth_opt = match p.value("--depth") {
+        Some(v) => {
+            let s = v.to_str().ok_or_else(|| CliError::Usage(format!("`--depth` is not valid UTF-8")))?;
+            let d = s
+                .parse::<f64>()
+                .ok()
+                .filter(|x| x.is_finite() && *x > 0.0)
+                .ok_or_else(|| CliError::Usage(format!("invalid `--depth {s}`: expected positive finite number")))?;
+            Some(d)
+        }
+        None => None,
+    };
+    let hidden_opt = match p.value("--hidden") {
+        Some(v) => match v.to_str() {
+            Some("on") => Some(true),
+            Some("off") => Some(false),
+            _ => {
+                return Err(CliError::Usage(format!(
+                    "invalid `--hidden {}`: expected `on` or `off`",
+                    v.to_string_lossy()
+                )))
+            }
+        },
+        None => None,
+    };
+    let discipline_opt = match p.value("--discipline") {
+        Some(v) => {
+            let s = v.to_str().ok_or_else(|| CliError::Usage("`--discipline` is not valid UTF-8".into()))?;
+            let ds = bim_draw::parse_disciplines(s).map_err(|m| CliError::Usage(format!("invalid `--discipline`: {m}")))?;
+            Some(ds)
+        }
+        None => None,
+    };
+    let scale_opt = match p.value("--scale") {
+        Some(v) => {
+            let s = v.to_str().ok_or_else(|| CliError::Usage("`--scale` is not valid UTF-8".into()))?;
+            let sc = bim_draw::parse_scale_denom(s).map_err(|m| CliError::Usage(format!("invalid `--scale`: {m}")))?;
+            Some(sc)
+        }
+        None => None,
+    };
     let project = Project::open(Path::new(p.positional[0]))?;
     let bytes = if format == "ifc" {
         let name = Path::new(file).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -103,7 +148,19 @@ pub(crate) fn export(args: &[OsString], _out: &mut dyn Write, err: &mut dyn Writ
             .into_bytes()
     } else if let Some(view) = view {
         let view = view.to_str().ok_or_else(|| CliError::Usage(format!("view `{}` is not valid UTF-8", view.to_string_lossy())))?;
-        let view = bim_draw::View::parse(&project.doc, view).map_err(|e| CliError::Usage(e.to_string()))?;
+        let mut view = bim_draw::View::parse(&project.doc, view).map_err(|e| CliError::Usage(e.to_string()))?;
+        if let Some(d) = depth_opt {
+            view.depth = Some(d);
+        }
+        if let Some(h) = hidden_opt {
+            view.hidden = Some(h);
+        }
+        if let Some(ds) = discipline_opt {
+            view.disciplines = Some(ds);
+        }
+        if let Some(sc) = scale_opt {
+            view.scale_denom = Some(sc);
+        }
         let model = Model::compile_with_kinds(&project.doc, &project.kinds);
         for d in &model.diagnostics {
             let _ = writeln!(err, "bim: {}", d.message);
