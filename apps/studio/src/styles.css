@@ -447,7 +447,15 @@ canvas:focus-visible {
 .viewport-canvas[data-tool="rect"],
 .viewport-canvas[data-tool="circle"],
 .viewport-canvas[data-tool="arc"],
-.viewport-canvas[data-tool="pushpull"] {
+.viewport-canvas[data-tool="pushpull"],
+.viewport-canvas[data-tool="move"],
+.viewport-canvas[data-tool="rotate"],
+.viewport-canvas[data-tool="scale"],
+.viewport-canvas[data-tool="offset"],
+.viewport-canvas[data-tool="followme"],
+.viewport-canvas[data-tool="tape"],
+.viewport-canvas[data-tool="eraser"],
+.viewport-canvas[data-tool="paint"] {
   cursor: crosshair;
 }
 
@@ -1161,6 +1169,88 @@ canvas:focus-visible {
 .catalog-product-btn.is-selected .catalog-product-mfr,
 .catalog-product-btn.is-selected .catalog-product-id {
   color: var(--accent-text);
+}
+
+.tool-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+/* ---------------------------------------------------------------- Scenes */
+
+.scenes-controls {
+  display: flex;
+  align-items: center;
+  padding: 8px 12px 0;
+  min-width: 0;
+}
+
+.scenes-save-btn {
+  width: 100%;
+}
+
+.scenes-body {
+  max-height: 22vh;
+}
+
+.scene-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.scene-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.scene-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.scene-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.scene-del-btn {
+  width: 24px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.scene-del-btn:hover {
+  background: var(--danger-bg);
+  color: var(--danger);
+  border-color: var(--danger-border);
 }
 
 /* ---------------------------------------------------------------- Responsive (390 px & narrow) */

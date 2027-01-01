@@ -276,10 +276,154 @@ export function getShapeVertices(shape: Entity): [number, number, number][] {
   return out;
 }
 
+export function cleanZero(n: number): number {
+  return n === 0 ? 0 : n;
+}
+
+export function cleanVec3(v: Vec3): [number, number, number] {
+  return [cleanZero(v[0]), cleanZero(v[1]), cleanZero(v[2])];
+}
+
+export function rayPlaneIntersect(
+  eye: Vec3,
+  rayDir: Vec3,
+  planePoint: Vec3,
+  planeNormal: Vec3,
+): [number, number, number] | null {
+  const denom = dot3(rayDir, planeNormal);
+  if (Math.abs(denom) <= 1e-12) return null;
+  const t = dot3(sub3(planePoint, eye), planeNormal) / denom;
+  if (!(t > 0) || !Number.isFinite(t)) return null;
+  return add3(eye, scale3(rayDir, t));
+}
+
+export function distToSegment3(p: Vec3, a: Vec3, b: Vec3): number {
+  const ab = sub3(b, a);
+  const ab2 = dot3(ab, ab);
+  if (ab2 <= 1e-18) return dist3(p, a);
+  const t = Math.max(0, Math.min(1, dot3(sub3(p, a), ab) / ab2));
+  return dist3(p, add3(a, scale3(ab, t)));
+}
+
+export function isLoopConvex(loop: readonly Vec3[], normal: Vec3): boolean {
+  const n = loop.length;
+  if (n < 3) return false;
+  let sign = 0;
+  for (let i = 0; i < n; i++) {
+    const a = loop[i]!;
+    const b = loop[(i + 1) % n]!;
+    const c = loop[(i + 2) % n]!;
+    const cz = dot3(cross3(sub3(b, a), sub3(c, b)), normal);
+    if (Math.abs(cz) <= 1e-10) continue;
+    const s = cz > 0 ? 1 : -1;
+    if (sign === 0) sign = s;
+    else if (sign !== s) return false;
+  }
+  return sign !== 0;
+}
+
+export function computeFaceOffsetDistance(
+  outerLocal: readonly Vec3[],
+  localNormal: Vec3,
+  originLocal: Vec3,
+  hitLocal: Vec3,
+): number {
+  const m = outerLocal.length;
+  if (m < 3) return 0;
+
+  const inwardEdges: Array<{ a: Vec3; inward: [number, number, number]; segDist: number }> = [];
+  for (let i = 0; i < m; i++) {
+    const a = outerLocal[i]!;
+    const b = outerLocal[(i + 1) % m]!;
+    const edge = sub3(b, a);
+    const inward = normalize3(cross3(localNormal, edge));
+    if (!inward) continue;
+    inwardEdges.push({ a, inward, segDist: distToSegment3(originLocal, a, b) });
+  }
+  if (inwardEdges.length === 0) return 0;
+
+  if (isLoopConvex(outerLocal, localNormal)) {
+    const minSigned = (p: Vec3): number => {
+      let best = Infinity;
+      for (const e of inwardEdges) {
+        const d = dot3(sub3(p, e.a), e.inward);
+        if (d < best) best = d;
+      }
+      return Number.isFinite(best) ? best : 0;
+    };
+    return minSigned(hitLocal) - minSigned(originLocal);
+  }
+
+  // Non-convex fallback: project displacement onto the nearest edge's inward normal.
+  let nearest = inwardEdges[0]!;
+  for (let i = 1; i < inwardEdges.length; i++) {
+    if (inwardEdges[i]!.segDist < nearest.segDist) {
+      nearest = inwardEdges[i]!;
+    }
+  }
+  return dot3(sub3(hitLocal, originLocal), nearest.inward);
+}
+
+export function getShapeSelection(shape: Entity): {
+  faces?: number[];
+  edges?: [number, number][];
+  vertices?: number[];
+} | null {
+  const faceIds = asNumList(shape.props.face_ids);
+  if (faceIds.length > 0) {
+    return { faces: faceIds };
+  }
+  const rawEdges = asNumList(shape.props.edges);
+  if (rawEdges.length >= 2) {
+    const edges: [number, number][] = [];
+    for (let i = 0; i + 1 < rawEdges.length; i += 2) {
+      edges.push([Math.trunc(rawEdges[i]!), Math.trunc(rawEdges[i + 1]!)]);
+    }
+    if (edges.length > 0) return { edges };
+  }
+  const verts = asNumList(shape.props.vertices);
+  if (verts.length >= 3) {
+    const count = Math.floor(verts.length / 3);
+    if (count > 0) {
+      return { vertices: Array.from({ length: count }, (_, i) => i) };
+    }
+  }
+  return null;
+}
+
+export function parseScaleFactors(text: string): [number, number, number] | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const parts = trimmed.split(",").map((s) => s.trim());
+  const numRe = /^[+-]?(?:\d+\.?\d*|\.\d+)$/;
+  if (parts.length === 1) {
+    if (!numRe.test(parts[0]!)) return null;
+    const f = Number(parts[0]);
+    if (!Number.isFinite(f)) return null;
+    return [cleanZero(f), cleanZero(f), cleanZero(f)];
+  }
+  if (parts.length === 3) {
+    const vals: number[] = [];
+    for (const p of parts) {
+      if (!numRe.test(p)) return null;
+      const f = Number(p);
+      if (!Number.isFinite(f)) return null;
+      vals.push(cleanZero(f));
+    }
+    return [vals[0]!, vals[1]!, vals[2]!];
+  }
+  return null;
+}
+
 export function getShapeFaceData(
   target: ShapeTarget,
   faceId: number,
-): { localNormal: [number, number, number]; worldNormal: [number, number, number]; worldLoops: [number, number, number][][] } | null {
+): {
+  localNormal: [number, number, number];
+  worldNormal: [number, number, number];
+  localLoops: [number, number, number][][];
+  worldLoops: [number, number, number][][];
+} | null {
   const verts = getShapeVertices(target.shape);
   const faces = target.shape.props.faces;
   const ids = target.shape.props.face_ids;
@@ -309,15 +453,21 @@ export function getShapeFaceData(
   const localNormal = newellNormal(localLoops[0]!);
   const worldNormal = newellNormal(worldLoops[0]!);
   if (!localNormal || !worldNormal) return null;
-  return { localNormal, worldNormal, worldLoops };
+  return { localNormal, worldNormal, localLoops, worldLoops };
+}
+
+export interface ShapeEdgeData {
+  readonly shapeId: string;
+  readonly pair: [number, number];
+  readonly worldEdge: readonly [[number, number, number], [number, number, number]];
 }
 
 /** Matches `bim_sketch::Shape::from_entity` edge order so inference `ref.index` resolves cleanly. */
-export function getShapeWorldEdge(
+export function getShapeEdgeData(
   entities: ReadonlyMap<string, Entity>,
   entityId: string,
   edgeIndex: number,
-): readonly [[number, number, number], [number, number, number]] | null {
+): ShapeEdgeData | null {
   const target = resolveShapeTarget(entities, entityId);
   if (!target || edgeIndex < 0) return null;
   const verts = getShapeVertices(target.shape);
@@ -355,10 +505,22 @@ export function getShapeWorldEdge(
   }
   const pair = edges[edgeIndex];
   if (!pair) return null;
-  return [
-    applyMat4(target.worldTransform, verts[pair[0]]!),
-    applyMat4(target.worldTransform, verts[pair[1]]!),
-  ];
+  return {
+    shapeId: target.shapeId,
+    pair,
+    worldEdge: [
+      applyMat4(target.worldTransform, verts[pair[0]]!),
+      applyMat4(target.worldTransform, verts[pair[1]]!),
+    ],
+  };
+}
+
+export function getShapeWorldEdge(
+  entities: ReadonlyMap<string, Entity>,
+  entityId: string,
+  edgeIndex: number,
+): readonly [[number, number, number], [number, number, number]] | null {
+  return getShapeEdgeData(entities, entityId, edgeIndex)?.worldEdge ?? null;
 }
 
 export function collectPlacedShapeVertices(entities: ReadonlyMap<string, Entity>): [number, number, number][] {

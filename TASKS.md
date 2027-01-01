@@ -501,7 +501,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Verification: bash judges/T8.6.sh
   - Spec: wasm `Model.sketch` and `Model.infer` per spec/web.md. In `viewport-3d`, `tool-line`, `tool-rect`, `tool-circle`, `tool-arc` and `tool-pushpull` draw with live inference: the snap point follows `bim_sketch::infer`, `inference-tip` names the kind (Endpoint, Midpoint, Intersection, On Edge, Guide, On Red/Green/Blue Axis, Parallel, Perpendicular, On Face) and axis guides draw red, green and blue. Typing while a tool runs fills `measurements`; Enter applies it (e.g. `4000,3000` sizes a rectangle, `2500` a push/pull). Double-click with push/pull repeats the last distance; Ctrl/Cmd makes a new face; Esc cancels. Keys: L line, R rectangle, C circle, A arc, P push/pull, Space select (S stays select, as in T8.3). Orbit with the middle button, pan with Shift + middle, zoom with the wheel, `zoom-extents` (Shift+Z) frames the model. `Model.infer` answers under 8 ms p95 per query in Chrome (after one warm-up query) on a 100,000-Shape model (1,200,000 edges).
 
-- [ ] T8.7: Studio direct modelling II: move, rotate, scale, offset, follow-me, tape, eraser, paint, components, scenes
+- [x] T8.7: Studio direct modelling II: move, rotate, scale, offset, follow-me, tape, eraser, paint, components, scenes
   - Files: package-lock.json, apps/studio/, packages/web-viewport/
   - Opens: T8.6, T2.11, T8.5
   - Verification: bash judges/T8.7.sh

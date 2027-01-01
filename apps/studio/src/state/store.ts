@@ -1,5 +1,5 @@
 import type { Model as WasmModel } from "bim-wasm";
-import { collectPlacedShapeVertices } from "../tools/sketchMath";
+import { cleanVec3, cleanZero, collectPlacedShapeVertices } from "../tools/sketchMath";
 import { loadPersistedState, savePersistedState } from "./idb";
 import {
   type Catalog,
@@ -382,13 +382,243 @@ export class StudioStore {
   }
 
   commitSketch(label: string, commands: readonly Record<string, unknown>[]): boolean {
-    if (commands.length === 0) return true;
+    return this.commitSketchWithHistory(label, commands) !== null;
+  }
+
+  commitSketchWithHistory(
+    label: string,
+    commands: readonly Record<string, unknown>[],
+  ): { historyId: number; historyIndex: number } | null {
+    if (commands.length === 0) return null;
     const model = this.getModel();
     try {
       const raw = model.planSketch(JSON.stringify({ schema: 1, commands }));
       const planned = JSON.parse(raw) as { schema: 1; ops: DocOp[] };
-      return this.commit(label, planned.ops);
+      if (!this.commit(label, planned.ops)) return null;
+      const entry = this.history[this.historyIndex];
+      return entry ? { historyId: entry.id, historyIndex: this.historyIndex } : null;
     } catch (err) {
+      this.lastError = err instanceof Error ? err.message : String(err);
+      this.emit();
+      return null;
+    }
+  }
+
+  /**
+   * Re-plans sketch commands against the pre-state of the latest history entry and replaces that
+   * entry atomically (used for `x5`, `5x`, `/5` array adjustments after a copy).
+   */
+  replaceSketchHistory(
+    expectedHistoryId: number,
+    expectedHistoryIndex: number,
+    label: string,
+    commands: readonly Record<string, unknown>[],
+  ): { historyId: number; historyIndex: number } | null {
+    if (commands.length === 0) return null;
+    if (
+      this.historyIndex !== expectedHistoryIndex ||
+      this.historyIndex < 0 ||
+      this.history[this.historyIndex]?.id !== expectedHistoryId
+    ) {
+      this.lastError = "Cannot adjust array: history changed since the last copy";
+      this.emit();
+      return null;
+    }
+    const lastEntry = this.history[this.historyIndex]!;
+    const model = this.getModel();
+    let rolledBack = false;
+    try {
+      model.apply(serializeOps(lastEntry.inverseOps));
+      rolledBack = true;
+      const raw = model.planSketch(JSON.stringify({ schema: 1, commands }));
+      const planned = JSON.parse(raw) as { schema: 1; ops: DocOp[] };
+
+      const preEntities = new Map<string, Entity>();
+      for (const [id, ent] of this.entities) {
+        preEntities.set(id, cloneEntity(ent));
+      }
+      applyOpsToMap(preEntities, lastEntry.inverseOps);
+      const newInverseOps = computeInverseOps(preEntities, planned.ops);
+
+      // If every previous op was a `set` overwritten by `planned.ops`, send only `planned.ops`
+      // so remote peers jump directly to the final array without reverting to 1x first.
+      const coveredSets = new Set<string>();
+      for (const op of planned.ops) {
+        if (op.op === "set") coveredSets.add(`${op.id}\0${op.key}`);
+      }
+      const canPatchDirectly = lastEntry.forwardOps.every(
+        (op) => op.op === "set" && coveredSets.has(`${op.id}\0${op.key}`),
+      );
+      const syncOps: readonly DocOp[] = canPatchDirectly
+        ? planned.ops
+        : [...lastEntry.inverseOps, ...planned.ops];
+
+      model.apply(serializeOps(planned.ops));
+      rolledBack = false;
+
+      if (!canPatchDirectly) {
+        applyOpsToMap(this.entities, lastEntry.inverseOps);
+      }
+      applyOpsToMap(this.entities, planned.ops);
+
+      const updatedEntry: HistoryEntry = {
+        id: lastEntry.id,
+        label,
+        timestamp: Date.now(),
+        forwardOps: planned.ops,
+        inverseOps: newInverseOps,
+      };
+      this.history[this.historyIndex] = updatedEntry;
+      this.issuesCacheGen = -1;
+      this.lastError = null;
+      if (this.sectionBoxEnabled) {
+        this.recomputeSectionBox();
+      }
+      this.persist();
+      this.emit();
+      this.onCommitHook?.(syncOps);
+      return { historyId: updatedEntry.id, historyIndex: this.historyIndex };
+    } catch (err) {
+      if (rolledBack) {
+        try {
+          model.apply(serializeOps(lastEntry.forwardOps));
+        } catch {
+          // Best-effort restore; leave error surfaced to user.
+        }
+      }
+      this.lastError = err instanceof Error ? err.message : String(err);
+      this.emit();
+      return null;
+    }
+  }
+
+  createGuide(
+    point: readonly [number, number, number],
+    direction?: readonly [number, number, number] | null,
+  ): Entity | null {
+    const id = this.allocateId("G");
+    const props: Record<string, Value> = {
+      point: cleanVec3(point),
+    };
+    if (direction) {
+      props.direction = cleanVec3(direction);
+    }
+    const ok = this.commit(`Create Guide ${id}`, [{ op: "create", id, kind: "Guide", props }]);
+    return ok ? this.entities.get(id) ?? null : null;
+  }
+
+  getScenes(): Entity[] {
+    const out: Entity[] = [];
+    for (const entity of this.entities.values()) {
+      if (entity.kind === "Scene") out.push(entity);
+    }
+    out.sort((a, b) => a.id.localeCompare(b.id));
+    return out;
+  }
+
+  createScene(cam: {
+    eye: readonly [number, number, number];
+    target: readonly [number, number, number];
+    fov: number;
+  }): Entity | null {
+    const id = this.allocateId("SC");
+    const existing = this.getScenes().length;
+    const name = `Scene ${existing + 1}`;
+    const props: Record<string, Value> = {
+      name,
+      eye: cleanVec3(cam.eye),
+      target: cleanVec3(cam.target),
+      fov: cleanZero(cam.fov),
+    };
+    const ok = this.commit(`Save ${name}`, [{ op: "create", id, kind: "Scene", props }]);
+    return ok ? this.entities.get(id) ?? null : null;
+  }
+
+  makeComponentFromSelection(): boolean {
+    const selected = this.getSelectedEntity();
+    if (!selected || selected.kind !== "Shape") {
+      this.setLastError("Select a Shape before making a component");
+      return false;
+    }
+    const definition = this.allocateId("CD");
+    const instance = this.allocateId("CI");
+    const name = selected.id;
+    const ok = this.commitSketch(`Make component ${name}`, [
+      { op: "make_component", shape: selected.id, definition, instance, name },
+    ]);
+    if (ok) {
+      this.setSelection(instance);
+    }
+    return ok;
+  }
+
+  paintFace(shapeId: string, faceId: number): boolean {
+    const selected = this.getSelectedProduct();
+    if (!selected) {
+      this.setLastError("Select a product in Catalogues before painting");
+      return false;
+    }
+    let prodOps: DocOp[];
+    try {
+      prodOps = buildUseProductOps(this.entities, selected.catalog, selected.product).ops;
+    } catch (err) {
+      this.setLastError(err instanceof Error ? err.message : String(err));
+      return false;
+    }
+    const paintCmd = {
+      op: "paint",
+      shape: shapeId,
+      faces: [faceId],
+      product: selected.id,
+    };
+    if (prodOps.length === 0) {
+      return this.commitSketch(`Paint ${shapeId} face ${faceId} with ${selected.id}`, [paintCmd]);
+    }
+
+    const model = this.getModel();
+    const prodInv = computeInverseOps(this.entities, prodOps);
+    let prodApplied = false;
+    try {
+      model.apply(serializeOps(prodOps));
+      prodApplied = true;
+      const raw = model.planSketch(JSON.stringify({ schema: 1, commands: [paintCmd] }));
+      const planned = JSON.parse(raw) as { schema: 1; ops: DocOp[] };
+      const forwardOps: DocOp[] = [...prodOps, ...planned.ops];
+      const inverseOps = computeInverseOps(this.entities, forwardOps);
+
+      model.apply(serializeOps(planned.ops));
+      prodApplied = false;
+      applyOpsToMap(this.entities, forwardOps);
+
+      if (this.historyIndex < this.history.length - 1) {
+        this.history = this.history.slice(0, this.historyIndex + 1);
+      }
+      this.history.push({
+        id: this.nextHistoryId++,
+        label: `Paint ${shapeId} face ${faceId} with ${selected.id}`,
+        timestamp: Date.now(),
+        forwardOps,
+        inverseOps,
+      });
+      this.historyIndex = this.history.length - 1;
+      this.issuesCacheGen = -1;
+      this.catalogError = null;
+      this.lastError = null;
+      if (this.sectionBoxEnabled) {
+        this.recomputeSectionBox();
+      }
+      this.persist();
+      this.emit();
+      this.onCommitHook?.(forwardOps);
+      return true;
+    } catch (err) {
+      if (prodApplied) {
+        try {
+          model.apply(serializeOps(prodInv));
+        } catch {
+          // Best-effort rollback.
+        }
+      }
       this.lastError = err instanceof Error ? err.message : String(err);
       this.emit();
       return false;

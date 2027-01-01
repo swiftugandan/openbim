@@ -30,6 +30,14 @@ export type ToolId =
   | "circle"
   | "arc"
   | "pushpull"
+  | "move"
+  | "rotate"
+  | "scale"
+  | "offset"
+  | "followme"
+  | "tape"
+  | "eraser"
+  | "paint"
   | "orbit"
   | "pan";
 

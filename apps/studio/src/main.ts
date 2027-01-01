@@ -3,6 +3,7 @@ import { CatalogPanel } from "./panels/catalogPanel";
 import { HistoryPanel } from "./panels/historyPanel";
 import { IssuesPanel } from "./panels/issuesPanel";
 import { PropsPanel } from "./panels/propsPanel";
+import { ScenesPanel } from "./panels/scenesPanel";
 import { StatusBarPanel } from "./panels/statusBar";
 import { ToolbarPanel } from "./panels/toolbar";
 import { ValidatePanel } from "./panels/validatePanel";
@@ -47,10 +48,27 @@ async function bootstrap(): Promise<void> {
   const doZoomExtents = (): void => {
     viewport3D.zoomExtents(store.getModelBounds(), store.getShapeExtentsPoints());
   };
+  const doMakeComponent = (): void => {
+    store.makeComponentFromSelection();
+  };
 
-  const toolbar = new ToolbarPanel(store, doZoomExtents);
+  const toolbar = new ToolbarPanel(store, doZoomExtents, doMakeComponent);
   const propsPanel = new PropsPanel(store);
   const catalogPanel = new CatalogPanel(store);
+  const scenesPanel = new ScenesPanel(store, {
+    onSaveScene: () => {
+      const cam = viewport3D.getCamera();
+      const roundCam = (n: number) => Math.round(n * 1e6) / 1e6;
+      store.createScene({
+        eye: [roundCam(cam.eye[0]), roundCam(cam.eye[1]), roundCam(cam.eye[2])],
+        target: [roundCam(cam.target[0]), roundCam(cam.target[1]), roundCam(cam.target[2])],
+        fov: roundCam(cam.fov),
+      });
+    },
+    onRestoreScene: (cam) => {
+      viewport3D.setCamera(cam.eye, cam.target, cam.fov);
+    },
+  });
   const issuesPanel = new IssuesPanel(store);
   const validatePanel = new ValidatePanel(store);
   const historyPanel = new HistoryPanel(store);
@@ -180,6 +198,7 @@ async function bootstrap(): Promise<void> {
   inspector.append(
     propsPanel.element,
     catalogPanel.element,
+    scenesPanel.element,
     issuesPanel.element,
     validatePanel.element,
     historyPanel.element,
@@ -237,6 +256,7 @@ async function bootstrap(): Promise<void> {
     toolbar.sync();
     propsPanel.sync();
     catalogPanel.sync();
+    scenesPanel.sync();
     issuesPanel.sync();
     validatePanel.sync();
     historyPanel.sync();
@@ -262,8 +282,9 @@ async function bootstrap(): Promise<void> {
   maybeStartBench();
 
   // Keyboard shortcuts (spec/web.md):
-  // W wall, S/Space select, L line, R rect, C circle, A arc, P push/pull, Shift+Z zoom extents,
-  // Ctrl/Cmd+Z undo, Ctrl/Cmd+Shift+Z redo, Esc cancels a tool.
+  // W wall, S/Space select, L line, R rect, C circle, A arc, P push/pull,
+  // M move, Q rotate, Shift+S scale, F offset, T tape, E eraser, B paint,
+  // Shift+Z zoom extents, Ctrl/Cmd+Z undo, Ctrl/Cmd+Shift+Z redo, Esc cancels a tool.
   const onKeyDown = (ev: KeyboardEvent): void => {
     viewport3D.handleModifierKeyDown(ev);
 
@@ -314,6 +335,9 @@ async function bootstrap(): Promise<void> {
     if (ev.key === " " || ev.code === "Space") {
       ev.preventDefault();
       store.setTool("select");
+    } else if (ev.shiftKey && key === "s") {
+      ev.preventDefault();
+      store.setTool("scale");
     } else if (key === "w") {
       ev.preventDefault();
       store.setTool("wall");
@@ -335,6 +359,24 @@ async function bootstrap(): Promise<void> {
     } else if (key === "p") {
       ev.preventDefault();
       store.setTool("pushpull");
+    } else if (key === "m") {
+      ev.preventDefault();
+      store.setTool("move");
+    } else if (key === "q") {
+      ev.preventDefault();
+      store.setTool("rotate");
+    } else if (key === "f") {
+      ev.preventDefault();
+      store.setTool("offset");
+    } else if (key === "t") {
+      ev.preventDefault();
+      store.setTool("tape");
+    } else if (key === "e") {
+      ev.preventDefault();
+      store.setTool("eraser");
+    } else if (key === "b") {
+      ev.preventDefault();
+      store.setTool("paint");
     } else if (key === "enter" && store.getActiveTool() === "slab") {
       ev.preventDefault();
       sheet2D.finishSlabTool();
