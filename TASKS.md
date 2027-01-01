@@ -345,7 +345,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Every `corpus/ifc/*.ifc` file imports without error, runs `solve --trade arch|struct|mep` without error, exports to IFC4 and to SVG/DXF plan sheets per storey; per-element volume and total storey slab area computed by ifcopenshell on the original vs on the round-tripped file agree within 1e-4 relative; DXF passes ezdxf audit. Per-file runtime < 60 s.
   - Details: Corpus files may be IFC2X3 or IFC4. Per-element volume covers IfcWall, IfcSlab, IfcColumn, IfcBeam (and subtypes) with a Body representation. Storey sheets use `plan:<storey Level id>@1.2`. The 60 s limit applies per corpus file.
 
-- [ ] T5.5: ifcJSON import/export
+- [x] T5.5: ifcJSON import/export
   - Files: Cargo.lock, crates/standards/ifc/, crates/bim-cli/
   - Opens: T5.3
   - Needs: .oracles/py/bin/python
