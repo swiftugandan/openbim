@@ -11,6 +11,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 bim-arch = { path = "../engines/arch" }
+bim-codes = { path = "../standards/codes" }
 bim-doc = { path = "../bim-doc" }
 bim-draw = { path = "../bim-draw" }
 bim-mep = { path = "../engines/mep" }

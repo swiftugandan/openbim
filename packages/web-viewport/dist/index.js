@@ -126,6 +126,306 @@ var FrameTimer = class {
     return { p50, p95, frames: this.total };
   }
 };
+function extractFrustumPlanes(vp, out) {
+  const m0 = vp[0], m1 = vp[1], m2 = vp[2], m3 = vp[3];
+  const m4 = vp[4], m5 = vp[5], m6 = vp[6], m7 = vp[7];
+  const m8 = vp[8], m9 = vp[9], m10 = vp[10], m11 = vp[11];
+  const m12 = vp[12], m13 = vp[13], m14 = vp[14], m15 = vp[15];
+  writePlane(out, 0, m3 + m0, m7 + m4, m11 + m8, m15 + m12);
+  writePlane(out, 4, m3 - m0, m7 - m4, m11 - m8, m15 - m12);
+  writePlane(out, 8, m3 + m1, m7 + m5, m11 + m9, m15 + m13);
+  writePlane(out, 12, m3 - m1, m7 - m5, m11 - m9, m15 - m13);
+  writePlane(out, 16, m3 + m2, m7 + m6, m11 + m10, m15 + m14);
+  writePlane(out, 20, m3 - m2, m7 - m6, m11 - m10, m15 - m14);
+}
+function writePlane(out, off, nx, ny, nz, d) {
+  const len = Math.hypot(nx, ny, nz);
+  if (len > 1e-12) {
+    const inv = 1 / len;
+    out[off] = nx * inv;
+    out[off + 1] = ny * inv;
+    out[off + 2] = nz * inv;
+    out[off + 3] = d * inv;
+  } else {
+    out[off] = 0;
+    out[off + 1] = 0;
+    out[off + 2] = 0;
+    out[off + 3] = 1;
+  }
+}
+function isAabbInFrustum(planes, minX, minY, minZ, maxX, maxY, maxZ) {
+  for (let i = 0; i < 24; i += 4) {
+    const nx = planes[i];
+    const ny = planes[i + 1];
+    const nz = planes[i + 2];
+    const d = planes[i + 3];
+    const px = nx >= 0 ? maxX : minX;
+    const py = ny >= 0 ? maxY : minY;
+    const pz = nz >= 0 ? maxZ : minZ;
+    if (nx * px + ny * py + nz * pz + d < 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// src/viewport/instancing.ts
+var MIN_ENTITIES_FOR_INSTANCING = 32;
+var MAX_PROTOTYPE_TRIS = 64;
+var TILE_GRID_X = 8;
+var TILE_GRID_Y = 4;
+function buildInstancedPrototypes(positions, normals, indices, triEntity) {
+  const triCount = triEntity.length;
+  if (triCount < MIN_ENTITIES_FOR_INSTANCING || indices.length < triCount * 3) {
+    return null;
+  }
+  const seenEntities = /* @__PURE__ */ new Set();
+  const runs = [];
+  let curEnt = triEntity[0];
+  let curStart = 0;
+  for (let t = 1; t < triCount; t++) {
+    const e = triEntity[t];
+    if (e !== curEnt) {
+      if (seenEntities.has(curEnt)) return null;
+      seenEntities.add(curEnt);
+      runs.push({ ent: curEnt, start: curStart, count: t - curStart });
+      curEnt = e;
+      curStart = t;
+    }
+  }
+  if (seenEntities.has(curEnt)) return null;
+  runs.push({ ent: curEnt, start: curStart, count: triCount - curStart });
+  if (runs.length < MIN_ENTITIES_FOR_INSTANCING) {
+    return null;
+  }
+  const buckets = /* @__PURE__ */ new Map();
+  const allProtos = [];
+  const maxFloatScratch = new Float32Array(MAX_PROTOTYPE_TRIS * 9);
+  const normScratch = new Float32Array(MAX_PROTOTYPE_TRIS * 9);
+  for (let r = 0; r < runs.length; r++) {
+    const run = runs[r];
+    const entTris = run.count;
+    if (entTris <= 0 || entTris > MAX_PROTOTYPE_TRIS) {
+      if (runs.length < 128) return null;
+    }
+    let minX = Infinity;
+    let minY = Infinity;
+    let minZ = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    let maxZ = -Infinity;
+    const iStart = run.start * 3;
+    const iEnd = iStart + entTris * 3;
+    for (let k = iStart; k < iEnd; k++) {
+      const vBase = indices[k] * 3;
+      const x = positions[vBase];
+      const y = positions[vBase + 1];
+      const z = positions[vBase + 2];
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (z < minZ) minZ = z;
+      if (x > maxX) maxX = x;
+      if (y > maxY) maxY = y;
+      if (z > maxZ) maxZ = z;
+    }
+    const inst = {
+      ox: minX,
+      oy: minY,
+      oz: minZ,
+      entId: run.ent + 1,
+      minX,
+      minY,
+      minZ,
+      maxX,
+      maxY,
+      maxZ
+    };
+    if (entTris > MAX_PROTOTYPE_TRIS) {
+      const vc2 = entTris * 3;
+      const pArr = new Float32Array(vc2 * 3);
+      const nArr = new Float32Array(vc2 * 3);
+      for (let c = 0; c < vc2; c++) {
+        const vBase = indices[iStart + c] * 3;
+        const dst = c * 3;
+        pArr[dst] = positions[vBase] - minX;
+        pArr[dst + 1] = positions[vBase + 1] - minY;
+        pArr[dst + 2] = positions[vBase + 2] - minZ;
+        nArr[dst] = normals[vBase];
+        nArr[dst + 1] = normals[vBase + 1];
+        nArr[dst + 2] = normals[vBase + 2];
+      }
+      allProtos.push({
+        positions: pArr,
+        normals: nArr,
+        localMaxX: maxX - minX,
+        localMaxY: maxY - minY,
+        localMaxZ: maxZ - minZ,
+        vertexCount: vc2,
+        instances: [inst]
+      });
+      continue;
+    }
+    const vc = entTris * 3;
+    const len = vc * 3;
+    let h1 = 2166136261 >>> 0;
+    let h2 = 2654435769 >>> 0;
+    for (let c = 0; c < vc; c++) {
+      const vBase = indices[iStart + c] * 3;
+      const lx = positions[vBase] - minX;
+      const ly = positions[vBase + 1] - minY;
+      const lz = positions[vBase + 2] - minZ;
+      const nx = normals[vBase];
+      const ny = normals[vBase + 1];
+      const nz = normals[vBase + 2];
+      const dst = c * 3;
+      maxFloatScratch[dst] = lx;
+      maxFloatScratch[dst + 1] = ly;
+      maxFloatScratch[dst + 2] = lz;
+      normScratch[dst] = nx;
+      normScratch[dst + 1] = ny;
+      normScratch[dst + 2] = nz;
+      const qx = Math.round(lx * 1e4);
+      const qy = Math.round(ly * 1e4);
+      const qz = Math.round(lz * 1e4);
+      const qnx = Math.round(nx * 100);
+      const qny = Math.round(ny * 100);
+      const qnz = Math.round(nz * 100);
+      h1 = Math.imul(h1 ^ qx, 16777619) >>> 0;
+      h1 = Math.imul(h1 ^ qy, 16777619) >>> 0;
+      h1 = Math.imul(h1 ^ qz, 16777619) >>> 0;
+      h2 = Math.imul(h2 ^ qnx, 2246822519) >>> 0;
+      h2 = Math.imul(h2 ^ qny, 2246822519) >>> 0;
+      h2 = Math.imul(h2 ^ qnz, 2246822519) >>> 0;
+    }
+    const key = `${entTris}:${h1}:${h2}`;
+    let list = buckets.get(key);
+    let matched = null;
+    if (list) {
+      for (const cand of list) {
+        if (cand.vertexCount !== vc) continue;
+        let same = true;
+        for (let k = 0; k < len; k++) {
+          if (Math.abs(cand.positions[k] - maxFloatScratch[k]) > 2e-4) {
+            same = false;
+            break;
+          }
+          if (Math.abs(cand.normals[k] - normScratch[k]) > 0.02) {
+            same = false;
+            break;
+          }
+        }
+        if (same) {
+          matched = cand;
+          break;
+        }
+      }
+    }
+    if (matched) {
+      matched.instances.push(inst);
+    } else {
+      const builder = {
+        positions: maxFloatScratch.slice(0, len),
+        normals: normScratch.slice(0, len),
+        localMaxX: maxX - minX,
+        localMaxY: maxY - minY,
+        localMaxZ: maxZ - minZ,
+        vertexCount: vc,
+        instances: [inst]
+      };
+      allProtos.push(builder);
+      if (!list) {
+        list = [];
+        buckets.set(key, list);
+      }
+      list.push(builder);
+    }
+    if (r === 255 && allProtos.length > 128) {
+      return null;
+    }
+  }
+  if (allProtos.length * 4 > runs.length) {
+    return null;
+  }
+  return allProtos.map(finalizePrototype);
+}
+function finalizePrototype(proto) {
+  const n = proto.instances.length;
+  const tiles = [];
+  let ordered;
+  if (n <= 64) {
+    ordered = proto.instances;
+    tiles.push(computeTileBounds(ordered, 0, n));
+  } else {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const inst of proto.instances) {
+      if (inst.ox < minX) minX = inst.ox;
+      if (inst.oy < minY) minY = inst.oy;
+      if (inst.ox > maxX) maxX = inst.ox;
+      if (inst.oy > maxY) maxY = inst.oy;
+    }
+    const spanX = Math.max(1e-6, maxX - minX);
+    const spanY = Math.max(1e-6, maxY - minY);
+    const gx = spanX > 1 ? TILE_GRID_X : 1;
+    const gy = spanY > 1 ? TILE_GRID_Y : 1;
+    const cellCount = gx * gy;
+    const cells = Array.from({ length: cellCount }, () => []);
+    for (const inst of proto.instances) {
+      const ix = Math.min(gx - 1, Math.max(0, Math.floor((inst.ox - minX) / spanX * gx)));
+      const iy = Math.min(gy - 1, Math.max(0, Math.floor((inst.oy - minY) / spanY * gy)));
+      cells[iy * gx + ix].push(inst);
+    }
+    ordered = [];
+    for (const cell of cells) {
+      if (cell.length === 0) continue;
+      const start = ordered.length;
+      for (let i = 0; i < cell.length; i++) {
+        ordered.push(cell[i]);
+      }
+      tiles.push(computeTileBounds(ordered, start, cell.length));
+    }
+  }
+  const instanceData = new ArrayBuffer(n * 16);
+  const f32 = new Float32Array(instanceData);
+  const u32 = new Uint32Array(instanceData);
+  for (let i = 0; i < n; i++) {
+    const inst = ordered[i];
+    const base = i * 4;
+    f32[base] = inst.ox;
+    f32[base + 1] = inst.oy;
+    f32[base + 2] = inst.oz;
+    u32[base + 3] = inst.entId;
+  }
+  return {
+    positions: proto.positions,
+    normals: proto.normals,
+    vertexCount: proto.vertexCount,
+    instanceData,
+    instanceCount: n,
+    tiles
+  };
+}
+function computeTileBounds(ordered, start, count) {
+  let minX = Infinity;
+  let minY = Infinity;
+  let minZ = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let maxZ = -Infinity;
+  const end = start + count;
+  for (let i = start; i < end; i++) {
+    const inst = ordered[i];
+    if (inst.minX < minX) minX = inst.minX;
+    if (inst.minY < minY) minY = inst.minY;
+    if (inst.minZ < minZ) minZ = inst.minZ;
+    if (inst.maxX > maxX) maxX = inst.maxX;
+    if (inst.maxY > maxY) maxY = inst.maxY;
+    if (inst.maxZ > maxZ) maxZ = inst.maxZ;
+  }
+  return { start, count, minX, minY, minZ, maxX, maxY, maxZ };
+}
 
 // src/viewport/shaders.ts
 var CUBE_VERTS = [
@@ -198,6 +498,69 @@ void main() {
   v_worldPos = a_position;
   v_normal = a_normal;
   gl_Position = u_viewProj * vec4(a_position, 1.0);
+}
+`;
+var GLSL_VERT_FAST_SHADED = `#version 300 es
+precision highp float;
+
+layout(location = 0) in vec3 a_position;
+layout(location = 1) in vec3 a_normal;
+
+uniform mat4 u_viewProj;
+
+out vec3 v_worldPos;
+out vec3 v_normal;
+flat out uint v_entity;
+
+void main() {
+  v_entity = 0u;
+  v_worldPos = a_position;
+  v_normal = a_normal;
+  gl_Position = u_viewProj * vec4(a_position, 1.0);
+}
+`;
+var GLSL_VERT_INSTANCED = `#version 300 es
+precision highp float;
+precision highp int;
+
+layout(location = 0) in vec3 a_position;
+layout(location = 1) in vec3 a_normal;
+layout(location = 2) in vec3 a_offset;
+layout(location = 3) in uint a_entity;
+
+uniform mat4 u_viewProj;
+
+out vec3 v_worldPos;
+out vec3 v_normal;
+flat out uint v_entity;
+
+void main() {
+  vec3 pos = a_position + a_offset;
+  v_worldPos = pos;
+  v_normal = a_normal;
+  v_entity = a_entity;
+  gl_Position = u_viewProj * vec4(pos, 1.0);
+}
+`;
+var GLSL_VERT_INSTANCED_SHADED = `#version 300 es
+precision highp float;
+
+layout(location = 0) in vec3 a_position;
+layout(location = 1) in vec3 a_normal;
+layout(location = 2) in vec3 a_offset;
+
+uniform mat4 u_viewProj;
+
+out vec3 v_worldPos;
+out vec3 v_normal;
+flat out uint v_entity;
+
+void main() {
+  vec3 pos = a_position + a_offset;
+  v_worldPos = pos;
+  v_normal = a_normal;
+  v_entity = 0u;
+  gl_Position = u_viewProj * vec4(pos, 1.0);
 }
 `;
 var GLSL_VERT_INDEXED = `#version 300 es
@@ -561,12 +924,15 @@ function createWebGL2Viewport(canvas, model) {
     throw new Error("WebGL2 context unavailable");
   }
   const maxTexSize = Math.max(256, gl.getParameter(gl.MAX_TEXTURE_SIZE));
-  const fastShaded = createModelProgram(gl, GLSL_VERT_FAST, GLSL_FRAG_SHADED);
-  const fastStencil = createModelProgram(gl, GLSL_VERT_FAST, GLSL_FRAG_EMPTY);
+  const fastShaded = createModelProgram(gl, GLSL_VERT_FAST_SHADED, GLSL_FRAG_SHADED);
+  const fastStencil = createModelProgram(gl, GLSL_VERT_FAST_SHADED, GLSL_FRAG_EMPTY);
   const fastPick = createModelProgram(gl, GLSL_VERT_FAST, GLSL_FRAG_PICK);
   const idxShaded = createModelProgram(gl, GLSL_VERT_INDEXED, GLSL_FRAG_SHADED);
   const idxStencil = createModelProgram(gl, GLSL_VERT_INDEXED, GLSL_FRAG_EMPTY);
   const idxPick = createModelProgram(gl, GLSL_VERT_INDEXED, GLSL_FRAG_PICK);
+  const instShaded = createModelProgram(gl, GLSL_VERT_INSTANCED_SHADED, GLSL_FRAG_SHADED);
+  const instStencil = createModelProgram(gl, GLSL_VERT_INSTANCED_SHADED, GLSL_FRAG_EMPTY);
+  const instPick = createModelProgram(gl, GLSL_VERT_INSTANCED, GLSL_FRAG_PICK);
   const boxProg = createBoxProgram(gl);
   const posBuf = mustCreateBuffer(gl);
   const normBuf = mustCreateBuffer(gl);
@@ -599,15 +965,29 @@ function createWebGL2Viewport(canvas, model) {
   let idxWidth = 1;
   let useFastPath = true;
   let drawVertexCount = 0;
+  let gpuPrototypes = null;
   let uploadedGeneration = -1;
   let camera = defaultCamera();
   let sectionBox = null;
   const viewProj = new Float32Array(16);
+  const frustumPlanes = new Float32Array(24);
   const pickPixel = new Uint8Array(4);
   const timer = new FrameTimer();
   let dirty = true;
   let rafId = 0;
   let disposed = false;
+  function disposePrototypes() {
+    if (!gpuPrototypes) return;
+    for (const proto of gpuPrototypes) {
+      for (const tile of proto.tiles) {
+        gl.deleteVertexArray(tile.vao);
+      }
+      gl.deleteBuffer(proto.posBuf);
+      gl.deleteBuffer(proto.normBuf);
+      gl.deleteBuffer(proto.instBuf);
+    }
+    gpuPrototypes = null;
+  }
   function ensurePickTarget(w, h) {
     if (pickW === w && pickH === h) return;
     pickW = w;
@@ -626,11 +1006,70 @@ function createWebGL2Viewport(canvas, model) {
     }
   }
   function uploadGeometry() {
+    disposePrototypes();
     const positions = model.positions();
     const normals = model.normals();
     const indices = model.indices();
     const triEntity = model.triangleEntity();
     gl.bindVertexArray(null);
+    drawVertexCount = Math.min(triEntity.length * 3, indices.length);
+    const protos = buildInstancedPrototypes(positions, normals, indices, triEntity);
+    if (protos !== null) {
+      const built = [];
+      for (const proto of protos) {
+        const pBuf = mustCreateBuffer(gl);
+        gl.bindBuffer(gl.ARRAY_BUFFER, pBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, proto.positions, gl.STATIC_DRAW);
+        const nBuf = mustCreateBuffer(gl);
+        gl.bindBuffer(gl.ARRAY_BUFFER, nBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, proto.normals, gl.STATIC_DRAW);
+        const iBuf = mustCreateBuffer(gl);
+        gl.bindBuffer(gl.ARRAY_BUFFER, iBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, proto.instanceData, gl.STATIC_DRAW);
+        const tiles = proto.tiles.map((t) => {
+          const vao = mustCreateVao(gl);
+          gl.bindVertexArray(vao);
+          gl.bindBuffer(gl.ARRAY_BUFFER, pBuf);
+          gl.enableVertexAttribArray(0);
+          gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+          gl.vertexAttribDivisor(0, 0);
+          gl.bindBuffer(gl.ARRAY_BUFFER, nBuf);
+          gl.enableVertexAttribArray(1);
+          gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
+          gl.vertexAttribDivisor(1, 0);
+          const byteOffset = t.start * 16;
+          gl.bindBuffer(gl.ARRAY_BUFFER, iBuf);
+          gl.enableVertexAttribArray(2);
+          gl.vertexAttribPointer(2, 3, gl.FLOAT, false, 16, byteOffset);
+          gl.vertexAttribDivisor(2, 1);
+          gl.enableVertexAttribArray(3);
+          gl.vertexAttribIPointer(3, 1, gl.UNSIGNED_INT, 16, byteOffset + 12);
+          gl.vertexAttribDivisor(3, 1);
+          gl.bindVertexArray(null);
+          return {
+            vao,
+            count: t.count,
+            minX: t.minX,
+            minY: t.minY,
+            minZ: t.minZ,
+            maxX: t.maxX,
+            maxY: t.maxY,
+            maxZ: t.maxZ
+          };
+        });
+        built.push({
+          posBuf: pBuf,
+          normBuf: nBuf,
+          instBuf: iBuf,
+          vertexCount: proto.vertexCount,
+          tiles
+        });
+      }
+      gl.bindBuffer(gl.ARRAY_BUFFER, null);
+      gpuPrototypes = built;
+      uploadedGeneration = model.generation();
+      return;
+    }
     gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
     gl.bufferData(gl.ARRAY_BUFFER, positions, gl.STATIC_DRAW);
     gl.bindBuffer(gl.ARRAY_BUFFER, normBuf);
@@ -642,10 +1081,6 @@ function createWebGL2Viewport(canvas, model) {
     triWidth = populateTextureFromPbo(gl, triTex, triBuf, triEntity.length, true, maxTexSize);
     const vertexCount = positions.length / 3;
     useFastPath = isIdentityIndices(indices, vertexCount);
-    drawVertexCount = triEntity.length * 3;
-    if (indices.length < drawVertexCount) {
-      drawVertexCount = indices.length;
-    }
     if (!useFastPath) {
       posWidth = populateTextureFromPbo(gl, posTex, posBuf, positions.length, false, maxTexSize);
       normWidth = populateTextureFromPbo(gl, normTex, normBuf, normals.length, false, maxTexSize);
@@ -656,13 +1091,50 @@ function createWebGL2Viewport(canvas, model) {
     gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
     uploadedGeneration = model.generation();
   }
+  function bindClipUniforms(prog, clipEnabled) {
+    if (clipEnabled && sectionBox !== null) {
+      gl.uniform1i(prog.clipEnabled, 1);
+      gl.uniform3f(prog.boxMin, sectionBox.min[0], sectionBox.min[1], sectionBox.min[2]);
+      gl.uniform3f(prog.boxMax, sectionBox.max[0], sectionBox.max[1], sectionBox.max[2]);
+    } else if (prog.clipEnabled !== null) {
+      gl.uniform1i(prog.clipEnabled, 0);
+    }
+  }
+  function drawInstanced(prog, clipEnabled) {
+    const protos = gpuPrototypes;
+    if (!protos) return;
+    gl.useProgram(prog.program);
+    gl.uniformMatrix4fv(prog.viewProj, false, viewProj);
+    bindClipUniforms(prog, clipEnabled);
+    const box = clipEnabled ? sectionBox : null;
+    for (let p = 0; p < protos.length; p++) {
+      const proto = protos[p];
+      const tiles = proto.tiles;
+      const vc = proto.vertexCount;
+      for (let t = 0; t < tiles.length; t++) {
+        const tile = tiles[t];
+        if (box !== null) {
+          if (tile.maxX < box.min[0] || tile.minX > box.max[0] || tile.maxY < box.min[1] || tile.minY > box.max[1] || tile.maxZ < box.min[2] || tile.minZ > box.max[2]) {
+            continue;
+          }
+        }
+        if (!isAabbInFrustum(frustumPlanes, tile.minX, tile.minY, tile.minZ, tile.maxX, tile.maxY, tile.maxZ)) {
+          continue;
+        }
+        gl.bindVertexArray(tile.vao);
+        gl.drawArraysInstanced(gl.TRIANGLES, 0, vc, tile.count);
+      }
+    }
+  }
   function bindModelProgram(prog, clipEnabled) {
     gl.useProgram(prog.program);
     gl.uniformMatrix4fv(prog.viewProj, false, viewProj);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, triTex);
-    gl.uniform1i(prog.triEntity, 0);
-    gl.uniform1i(prog.triWidth, triWidth);
+    if (prog.triEntity !== null) {
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, triTex);
+      gl.uniform1i(prog.triEntity, 0);
+      gl.uniform1i(prog.triWidth, triWidth);
+    }
     if (!useFastPath) {
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, posTex);
@@ -680,13 +1152,7 @@ function createWebGL2Viewport(canvas, model) {
     } else {
       gl.bindVertexArray(fastVao);
     }
-    if (clipEnabled && sectionBox !== null) {
-      gl.uniform1i(prog.clipEnabled, 1);
-      gl.uniform3f(prog.boxMin, sectionBox.min[0], sectionBox.min[1], sectionBox.min[2]);
-      gl.uniform3f(prog.boxMax, sectionBox.max[0], sectionBox.max[1], sectionBox.max[2]);
-    } else {
-      gl.uniform1i(prog.clipEnabled, 0);
-    }
+    bindClipUniforms(prog, clipEnabled);
   }
   function bindBoxProgram(box) {
     gl.useProgram(boxProg.program);
@@ -695,6 +1161,14 @@ function createWebGL2Viewport(canvas, model) {
     gl.uniform3f(boxProg.boxMax, box.max[0], box.max[1], box.max[2]);
     gl.uniform4f(boxProg.capColor, CAP_COLOR[0], CAP_COLOR[1], CAP_COLOR[2], CAP_COLOR[3]);
     gl.bindVertexArray(emptyVao);
+  }
+  function drawScenePass(shaded, clipEnabled) {
+    if (gpuPrototypes !== null) {
+      drawInstanced(shaded, clipEnabled);
+    } else {
+      bindModelProgram(shaded, clipEnabled);
+      gl.drawArrays(gl.TRIANGLES, 0, drawVertexCount);
+    }
   }
   function renderFrame() {
     if (disposed) return;
@@ -721,8 +1195,11 @@ function createWebGL2Viewport(canvas, model) {
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
     if (drawVertexCount > 0) {
       computeViewProj(camera, w, h, false, viewProj);
-      const shaded = useFastPath ? fastShaded : idxShaded;
-      const stencil = useFastPath ? fastStencil : idxStencil;
+      if (gpuPrototypes !== null) {
+        extractFrustumPlanes(viewProj, frustumPlanes);
+      }
+      const shaded = gpuPrototypes !== null ? instShaded : useFastPath ? fastShaded : idxShaded;
+      const stencil = gpuPrototypes !== null ? instStencil : useFastPath ? fastStencil : idxStencil;
       if (sectionBox !== null && !isPointInsideBox(camera.eye, sectionBox)) {
         gl.colorMask(false, false, false, false);
         gl.depthMask(true);
@@ -741,8 +1218,7 @@ function createWebGL2Viewport(canvas, model) {
         gl.stencilOpSeparate(gl.FRONT, gl.KEEP, gl.KEEP, gl.INCR_WRAP);
         gl.stencilOpSeparate(gl.BACK, gl.KEEP, gl.KEEP, gl.DECR_WRAP);
         gl.disable(gl.CULL_FACE);
-        bindModelProgram(stencil, false);
-        gl.drawArrays(gl.TRIANGLES, 0, drawVertexCount);
+        drawScenePass(stencil, false);
         gl.depthMask(true);
         gl.clear(gl.DEPTH_BUFFER_BIT);
         gl.colorMask(true, true, true, true);
@@ -757,16 +1233,14 @@ function createWebGL2Viewport(canvas, model) {
         gl.disable(gl.STENCIL_TEST);
         gl.stencilMask(255);
         gl.depthFunc(gl.LESS);
-        bindModelProgram(shaded, true);
-        gl.drawArrays(gl.TRIANGLES, 0, drawVertexCount);
+        drawScenePass(shaded, true);
       } else {
         gl.enable(gl.DEPTH_TEST);
         gl.depthFunc(gl.LESS);
         gl.disable(gl.STENCIL_TEST);
         gl.enable(gl.CULL_FACE);
         gl.cullFace(gl.BACK);
-        bindModelProgram(shaded, sectionBox !== null);
-        gl.drawArrays(gl.TRIANGLES, 0, drawVertexCount);
+        drawScenePass(shaded, sectionBox !== null);
       }
     }
     gl.bindVertexArray(null);
@@ -809,6 +1283,9 @@ function createWebGL2Viewport(canvas, model) {
       if (!coords || drawVertexCount === 0) return null;
       ensurePickTarget(w, h);
       computeViewProj(camera, w, h, false, viewProj);
+      if (gpuPrototypes !== null) {
+        extractFrustumPlanes(viewProj, frustumPlanes);
+      }
       gl.bindFramebuffer(gl.FRAMEBUFFER, pickFbo);
       gl.viewport(0, 0, w, h);
       gl.disable(gl.SCISSOR_TEST);
@@ -823,9 +1300,8 @@ function createWebGL2Viewport(canvas, model) {
       gl.clearColor(0, 0, 0, 0);
       gl.clearDepth(1);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-      const pickProg = useFastPath ? fastPick : idxPick;
-      bindModelProgram(pickProg, sectionBox !== null);
-      gl.drawArrays(gl.TRIANGLES, 0, drawVertexCount);
+      const pickProg = gpuPrototypes !== null ? instPick : useFastPath ? fastPick : idxPick;
+      drawScenePass(pickProg, sectionBox !== null);
       gl.readPixels(coords[0], coords[1], 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pickPixel);
       gl.bindVertexArray(null);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -850,6 +1326,7 @@ function createWebGL2Viewport(canvas, model) {
         cancelAnimationFrame(rafId);
         rafId = 0;
       }
+      disposePrototypes();
       gl.deleteBuffer(posBuf);
       gl.deleteBuffer(normBuf);
       gl.deleteBuffer(idxBuf);
@@ -863,7 +1340,18 @@ function createWebGL2Viewport(canvas, model) {
       gl.deleteFramebuffer(pickFbo);
       gl.deleteVertexArray(fastVao);
       gl.deleteVertexArray(emptyVao);
-      for (const p of [fastShaded, fastStencil, fastPick, idxShaded, idxStencil, idxPick, boxProg]) {
+      for (const p of [
+        fastShaded,
+        fastStencil,
+        fastPick,
+        idxShaded,
+        idxStencil,
+        idxPick,
+        instShaded,
+        instStencil,
+        instPick,
+        boxProg
+      ]) {
         gl.deleteProgram(p.program);
       }
     }

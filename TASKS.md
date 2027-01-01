@@ -481,7 +481,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Vite + TypeScript app per spec/web.md with a professional layout (toolbar, level picker, 3D viewport and 2D plan/sheet side by side or tabbed, properties panel, history, status bar), designed with consistent spacing, type scale and both light/dark themes. Judge (Playwright): draw walls by clicking on the plan, pick in 3D fills the properties panel, editing height updates both views, undo/redo, reload restores from IndexedDB, keyboard shortcuts, no console errors.
   - Details: Studio behaviour conventions are in spec/web.md.
 
-- [ ] T8.4: Studio collaboration, checks and performance: presence/sync, issues, validation, a11y, frame-time
+- [x] T8.4: Studio collaboration, checks and performance: presence/sync, issues, validation, a11y, frame-time
   - Files: Cargo.lock, package-lock.json, apps/studio/, packages/web-viewport/, crates/bim-wasm/, packages/bim-wasm/
   - Opens: T8.3, T3.3, T5.6, T5.7
   - Needs: .oracles/node/node_modules/playwright-core, .oracles/node/node_modules/@axe-core/playwright

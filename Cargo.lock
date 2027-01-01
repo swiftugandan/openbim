@@ -338,6 +338,7 @@ name = "bim-wasm"
 version = "0.1.0"
 dependencies = [
  "bim-arch",
+ "bim-codes",
  "bim-doc",
  "bim-draw",
  "bim-mep",

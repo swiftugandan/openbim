@@ -58,6 +58,43 @@ export type SectionBoxState =
     }
   | null;
 
+export interface IssueEntry {
+  readonly id: string;
+  readonly title: string;
+  readonly status: string;
+  readonly entities: readonly string[];
+}
+
+export interface ValidationViolation {
+  readonly rule: string;
+  readonly entity: string;
+  readonly message: string;
+  readonly measured: number;
+  readonly limit: number;
+}
+
+export interface ValidationDangling {
+  readonly source: string;
+  readonly key: string;
+  readonly target: string;
+}
+
+export interface ValidationConflict {
+  readonly id: string;
+  readonly entity: Value | null;
+  readonly key: Value | null;
+  readonly target: Value | null;
+  readonly reason: Value | null;
+}
+
+export interface ValidationResult {
+  readonly violations: readonly ValidationViolation[];
+  readonly dangling: readonly ValidationDangling[];
+  readonly conflicts: readonly ValidationConflict[];
+}
+
+export type SyncStatus = "off" | "connecting" | "synced" | "error";
+
 export function isRefValue(v: Value | undefined): v is RefValue {
   return (
     typeof v === "object" &&

@@ -1,6 +1,7 @@
 import type { StudioStore } from "../state/store";
 import { asNum } from "../state/types";
 import { TOOL_DEFS } from "../tools";
+import { PresencePanel } from "./presencePanel";
 
 function toolIconSvg(id: string): string {
   switch (id) {
@@ -26,6 +27,7 @@ export class ToolbarPanel {
   private readonly undoBtn: HTMLButtonElement;
   private readonly redoBtn: HTMLButtonElement;
   private readonly levelSelect: HTMLSelectElement;
+  private readonly presencePanel: PresencePanel;
 
   constructor(store: StudioStore) {
     this.store = store;
@@ -67,6 +69,9 @@ export class ToolbarPanel {
 
     const actions = document.createElement("div");
     actions.className = "header-actions";
+
+    this.presencePanel = new PresencePanel(store);
+    actions.appendChild(this.presencePanel.element);
 
     const historyBtns = document.createElement("div");
     historyBtns.className = "history-controls";
@@ -144,6 +149,7 @@ export class ToolbarPanel {
       btn.classList.toggle("is-active", pressed);
     }
 
+    this.presencePanel.sync();
     this.undoBtn.disabled = !this.store.canUndo();
     this.redoBtn.disabled = !this.store.canRedo();
 
