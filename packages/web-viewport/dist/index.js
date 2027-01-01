@@ -1434,9 +1434,1798 @@ async function createViewport(canvas, model, opts) {
   return createWebGL2Viewport(canvas, model);
 }
 
+// src/sheet/svg.ts
+var LAYERS = /* @__PURE__ */ new Set(["CUT", "PROJECTION", "HIDDEN", "HATCH", "DIMENSION", "ANNOTATION"]);
+var MM_PER_UNIT = {
+  mm: 1,
+  cm: 10,
+  in: 25.4,
+  pt: 25.4 / 72,
+  pc: 25.4 / 6,
+  px: 25.4 / 96,
+  "": 25.4 / 96
+};
+var NON_RENDER_TAGS = /* @__PURE__ */ new Set([
+  "defs",
+  "clipPath",
+  "pattern",
+  "symbol",
+  "marker",
+  "mask",
+  "style",
+  "title",
+  "desc",
+  "metadata",
+  "linearGradient",
+  "radialGradient",
+  "filter"
+]);
+var STYLE_KEYS = /* @__PURE__ */ new Set([
+  "stroke",
+  "stroke-width",
+  "stroke-dasharray",
+  "stroke-dashoffset",
+  "stroke-linecap",
+  "stroke-linejoin",
+  "stroke-miterlimit",
+  "stroke-opacity",
+  "fill",
+  "fill-opacity",
+  "fill-rule",
+  "opacity",
+  "visibility",
+  "display",
+  "vector-effect",
+  "clip-path",
+  "clip-rule",
+  "overflow",
+  "font-family",
+  "font-size",
+  "font-weight",
+  "font-style",
+  "text-anchor",
+  "dominant-baseline",
+  "alignment-baseline"
+]);
+var INHERITED_KEYS = /* @__PURE__ */ new Set([
+  "stroke",
+  "stroke-width",
+  "stroke-dasharray",
+  "stroke-dashoffset",
+  "stroke-linecap",
+  "stroke-linejoin",
+  "stroke-miterlimit",
+  "stroke-opacity",
+  "fill",
+  "fill-opacity",
+  "fill-rule",
+  "visibility",
+  "clip-rule",
+  "font-family",
+  "font-size",
+  "font-weight",
+  "font-style",
+  "text-anchor",
+  "dominant-baseline",
+  "alignment-baseline"
+]);
+var NUM_RE = /[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/g;
+var NUM_ONE_RE = /^\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*([a-zA-Z%]*)\s*$/;
+var URL_REF_RE = /^\s*url\(\s*['"]?#([^)'"]+)['"]?\s*\)\s*$/;
+var IDENTITY_MATRIX = [1, 0, 0, 1, 0, 0];
+function multiplyMatrix(m1, m2) {
+  return [
+    m1[0] * m2[0] + m1[2] * m2[1],
+    m1[1] * m2[0] + m1[3] * m2[1],
+    m1[0] * m2[2] + m1[2] * m2[3],
+    m1[1] * m2[2] + m1[3] * m2[3],
+    m1[0] * m2[4] + m1[2] * m2[5] + m1[4],
+    m1[1] * m2[4] + m1[3] * m2[5] + m1[5]
+  ];
+}
+function applyMatrix(m, x, y) {
+  return [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
+}
+function matrixScale(m) {
+  const det = Math.abs(m[0] * m[3] - m[1] * m[2]);
+  return Math.sqrt(det);
+}
+function parseNums(s) {
+  if (!s) return [];
+  const out = [];
+  NUM_RE.lastIndex = 0;
+  let match;
+  while ((match = NUM_RE.exec(s)) !== null) {
+    const v = Number(match[0]);
+    if (Number.isFinite(v)) out.push(v);
+  }
+  return out;
+}
+function parseUnitLengthMm(s, fallback) {
+  if (!s) return fallback;
+  const m = NUM_ONE_RE.exec(s);
+  if (!m || !m[1]) return fallback;
+  const v = Number(m[1]);
+  const unit = (m[2] ?? "").toLowerCase();
+  if (!Number.isFinite(v)) return fallback;
+  const factor = MM_PER_UNIT[unit];
+  if (factor === void 0) return fallback;
+  return v * factor;
+}
+function parseUserLength(s, fallback, unitScale = 1) {
+  if (!s) return fallback;
+  const m = NUM_ONE_RE.exec(s);
+  if (!m || !m[1]) return fallback;
+  const v = Number(m[1]);
+  if (!Number.isFinite(v)) return fallback;
+  const unit = (m[2] ?? "").toLowerCase();
+  if (unit === "") return v;
+  const mm = MM_PER_UNIT[unit];
+  if (mm !== void 0) {
+    return v * mm * unitScale;
+  }
+  if (unit === "%") {
+    return v / 100 * fallback;
+  }
+  return v;
+}
+function parseFloatAttr(el, name, fallback = 0) {
+  const raw = el.getAttribute(name);
+  if (!raw) return fallback;
+  const nums = parseNums(raw);
+  return nums[0] ?? fallback;
+}
+function parseClampedUnit(raw, fallback) {
+  if (!raw) return fallback;
+  const v = Number(raw.trim());
+  if (!Number.isFinite(v)) return fallback;
+  return Math.max(0, Math.min(1, v));
+}
+function parseViewBox(s) {
+  const v = parseNums(s);
+  if (v.length !== 4) return null;
+  const [x, y, w, h] = v;
+  if (x === void 0 || y === void 0 || w === void 0 || h === void 0) return null;
+  if (!(w > 0) || !(h > 0)) return null;
+  return [x, y, w, h];
+}
+function computeViewportMatrix(vb, preserveAspectRatio, w, h) {
+  if (!vb) return IDENTITY_MATRIX;
+  const [vx, vy, vw, vh] = vb;
+  const sx = w / vw;
+  const sy = h / vh;
+  const parts = (preserveAspectRatio ?? "xMidYMid meet").trim().split(/\s+/);
+  const align = parts[0] === "defer" ? parts[1] ?? "xMidYMid" : parts[0] ?? "xMidYMid";
+  const mode = parts[0] === "defer" ? parts[2] ?? "meet" : parts[1] ?? "meet";
+  if (align === "none") {
+    return [sx, 0, 0, sy, -vx * sx, -vy * sy];
+  }
+  const s = mode === "slice" ? Math.max(sx, sy) : Math.min(sx, sy);
+  const xPart = align.slice(0, 4);
+  const yPart = align.slice(4);
+  const ax = xPart === "xMin" ? 0 : xPart === "xMax" ? 1 : 0.5;
+  const ay = yPart === "YMin" ? 0 : yPart === "YMax" ? 1 : 0.5;
+  const tx = ax * (w - vw * s);
+  const ty = ay * (h - vh * s);
+  return [s, 0, 0, s, tx - vx * s, ty - vy * s];
+}
+function parseTransform(s) {
+  if (!s) return IDENTITY_MATRIX;
+  let m = IDENTITY_MATRIX;
+  const fnRe = /([a-zA-Z]+)\s*\(([^)]*)\)/g;
+  let match;
+  while ((match = fnRe.exec(s)) !== null) {
+    const name = match[1];
+    const v = parseNums(match[2]);
+    let t = IDENTITY_MATRIX;
+    switch (name) {
+      case "matrix":
+        if (v.length >= 6) {
+          t = [v[0], v[1], v[2], v[3], v[4], v[5]];
+        }
+        break;
+      case "translate":
+        if (v.length >= 1) {
+          t = [1, 0, 0, 1, v[0], v[1] ?? 0];
+        }
+        break;
+      case "scale":
+        if (v.length >= 1) {
+          t = [v[0], 0, 0, v[1] ?? v[0], 0, 0];
+        }
+        break;
+      case "rotate":
+        if (v.length >= 1) {
+          const rad = v[0] * Math.PI / 180;
+          const c = Math.cos(rad);
+          const sn = Math.sin(rad);
+          const rot = [c, sn, -sn, c, 0, 0];
+          if (v.length >= 3) {
+            const cx = v[1];
+            const cy = v[2];
+            t = multiplyMatrix(multiplyMatrix([1, 0, 0, 1, cx, cy], rot), [1, 0, 0, 1, -cx, -cy]);
+          } else {
+            t = rot;
+          }
+        }
+        break;
+      case "skewX":
+        if (v.length >= 1) {
+          t = [1, 0, Math.tan(v[0] * Math.PI / 180), 1, 0, 0];
+        }
+        break;
+      case "skewY":
+        if (v.length >= 1) {
+          t = [1, Math.tan(v[0] * Math.PI / 180), 0, 1, 0, 0];
+        }
+        break;
+      default:
+        break;
+    }
+    m = multiplyMatrix(m, t);
+  }
+  return m;
+}
+function parseStyleDecl(raw) {
+  const out = {};
+  if (!raw) return out;
+  for (const part of raw.split(";")) {
+    const colon = part.indexOf(":");
+    if (colon < 0) continue;
+    const key = part.slice(0, colon).trim().toLowerCase();
+    const val = part.slice(colon + 1).trim();
+    if (key && val) out[key] = val;
+  }
+  return out;
+}
+function parseCssRules(cssText) {
+  const cleaned = cssText.replace(/\/\*[\s\S]*?\*\//g, "");
+  const rules = [];
+  const blockRe = /([^{}]+)\{([^}]*)\}/g;
+  let match;
+  while ((match = blockRe.exec(cleaned)) !== null) {
+    const selList = match[1] ?? "";
+    const decls = parseStyleDecl(match[2]);
+    for (const sel of selList.split(",")) {
+      const parts = sel.trim().split(/\s+/).filter(Boolean);
+      if (parts.length > 0) rules.push({ selectors: parts, decls });
+    }
+  }
+  return rules;
+}
+function matchSimpleSelector(sel, el) {
+  const m = /^([A-Za-z][\w-]*|\*)?((?:[#.][\w-]+)*)$/.exec(sel);
+  if (!m) return false;
+  const tagName = el.localName || el.tagName;
+  if (m[1] && m[1] !== "*" && m[1] !== tagName) return false;
+  const qualifiers = m[2] ?? "";
+  const classes = (el.getAttribute("class") ?? "").split(/\s+/).filter(Boolean);
+  const qRe = /([#.])([\w-]+)/g;
+  let q;
+  while ((q = qRe.exec(qualifiers)) !== null) {
+    const kind = q[1];
+    const name = q[2] ?? "";
+    if (kind === "#" && el.getAttribute("id") !== name) return false;
+    if (kind === "." && !classes.includes(name)) return false;
+  }
+  return true;
+}
+function layerFromAttr(raw) {
+  if (!raw) return null;
+  const parts = raw.split(/[^A-Za-z0-9]+/);
+  for (const tok of parts) {
+    if (LAYERS.has(tok)) return tok;
+  }
+  return null;
+}
+function parseUrlRef(raw) {
+  if (!raw) return null;
+  const m = URL_REF_RE.exec(raw);
+  return m?.[1] ?? null;
+}
+function parseDashArray(raw, mmToUser) {
+  if (!raw) return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === "" || trimmed === "none") return null;
+  const tokens = raw.trim().split(/[\s,]+/).filter(Boolean);
+  const nums = [];
+  for (const tok of tokens) {
+    const v = parseUserLength(tok, -1, mmToUser);
+    if (Number.isFinite(v) && v >= 0) nums.push(v);
+  }
+  if (nums.length === 0 || nums.every((n) => n === 0)) return null;
+  return nums.length % 2 === 1 ? [...nums, ...nums] : nums;
+}
+function normalizeLineCap(raw) {
+  if (raw === "round" || raw === "square") return raw;
+  return "butt";
+}
+function normalizeLineJoin(raw) {
+  if (raw === "round" || raw === "bevel") return raw;
+  return "miter";
+}
+function normalizeTextAnchor(raw) {
+  if (raw === "middle" || raw === "end") return raw;
+  return "start";
+}
+function normalizeFillRule(raw) {
+  return raw === "evenodd" ? "evenodd" : "nonzero";
+}
+function normalizeVisibility(raw) {
+  if (raw === "hidden" || raw === "collapse") return raw;
+  return "visible";
+}
+function resolveStyleProps(props, dataEntity, layer, mmToUser) {
+  const strokeWidthRaw = parseUserLength(props["stroke-width"], 1, mmToUser);
+  const miterRaw = Number((props["stroke-miterlimit"] ?? "4").trim());
+  const fontSizeRaw = parseUserLength(props["font-size"], 16, mmToUser);
+  return {
+    stroke: props["stroke"] ?? "none",
+    strokeWidth: Number.isFinite(strokeWidthRaw) && strokeWidthRaw >= 0 ? strokeWidthRaw : 1,
+    strokeDasharray: parseDashArray(props["stroke-dasharray"], mmToUser),
+    strokeDashoffset: parseUserLength(props["stroke-dashoffset"], 0, mmToUser),
+    strokeLinecap: normalizeLineCap(props["stroke-linecap"]),
+    strokeLinejoin: normalizeLineJoin(props["stroke-linejoin"]),
+    strokeMiterlimit: Number.isFinite(miterRaw) && miterRaw >= 1 ? miterRaw : 4,
+    strokeOpacity: parseClampedUnit(props["stroke-opacity"], 1),
+    fill: props["fill"] ?? "#000000",
+    fillOpacity: parseClampedUnit(props["fill-opacity"], 1),
+    fillRule: normalizeFillRule(props["fill-rule"]),
+    visibility: normalizeVisibility(props["visibility"]),
+    vectorEffect: props["vector-effect"] ?? "none",
+    fontFamily: props["font-family"] ?? "sans-serif",
+    fontSize: Number.isFinite(fontSizeRaw) && fontSizeRaw > 0 ? fontSizeRaw : 16,
+    fontWeight: props["font-weight"] ?? "normal",
+    fontStyle: props["font-style"] ?? "normal",
+    textAnchor: normalizeTextAnchor(props["text-anchor"]),
+    dominantBaseline: props["dominant-baseline"] ?? props["alignment-baseline"] ?? "alphabetic",
+    clipRule: normalizeFillRule(props["clip-rule"]),
+    dataEntity,
+    layer
+  };
+}
+function angleBetween(ux, uy, vx, vy) {
+  return Math.atan2(ux * vy - uy * vx, ux * vx + uy * vy);
+}
+function arcToCubics(x0, y0, rxIn, ryIn, phiDeg, largeArc, sweep, x1, y1) {
+  if (Math.hypot(x1 - x0, y1 - y0) < 1e-12) return [];
+  let rx = Math.abs(rxIn);
+  let ry = Math.abs(ryIn);
+  if (rx < 1e-12 || ry < 1e-12) {
+    return [{ op: "L", x: x1, y: y1 }];
+  }
+  const phi = phiDeg * Math.PI / 180;
+  const cosPhi = Math.cos(phi);
+  const sinPhi = Math.sin(phi);
+  const dx = (x0 - x1) / 2;
+  const dy = (y0 - y1) / 2;
+  const xp = cosPhi * dx + sinPhi * dy;
+  const yp = -sinPhi * dx + cosPhi * dy;
+  const lam = xp * xp / (rx * rx) + yp * yp / (ry * ry);
+  if (lam > 1) {
+    const s = Math.sqrt(lam);
+    rx *= s;
+    ry *= s;
+  }
+  const rx2 = rx * rx;
+  const ry2 = ry * ry;
+  const xp2 = xp * xp;
+  const yp2 = yp * yp;
+  const num = Math.max(0, rx2 * ry2 - rx2 * yp2 - ry2 * xp2);
+  const den = rx2 * yp2 + ry2 * xp2;
+  let k = den > 0 ? Math.sqrt(num / den) : 0;
+  if (largeArc === sweep) k = -k;
+  const cxp = k * rx * yp / ry;
+  const cyp = -k * ry * xp / rx;
+  const cx = cosPhi * cxp - sinPhi * cyp + (x0 + x1) / 2;
+  const cy = sinPhi * cxp + cosPhi * cyp + (y0 + y1) / 2;
+  const theta1 = angleBetween(1, 0, (xp - cxp) / rx, (yp - cyp) / ry);
+  let dTheta = angleBetween(
+    (xp - cxp) / rx,
+    (yp - cyp) / ry,
+    (-xp - cxp) / rx,
+    (-yp - cyp) / ry
+  );
+  if (!sweep && dTheta > 0) dTheta -= Math.PI * 2;
+  else if (sweep && dTheta < 0) dTheta += Math.PI * 2;
+  const segs = Math.max(1, Math.ceil(Math.abs(dTheta) / (Math.PI / 2)));
+  const step = dTheta / segs;
+  const alpha = 4 / 3 * Math.tan(step / 4);
+  const out = [];
+  for (let i = 0; i < segs; i++) {
+    const t0 = theta1 + step * i;
+    const t1 = t0 + step;
+    const ct0 = Math.cos(t0);
+    const st0 = Math.sin(t0);
+    const ct1 = Math.cos(t1);
+    const st1 = Math.sin(t1);
+    const p1x = cx + rx * ct0 * cosPhi - ry * st0 * sinPhi;
+    const p1y = cy + rx * ct0 * sinPhi + ry * st0 * cosPhi;
+    const d1x = -rx * st0 * cosPhi - ry * ct0 * sinPhi;
+    const d1y = -rx * st0 * sinPhi + ry * ct0 * cosPhi;
+    const p2x = cx + rx * ct1 * cosPhi - ry * st1 * sinPhi;
+    const p2y = cy + rx * ct1 * sinPhi + ry * st1 * cosPhi;
+    const d2x = -rx * st1 * cosPhi - ry * ct1 * sinPhi;
+    const d2y = -rx * st1 * sinPhi + ry * ct1 * cosPhi;
+    out.push({
+      op: "C",
+      x1: p1x + alpha * d1x,
+      y1: p1y + alpha * d1y,
+      x2: p2x - alpha * d2x,
+      y2: p2y - alpha * d2y,
+      x: i === segs - 1 ? x1 : p2x,
+      y: i === segs - 1 ? y1 : p2y
+    });
+  }
+  return out;
+}
+var PathScanner = class {
+  constructor(s) {
+    this.s = s;
+  }
+  s;
+  i = 0;
+  skipWsComma() {
+    while (this.i < this.s.length) {
+      const ch = this.s.charCodeAt(this.i);
+      if (ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 44) {
+        this.i++;
+      } else {
+        break;
+      }
+    }
+  }
+  peekCommand() {
+    this.skipWsComma();
+    if (this.i >= this.s.length) return null;
+    const ch = this.s[this.i];
+    if (ch >= "A" && ch <= "Z" || ch >= "a" && ch <= "z") {
+      return ch;
+    }
+    return null;
+  }
+  readCommand() {
+    this.skipWsComma();
+    return this.s[this.i++];
+  }
+  hasValue() {
+    this.skipWsComma();
+    return this.i < this.s.length && this.peekCommand() === null;
+  }
+  readNumber() {
+    this.skipWsComma();
+    const start = this.i;
+    const len = this.s.length;
+    if (start >= len) return null;
+    if (this.s[this.i] === "+" || this.s[this.i] === "-") this.i++;
+    let hasDigits = false;
+    while (this.i < len && this.s[this.i] >= "0" && this.s[this.i] <= "9") {
+      hasDigits = true;
+      this.i++;
+    }
+    if (this.i < len && this.s[this.i] === ".") {
+      this.i++;
+      while (this.i < len && this.s[this.i] >= "0" && this.s[this.i] <= "9") {
+        hasDigits = true;
+        this.i++;
+      }
+    }
+    if (!hasDigits) {
+      this.i = start;
+      return null;
+    }
+    if (this.i < len && (this.s[this.i] === "e" || this.s[this.i] === "E")) {
+      const expStart = this.i;
+      this.i++;
+      if (this.i < len && (this.s[this.i] === "+" || this.s[this.i] === "-")) this.i++;
+      let hasExp = false;
+      while (this.i < len && this.s[this.i] >= "0" && this.s[this.i] <= "9") {
+        hasExp = true;
+        this.i++;
+      }
+      if (!hasExp) this.i = expStart;
+    }
+    const v = Number(this.s.slice(start, this.i));
+    return Number.isFinite(v) ? v : null;
+  }
+  readFlag() {
+    this.skipWsComma();
+    const ch = this.s[this.i];
+    if (ch === "0") {
+      this.i++;
+      return false;
+    }
+    if (ch === "1") {
+      this.i++;
+      return true;
+    }
+    return null;
+  }
+};
+function parsePathData(d) {
+  const scanner = new PathScanner(d);
+  const commands = [];
+  const endpoints = [];
+  let cmd = "";
+  let cx = 0;
+  let cy = 0;
+  let sx = 0;
+  let sy = 0;
+  let lastCmd = "";
+  let lastCtrlX = 0;
+  let lastCtrlY = 0;
+  while (true) {
+    const nextCmd = scanner.peekCommand();
+    if (nextCmd !== null) {
+      cmd = scanner.readCommand();
+    } else if (!cmd || !scanner.hasValue()) {
+      break;
+    }
+    const rel = cmd >= "a" && cmd <= "z";
+    const C = cmd.toUpperCase();
+    const ox = rel ? cx : 0;
+    const oy = rel ? cy : 0;
+    if (C === "Z") {
+      commands.push({ op: "Z" });
+      cx = sx;
+      cy = sy;
+      lastCmd = "Z";
+      cmd = "";
+      continue;
+    }
+    if (C === "M") {
+      const x = scanner.readNumber();
+      const y = scanner.readNumber();
+      if (x === null || y === null) break;
+      cx = ox + x;
+      cy = oy + y;
+      sx = cx;
+      sy = cy;
+      commands.push({ op: "M", x: cx, y: cy });
+      endpoints.push([cx, cy]);
+      lastCmd = "M";
+      cmd = rel ? "l" : "L";
+      continue;
+    }
+    if (C === "L") {
+      const x = scanner.readNumber();
+      const y = scanner.readNumber();
+      if (x === null || y === null) break;
+      cx = ox + x;
+      cy = oy + y;
+      commands.push({ op: "L", x: cx, y: cy });
+      endpoints.push([cx, cy]);
+      lastCmd = "L";
+      continue;
+    }
+    if (C === "H") {
+      const x = scanner.readNumber();
+      if (x === null) break;
+      cx = ox + x;
+      commands.push({ op: "L", x: cx, y: cy });
+      endpoints.push([cx, cy]);
+      lastCmd = "H";
+      continue;
+    }
+    if (C === "V") {
+      const y = scanner.readNumber();
+      if (y === null) break;
+      cy = oy + y;
+      commands.push({ op: "L", x: cx, y: cy });
+      endpoints.push([cx, cy]);
+      lastCmd = "V";
+      continue;
+    }
+    if (C === "C") {
+      const x1 = scanner.readNumber();
+      const y1 = scanner.readNumber();
+      const x2 = scanner.readNumber();
+      const y2 = scanner.readNumber();
+      const x = scanner.readNumber();
+      const y = scanner.readNumber();
+      if (x1 === null || y1 === null || x2 === null || y2 === null || x === null || y === null) break;
+      const ax2 = ox + x2;
+      const ay2 = oy + y2;
+      cx = ox + x;
+      cy = oy + y;
+      commands.push({ op: "C", x1: ox + x1, y1: oy + y1, x2: ax2, y2: ay2, x: cx, y: cy });
+      endpoints.push([cx, cy]);
+      lastCtrlX = ax2;
+      lastCtrlY = ay2;
+      lastCmd = "C";
+      continue;
+    }
+    if (C === "S") {
+      const x2 = scanner.readNumber();
+      const y2 = scanner.readNumber();
+      const x = scanner.readNumber();
+      const y = scanner.readNumber();
+      if (x2 === null || y2 === null || x === null || y === null) break;
+      const ax1 = lastCmd === "C" || lastCmd === "S" ? 2 * cx - lastCtrlX : cx;
+      const ay1 = lastCmd === "C" || lastCmd === "S" ? 2 * cy - lastCtrlY : cy;
+      const ax2 = ox + x2;
+      const ay2 = oy + y2;
+      cx = ox + x;
+      cy = oy + y;
+      commands.push({ op: "C", x1: ax1, y1: ay1, x2: ax2, y2: ay2, x: cx, y: cy });
+      endpoints.push([cx, cy]);
+      lastCtrlX = ax2;
+      lastCtrlY = ay2;
+      lastCmd = "S";
+      continue;
+    }
+    if (C === "Q") {
+      const x1 = scanner.readNumber();
+      const y1 = scanner.readNumber();
+      const x = scanner.readNumber();
+      const y = scanner.readNumber();
+      if (x1 === null || y1 === null || x === null || y === null) break;
+      const ax1 = ox + x1;
+      const ay1 = oy + y1;
+      cx = ox + x;
+      cy = oy + y;
+      commands.push({ op: "Q", x1: ax1, y1: ay1, x: cx, y: cy });
+      endpoints.push([cx, cy]);
+      lastCtrlX = ax1;
+      lastCtrlY = ay1;
+      lastCmd = "Q";
+      continue;
+    }
+    if (C === "T") {
+      const x = scanner.readNumber();
+      const y = scanner.readNumber();
+      if (x === null || y === null) break;
+      const ax1 = lastCmd === "Q" || lastCmd === "T" ? 2 * cx - lastCtrlX : cx;
+      const ay1 = lastCmd === "Q" || lastCmd === "T" ? 2 * cy - lastCtrlY : cy;
+      cx = ox + x;
+      cy = oy + y;
+      commands.push({ op: "Q", x1: ax1, y1: ay1, x: cx, y: cy });
+      endpoints.push([cx, cy]);
+      lastCtrlX = ax1;
+      lastCtrlY = ay1;
+      lastCmd = "T";
+      continue;
+    }
+    if (C === "A") {
+      const rx = scanner.readNumber();
+      const ry = scanner.readNumber();
+      const phi = scanner.readNumber();
+      const large = scanner.readFlag();
+      const sweep = scanner.readFlag();
+      const x = scanner.readNumber();
+      const y = scanner.readNumber();
+      if (rx === null || ry === null || phi === null || large === null || sweep === null || x === null || y === null) {
+        break;
+      }
+      const nx = ox + x;
+      const ny = oy + y;
+      const arcCmds = arcToCubics(cx, cy, rx, ry, phi, large, sweep, nx, ny);
+      for (const ac of arcCmds) commands.push(ac);
+      cx = nx;
+      cy = ny;
+      endpoints.push([cx, cy]);
+      lastCmd = "A";
+      continue;
+    }
+    break;
+  }
+  return { commands, endpoints };
+}
+function shapeToCommands(el) {
+  const tag = el.localName || el.tagName;
+  if (tag === "path") {
+    const d = el.getAttribute("d") ?? "";
+    if (!d.trim()) return null;
+    const parsed = parsePathData(d);
+    return parsed.commands.length > 0 ? parsed : null;
+  }
+  if (tag === "line") {
+    const x1 = parseFloatAttr(el, "x1");
+    const y1 = parseFloatAttr(el, "y1");
+    const x2 = parseFloatAttr(el, "x2");
+    const y2 = parseFloatAttr(el, "y2");
+    return {
+      commands: [
+        { op: "M", x: x1, y: y1 },
+        { op: "L", x: x2, y: y2 }
+      ],
+      endpoints: [
+        [x1, y1],
+        [x2, y2]
+      ]
+    };
+  }
+  if (tag === "polyline" || tag === "polygon") {
+    const nums = parseNums(el.getAttribute("points"));
+    if (nums.length < 2) return null;
+    const commands = [];
+    const endpoints = [];
+    for (let i = 0; i + 1 < nums.length; i += 2) {
+      const x = nums[i];
+      const y = nums[i + 1];
+      commands.push({ op: i === 0 ? "M" : "L", x, y });
+      endpoints.push([x, y]);
+    }
+    if (tag === "polygon") commands.push({ op: "Z" });
+    return { commands, endpoints };
+  }
+  if (tag === "rect") {
+    const x = parseFloatAttr(el, "x");
+    const y = parseFloatAttr(el, "y");
+    const w = parseFloatAttr(el, "width");
+    const h = parseFloatAttr(el, "height");
+    if (!(w > 0) || !(h > 0)) return null;
+    const rawRx = el.getAttribute("rx");
+    const rawRy = el.getAttribute("ry");
+    let rx = rawRx !== null ? parseFloatAttr(el, "rx") : 0;
+    let ry = rawRy !== null ? parseFloatAttr(el, "ry") : 0;
+    if (rawRx !== null && rawRy === null) ry = rx;
+    if (rawRy !== null && rawRx === null) rx = ry;
+    rx = Math.max(0, Math.min(rx, w / 2));
+    ry = Math.max(0, Math.min(ry, h / 2));
+    if (rx === 0 || ry === 0) {
+      return {
+        commands: [
+          { op: "M", x, y },
+          { op: "L", x: x + w, y },
+          { op: "L", x: x + w, y: y + h },
+          { op: "L", x, y: y + h },
+          { op: "Z" }
+        ],
+        endpoints: [
+          [x, y],
+          [x + w, y],
+          [x + w, y + h],
+          [x, y + h]
+        ]
+      };
+    }
+    const commands = [{ op: "M", x: x + rx, y }];
+    commands.push({ op: "L", x: x + w - rx, y });
+    commands.push(...arcToCubics(x + w - rx, y, rx, ry, 0, false, true, x + w, y + ry));
+    commands.push({ op: "L", x: x + w, y: y + h - ry });
+    commands.push(...arcToCubics(x + w, y + h - ry, rx, ry, 0, false, true, x + w - rx, y + h));
+    commands.push({ op: "L", x: x + rx, y: y + h });
+    commands.push(...arcToCubics(x + rx, y + h, rx, ry, 0, false, true, x, y + h - ry));
+    commands.push({ op: "L", x, y: y + ry });
+    commands.push(...arcToCubics(x, y + ry, rx, ry, 0, false, true, x + rx, y));
+    commands.push({ op: "Z" });
+    return {
+      commands,
+      endpoints: [
+        [x, y],
+        [x + w, y],
+        [x + w, y + h],
+        [x, y + h]
+      ]
+    };
+  }
+  if (tag === "circle") {
+    const cx = parseFloatAttr(el, "cx");
+    const cy = parseFloatAttr(el, "cy");
+    const r = parseFloatAttr(el, "r");
+    if (!(r > 0)) return null;
+    return ellipseCommands(cx, cy, r, r);
+  }
+  if (tag === "ellipse") {
+    const cx = parseFloatAttr(el, "cx");
+    const cy = parseFloatAttr(el, "cy");
+    const rx = parseFloatAttr(el, "rx");
+    const ry = parseFloatAttr(el, "ry");
+    if (!(rx > 0) || !(ry > 0)) return null;
+    return ellipseCommands(cx, cy, rx, ry);
+  }
+  return null;
+}
+function ellipseCommands(cx, cy, rx, ry) {
+  const k = 0.5522847498307936;
+  const kx = rx * k;
+  const ky = ry * k;
+  return {
+    commands: [
+      { op: "M", x: cx + rx, y: cy },
+      { op: "C", x1: cx + rx, y1: cy + ky, x2: cx + kx, y2: cy + ry, x: cx, y: cy + ry },
+      { op: "C", x1: cx - kx, y1: cy + ry, x2: cx - rx, y2: cy + ky, x: cx - rx, y: cy },
+      { op: "C", x1: cx - rx, y1: cy - ky, x2: cx - kx, y2: cy - ry, x: cx, y: cy - ry },
+      { op: "C", x1: cx + kx, y1: cy - ry, x2: cx + rx, y2: cy - ky, x: cx + rx, y: cy },
+      { op: "Z" }
+    ],
+    endpoints: []
+  };
+}
+function buildPath2D(commands) {
+  if (typeof Path2D === "undefined") return null;
+  const p = new Path2D();
+  for (const c of commands) {
+    switch (c.op) {
+      case "M":
+        p.moveTo(c.x, c.y);
+        break;
+      case "L":
+        p.lineTo(c.x, c.y);
+        break;
+      case "C":
+        p.bezierCurveTo(c.x1, c.y1, c.x2, c.y2, c.x, c.y);
+        break;
+      case "Q":
+        p.quadraticCurveTo(c.x1, c.y1, c.x, c.y);
+        break;
+      case "Z":
+        p.closePath();
+        break;
+    }
+  }
+  return p;
+}
+function traceCommands(ctx, commands) {
+  for (const c of commands) {
+    switch (c.op) {
+      case "M":
+        ctx.moveTo(c.x, c.y);
+        break;
+      case "L":
+        ctx.lineTo(c.x, c.y);
+        break;
+      case "C":
+        ctx.bezierCurveTo(c.x1, c.y1, c.x2, c.y2, c.x, c.y);
+        break;
+      case "Q":
+        ctx.quadraticCurveTo(c.x1, c.y1, c.x, c.y);
+        break;
+      case "Z":
+        ctx.closePath();
+        break;
+    }
+  }
+}
+function commandsBounds(commands, m) {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  const push = (x, y) => {
+    const [tx, ty] = applyMatrix(m, x, y);
+    if (tx < minX) minX = tx;
+    if (tx > maxX) maxX = tx;
+    if (ty < minY) minY = ty;
+    if (ty > maxY) maxY = ty;
+  };
+  for (const c of commands) {
+    switch (c.op) {
+      case "M":
+      case "L":
+        push(c.x, c.y);
+        break;
+      case "Q":
+        push(c.x1, c.y1);
+        push(c.x, c.y);
+        break;
+      case "C":
+        push(c.x1, c.y1);
+        push(c.x2, c.y2);
+        push(c.x, c.y);
+        break;
+      case "Z":
+        break;
+    }
+  }
+  return Number.isFinite(minX) ? { minX, minY, maxX, maxY } : null;
+}
+function intersectRect(a, b) {
+  if (!a) return b;
+  if (!b) return a;
+  return {
+    minX: Math.max(a.minX, b.minX),
+    minY: Math.max(a.minY, b.minY),
+    maxX: Math.min(a.maxX, b.maxX),
+    maxY: Math.min(a.maxY, b.maxY)
+  };
+}
+function rectContains(r, x, y) {
+  if (!r) return true;
+  const eps = 1e-4;
+  return x >= r.minX - eps && x <= r.maxX + eps && y >= r.minY - eps && y <= r.maxY + eps;
+}
+function collectById(root) {
+  const map = /* @__PURE__ */ new Map();
+  const stack = [root];
+  while (stack.length > 0) {
+    const el = stack.pop();
+    const id = el.getAttribute("id");
+    if (id && !map.has(id)) map.set(id, el);
+    for (let i = el.children.length - 1; i >= 0; i--) {
+      const child = el.children[i];
+      if (child) stack.push(child);
+    }
+  }
+  return map;
+}
+function collectCssRules(root) {
+  const rules = [];
+  const styles = root.getElementsByTagName("style");
+  for (let i = 0; i < styles.length; i++) {
+    const s = styles[i];
+    if (s?.textContent) rules.push(...parseCssRules(s.textContent));
+  }
+  return rules;
+}
+function computeElementProps(el, ancestors, inherited, cssRules) {
+  const out = {};
+  for (const [k, v] of Object.entries(inherited)) {
+    if (INHERITED_KEYS.has(k)) out[k] = v;
+  }
+  for (const k of STYLE_KEYS) {
+    const attr = el.getAttribute(k);
+    if (attr !== null) out[k] = attr;
+  }
+  const chain = [...ancestors, el];
+  for (const rule of cssRules) {
+    const lastSel = rule.selectors[rule.selectors.length - 1];
+    if (!lastSel || !matchSimpleSelector(lastSel, el)) continue;
+    let idx = chain.length - 2;
+    let matched = true;
+    for (let s = rule.selectors.length - 2; s >= 0; s--) {
+      const sel = rule.selectors[s];
+      while (idx >= 0 && !matchSimpleSelector(sel, chain[idx])) idx--;
+      if (idx < 0) {
+        matched = false;
+        break;
+      }
+      idx--;
+    }
+    if (matched) {
+      for (const [k, v] of Object.entries(rule.decls)) {
+        if (STYLE_KEYS.has(k)) out[k] = v;
+      }
+    }
+  }
+  const inlineStyle = parseStyleDecl(el.getAttribute("style"));
+  for (const [k, v] of Object.entries(inlineStyle)) {
+    if (STYLE_KEYS.has(k)) out[k] = v;
+  }
+  return out;
+}
+function parseSvgSheet(svgText) {
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(svgText, "image/svg+xml");
+  const parseErr = doc.getElementsByTagName("parsererror")[0];
+  if (parseErr) {
+    throw new Error(`Invalid SVG: ${parseErr.textContent?.trim() || "parse error"}`);
+  }
+  const rootEl = doc.documentElement;
+  if (!rootEl || (rootEl.localName || rootEl.tagName) !== "svg") {
+    throw new Error("Invalid SVG: root element is not <svg>");
+  }
+  const ids = collectById(rootEl);
+  const cssRules = collectCssRules(rootEl);
+  const rootVb = parseViewBox(rootEl.getAttribute("viewBox"));
+  const widthAttr = parseUnitLengthMm(rootEl.getAttribute("width"), null);
+  const heightAttr = parseUnitLengthMm(rootEl.getAttribute("height"), null);
+  const width = widthAttr ?? (rootVb ? rootVb[2] : 100);
+  const height = heightAttr ?? (rootVb ? rootVb[3] : 100);
+  if (!(width > 0) || !(height > 0)) {
+    throw new Error("Invalid SVG: sheet dimensions must be positive");
+  }
+  const mmToUser = rootVb ? Math.min(rootVb[2] / width, rootVb[3] / height) : 96 / 25.4;
+  const clipCache = /* @__PURE__ */ new Map();
+  const patternCache = /* @__PURE__ */ new Map();
+  const activeUseIds = /* @__PURE__ */ new Set();
+  const rawEndpoints = [];
+  function resolveClipPath(refId) {
+    if (!refId) return null;
+    if (clipCache.has(refId)) return clipCache.get(refId) ?? null;
+    const el = ids.get(refId);
+    if (!el || (el.localName || el.tagName) !== "clipPath") {
+      clipCache.set(refId, null);
+      return null;
+    }
+    const units = el.getAttribute("clipPathUnits") === "objectBoundingBox" ? "objectBoundingBox" : "userSpaceOnUse";
+    const transform = parseTransform(el.getAttribute("transform"));
+    const clipRule = normalizeFillRule(el.getAttribute("clip-rule") ?? void 0);
+    const shapes = [];
+    const visitClip = (parent, parentTransform) => {
+      for (let i = 0; i < parent.children.length; i++) {
+        const ch = parent.children[i];
+        const chTag = ch.localName || ch.tagName;
+        const chTransform = multiplyMatrix(parentTransform, parseTransform(ch.getAttribute("transform")));
+        if (chTag === "use") {
+          const href = ch.getAttribute("href") ?? ch.getAttribute("xlink:href") ?? "";
+          const target = ids.get(href.replace(/^#/, ""));
+          if (target) {
+            const x = parseFloatAttr(ch, "x");
+            const y = parseFloatAttr(ch, "y");
+            const um = multiplyMatrix(chTransform, [1, 0, 0, 1, x, y]);
+            const parsed2 = shapeToCommands(target);
+            if (parsed2) shapes.push({ commands: parsed2.commands, transform: um });
+          }
+          continue;
+        }
+        const parsed = shapeToCommands(ch);
+        if (parsed) {
+          shapes.push({ commands: parsed.commands, transform: chTransform });
+        } else if (chTag === "g") {
+          visitClip(ch, chTransform);
+        }
+      }
+    };
+    visitClip(el, IDENTITY_MATRIX);
+    const result = { units, transform, shapes, clipRule };
+    clipCache.set(refId, result);
+    return result;
+  }
+  function clipPathBounds(cp, ctm) {
+    if (cp.units === "objectBoundingBox" || cp.shapes.length === 0) return null;
+    const base = multiplyMatrix(ctm, cp.transform);
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const s of cp.shapes) {
+      const b = commandsBounds(s.commands, multiplyMatrix(base, s.transform));
+      if (!b) continue;
+      if (b.minX < minX) minX = b.minX;
+      if (b.minY < minY) minY = b.minY;
+      if (b.maxX > maxX) maxX = b.maxX;
+      if (b.maxY > maxY) maxY = b.maxY;
+    }
+    return Number.isFinite(minX) ? { minX, minY, maxX, maxY } : null;
+  }
+  function parsePattern(el, id) {
+    const pw = parseFloatAttr(el, "width", 0);
+    const ph = parseFloatAttr(el, "height", 0);
+    const px = parseFloatAttr(el, "x", 0);
+    const py = parseFloatAttr(el, "y", 0);
+    const viewBox = parseViewBox(el.getAttribute("viewBox"));
+    const preserveAspectRatio = el.getAttribute("preserveAspectRatio") ?? "xMidYMid meet";
+    const patternUnits = el.getAttribute("patternUnits") === "userSpaceOnUse" ? "userSpaceOnUse" : "objectBoundingBox";
+    const patternContentUnits = el.getAttribute("patternContentUnits") === "objectBoundingBox" ? "objectBoundingBox" : "userSpaceOnUse";
+    const patternTransform = parseTransform(el.getAttribute("patternTransform"));
+    const children = [];
+    for (let i = 0; i < el.children.length; i++) {
+      const ch = el.children[i];
+      const node = walk(ch, IDENTITY_MATRIX, null, {}, [], null, null, false);
+      if (node) children.push(node);
+    }
+    return {
+      id,
+      x: px,
+      y: py,
+      width: pw,
+      height: ph,
+      viewBox,
+      preserveAspectRatio,
+      patternUnits,
+      patternContentUnits,
+      patternTransform,
+      children
+    };
+  }
+  for (const [id, el] of ids) {
+    if ((el.localName || el.tagName) === "pattern") {
+      patternCache.set(id, parsePattern(el, id));
+    }
+  }
+  function walkTextSpans(el, parentProps, ancestors, dataEntity, layer, baseX, baseY, spans) {
+    for (let i = 0; i < el.childNodes.length; i++) {
+      const child = el.childNodes[i];
+      if (child.nodeType === 3 || child.nodeType === 4) {
+        const text = child.nodeValue ?? "";
+        if (text.length > 0) {
+          spans.push({
+            text,
+            x: baseX,
+            y: baseY,
+            dx: 0,
+            dy: 0,
+            hasX: false,
+            hasY: false,
+            style: resolveStyleProps(parentProps, dataEntity, layer, mmToUser)
+          });
+        }
+      } else if (child.nodeType === 1) {
+        const childEl = child;
+        const cTag = childEl.localName || childEl.tagName;
+        if (cTag === "tspan") {
+          const props = computeElementProps(childEl, ancestors, parentProps, cssRules);
+          if (props["display"] === "none") continue;
+          const xs = parseNums(childEl.getAttribute("x"));
+          const ys = parseNums(childEl.getAttribute("y"));
+          const dxs = parseNums(childEl.getAttribute("dx"));
+          const dys = parseNums(childEl.getAttribute("dy"));
+          const before = spans.length;
+          walkTextSpans(
+            childEl,
+            props,
+            [...ancestors, childEl],
+            childEl.getAttribute("data-entity") ?? dataEntity,
+            layerFromAttr(childEl.getAttribute("id")) ?? layerFromAttr(childEl.getAttribute("data-layer")) ?? layerFromAttr(childEl.getAttribute("class")) ?? layer,
+            xs[0] ?? baseX,
+            ys[0] ?? baseY,
+            spans
+          );
+          if (spans.length > before) {
+            const first = spans[before];
+            first.hasX = xs.length > 0;
+            first.hasY = ys.length > 0;
+            first.dx = dxs[0] ?? 0;
+            first.dy = dys[0] ?? 0;
+          }
+        }
+      }
+    }
+  }
+  function walk(el, parentCtm, parentClipBox, inherited, ancestors, parentLayer, parentEntity, collectSnaps) {
+    const tag = el.localName || el.tagName;
+    if (el !== rootEl && NON_RENDER_TAGS.has(tag)) return null;
+    const props = computeElementProps(el, ancestors, inherited, cssRules);
+    if (props["display"] === "none") return null;
+    const opacityRaw = props["opacity"] !== void 0 ? Number(props["opacity"]) : 1;
+    const opacity = Number.isFinite(opacityRaw) ? Math.max(0, Math.min(1, opacityRaw)) : 1;
+    const layer = layerFromAttr(el.getAttribute("id")) ?? layerFromAttr(el.getAttribute("data-layer")) ?? layerFromAttr(el.getAttribute("class")) ?? parentLayer;
+    const dataEntity = el.getAttribute("data-entity") ?? parentEntity;
+    let localTransform = parseTransform(el.getAttribute("transform"));
+    let clipPath = resolveClipPath(parseUrlRef(props["clip-path"]));
+    let nextClipBox = parentClipBox;
+    if (el === rootEl) {
+      localTransform = multiplyMatrix(
+        localTransform,
+        computeViewportMatrix(rootVb, el.getAttribute("preserveAspectRatio"), width, height)
+      );
+    } else if (tag === "svg") {
+      const x = parseFloatAttr(el, "x");
+      const y = parseFloatAttr(el, "y");
+      const sw = parseFloatAttr(el, "width", width);
+      const sh = parseFloatAttr(el, "height", height);
+      const vb = parseViewBox(el.getAttribute("viewBox"));
+      if (props["overflow"] !== "visible" && props["overflow"] !== "auto") {
+        const overflowClip = {
+          units: "userSpaceOnUse",
+          transform: IDENTITY_MATRIX,
+          clipRule: "nonzero",
+          shapes: [
+            {
+              transform: IDENTITY_MATRIX,
+              commands: [
+                { op: "M", x, y },
+                { op: "L", x: x + sw, y },
+                { op: "L", x: x + sw, y: y + sh },
+                { op: "L", x, y: y + sh },
+                { op: "Z" }
+              ]
+            }
+          ]
+        };
+        if (!clipPath) clipPath = overflowClip;
+      }
+      localTransform = multiplyMatrix(
+        multiplyMatrix(localTransform, [1, 0, 0, 1, x, y]),
+        computeViewportMatrix(vb, el.getAttribute("preserveAspectRatio"), sw, sh)
+      );
+    }
+    const ctm = multiplyMatrix(parentCtm, localTransform);
+    if (clipPath) {
+      nextClipBox = intersectRect(nextClipBox, clipPathBounds(clipPath, ctm));
+    }
+    if (tag === "use") {
+      const href = el.getAttribute("href") ?? el.getAttribute("xlink:href") ?? "";
+      const refId = href.replace(/^#/, "");
+      const target = ids.get(refId);
+      if (!target || activeUseIds.has(refId)) return null;
+      activeUseIds.add(refId);
+      const x = parseFloatAttr(el, "x");
+      const y = parseFloatAttr(el, "y");
+      const useTransform = multiplyMatrix(localTransform, [1, 0, 0, 1, x, y]);
+      const child = walk(
+        target,
+        multiplyMatrix(parentCtm, useTransform),
+        nextClipBox,
+        props,
+        [...ancestors, el],
+        layer,
+        dataEntity,
+        collectSnaps
+      );
+      activeUseIds.delete(refId);
+      if (!child) return null;
+      return {
+        kind: "group",
+        transform: useTransform,
+        opacity,
+        clipPath,
+        clipBox: nextClipBox,
+        children: [child]
+      };
+    }
+    if (tag === "text") {
+      const xs = parseNums(el.getAttribute("x"));
+      const ys = parseNums(el.getAttribute("y"));
+      const x = xs[0] ?? 0;
+      const y = ys[0] ?? 0;
+      const spans = [];
+      walkTextSpans(el, props, [...ancestors, el], dataEntity, layer, x, y, spans);
+      if (spans.length === 0) return null;
+      return {
+        kind: "text",
+        transform: localTransform,
+        opacity,
+        clipPath,
+        style: resolveStyleProps(props, dataEntity, layer, mmToUser),
+        x,
+        y,
+        spans
+      };
+    }
+    const shape = shapeToCommands(el);
+    if (shape) {
+      const style = resolveStyleProps(props, dataEntity, layer, mmToUser);
+      const hasStroke = style.stroke !== "none" && style.stroke !== "transparent" && style.strokeWidth > 0;
+      const hasFill = style.fill !== "none" && style.fill !== "transparent";
+      if (!hasStroke && !hasFill) return null;
+      if (collectSnaps && style.visibility === "visible" && layer !== "HATCH") {
+        for (const [ex, ey] of shape.endpoints) {
+          const [sx, sy] = applyMatrix(ctm, ex, ey);
+          if (rectContains(nextClipBox, sx, sy)) {
+            rawEndpoints.push([sx, sy]);
+          }
+        }
+      }
+      return {
+        kind: "shape",
+        transform: localTransform,
+        opacity,
+        clipPath,
+        style,
+        commands: shape.commands,
+        path2d: buildPath2D(shape.commands)
+      };
+    }
+    const children = [];
+    for (let i = 0; i < el.children.length; i++) {
+      const ch = el.children[i];
+      const node = walk(ch, ctm, nextClipBox, props, [...ancestors, el], layer, dataEntity, collectSnaps);
+      if (node) children.push(node);
+    }
+    return {
+      kind: "group",
+      transform: localTransform,
+      opacity,
+      clipPath,
+      clipBox: nextClipBox,
+      children
+    };
+  }
+  const root = walk(rootEl, IDENTITY_MATRIX, null, {}, [], null, null, true) ?? {
+    kind: "group",
+    transform: IDENTITY_MATRIX,
+    opacity: 1,
+    clipPath: null,
+    clipBox: null,
+    children: []
+  };
+  const deduped = dedupeEndpoints(rawEndpoints, 1e-3);
+  return {
+    width,
+    height,
+    root,
+    patterns: patternCache,
+    endpoints: deduped
+  };
+}
+function dedupeEndpoints(points, tol) {
+  if (points.length === 0) return new Float64Array(0);
+  const cell = tol * 2;
+  const grid = /* @__PURE__ */ new Map();
+  const out = [];
+  const tolSq = tol * tol;
+  for (const [x, y] of points) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+    const gx = Math.floor(x / cell);
+    const gy = Math.floor(y / cell);
+    let found = false;
+    for (let dx = -1; dx <= 1 && !found; dx++) {
+      for (let dy = -1; dy <= 1 && !found; dy++) {
+        const bucket = grid.get(`${gx + dx},${gy + dy}`);
+        if (!bucket) continue;
+        for (const [bx, by] of bucket) {
+          const ddx = x - bx;
+          const ddy = y - by;
+          if (ddx * ddx + ddy * ddy <= tolSq) {
+            found = true;
+            break;
+          }
+        }
+      }
+    }
+    if (!found) {
+      const key = `${gx},${gy}`;
+      let bucket = grid.get(key);
+      if (!bucket) {
+        bucket = [];
+        grid.set(key, bucket);
+      }
+      bucket.push([x, y]);
+      out.push(x, y);
+    }
+  }
+  return new Float64Array(out);
+}
+
 // src/sheet/index.ts
-function createSheetView(_canvas, _svgOrDrawing, _opts) {
-  throw new Error("not implemented until T8.2");
+var FIT_MARGIN = 0.94;
+var SNAP_RADIUS_CSS = 12;
+var SNAP_HALF_CSS = 5;
+var SNAP_COLOR = "#0066ff";
+var SNAP_STROKE_CSS = 2;
+var URL_REF_RE2 = /^\s*url\(\s*['"]?#([^)'"]+)['"]?\s*\)\s*$/;
+function mapTextAlign(anchor) {
+  if (anchor === "middle") return "center";
+  if (anchor === "end") return "right";
+  return "left";
+}
+function mapTextBaseline(baseline) {
+  switch (baseline) {
+    case "middle":
+    case "central":
+      return "middle";
+    case "hanging":
+    case "text-before-edge":
+      return "hanging";
+    case "text-after-edge":
+    case "ideographic":
+      return "ideographic";
+    default:
+      return "alphabetic";
+  }
+}
+function isVisiblePaint(paint) {
+  const p = paint.trim().toLowerCase();
+  return p !== "" && p !== "none" && p !== "transparent";
+}
+function extractUrlId(paint) {
+  const m = URL_REF_RE2.exec(paint);
+  return m?.[1] ?? null;
+}
+function createSheetView(canvas, svgOrDrawing, opts) {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    throw new Error("Could not acquire 2D canvas context");
+  }
+  const sheet = parseSvgSheet(svgOrDrawing);
+  const resolveDpr = () => {
+    const raw = opts?.dpr ?? (typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1);
+    return Number.isFinite(raw) && raw > 0 ? raw : 1;
+  };
+  let dpr = resolveDpr();
+  let cssWidth = 0;
+  let cssHeight = 0;
+  let fitScale = 1;
+  let scale = 1;
+  let panX = 0;
+  let panY = 0;
+  let initialized = false;
+  let snapIndex = -1;
+  let lastPointerCss = null;
+  let dragging = false;
+  let dragButton = -1;
+  let dragLastX = 0;
+  let dragLastY = 0;
+  let disposed = false;
+  let rafId = 0;
+  const patternCanvases = /* @__PURE__ */ new Map();
+  const measureCanvasCss = () => {
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) {
+      return [rect.width, rect.height];
+    }
+    if (canvas.clientWidth > 0 && canvas.clientHeight > 0) {
+      return [canvas.clientWidth, canvas.clientHeight];
+    }
+    return [canvas.width / dpr || 1, canvas.height / dpr || 1];
+  };
+  const syncBackingStore = () => {
+    const nextDpr = resolveDpr();
+    const [nextW, nextH] = measureCanvasCss();
+    const targetW = Math.max(1, Math.round(nextW * nextDpr));
+    const targetH = Math.max(1, Math.round(nextH * nextDpr));
+    const changed = nextDpr !== dpr || Math.abs(nextW - cssWidth) > 0.01 || Math.abs(nextH - cssHeight) > 0.01 || canvas.width !== targetW || canvas.height !== targetH;
+    dpr = nextDpr;
+    cssWidth = nextW;
+    cssHeight = nextH;
+    if (canvas.width !== targetW) canvas.width = targetW;
+    if (canvas.height !== targetH) canvas.height = targetH;
+    return changed;
+  };
+  const resetFit = () => {
+    const sx = cssWidth / sheet.width;
+    const sy = cssHeight / sheet.height;
+    fitScale = Math.max(1e-6, Math.min(sx, sy) * FIT_MARGIN);
+    scale = fitScale;
+    panX = (cssWidth - sheet.width * scale) / 2;
+    panY = (cssHeight - sheet.height * scale) / 2;
+    initialized = true;
+  };
+  const applyClipPath = (clipPath) => {
+    if (clipPath.units === "objectBoundingBox" || clipPath.shapes.length === 0) return;
+    ctx.beginPath();
+    for (const s of clipPath.shapes) {
+      ctx.save();
+      ctx.transform(
+        clipPath.transform[0],
+        clipPath.transform[1],
+        clipPath.transform[2],
+        clipPath.transform[3],
+        clipPath.transform[4],
+        clipPath.transform[5]
+      );
+      ctx.transform(
+        s.transform[0],
+        s.transform[1],
+        s.transform[2],
+        s.transform[3],
+        s.transform[4],
+        s.transform[5]
+      );
+      traceCommands(ctx, s.commands);
+      ctx.restore();
+    }
+    ctx.clip(clipPath.clipRule);
+  };
+  const resolveFillPattern = (pat, ctm) => {
+    if (!(pat.width > 0) || !(pat.height > 0)) return null;
+    if (pat.patternUnits === "objectBoundingBox") return null;
+    const effScale = Math.max(1e-3, matrixScale(ctm) * scale * dpr);
+    const tilePxW = Math.max(4, Math.min(1024, Math.round(pat.width * effScale)));
+    const tilePxH = Math.max(4, Math.min(1024, Math.round(pat.height * effScale)));
+    const scaleKey = Math.max(1, Math.round(tilePxW / Math.max(pat.width, 1e-3)));
+    let cached = patternCanvases.get(pat.id);
+    if (!cached || cached.scaleKey !== scaleKey) {
+      const off = document.createElement("canvas");
+      off.width = Math.max(4, Math.min(1024, Math.round(pat.width * scaleKey)));
+      off.height = Math.max(4, Math.min(1024, Math.round(pat.height * scaleKey)));
+      const octx = off.getContext("2d");
+      if (octx) {
+        octx.save();
+        octx.scale(off.width / pat.width, off.height / pat.height);
+        if (pat.viewBox) {
+          const [vx, vy, vw, vh] = pat.viewBox;
+          const sx = pat.width / vw;
+          const sy = pat.height / vh;
+          octx.transform(sx, 0, 0, sy, -vx * sx, -vy * sy);
+        }
+        for (const ch of pat.children) {
+          renderNodeToContext(octx, ch, IDENTITY_MATRIX, Math.min(sxOf(off, pat), syOf(off, pat)), 1);
+        }
+        octx.restore();
+      }
+      cached = { scaleKey, canvas: off };
+      patternCanvases.set(pat.id, cached);
+    }
+    const pattern = ctx.createPattern(cached.canvas, "repeat");
+    if (!pattern) return null;
+    if (typeof DOMMatrix !== "undefined" && typeof pattern.setTransform === "function") {
+      const pt = pat.patternTransform;
+      const sx = pat.width / cached.canvas.width;
+      const sy = pat.height / cached.canvas.height;
+      const dm = new DOMMatrix([pt[0], pt[1], pt[2], pt[3], pt[4], pt[5]]);
+      dm.translateSelf(pat.x, pat.y);
+      dm.scaleSelf(sx, sy);
+      pattern.setTransform(dm);
+    }
+    return pattern;
+  };
+  const sxOf = (c, p) => c.width / p.width;
+  const syOf = (c, p) => c.height / p.height;
+  const renderShapeToContext = (target, style, commands, path2d, ctm, viewScale, viewDpr) => {
+    if (style.visibility !== "visible") return;
+    const doPath = () => {
+      target.beginPath();
+      traceCommands(target, commands);
+    };
+    if (isVisiblePaint(style.fill) && style.fillOpacity > 0) {
+      target.save();
+      target.globalAlpha *= style.fillOpacity;
+      const patId = extractUrlId(style.fill);
+      let fillStyle = style.fill;
+      if (patId && target === ctx) {
+        const pat = sheet.patterns.get(patId);
+        if (pat) {
+          const cp = resolveFillPattern(pat, ctm);
+          if (cp) fillStyle = cp;
+        }
+      }
+      target.fillStyle = fillStyle;
+      if (path2d) {
+        target.fill(path2d, style.fillRule);
+      } else {
+        doPath();
+        target.fill(style.fillRule);
+      }
+      target.restore();
+    }
+    if (isVisiblePaint(style.stroke) && style.strokeWidth > 0 && style.strokeOpacity > 0) {
+      target.save();
+      target.globalAlpha *= style.strokeOpacity;
+      target.strokeStyle = style.stroke;
+      target.lineCap = style.strokeLinecap;
+      target.lineJoin = style.strokeLinejoin;
+      target.miterLimit = style.strokeMiterlimit;
+      const invScale = style.vectorEffect === "non-scaling-stroke" ? 1 / Math.max(1e-6, matrixScale(ctm) * viewScale) : 1;
+      target.lineWidth = style.strokeWidth * invScale;
+      if (style.strokeDasharray) {
+        target.setLineDash(
+          invScale === 1 ? style.strokeDasharray : style.strokeDasharray.map((d) => d * invScale)
+        );
+        target.lineDashOffset = style.strokeDashoffset * invScale;
+      } else {
+        target.setLineDash([]);
+        target.lineDashOffset = 0;
+      }
+      if (path2d) {
+        target.stroke(path2d);
+      } else {
+        doPath();
+        target.stroke();
+      }
+      target.restore();
+    }
+    void viewDpr;
+  };
+  const renderNodeToContext = (target, node, parentCtm, viewScale, viewDpr) => {
+    target.save();
+    const t = node.transform;
+    target.transform(t[0], t[1], t[2], t[3], t[4], t[5]);
+    const ctm = multiplyMatrix(parentCtm, t);
+    if (node.clipPath && target === ctx) {
+      applyClipPath(node.clipPath);
+    }
+    if (node.opacity < 1) {
+      target.globalAlpha *= node.opacity;
+    }
+    if (node.kind === "group") {
+      for (const child of node.children) {
+        renderNodeToContext(target, child, ctm, viewScale, viewDpr);
+      }
+    } else if (node.kind === "shape") {
+      renderShapeToContext(target, node.style, node.commands, node.path2d, ctm, viewScale, viewDpr);
+    } else if (node.kind === "text") {
+      let curX = node.x;
+      let curY = node.y;
+      for (const span of node.spans) {
+        if (span.hasX) curX = span.x;
+        if (span.hasY) curY = span.y;
+        curX += span.dx;
+        curY += span.dy;
+        const st = span.style;
+        if (st.visibility !== "visible" || span.text.length === 0) continue;
+        const textScale = Math.max(1, 100 / Math.max(st.fontSize, 0.01));
+        target.save();
+        target.translate(curX, curY);
+        target.scale(1 / textScale, 1 / textScale);
+        target.font = `${st.fontStyle} ${st.fontWeight} ${st.fontSize * textScale}px ${st.fontFamily}`;
+        target.textAlign = mapTextAlign(st.textAnchor);
+        target.textBaseline = mapTextBaseline(st.dominantBaseline);
+        if (isVisiblePaint(st.fill) && st.fillOpacity > 0) {
+          target.save();
+          target.globalAlpha *= st.fillOpacity;
+          target.fillStyle = st.fill;
+          target.fillText(span.text, 0, 0);
+          target.restore();
+        }
+        if (isVisiblePaint(st.stroke) && st.strokeWidth > 0 && st.strokeOpacity > 0) {
+          target.save();
+          target.globalAlpha *= st.strokeOpacity;
+          target.strokeStyle = st.stroke;
+          target.lineWidth = st.strokeWidth * textScale;
+          target.setLineDash([]);
+          target.strokeText(span.text, 0, 0);
+          target.restore();
+        }
+        const metrics = target.measureText(span.text);
+        curX += metrics.width / textScale;
+        target.restore();
+      }
+    }
+    target.restore();
+  };
+  const renderSnapGlyph = () => {
+    if (snapIndex < 0) return;
+    const ex = sheet.endpoints[snapIndex * 2];
+    const ey = sheet.endpoints[snapIndex * 2 + 1];
+    if (ex === void 0 || ey === void 0) return;
+    const sx = ex * scale + panX;
+    const sy = ey * scale + panY;
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.setLineDash([]);
+    ctx.strokeStyle = SNAP_COLOR;
+    ctx.lineWidth = SNAP_STROKE_CSS;
+    ctx.lineJoin = "miter";
+    ctx.strokeRect(
+      sx - SNAP_HALF_CSS,
+      sy - SNAP_HALF_CSS,
+      SNAP_HALF_CSS * 2,
+      SNAP_HALF_CSS * 2
+    );
+    ctx.restore();
+  };
+  const render = () => {
+    if (disposed) return;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.setLineDash([]);
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.save();
+    ctx.setTransform(scale * dpr, 0, 0, scale * dpr, panX * dpr, panY * dpr);
+    renderNodeToContext(ctx, sheet.root, IDENTITY_MATRIX, scale, dpr);
+    ctx.restore();
+    renderSnapGlyph();
+  };
+  const scheduleRender = () => {
+    if (disposed || rafId !== 0) return;
+    rafId = requestAnimationFrame(() => {
+      rafId = 0;
+      render();
+    });
+  };
+  const findNearestEndpoint = (cssX, cssY) => {
+    const pts = sheet.endpoints;
+    const count = pts.length / 2;
+    if (count === 0) return -1;
+    const maxDistSq = SNAP_RADIUS_CSS * SNAP_RADIUS_CSS;
+    let bestIdx = -1;
+    let bestDistSq = maxDistSq;
+    for (let i = 0; i < count; i++) {
+      const ex = pts[i * 2] * scale + panX;
+      const ey = pts[i * 2 + 1] * scale + panY;
+      const dx = ex - cssX;
+      const dy = ey - cssY;
+      const d2 = dx * dx + dy * dy;
+      if (d2 <= bestDistSq) {
+        bestDistSq = d2;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  };
+  const pointerToCss = (ev) => {
+    const rect = canvas.getBoundingClientRect();
+    return [ev.clientX - rect.left, ev.clientY - rect.top];
+  };
+  const updateSnapAt = (cssX, cssY) => {
+    const next = findNearestEndpoint(cssX, cssY);
+    if (next !== snapIndex) {
+      snapIndex = next;
+      scheduleRender();
+    }
+  };
+  const updatePan = (clientX, clientY) => {
+    const dx = clientX - dragLastX;
+    const dy = clientY - dragLastY;
+    dragLastX = clientX;
+    dragLastY = clientY;
+    panX += dx;
+    panY += dy;
+    scheduleRender();
+  };
+  const onPointerMove = (ev) => {
+    if (disposed || dragging) return;
+    const [px, py] = pointerToCss(ev);
+    lastPointerCss = [px, py];
+    updateSnapAt(px, py);
+  };
+  const onWindowPointerMove = (ev) => {
+    if (disposed || !dragging) return;
+    const [px, py] = pointerToCss(ev);
+    lastPointerCss = [px, py];
+    updatePan(ev.clientX, ev.clientY);
+  };
+  const onPointerLeave = () => {
+    if (disposed || dragging) return;
+    lastPointerCss = null;
+    if (snapIndex !== -1) {
+      snapIndex = -1;
+      scheduleRender();
+    }
+  };
+  const onPointerDown = (ev) => {
+    if (disposed) return;
+    if (ev.button !== 0 && ev.button !== 1) return;
+    ev.preventDefault();
+    dragging = true;
+    dragButton = ev.button;
+    dragLastX = ev.clientX;
+    dragLastY = ev.clientY;
+    if (snapIndex !== -1) {
+      snapIndex = -1;
+      scheduleRender();
+    }
+    window.addEventListener("pointermove", onWindowPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerUp);
+  };
+  const onPointerUp = (ev) => {
+    if (!dragging) return;
+    if (ev.type === "pointerup" && ev.button !== dragButton) return;
+    dragging = false;
+    dragButton = -1;
+    window.removeEventListener("pointermove", onWindowPointerMove);
+    window.removeEventListener("pointerup", onPointerUp);
+    window.removeEventListener("pointercancel", onPointerUp);
+    const [px, py] = pointerToCss(ev);
+    if (px >= 0 && py >= 0 && px <= cssWidth && py <= cssHeight) {
+      lastPointerCss = [px, py];
+      updateSnapAt(px, py);
+    } else {
+      lastPointerCss = null;
+    }
+  };
+  const onWheel = (ev) => {
+    if (disposed) return;
+    ev.preventDefault();
+    const [px, py] = pointerToCss(ev);
+    const dy = ev.deltaMode === 1 ? ev.deltaY * 16 : ev.deltaMode === 2 ? ev.deltaY * cssHeight : ev.deltaY;
+    const minScale = fitScale * 0.1;
+    const maxScale = fitScale * 100;
+    const nextScale = Math.min(maxScale, Math.max(minScale, scale * Math.exp(-dy * 15e-4)));
+    if (nextScale === scale) return;
+    const sheetX = (px - panX) / scale;
+    const sheetY = (py - panY) / scale;
+    scale = nextScale;
+    panX = px - sheetX * scale;
+    panY = py - sheetY * scale;
+    if (lastPointerCss) {
+      snapIndex = dragging ? -1 : findNearestEndpoint(px, py);
+    }
+    scheduleRender();
+  };
+  canvas.addEventListener("pointermove", onPointerMove);
+  canvas.addEventListener("pointerleave", onPointerLeave);
+  canvas.addEventListener("pointerdown", onPointerDown);
+  canvas.addEventListener("wheel", onWheel, { passive: false });
+  let resizeObserver = null;
+  if (typeof ResizeObserver !== "undefined") {
+    resizeObserver = new ResizeObserver(() => {
+      if (disposed) return;
+      const oldW = cssWidth;
+      const oldH = cssHeight;
+      if (syncBackingStore()) {
+        if (!initialized) {
+          resetFit();
+        } else if (oldW > 0 && oldH > 0) {
+          const cx = (oldW / 2 - panX) / scale;
+          const cy = (oldH / 2 - panY) / scale;
+          panX = cssWidth / 2 - cx * scale;
+          panY = cssHeight / 2 - cy * scale;
+        }
+        scheduleRender();
+      }
+    });
+    resizeObserver.observe(canvas);
+  }
+  syncBackingStore();
+  resetFit();
+  render();
+  return {
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      if (rafId !== 0) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      resizeObserver?.disconnect();
+      canvas.removeEventListener("pointermove", onPointerMove);
+      canvas.removeEventListener("pointerleave", onPointerLeave);
+      canvas.removeEventListener("pointerdown", onPointerDown);
+      canvas.removeEventListener("wheel", onWheel);
+      window.removeEventListener("pointermove", onWindowPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
+      patternCanvases.clear();
+    }
+  };
 }
 export {
   createSheetView,
