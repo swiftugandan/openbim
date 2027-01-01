@@ -473,7 +473,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: `createSheetView` renders T7.4 SVG sheets to Canvas2D at devicePixelRatio (backing store = CSS size × dpr), stroke widths in device pixels = mm × px/mm × zoom, dashed linetypes from the SVG dash arrays, hatches, pan/zoom with pointer and wheel, snap glyphs at endpoints under the cursor. Judge: pixel-measured stroke widths at dpr 1 and 2, dash periods, snap glyph appears near an endpoint.
   - Details: Sheet-view conventions are in spec/web.md.
 
-- [ ] T8.3: Studio app: modelling tools, views, properties, undo/redo, IndexedDB
+- [x] T8.3: Studio app: modelling tools, views, properties, undo/redo, IndexedDB
   - Files: package.json, package-lock.json, apps/studio/
   - Opens: T8.2
   - Needs: .oracles/node/node_modules/playwright-core
