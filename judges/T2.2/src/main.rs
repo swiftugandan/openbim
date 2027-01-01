@@ -35,6 +35,7 @@ fn main() {
         let b = build(&c["b"]);
         a.to_stl(&dir.join(format!("c{k}_a.stl"))).expect("to_stl");
         b.to_stl(&dir.join(format!("c{k}_b.stl"))).expect("to_stl");
+        let chain = c.get("chain").map(build);
         let mut ops = Vec::new();
         for (name, x, y, op) in [
             ("union", &a, &b, BoolOp::Union),
@@ -46,11 +47,35 @@ fn main() {
             ops.push(match boolean(x, y, op) {
                 Ok(s) => {
                     s.to_stl(&dir.join(&stl)).expect("to_stl");
-                    json!({"op": name, "ok": true, "volume": s.volume().to_bits(), "faces": s.face_count(),
-                           "closed": s.is_closed_manifold(), "stl": stl})
+                    let chained = if let (Some(ch), true) = (&chain, name != "intersection" && !s.faces.is_empty()) {
+                        let mut co = Vec::new();
+                        for (cname, cop) in [("union", BoolOp::Union), ("difference", BoolOp::Difference)] {
+                            let cstl = format!("c{k}_{name}_chain_{cname}.stl");
+                            co.push(match boolean(&s, ch, cop) {
+                                Ok(cs) => {
+                                    cs.to_stl(&dir.join(&cstl)).expect("to_stl");
+                                    json!({"op": cname, "ok": true, "volume": cs.volume().to_bits(), "faces": cs.face_count(),
+                                           "closed": cs.is_closed_manifold(), "stl": cstl})
+                                }
+                                Err(e) => json!({"op": cname, "ok": false, "error": format!("{e:?}")}),
+                            });
+                        }
+                        Some(co)
+                    } else {
+                        None
+                    };
+                    let mut entry = json!({"op": name, "ok": true, "volume": s.volume().to_bits(), "faces": s.face_count(),
+                                           "closed": s.is_closed_manifold(), "stl": stl});
+                    if let Some(co) = chained {
+                        entry["chain"] = J::Array(co);
+                    }
+                    entry
                 }
                 Err(e) => json!({"op": name, "ok": false, "error": format!("{e:?}")}),
             });
+        }
+        if let Some(ch) = &chain {
+            ch.to_stl(&dir.join(format!("c{k}_chain.stl"))).expect("to_stl");
         }
         out.push(json!({"a_volume": a.volume().to_bits(), "b_volume": b.volume().to_bits(), "ops": ops}));
         // Progress marker so a hang can be attributed to a case.

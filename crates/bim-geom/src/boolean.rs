@@ -2161,11 +2161,12 @@ fn assemble(ctx: &Ctx, kept: Vec<Kept>, scale: f64) -> Result<Solid, GeomError> 
     let base_vertices = vertices.clone();
     let mut node_of: Vec<usize>;
     let mut rounds = 0;
+    let nodes_ref = ctx.nodes.borrow();
     loop {
         half_edges = base_half_edges.clone();
         vertices = base_vertices.clone();
         node_of = (0..points.len()).collect();
-        pair_half_edges(&mut half_edges, &by_edge, &points, &face_normals, &empty_pairing)?;
+        pair_half_edges(&mut half_edges, &by_edge, &points, &nodes_ref, &face_normals, &empty_pairing)?;
         split_umbrellas(&mut half_edges, &mut vertices, &mut node_of, &points);
         // Double edges: the same directed vertex pair used twice.
         let mut seen: HashMap<(usize, usize), usize> = HashMap::new();
@@ -2198,11 +2199,17 @@ fn assemble(ctx: &Ctx, kept: Vec<Kept>, scale: f64) -> Result<Solid, GeomError> 
     // face list matches `Solid::face_count` (maximal edge-connected coplanar regions).
     let nfr = frags.len();
     let mut fparent: Vec<usize> = (0..nfr).collect();
+    let collapse_tol = COLLAPSE_TOL * ctx.scale;
     for h in &half_edges {
         let t = h.twin.ok_or_else(|| GeomError::Degenerate("unpaired half-edge".into()))?;
         let (f, g) = (h.face, half_edges[t].face);
         if f != g && frags[f].normal.dot(frags[g].normal) > 0.0 && same_plane(frags[f].solid, frags[f].face, frags[g].solid, frags[g].face) {
-            unite(&mut fparent, f, g);
+            let (u, v) = (h.origin, half_edges[h.next].origin);
+            // Do not merge across infinitesimal edges introduced by resolve_vertex or skew
+            // rounding: after collapsing those edges the two regions meet only at a vertex.
+            if (vertices[u].point - vertices[v].point).norm() > collapse_tol {
+                unite(&mut fparent, f, g);
+            }
         }
     }
     let group_of: Vec<usize> = (0..nfr).map(|i| find(&mut fparent, i)).collect();
@@ -2314,22 +2321,34 @@ fn assemble(ctx: &Ctx, kept: Vec<Kept>, scale: f64) -> Result<Solid, GeomError> 
     // Resolved vertices (see `Prep`) leave edges of rounding length, which round to coincident
     // or adjacent doubles: contract them. Only edges are contracted, so the vertices of
     // separate sheets touching at one point stay separate.
-    let faces = collapse_short_edges(faces, &vertices, &face_planes, COLLAPSE_TOL * ctx.scale);
+    let mut touched: HashSet<[u64; 3]> = HashSet::new();
+    let (faces, face_planes) = collapse_short_edges(faces, &vertices, &face_planes, collapse_tol, &mut touched);
+    if faces.is_empty() {
+        return Ok(Solid::new());
+    }
     // Contacts of rounding size (a vertex next to another vertex or next to an edge of a
     // different sheet, left by resolved vertices) are welded: the same coordinates, with
     // separate records, as for an exact contact, so that the result read back as an input
     // has an exact pinch there rather than a gap or a crossing of rounding size.
-    let faces = weld_near_contacts(faces, &mut vertices, &face_planes, COLLAPSE_TOL * ctx.scale);
-    let solid = Solid::from_faces(vertices.iter().map(|v| v.point).collect(), faces.clone());
+    let faces = weld_near_contacts(faces, &mut vertices, &face_planes, collapse_tol, &mut touched);
+    // Collapsing short edges or welding a near-contact inside a single face (e.g. skew 3D
+    // edges from rounded inputs meeting within COLLAPSE_TOL) can leave a face loop visiting
+    // the same rounded coordinate twice; split such loops before triangulation and vertex
+    // simplification so no face becomes self-touching or inverted.
+    let faces = split_self_touching_faces(faces, &mut vertices, &face_planes, &touched)?;
+    let solid = Solid::from_faces(vertices.iter().map(|v| v.point).collect(), faces);
     let solid = drop_collinear_vertices(&solid);
+    if solid.faces.is_empty() {
+        return Ok(Solid::new());
+    }
     if !solid.is_closed_manifold() {
         return Err(GeomError::Degenerate("result is not a closed manifold".into()));
     }
-    validate(&solid)?;
     let vol = solid.volume();
     if vol.abs() <= 1e-12 * scale {
         return Ok(Solid::new());
     }
+    validate(&solid)?;
     Ok(solid)
 }
 
@@ -2338,7 +2357,13 @@ fn assemble(ctx: &Ctx, kept: Vec<Kept>, scale: f64) -> Result<Solid, GeomError> 
 /// fewer than three vertices; a face whose outer loop collapsed is dropped. A loop of a
 /// closed manifold stays matched: a dropped digon's two edges were twins of two half-edges
 /// that now pair with each other.
-fn collapse_short_edges(faces: Vec<Vec<Vec<usize>>>, vertices: &[Vertex], face_planes: &[&Plane], tol: f64) -> Vec<Vec<Vec<usize>>> {
+fn collapse_short_edges<'a>(
+    faces: Vec<Vec<Vec<usize>>>,
+    vertices: &[Vertex],
+    face_planes: &[&'a Plane],
+    tol: f64,
+    touched: &mut HashSet<[u64; 3]>,
+) -> (Vec<Vec<Vec<usize>>>, Vec<&'a Plane>) {
     let mut parent: Vec<usize> = (0..vertices.len()).collect();
     let mut any = false;
     for l in faces.iter().flatten() {
@@ -2351,7 +2376,7 @@ fn collapse_short_edges(faces: Vec<Vec<Vec<usize>>>, vertices: &[Vertex], face_p
         }
     }
     if !any {
-        return faces;
+        return (faces, face_planes.to_vec());
     }
     // The vertex that survives a contraction is the one whose rounded point lies exactly on
     // the most planes of the faces around it (the point of a resolved vertex with the exact
@@ -2370,8 +2395,14 @@ fn collapse_short_edges(faces: Vec<Vec<Vec<usize>>>, vertices: &[Vertex], face_p
             }
         }
     }
+    for (&r, &e) in &rep {
+        if r != e {
+            touched.insert(key_of(vertices[e].point));
+        }
+    }
     let mut out = Vec::new();
-    for ls in faces {
+    let mut out_planes = Vec::new();
+    for (ls, &pl) in faces.into_iter().zip(face_planes.iter()) {
         let mut nl: Vec<Vec<usize>> = Vec::new();
         for (li, l) in ls.into_iter().enumerate() {
             let mut m: Vec<usize> = l.iter().map(|&v| rep[&find(&mut parent, v)]).collect();
@@ -2402,9 +2433,10 @@ fn collapse_short_edges(faces: Vec<Vec<Vec<usize>>>, vertices: &[Vertex], face_p
         }
         if !nl.is_empty() {
             out.push(nl);
+            out_planes.push(pl);
         }
     }
-    out
+    (out, out_planes)
 }
 
 /// Exactness of every vertex used by the loops: how many planes of the faces around it its
@@ -2428,13 +2460,21 @@ fn exactness(faces: &[Vec<Vec<usize>>], vertices: &[Vertex], face_planes: &[&Pla
 /// take the coordinates of the most exact one; a vertex within `tol` of the inside of an
 /// edge it does not belong to splits that edge, in both faces at it, with a new record at
 /// the vertex's coordinates.
-fn weld_near_contacts(faces: Vec<Vec<Vec<usize>>>, vertices: &mut Vec<Vertex>, face_planes: &[&Plane], tol: f64) -> Vec<Vec<Vec<usize>>> {
+fn weld_near_contacts(
+    faces: Vec<Vec<Vec<usize>>>,
+    vertices: &mut Vec<Vertex>,
+    face_planes: &[&Plane],
+    tol: f64,
+    touched: &mut HashSet<[u64; 3]>,
+) -> Vec<Vec<Vec<usize>>> {
     // Welding only ever moves points by `tol` and adds records; it is kept only when the
     // welded loops still form a closed manifold, otherwise the loops are left as they are.
     let before = (faces.clone(), vertices.clone());
-    let welded = weld_near_contacts_inner(faces, vertices, face_planes, tol);
+    let mut local_touched = HashSet::new();
+    let welded = weld_near_contacts_inner(faces, vertices, face_planes, tol, &mut local_touched);
     let t = Solid::from_faces(vertices.iter().map(|v| v.point).collect(), welded.clone());
     if t.faces.len() == welded.len() && t.is_closed_manifold() {
+        touched.extend(local_touched);
         welded
     } else {
         *vertices = before.1;
@@ -2442,7 +2482,13 @@ fn weld_near_contacts(faces: Vec<Vec<Vec<usize>>>, vertices: &mut Vec<Vertex>, f
     }
 }
 
-fn weld_near_contacts_inner(faces: Vec<Vec<Vec<usize>>>, vertices: &mut Vec<Vertex>, face_planes: &[&Plane], tol: f64) -> Vec<Vec<Vec<usize>>> {
+fn weld_near_contacts_inner(
+    faces: Vec<Vec<Vec<usize>>>,
+    vertices: &mut Vec<Vertex>,
+    face_planes: &[&Plane],
+    tol: f64,
+    touched: &mut HashSet<[u64; 3]>,
+) -> Vec<Vec<Vec<usize>>> {
     let score = exactness(&faces, vertices, face_planes);
     let mut used: Vec<usize> = score.keys().copied().collect();
     used.sort_unstable();
@@ -2465,6 +2511,9 @@ fn weld_near_contacts_inner(faces: Vec<Vec<Vec<usize>>>, vertices: &mut Vec<Vert
     }
     for &v in &used {
         let b = best[&find(&mut parent, v)];
+        if key_of(vertices[v].point) != key_of(vertices[b].point) {
+            touched.insert(key_of(vertices[b].point));
+        }
         vertices[v].point = vertices[b].point;
     }
     // Vertices inside an edge of another sheet: split the edge there.
@@ -2496,6 +2545,7 @@ fn weld_near_contacts_inner(faces: Vec<Vec<Vec<usize>>>, vertices: &mut Vec<Vert
                 continue;
             }
             vertices.push(Vertex { point: p, half_edge: None });
+            touched.insert(key_of(p));
             entry.push((t, vertices.len() - 1));
         }
     }
@@ -2526,6 +2576,206 @@ fn weld_near_contacts_inner(faces: Vec<Vec<Vec<usize>>>, vertices: &mut Vec<Vert
         .collect()
 }
 
+/// Split any face loop that visits the same rounded coordinate more than once among coordinates
+/// touched by `collapse_short_edges` or `weld_near_contacts`, unify the coincident vertex
+/// records touched by those splits, and re-split any vertex whose incident faces fall into
+/// multiple umbrellas. Coordinates of pre-existing pinched creases are left untouched.
+fn split_self_touching_faces(
+    mut faces: Vec<Vec<Vec<usize>>>,
+    vertices: &mut Vec<Vertex>,
+    face_planes: &[&Plane],
+    touched: &HashSet<[u64; 3]>,
+) -> Result<Vec<Vec<Vec<usize>>>, GeomError> {
+    if touched.is_empty() {
+        return Ok(faces);
+    }
+    let any_dup = faces.iter().any(|ls| {
+        ls.iter().any(|l| {
+            let mut seen = HashSet::new();
+            l.iter().any(|&v| {
+                let k = key_of(vertices[v].point);
+                touched.contains(&k) && !seen.insert(k)
+            })
+        })
+    });
+    if !any_dup {
+        return Ok(faces);
+    }
+
+    let mut planes: Vec<&Plane> = face_planes.to_vec();
+    let mut parent: Vec<usize> = (0..vertices.len()).collect();
+    let mut changed = true;
+    let mut iters = 0;
+    while changed {
+        changed = false;
+        iters += 1;
+        if iters > faces.len() * 8 + 16 {
+            return Err(GeomError::Degenerate("self-touching face split did not converge".into()));
+        }
+        let mut next_faces: Vec<Vec<Vec<usize>>> = Vec::with_capacity(faces.len());
+        let mut next_planes: Vec<&Plane> = Vec::with_capacity(planes.len());
+        for (ls, &pl) in faces.into_iter().zip(planes.iter()) {
+            let mut simple_loops: Vec<Vec<usize>> = Vec::new();
+            let mut did_split = false;
+            let mut stack: Vec<Vec<usize>> = ls
+                .into_iter()
+                .rev()
+                .map(|l| l.into_iter().map(|v| find(&mut parent, v)).collect())
+                .collect();
+            while let Some(mut l) = stack.pop() {
+                l.dedup();
+                while l.len() > 1 && l[0] == *l.last().unwrap() {
+                    l.pop();
+                }
+                if l.len() < 3 {
+                    continue;
+                }
+                let mut dup: Option<(usize, usize)> = None;
+                let mut first_at: HashMap<[u64; 3], usize> = HashMap::new();
+                for (i, &v) in l.iter().enumerate() {
+                    let k = key_of(vertices[v].point);
+                    if !touched.contains(&k) {
+                        continue;
+                    }
+                    if let Some(&prev) = first_at.get(&k) {
+                        dup = Some((prev, i));
+                        break;
+                    }
+                    first_at.insert(k, i);
+                }
+                if let Some((i, j)) = dup {
+                    unite(&mut parent, l[i], l[j]);
+                    let rep = find(&mut parent, l[i]);
+                    let mut l1 = l[i..j].to_vec();
+                    l1[0] = rep;
+                    let mut l2 = l[j..].to_vec();
+                    l2.extend_from_slice(&l[..i]);
+                    l2[0] = rep;
+                    stack.push(l2);
+                    stack.push(l1);
+                    did_split = true;
+                    changed = true;
+                } else {
+                    simple_loops.push(l);
+                }
+            }
+            if !did_split {
+                if !simple_loops.is_empty() {
+                    next_faces.push(simple_loops);
+                    next_planes.push(pl);
+                }
+                continue;
+            }
+            let ax = axes_of(pl.n_approx);
+            let mut outers: Vec<(Vec<usize>, Vec<Vec<usize>>)> = Vec::new();
+            let mut holes: Vec<Vec<usize>> = Vec::new();
+            for l in simple_loops {
+                let pts: Vec<Point2> = l.iter().map(|&v| project(vertices[v].point, ax)).collect();
+                let a = crate::polygon::signed_area(&pts);
+                if a < 0.0 {
+                    holes.push(l);
+                } else {
+                    outers.push((l, Vec::new()));
+                }
+            }
+            if outers.is_empty() {
+                if holes.is_empty() {
+                    continue;
+                }
+                return Err(GeomError::Degenerate("split face without an outer loop".into()));
+            }
+            for h in holes {
+                if outers.len() == 1 {
+                    outers[0].1.push(h);
+                    continue;
+                }
+                let mut best: Option<(usize, f64)> = None;
+                for (k, (o, _)) in outers.iter().enumerate() {
+                    let o_pts: Vec<Point2> = o.iter().map(|&v| project(vertices[v].point, ax)).collect();
+                    let o_keys: HashSet<[u64; 3]> = o.iter().map(|&v| key_of(vertices[v].point)).collect();
+                    let inside = h
+                        .iter()
+                        .find(|&&v| !o_keys.contains(&key_of(vertices[v].point)))
+                        .map(|&v| crate::polygon::Polygon::new(o_pts.clone()).contains(project(vertices[v].point, ax)));
+                    let a = crate::polygon::signed_area(&o_pts);
+                    if inside == Some(true) && best.map_or(true, |(_, ba)| a < ba) {
+                        best = Some((k, a));
+                    }
+                }
+                let Some((k, _)) = best else {
+                    return Err(GeomError::Degenerate("split face hole has no enclosing outer loop".into()));
+                };
+                outers[k].1.push(h);
+            }
+            for (o, hs) in outers {
+                let mut fl = vec![o];
+                fl.extend(hs);
+                next_faces.push(fl);
+                next_planes.push(pl);
+            }
+        }
+        faces = next_faces;
+        planes = next_planes;
+    }
+
+    for ls in &mut faces {
+        for l in ls {
+            for v in l {
+                *v = find(&mut parent, *v);
+            }
+        }
+    }
+
+    let mut half_edges: Vec<HalfEdge> = Vec::new();
+    let mut directed: HashMap<(usize, usize), usize> = HashMap::new();
+    for (fid, ls) in faces.iter().enumerate() {
+        for l in ls {
+            let base = half_edges.len();
+            let n = l.len();
+            for (k, &v) in l.iter().enumerate() {
+                let nxt = l[(k + 1) % n];
+                let h = base + k;
+                half_edges.push(HalfEdge {
+                    origin: v,
+                    twin: None,
+                    next: base + (k + 1) % n,
+                    prev: base + (k + n - 1) % n,
+                    face: fid,
+                });
+                if directed.insert((v, nxt), h).is_some() {
+                    return Err(GeomError::Degenerate("duplicate directed edge after splitting self-touching face".into()));
+                }
+            }
+        }
+    }
+    for i in 0..half_edges.len() {
+        let (u, v) = (half_edges[i].origin, half_edges[half_edges[i].next].origin);
+        let Some(&t) = directed.get(&(v, u)) else {
+            return Err(GeomError::Degenerate("unpaired edge after splitting self-touching face".into()));
+        };
+        half_edges[i].twin = Some(t);
+    }
+    let points: Vec<Point3> = vertices.iter().map(|v| v.point).collect();
+    let mut node_of: Vec<usize> = (0..vertices.len()).collect();
+    split_umbrellas(&mut half_edges, vertices, &mut node_of, &points);
+
+    let mut out = Vec::with_capacity(faces.len());
+    let mut h_idx = 0;
+    for ls in &faces {
+        let mut nls = Vec::with_capacity(ls.len());
+        for l in ls {
+            let mut nl = Vec::with_capacity(l.len());
+            for _ in 0..l.len() {
+                nl.push(half_edges[h_idx].origin);
+                h_idx += 1;
+            }
+            nls.push(nl);
+        }
+        out.push(nls);
+    }
+    Ok(out)
+}
+
 /// Pair every half-edge with its twin. Edges with two half-edges pair directly; edges with
 /// more (sheets touching along the edge) are paired by the angular order of their faces around
 /// the edge: each forward half-edge takes the next backward one clockwise (the sheet then
@@ -2535,6 +2785,7 @@ fn pair_half_edges(
     half_edges: &mut [HalfEdge],
     by_edge: &BTreeMap<(usize, usize), Vec<usize>>,
     points: &[Point3],
+    nodes: &Nodes,
     face_normals: &[Vec3],
     empty_pairing: &HashSet<(usize, usize)>,
 ) -> Result<(), GeomError> {
@@ -2551,7 +2802,14 @@ fn pair_half_edges(
         if hs.len() % 2 != 0 {
             return Err(GeomError::Degenerate(format!("result edge with {} half-edges: {:?} -> {:?}", hs.len(), points[a], points[b])));
         }
-        let u = (points[b] - points[a]).normalized().ok_or_else(|| GeomError::Degenerate("zero-length edge".into()))?;
+        let u = (points[b] - points[a])
+            .normalized()
+            .or_else(|| {
+                let d = crate::exact::hdiff(&nodes.pts[b], &nodes.pts[a]);
+                let v = Vec3::new(d[0].approx(), d[1].approx(), d[2].approx());
+                v.normalized()
+            })
+            .ok_or_else(|| GeomError::Degenerate("zero-length edge".into()))?;
         let r1 = {
             let t = if u.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
             t.cross(u).normalized().ok_or_else(|| GeomError::Degenerate("degenerate edge frame".into()))?
@@ -2561,7 +2819,7 @@ fn pair_half_edges(
             .iter()
             .map(|&h| {
                 let forward = half_edges[h].origin == a;
-                let n = face_normals[half_edges[h].face];
+                let n = face_normals[half_edges[h].face].normalized().unwrap_or(face_normals[half_edges[h].face]);
                 let d = n.cross(if forward { u } else { -u });
                 ((d.dot(r2)).atan2(d.dot(r1)), h, forward)
             })
@@ -2569,23 +2827,94 @@ fn pair_half_edges(
         ordered.sort_by(|p, q| p.0.partial_cmp(&q.0).unwrap_or(std::cmp::Ordering::Equal));
         let m = ordered.len();
         let step = if empty_pairing.contains(&(a, b)) { 1 } else { m - 1 };
-        for i in 0..m {
-            let (_, h, forward) = ordered[i];
-            if !forward {
-                continue;
+        let try_pair = |items: &[(f64, usize, bool)], allow_skip_used: bool| -> Option<Vec<(usize, usize)>> {
+            let k = items.len();
+            if k == 0 {
+                return Some(Vec::new());
             }
-            // Material of a forward half-edge lies clockwise (decreasing angle) from its face.
-            let mut j = (i + step) % m;
-            let mut found = None;
-            for _ in 0..m {
-                if !ordered[j].2 {
-                    found = Some(ordered[j].1);
+            let st = if step == 1 { 1 } else { k - 1 };
+            let mut used = vec![false; k];
+            let mut pairs = Vec::with_capacity(k / 2);
+            for i in 0..k {
+                if !items[i].2 {
+                    continue;
+                }
+                let mut j = (i + st) % k;
+                let mut found = None;
+                for _ in 0..k {
+                    if !items[j].2 && (!allow_skip_used || !used[j]) {
+                        found = Some(j);
+                        break;
+                    }
+                    j = (j + st) % k;
+                }
+                let j = found?;
+                if used[j] {
+                    return None;
+                }
+                used[j] = true;
+                pairs.push((items[i].1, items[j].1));
+            }
+            (pairs.len() * 2 == k).then_some(pairs)
+        };
+        let ang_diff = |x: f64, y: f64| {
+            let d = (x - y).abs();
+            d.min(std::f64::consts::TAU - d)
+        };
+        let pairs = if let Some(p) = try_pair(&ordered, false) {
+            p
+        } else {
+            // Coplanar faces sharing an edge (e.g. a fallback sliver next to a regular face, or
+            // two wedges of a pinched vertex meeting along a resolved edge) share an angle up to
+            // rounding, which breaks strict alternation. Match closest equal-angle opposite pairs
+            // first, and if equal-angle same-direction pairs remain, allow non-crossing pairing
+            // by skipping already-paired half-edges.
+            let mut rem = ordered;
+            let mut matched = Vec::new();
+            while rem.len() > 2 {
+                let k = rem.len();
+                let mut best: Option<(f64, usize, usize)> = None;
+                for i in 0..k {
+                    let j = (i + 1) % k;
+                    if rem[i].2 == rem[j].2 {
+                        continue;
+                    }
+                    let d = ang_diff(rem[i].0, rem[j].0);
+                    if d <= 1e-12 && best.map_or(true, |(bd, _, _)| d < bd) {
+                        best = Some((d, i, j));
+                    }
+                }
+                let Some((_, i, j)) = best else { break };
+                let (h1, h2) = (rem[i].1, rem[j].1);
+                matched.push((h1, h2));
+                let (lo, hi) = if i < j { (i, j) } else { (j, i) };
+                rem.remove(hi);
+                rem.remove(lo);
+                if let Some(rest) = try_pair(&rem, false) {
+                    matched.extend(rest);
+                    rem.clear();
                     break;
                 }
-                j = (j + step) % m;
             }
-            let t = found.ok_or_else(|| GeomError::Degenerate("unpaired half-edge".into()))?;
-            if half_edges[t].twin.is_some() {
+            if !rem.is_empty() {
+                let has_dup_angle = (0..rem.len()).any(|i| {
+                    let j = (i + 1) % rem.len();
+                    rem[i].2 == rem[j].2 && ang_diff(rem[i].0, rem[j].0) <= 1e-12
+                });
+                if has_dup_angle {
+                    if let Some(rest) = try_pair(&rem, true) {
+                        matched.extend(rest);
+                        rem.clear();
+                    }
+                }
+            }
+            if !rem.is_empty() {
+                return Err(GeomError::Degenerate("conflicting sheet pairing".into()));
+            }
+            matched
+        };
+        for (h, t) in pairs {
+            if half_edges[h].twin.is_some() || half_edges[t].twin.is_some() {
                 return Err(GeomError::Degenerate("conflicting sheet pairing".into()));
             }
             half_edges[h].twin = Some(t);
@@ -2635,7 +2964,8 @@ fn split_umbrellas(half_edges: &mut [HalfEdge], vertices: &mut Vec<Vertex>, node
 }
 
 /// Geometric validity of an assembled result: faces planar (to rounding), no zero-area face,
-/// and watertight once vertices are merged by coordinates (a T-junction would make the STL
+/// simple face loops with valid non-inverted triangulations matching their boundaries, and
+/// watertight once vertices are merged by coordinates (a T-junction would make the STL
 /// non-watertight).
 fn validate(s: &Solid) -> Result<(), GeomError> {
     let mut lo = [f64::INFINITY; 3];
@@ -2650,19 +2980,133 @@ fn validate(s: &Solid) -> Result<(), GeomError> {
     if !diag.is_finite() {
         return Err(GeomError::Degenerate("non-finite result coordinates".into()));
     }
+    let vol = s.volume();
+    if !vol.is_finite() || vol <= 0.0 {
+        return Err(GeomError::Degenerate(format!("result has non-positive volume ({vol:e})")));
+    }
     for f in 0..s.faces.len() {
         let n = match s.face_normal(f).normalized() {
             Some(n) => n,
             None => return Err(GeomError::Degenerate("result face without area".into())),
         };
-        let o = s.vertices[s.half_edges[s.faces[f].loops[0]].origin].point;
-        for &h in &s.faces[f].loops {
-            for v in s.loop_vertices(h) {
-                let dev = (s.vertices[v].point - o).dot(n).abs();
+        let (origin, e1, e2) = s.face_basis(f).ok_or_else(|| GeomError::Degenerate("result face without basis".into()))?;
+        let proj = |v: usize| {
+            let d = s.vertices[v].point - origin;
+            Point2::new(d.dot(e1), d.dot(e2))
+        };
+        let mut loop_edges: HashSet<(usize, usize)> = HashSet::new();
+        let mut segs: Vec<(usize, usize, usize, Point2, Point2)> = Vec::new();
+        let mut loop_area = 0.0;
+        let mut face_verts: Vec<(usize, usize, Point2)> = Vec::new();
+        for (li, &h) in s.faces[f].loops.iter().enumerate() {
+            let lv = s.loop_vertices(h);
+            let mut pts2: Vec<Point2> = Vec::with_capacity(lv.len());
+            for &v in &lv {
+                let p = s.vertices[v].point;
+                let dev = (p - origin).dot(n).abs();
                 if dev > 1e-9 * diag {
                     return Err(GeomError::Degenerate(format!("result face is not planar (deviation {dev:e}, diagonal {diag:e}, normal {n:?})")));
                 }
+                let p2 = proj(v);
+                pts2.push(p2);
+                face_verts.push((li, v, p2));
             }
+            let a = crate::polygon::signed_area(&pts2);
+            if li == 0 && a <= 0.0 {
+                return Err(GeomError::Degenerate(format!("result face {f} outer loop has non-positive area ({a:e})")));
+            }
+            if li > 0 && a >= 0.0 {
+                return Err(GeomError::Degenerate(format!("result face {f} hole loop {li} has non-negative area ({a:e})")));
+            }
+            loop_area += a;
+            for i in 0..lv.len() {
+                let j = (i + 1) % lv.len();
+                let (u, w) = (lv[i], lv[j]);
+                if !loop_edges.insert((u, w)) {
+                    return Err(GeomError::Degenerate(format!("result face {f} repeats edge {u}->{w}")));
+                }
+                segs.push((li, u, w, pts2[i], pts2[j]));
+            }
+        }
+        // Check no vertex touches the interior of a non-incident edge of the same loop, and no
+        // two non-adjacent edges cross.
+        let edge_tol = 1e-12 * diag;
+        for &(vli, v, pv) in &face_verts {
+            let pk = key_of(s.vertices[v].point);
+            for &(sli, u, w, pu, pw) in &segs {
+                if vli != sli || v == u || v == w {
+                    continue;
+                }
+                if pk == key_of(s.vertices[u].point) || pk == key_of(s.vertices[w].point) {
+                    continue;
+                }
+                let d = pw - pu;
+                let len2 = d.x * d.x + d.y * d.y;
+                if len2 == 0.0 {
+                    continue;
+                }
+                let t = ((pv.x - pu.x) * d.x + (pv.y - pu.y) * d.y) / len2;
+                if t > 0.0 && t < 1.0 {
+                    let dx = pv.x - (pu.x + t * d.x);
+                    let dy = pv.y - (pu.y + t * d.y);
+                    if (dx * dx + dy * dy).sqrt() <= edge_tol {
+                        return Err(GeomError::Degenerate(format!("result face {f} is self-touching (vertex {v} on edge {u}->{w})")));
+                    }
+                }
+            }
+        }
+        for i in 0..segs.len() {
+            let (_, u1, w1, a, b) = segs[i];
+            for &(_, u2, w2, c, d) in &segs[i + 1..] {
+                if u1 == u2 || u1 == w2 || w1 == u2 || w1 == w2 {
+                    continue;
+                }
+                let o1 = orient2d(a, b, c);
+                let o2 = orient2d(a, b, d);
+                let o3 = orient2d(c, d, a);
+                let o4 = orient2d(c, d, b);
+                if ((o1 > 0.0 && o2 < 0.0) || (o1 < 0.0 && o2 > 0.0)) && ((o3 > 0.0 && o4 < 0.0) || (o3 < 0.0 && o4 > 0.0)) {
+                    return Err(GeomError::Degenerate(format!("result face {f} has crossing edges {u1}->{w1} and {u2}->{w2}")));
+                }
+            }
+        }
+        // Check face triangulation matches the loops and has no inverted triangles.
+        let tris = &s.faces[f].triangles;
+        if tris.is_empty() {
+            return Err(GeomError::Degenerate(format!("result face {f} has empty triangulation")));
+        }
+        let mut tri_edges: HashMap<(usize, usize), usize> = HashMap::new();
+        let mut tri_area = 0.0;
+        for &t in tris {
+            if t[0] == t[1] || t[1] == t[2] || t[2] == t[0] {
+                return Err(GeomError::Degenerate(format!("result face {f} has degenerate triangle {t:?}")));
+            }
+            let (pa, pb, pc) = (proj(t[0]), proj(t[1]), proj(t[2]));
+            let o = orient2d(pa, pb, pc);
+            if o < 0.0 {
+                return Err(GeomError::Degenerate(format!("result face {f} has inverted triangle {t:?} (orient2d={o:e})")));
+            }
+            tri_area += 0.5 * o;
+            for k in 0..3 {
+                let e = (t[k], t[(k + 1) % 3]);
+                let c = tri_edges.entry(e).or_insert(0);
+                *c += 1;
+                if *c > 1 {
+                    return Err(GeomError::Degenerate(format!("result face {f} triangulation repeats edge {}->{}", e.0, e.1)));
+                }
+            }
+        }
+        let mut bnd: HashSet<(usize, usize)> = HashSet::new();
+        for &(u, w) in tri_edges.keys() {
+            if !tri_edges.contains_key(&(w, u)) {
+                bnd.insert((u, w));
+            }
+        }
+        if bnd != loop_edges {
+            return Err(GeomError::Degenerate(format!("result face {f} triangulation boundary does not match face loops")));
+        }
+        if (tri_area - loop_area).abs() > 1e-9 * loop_area.abs().max(diag * diag * 1e-12) {
+            return Err(GeomError::Degenerate(format!("result face {f} triangulation area {tri_area:e} != loop area {loop_area:e}")));
         }
     }
     // Watertightness by coordinates: with the vertices merged by position, every directed edge
@@ -2680,6 +3124,23 @@ fn validate(s: &Solid) -> Result<(), GeomError> {
                 Point3::new(f64::from_bits(a[0]), f64::from_bits(a[1]), f64::from_bits(a[2])),
                 Point3::new(f64::from_bits(b[0]), f64::from_bits(b[1]), f64::from_bits(b[2]))
             )));
+        }
+    }
+    // Triangle-level coordinate watertightness (matches STL export).
+    let mut tri_directed: HashMap<([u64; 3], [u64; 3]), i64> = HashMap::new();
+    for [a, b, c] in s.triangles() {
+        let ks = [key_of(a), key_of(b), key_of(c)];
+        for k in 0..3 {
+            let (u, w) = (ks[k], ks[(k + 1) % 3]);
+            if u == w {
+                return Err(GeomError::Degenerate("result triangle has zero-length edge".into()));
+            }
+            *tri_directed.entry((u, w)).or_insert(0) += 1;
+        }
+    }
+    for (&(a, b), &c) in &tri_directed {
+        if tri_directed.get(&(b, a)).copied().unwrap_or(0) != c {
+            return Err(GeomError::Degenerate("result triangulation is not watertight by coordinates".into()));
         }
     }
     Ok(())
@@ -3267,5 +3728,69 @@ mod pinch_cases {
         assert!(u.volume() > r2.volume() && d.volume() < r2.volume() && e.volume() > 0.0 && i.volume() > 0.0);
         let [u, ..] = ops(&r2, &boxed([2.0, 0.5, 0.5], [4.0, 2.0, 2.0]));
         assert!(u.is_closed_manifold());
+    }
+
+    #[test]
+    fn mitred_sweeps_sharing_a_leg() {
+        let rect = Polygon::new(vec![p2(-0.25, -0.15), p2(0.25, -0.15), p2(0.25, 0.15), p2(-0.25, 0.15)]);
+        let p3 = |x: f64, y: f64, z: f64| Point3::new(x, y, z);
+        // Cases that previously returned Ok with self-touching faces, inverted triangles, wrong
+        // face_count, non-watertight STL, and failing chained booleans (issue #24).
+        let pairs: &[([Point3; 3], [Point3; 3], [usize; 4])] = &[
+            // shared_leg_x #38
+            ([p3(0.0, 0.5, 0.5), p3(2.5, 0.5, 0.5), p3(2.5, 3.0, 1.0)], [p3(0.0, 0.5, 0.5), p3(2.5, 0.5, 0.5), p3(3.0, 3.0, 1.0)], [22, 17, 13, 12]),
+            // check_style #41
+            ([p3(0.0, 0.5, 0.5), p3(2.0, 0.5, 0.5), p3(2.5, 3.0, 1.0)], [p3(0.0, 0.5, 0.5), p3(2.0, 0.5, 0.5), p3(3.0, 3.0, 1.0)], [22, 17, 13, 12]),
+            // check_style #18 (overlapping collinear leg)
+            ([p3(0.0, 0.5, 0.5), p3(2.0, 0.5, 0.5), p3(3.0, 3.0, 1.0)], [p3(0.0, 0.5, 0.5), p3(2.5, 0.5, 0.5), p3(2.5, 3.0, 1.0)], [25, 15, 19, 15]),
+            // shared_leg_x #16
+            ([p3(0.0, 0.5, 0.0), p3(1.5, 0.5, 0.0), p3(2.5, -1.5, -1.0)], [p3(0.0, 0.5, 0.0), p3(1.5, 0.5, 0.0), p3(1.0, -1.5, -1.0)], [22, 13, 17, 12]),
+            // L-path exact shared leg, planar vs 3D bend
+            ([p3(0.0, 0.5, 0.5), p3(2.5, 0.5, 0.5), p3(2.5, 3.0, 0.5)], [p3(0.0, 0.5, 0.5), p3(2.5, 0.5, 0.5), p3(2.5, 3.0, 1.0)], [17, 13, 12, 11]),
+        ];
+        let cutter = boxed([1.0, 0.0, 0.0], [2.8, 1.5, 1.5]);
+        for (idx, (pa, pb, want_fc)) in pairs.iter().enumerate() {
+            let a = Solid::sweep(&rect, pa);
+            let b = Solid::sweep(&rect, pb);
+            let [u, d, e, i] = ops(&a, &b);
+            for (op_idx, s) in [&u, &d, &e, &i].iter().enumerate() {
+                assert_eq!(s.face_count(), want_fc[op_idx], "pair {idx} op {op_idx}: face_count");
+                assert!(s.is_closed_manifold(), "pair {idx} op {op_idx}: not closed");
+                assert!(validate(s).is_ok(), "pair {idx} op {op_idx}: validate failed");
+            }
+            // Chained booleans on the union and differences against another solid crossing the leg.
+            for (name, s) in [("u", &u), ("d", &d), ("e", &e)] {
+                let [cu, cd, ce, ci] = ops(s, &cutter);
+                for r in [&cu, &cd, &ce, &ci] {
+                    assert!(r.faces.is_empty() || r.is_closed_manifold(), "pair {idx} {name} chained not closed");
+                    assert!(r.faces.is_empty() || validate(r).is_ok(), "pair {idx} {name} chained validate failed");
+                }
+            }
+            // Subtracting the other sweep from the union recovers a - b (volume parity).
+            let u_minus_b = boolean(&u, &b, BoolOp::Difference).unwrap();
+            assert!(close(u_minus_b.volume(), d.volume()), "pair {idx}: (a|b)-b {} vs a-b {}", u_minus_b.volume(), d.volume());
+            let u_minus_a = boolean(&u, &a, BoolOp::Difference).unwrap();
+            assert!(close(u_minus_a.volume(), e.volume()), "pair {idx}: (a|b)-a {} vs b-a {}", u_minus_a.volume(), e.volume());
+            let u_and_b = boolean(&u, &b, BoolOp::Intersection).unwrap();
+            assert!(close(u_and_b.volume(), b.volume()), "pair {idx}: (a|b)&b {} vs b {}", u_and_b.volume(), b.volume());
+        }
+        // Regression for validate(): a deliberately inverted/self-touching solid is rejected.
+        let bad = Solid::from_faces(
+            vec![p3(0.0, 0.0, 0.0), p3(1.0, 0.0, 0.0), p3(0.0, 1.0, 0.0), p3(0.0, 0.0, 1.0)],
+            vec![vec![vec![0, 1, 2]], vec![vec![0, 3, 1]], vec![vec![1, 3, 2]], vec![vec![0, 2, 3]]],
+        );
+        assert!(bad.is_closed_manifold());
+        assert!(bad.volume() < 0.0);
+        assert!(validate(&bad).is_err());
+        // A face with a vertex on a non-incident edge of the same loop is rejected by validate().
+        let t_pts = vec![
+            p3(0.0, 0.0, 0.0), p3(2.0, 0.0, 0.0), p3(1.0, 0.0, 0.0), p3(2.0, 1.0, 0.0), p3(0.0, 1.0, 0.0),
+            p3(0.0, 0.0, 1.0), p3(2.0, 0.0, 1.0), p3(2.0, 1.0, 1.0), p3(0.0, 1.0, 1.0),
+        ];
+        let self_touch = Solid::from_faces(
+            t_pts,
+            vec![vec![vec![0, 1, 3, 4, 2]]], // v2 lies strictly on edge 0->1
+        );
+        assert!(validate(&self_touch).is_err());
     }
 }
