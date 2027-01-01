@@ -88,11 +88,19 @@ impl TradeEngine for StructEngine {
     }
 
     fn metrics(&self, result: &Json) -> Vec<bim_plugin::Metric> {
-        let max_utilization = result
+        let member_max = result
             .get("members")
             .and_then(Json::as_array)
-            .and_then(|members| members.iter().filter_map(|m| m.get("utilization").and_then(Json::as_f64)).reduce(f64::max))
-            .unwrap_or(0.0);
+            .and_then(|members| members.iter().filter_map(|m| m.get("utilization").and_then(Json::as_f64)).reduce(f64::max));
+        let lintel_max = result
+            .get("lintels")
+            .and_then(Json::as_array)
+            .and_then(|lintels| lintels.iter().filter_map(|l| l.get("utilization").and_then(Json::as_f64)).reduce(f64::max));
+        let max_utilization = match (member_max, lintel_max) {
+            (Some(a), Some(b)) => a.max(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => 0.0,
+        };
         vec![bim_plugin::Metric { key: "max_utilization".to_string(), value: max_utilization }]
     }
 }
@@ -212,6 +220,7 @@ impl<'c, 'a> Props<'c, 'a> {
 
 /// A Column or Beam as authored.
 struct Physical {
+    entity_id: EntityId,
     id: String,
     start: V3,
     end: V3,
@@ -228,6 +237,7 @@ struct Physical {
 
 /// One analytical member.
 struct Member {
+    source_entity: EntityId,
     id: String,
     i: usize,
     j: usize,
@@ -235,6 +245,8 @@ struct Member {
     wy: f64,
     wz: f64,
     fy: f64,
+    section_h: f64,
+    column: bool,
     r: Mat3,
     length: f64,
     level: Option<EntityId>,
@@ -249,6 +261,223 @@ struct SpanLoad {
     local: V3,
     profile: Vec<(f64, f64)>,
     equivalent: [f64; 12],
+}
+
+/// A structural / load-bearing or masonry/concrete Wall extracted from the document.
+struct WallData {
+    entity_id: EntityId,
+    id: String,
+    a: P2,
+    b: P2,
+    len: f64,
+    z_base: f64,
+    z_top: f64,
+    height: f64,
+    struct_thickness: f64,
+    /// Wall mass per m² of elevation area (kg/m²) = Σ (layer_t · layer_density).
+    mass_per_area: f64,
+    /// Explicit material strength `fy` (Pa) on a structural masonry/concrete layer, if present.
+    material_fy: Option<f64>,
+    masonry_or_concrete: bool,
+    load_bearing: bool,
+    /// Tributary area received from supported slabs.
+    tributary: Option<f64>,
+    /// Distributed downward vertical loads along the wall: `(case, [(s, w_down N/m)])`.
+    dist_loads: Vec<(String, Vec<(f64, f64)>)>,
+    /// Point downward vertical loads along the wall: `(case, s, p_down N)`.
+    point_loads: Vec<(String, f64, f64)>,
+}
+
+/// Classify a `Material` entity for masonry/concrete lintel checks and wall load-bearing status.
+/// Returns `(is_masonry_or_concrete, is_structural, density_kg_m3, fy_opt)`.
+fn classify_material(m: &Entity) -> (bool, bool, f64, Option<f64>) {
+    let name_lc = match m.props.get("name") {
+        Some(Value::Text(s)) => s.to_ascii_lowercase(),
+        _ => String::new(),
+    };
+    let hatch_lc = match m.props.get("hatch_pattern") {
+        Some(Value::Text(s)) => s.to_ascii_lowercase(),
+        _ => String::new(),
+    };
+    let e_mod = match m.props.get("E") {
+        Some(Value::Num(x)) if x.is_finite() && *x > 0.0 => Some(*x),
+        _ => None,
+    };
+    let density_prop = match m.props.get("density") {
+        Some(Value::Num(x)) if x.is_finite() && *x >= 0.0 => Some(*x),
+        _ => None,
+    };
+    let fy_prop = match m.props.get("fy") {
+        Some(Value::Num(x)) if x.is_finite() && *x > 0.0 => Some(*x),
+        _ => None,
+    };
+
+    const NON_MASONRY_KW: &[&str] = &[
+        "wood", "timber", "gypsum", "plaster", "drywall", "glass", "glaz",
+        "insul", "mineral wool", "foam", "air", "cavity", "steel", "alum", "stud", "membrane",
+    ];
+    const MASONRY_KW: &[&str] = &[
+        "brick", "masonry", "block", "cmu", "stone", "concrete", "mortar", "precast", "aerated", "aac",
+    ];
+    let is_non_masonry = hatch_lc == "wood"
+        || hatch_lc == "glass"
+        || hatch_lc == "insulation"
+        || hatch_lc == "steel"
+        || NON_MASONRY_KW.iter().any(|k| name_lc.contains(k));
+    let is_masonry_or_concrete = hatch_lc == "brick"
+        || hatch_lc == "concrete"
+        || MASONRY_KW.iter().any(|k| name_lc.contains(k))
+        || (!is_non_masonry && density_prop.is_some_and(|d| d >= 1200.0) && e_mod.is_some_and(|e| e >= 2e9));
+
+    let is_structural = is_masonry_or_concrete
+        || e_mod.is_some_and(|e| e >= 1e9)
+        || hatch_lc == "steel"
+        || hatch_lc == "wood";
+
+    let default_density = if hatch_lc == "concrete" || name_lc.contains("concrete") {
+        2400.0
+    } else if is_masonry_or_concrete {
+        1800.0
+    } else {
+        0.0
+    };
+    (is_masonry_or_concrete, is_structural, density_prop.unwrap_or(default_density), fy_prop)
+}
+
+/// Apply a distributed span load (`dir` in global N/m per unit profile value) to a `Member` and `Frame3`.
+fn apply_member_span_load(
+    frame: &mut Frame3,
+    m: &mut Member,
+    case: &str,
+    dir: V3,
+    profile: Vec<(f64, f64)>,
+) {
+    if profile.is_empty() {
+        return;
+    }
+    let c = mul(&m.r, dir);
+    let w = span::nodal_weights(&profile, m.length);
+    let eq = [
+        c[0] * w[0],
+        c[1] * w[2],
+        c[2] * w[2],
+        0.0,
+        -c[2] * w[3],
+        c[1] * w[3],
+        c[0] * w[1],
+        c[1] * w[4],
+        c[2] * w[4],
+        0.0,
+        -c[2] * w[5],
+        c[1] * w[5],
+    ];
+    for (node, off) in [(m.i, 0), (m.j, 6)] {
+        let f = mul_t(&m.r, [eq[off], eq[off + 1], eq[off + 2]]);
+        let mm = mul_t(&m.r, [eq[off + 3], eq[off + 4], eq[off + 5]]);
+        frame.load(node, case, [f[0], f[1], f[2], mm[0], mm[1], mm[2]]);
+    }
+    m.span.push(SpanLoad { case: case.to_string(), local: c, profile, equivalent: eq });
+}
+
+/// Linearly interpolate and clip a piecewise-linear profile to `[s_start, s_start + span]`,
+/// shifting coordinates to `[0, span]` and scaling ordinates by `scale`.
+fn clip_shift_profile(profile: &[(f64, f64)], s_start: f64, span_len: f64, scale: f64) -> Vec<(f64, f64)> {
+    let s_end = s_start + span_len;
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    for w in profile.windows(2) {
+        let ((sa, wa), (sb, wb)) = (w[0], w[1]);
+        if sb <= sa {
+            continue;
+        }
+        let a = sa.max(s_start);
+        let b = sb.min(s_end);
+        if b <= a {
+            continue;
+        }
+        let interp = |s: f64| (wa + (wb - wa) * (s - sa) / (sb - sa)) * scale;
+        let pa = (a - s_start, interp(a));
+        let pb = (b - s_start, interp(b));
+        if out.last().map_or(true, |&(lx, lw)| (lx - pa.0).abs() > 1e-12 || (lw - pa.1).abs() > 1e-12) {
+            out.push(pa);
+        }
+        out.push(pb);
+    }
+    out
+}
+
+/// Evaluate simply-supported lintel `(V_max, M_max)` over `[0, span]` for a uniform load
+/// `w_self` (N/m downward), piecewise-linear distributed loads (N/m downward) on `[0, span]`,
+/// and point loads `(a, P_down)` with `0 <= a <= span`.
+fn lintel_actions(
+    span_len: f64,
+    w_self: f64,
+    dists: &[Vec<(f64, f64)>],
+    points: &[(f64, f64)],
+) -> (f64, f64) {
+    let mut w_tot = w_self * span_len;
+    let mut m0 = 0.5 * w_self * span_len * span_len;
+    for prof in dists {
+        w_tot += span::weighted(prof, 0.0, span_len, |_| 1.0);
+        m0 += span::weighted(prof, 0.0, span_len, |x| x);
+    }
+    for &(a, p) in points {
+        w_tot += p;
+        m0 += a * p;
+    }
+    let r_right = m0 / span_len;
+    let r_left = w_tot - r_right;
+
+    let mut stations: Vec<f64> = (0..ENVELOPE_STATIONS)
+        .map(|k| span_len * k as f64 / (ENVELOPE_STATIONS - 1) as f64)
+        .collect();
+    for &(a, _) in points {
+        if a > 0.0 && a < span_len {
+            stations.push(a);
+        }
+    }
+
+    let mut v_max = 0.0f64;
+    let mut m_max = 0.0f64;
+    for &x in &stations {
+        let mut r0 = w_self * x;
+        let mut r1 = 0.5 * w_self * x * x;
+        for prof in dists {
+            let (d0, d1) = span::resultants(prof, x);
+            r0 += d0;
+            r1 += d1;
+        }
+        let mut p_before = 0.0;
+        let mut p_at = 0.0;
+        let mut pm_before = 0.0;
+        for &(a, p) in points {
+            if a < x - 1e-12 {
+                p_before += p;
+                pm_before += p * (x - a);
+            } else if (a - x).abs() <= 1e-12 {
+                p_at += p;
+            }
+        }
+        let v_left = r_left - r0 - p_before;
+        let v_right = v_left - p_at;
+        let m_x = r_left * x - r1 - pm_before;
+        v_max = v_max.max(v_left.abs()).max(v_right.abs());
+        m_max = m_max.max(m_x.abs());
+    }
+    (v_max, m_max)
+}
+
+fn lerp3(a: V3, b: V3, t: f64) -> V3 {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+}
+
+fn project_param_clamped(a: V3, b: V3, p: V3) -> f64 {
+    let d = sub3(b, a);
+    let l2 = dot3(d, d);
+    if l2 <= 0.0 {
+        0.0
+    } else {
+        (dot3(sub3(p, a), d) / l2).clamp(0.0, 1.0)
+    }
 }
 
 fn sub3(a: V3, b: V3) -> V3 {
@@ -372,6 +601,58 @@ fn translate(msg: &str, members: &[Member]) -> String {
     }
 }
 
+fn span_overlap_on_member(
+    pi: V3,
+    pj: V3,
+    section_h: f64,
+    is_column: bool,
+    p1: V3,
+    p2: V3,
+) -> Option<(f64, f64)> {
+    let d = sub3(pj, pi);
+    let l = dot3(d, d).sqrt();
+    if l <= TOL {
+        return None;
+    }
+    let u = [d[0] / l, d[1] / l, d[2] / l];
+    let on_line = |q: V3| -> Option<f64> {
+        let s = dot3(sub3(q, pi), u);
+        let foot = [pi[0] + s * u[0], pi[1] + s * u[1], pi[2] + s * u[2]];
+        if dist3(q, foot) <= TOL
+            || (!is_column
+                && (q[0] - foot[0]).hypot(q[1] - foot[1]) <= TOL
+                && (q[2] - foot[2]).abs() <= section_h / 2.0 + TOL)
+        {
+            Some(s)
+        } else {
+            None
+        }
+    };
+    let (s1, s2) = (on_line(p1)?, on_line(p2)?);
+    let (s_lo, s_hi) = (s1.min(s2).max(0.0), s1.max(s2).min(l));
+    if s_hi - s_lo > TOL { Some((s_lo, s_hi)) } else { None }
+}
+
+fn span_overlap_on_wall(w: &WallData, p1: V3, p2: V3) -> Option<(f64, f64)> {
+    if w.len <= TOL {
+        return None;
+    }
+    let u = [(w.b[0] - w.a[0]) / w.len, (w.b[1] - w.a[1]) / w.len];
+    let on_line = |q: V3| -> Option<f64> {
+        if q[2] < w.z_base - TOL || q[2] > w.z_top + TOL {
+            return None;
+        }
+        let dx = q[0] - w.a[0];
+        let dy = q[1] - w.a[1];
+        let s = dx * u[0] + dy * u[1];
+        let perp = (dx * u[1] - dy * u[0]).abs();
+        if perp <= TOL { Some(s) } else { None }
+    };
+    let (s1, s2) = (on_line(p1)?, on_line(p2)?);
+    let (s_lo, s_hi) = (s1.min(s2).max(0.0), s1.max(s2).min(w.len));
+    if s_hi - s_lo > TOL { Some((s_lo, s_hi)) } else { None }
+}
+
 fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
     let entities = ctx.entities();
     let of_kind = |kind: &'static str| entities.iter().filter(move |(_, e)| e.kind == kind);
@@ -404,7 +685,108 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
             let z = z0 - p.num_or("z_offset", 0.0)? - h / 2.0;
             ([p.num("x1")?, p.num("y1")?, z], [p.num("x2")?, p.num("y2")?, z], [0.0, 0.0, 1.0], Some(lid))
         };
-        physical.push(Physical { id: name.clone(), start, end, b, h, e: em, g: gm, fy, reference, level, column });
+        physical.push(Physical {
+            entity_id: e.id,
+            id: name.clone(),
+            start,
+            end,
+            b,
+            h,
+            e: em,
+            g: gm,
+            fy,
+            reference,
+            level,
+            column,
+        });
+    }
+
+    // ---------------------------------------------------------------- walls (for snapping, slab transfer & lintels)
+    let mut walls: Vec<WallData> = Vec::new();
+    for (name, e) in of_kind("Wall") {
+        let p = Props { ctx, name, e };
+        let Ok((_, z_lvl)) = level_elevation(&p, "level") else { continue };
+        let (Ok(x1), Ok(y1), Ok(x2), Ok(y2), Ok(height)) =
+            (p.num("x1"), p.num("y1"), p.num("x2"), p.num("y2"), p.positive("height"))
+        else {
+            continue;
+        };
+        let len = (x2 - x1).hypot(y2 - y1);
+        if len <= TOL {
+            continue;
+        }
+        let base_offset = p.num_or("base_offset", 0.0).unwrap_or(0.0);
+        let z_base = z_lvl + base_offset;
+        let z_top = z_base + height;
+
+        let mut total_thickness = 0.0;
+        let mut struct_thickness = 0.0;
+        let mut mass_per_area = 0.0;
+        let mut masonry_or_concrete = false;
+        let mut has_structural_layer = false;
+        let mut has_layer_materials = false;
+        let mut material_fy: Option<f64> = None;
+
+        if let Ok(wt) = p.target("type", "WallType") {
+            let wt_name = ctx.name(wt.id);
+            let wtp = p.of(wt, &wt_name);
+            let thicknesses = wtp.nums("layer_thickness").unwrap_or_default();
+            let mat_vals = wtp.list("layer_material").unwrap_or(&[]);
+            for (idx, &t) in thicknesses.iter().enumerate() {
+                if t <= 0.0 {
+                    continue;
+                }
+                total_thickness += t;
+                if let Some(Value::Ref(mid)) = mat_vals.get(idx) {
+                    if let Some(mat_e) = ctx.document().get(*mid) {
+                        has_layer_materials = true;
+                        let (is_mc, is_struct, density, fy_opt) = classify_material(mat_e);
+                        mass_per_area += t * density;
+                        if is_mc {
+                            masonry_or_concrete = true;
+                            struct_thickness += t;
+                            if material_fy.is_none() {
+                                material_fy = fy_opt;
+                            }
+                        }
+                        if is_struct {
+                            has_structural_layer = true;
+                        }
+                    }
+                }
+            }
+        }
+        if struct_thickness <= 0.0 {
+            struct_thickness = total_thickness;
+        }
+        let load_bearing = match e.props.get("load_bearing") {
+            Some(Value::Bool(b)) => *b,
+            _ => {
+                if has_layer_materials {
+                    has_structural_layer && total_thickness >= 0.08
+                } else {
+                    total_thickness >= 0.15
+                }
+            }
+        };
+        walls.push(WallData {
+            entity_id: e.id,
+            id: name.clone(),
+            a: [x1, y1],
+            b: [x2, y2],
+            len,
+            z_base,
+            z_top,
+            height,
+            struct_thickness,
+            mass_per_area,
+            material_fy,
+            masonry_or_concrete,
+            load_bearing,
+            tributary: None,
+            dist_loads: Vec::new(),
+            point_loads: Vec::new(),
+        });
     }
 
     // ---------------------------------------------------------------- nodes, point loads and splitting
@@ -425,32 +807,77 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
     let mut point_loads: Vec<(usize, String, [f64; 6])> = Vec::new();
     for (name, e) in of_kind("PointLoad") {
         let p = Props { ctx, name, e };
-        let pt = [p.num("x")?, p.num("y")?, p.num("z")?];
         let mut f = [0.0; 6];
         for (v, key) in f.iter_mut().zip(["fx", "fy", "fz", "mx", "my", "mz"]) {
             *v = p.num_or(key, 0.0)?;
         }
         let case = p.text("case")?;
-        let k = if let Some(k) = nearest_node(&nodes, pt) {
-            k
-        } else {
-            let best = ends
-                .iter()
-                .filter_map(|&(i, j)| interior_axis_projection(nodes[i], nodes[j], pt))
-                .min_by(|a, b| a.2.total_cmp(&b.2));
-            let Some((_, foot, _)) = best else {
-                return Err(input(format!(
-                    "PointLoad {name}: no analytical node or member axis within {TOL} of {pt:?}"
-                )));
+
+        if let Some(snap_val) = p.get("snap_to") {
+            let tid = match snap_val {
+                Value::Ref(id) => *id,
+                _ => return Err(input(format!("PointLoad {name}: `snap_to` must be a Ref"))),
             };
-            if let Some(k) = nearest_node(&nodes, foot) {
+            let resolve_t = |p0: V3, p1: V3| -> Result<f64, EngineError> {
+                if p.get("t").is_some() {
+                    let t = p.num("t")?;
+                    if !(0.0..=1.0).contains(&t) {
+                        return Err(input(format!("PointLoad {name}: `t` must lie in [0, 1] (got {t})")));
+                    }
+                    Ok(t)
+                } else if p.get("x").is_some() || p.get("y").is_some() || p.get("z").is_some() {
+                    let raw = [p.num("x")?, p.num("y")?, p.num("z")?];
+                    Ok(project_param_clamped(p0, p1, raw))
+                } else {
+                    Ok(0.5)
+                }
+            };
+            if let Some(pi) = physical.iter().position(|m| m.entity_id == tid) {
+                let (i, j) = ends[pi];
+                let (p0, p1) = (nodes[i], nodes[j]);
+                let t = resolve_t(p0, p1)?;
+                let pt = lerp3(p0, p1, t);
+                let k = if let Some(k) = nearest_node(&nodes, pt) {
+                    k
+                } else {
+                    nodes.push(pt);
+                    nodes.len() - 1
+                };
+                point_loads.push((k, case, f));
+            } else if let Some(wi) = walls.iter().position(|w| w.entity_id == tid) {
+                let w = &walls[wi];
+                let (p0, p1) = ([w.a[0], w.a[1], w.z_top], [w.b[0], w.b[1], w.z_top]);
+                let t = resolve_t(p0, p1)?;
+                let s = t * w.len;
+                walls[wi].point_loads.push((case, s, -f[2]));
+            } else {
+                return Err(input(format!(
+                    "PointLoad {name}: `snap_to` must reference a Beam, Column, or Wall"
+                )));
+            }
+        } else {
+            let pt = [p.num("x")?, p.num("y")?, p.num("z")?];
+            let k = if let Some(k) = nearest_node(&nodes, pt) {
                 k
             } else {
-                nodes.push(foot);
-                nodes.len() - 1
-            }
-        };
-        point_loads.push((k, case, f));
+                let best = ends
+                    .iter()
+                    .filter_map(|&(i, j)| interior_axis_projection(nodes[i], nodes[j], pt))
+                    .min_by(|a, b| a.2.total_cmp(&b.2));
+                let Some((_, foot, _)) = best else {
+                    return Err(input(format!(
+                        "PointLoad {name}: no analytical node or member axis within {TOL} of {pt:?}"
+                    )));
+                };
+                if let Some(k) = nearest_node(&nodes, foot) {
+                    k
+                } else {
+                    nodes.push(foot);
+                    nodes.len() - 1
+                }
+            };
+            point_loads.push((k, case, f));
+        }
     }
     let mut members: Vec<Member> = Vec::new();
     for (m, &(i, j)) in physical.iter().zip(&ends) {
@@ -485,6 +912,7 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
             let (r, length) = axes(nodes[w[0]], nodes[w[1]], m.reference)
                 .ok_or_else(|| input(format!("{id}: degenerate axis or reference vector")))?;
             members.push(Member {
+                source_entity: m.entity_id,
                 id,
                 i: w[0],
                 j: w[1],
@@ -492,6 +920,8 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
                 wy: b * h * h / 6.0,
                 wz: h * b * b / 6.0,
                 fy: m.fy,
+                section_h: h,
+                column: m.column,
                 r,
                 length,
                 level: m.level,
@@ -522,8 +952,22 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
     for (name, e) in of_kind("Support") {
         let p = Props { ctx, name, e };
         let pt = [p.num("x")?, p.num("y")?, p.num("z")?];
-        let k = nearest_node(&nodes, pt)
-            .ok_or_else(|| input(format!("Support {name}: no analytical node within {TOL} of {pt:?}")))?;
+        let k = nearest_node(&nodes, pt).or_else(|| {
+            // Allow Support authored at a Beam's level datum / top or soffit face (within section_h/2).
+            physical
+                .iter()
+                .zip(&ends)
+                .filter(|(m, _)| !m.column)
+                .flat_map(|(m, &(i, j))| [(i, m.h), (j, m.h)])
+                .filter_map(|(k, h)| {
+                    let q = nodes[k];
+                    let dxy = (pt[0] - q[0]).hypot(pt[1] - q[1]);
+                    let dz = (pt[2] - q[2]).abs();
+                    if dxy <= TOL && dz <= h / 2.0 + TOL { Some((k, dz)) } else { None }
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(k, _)| k)
+        }).ok_or_else(|| input(format!("Support {name}: no analytical node within {TOL} of {pt:?}")))?;
         let mut flags = [false; 6];
         for (f, key) in flags.iter_mut().zip(["ux", "uy", "uz", "rx", "ry", "rz"]) {
             *f = p.flag(key)?;
@@ -547,16 +991,110 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
         frame.load(k, &case, f);
     }
 
+    // ---------------------------------------------------------------- line loads
+    for (name, e) in of_kind("LineLoad") {
+        let p = Props { ctx, name, e };
+        let dir = [p.num_or("fx", 0.0)?, p.num_or("fy", 0.0)?, p.num_or("fz", 0.0)?];
+        let case = p.text("case")?;
+        let has_coords = ["x1", "y1", "z1", "x2", "y2", "z2"].iter().any(|k| p.get(k).is_some());
+        let span_pts = if has_coords {
+            let p1 = [p.num("x1")?, p.num("y1")?, p.num("z1")?];
+            let p2 = [p.num("x2")?, p.num("y2")?, p.num("z2")?];
+            if dist3(p1, p2) <= TOL {
+                return Err(input(format!("LineLoad {name}: span endpoints coincide")));
+            }
+            Some((p1, p2))
+        } else {
+            None
+        };
+
+        if let Some(host_val) = p.get("host") {
+            let hid = match host_val {
+                Value::Ref(id) => *id,
+                _ => return Err(input(format!("LineLoad {name}: `host` must be a Ref"))),
+            };
+            let mut matched_beam = false;
+            for m in &mut members {
+                if m.source_entity != hid {
+                    continue;
+                }
+                matched_beam = true;
+                let profile = if let Some((p1, p2)) = span_pts {
+                    let pi = nodes[m.i];
+                    let pj = nodes[m.j];
+                    let d = sub3(pj, pi);
+                    let u = [d[0] / m.length, d[1] / m.length, d[2] / m.length];
+                    let s1 = dot3(sub3(p1, pi), u);
+                    let s2 = dot3(sub3(p2, pi), u);
+                    let (s_lo, s_hi) = (s1.min(s2).max(0.0), s1.max(s2).min(m.length));
+                    if s_hi - s_lo > TOL { vec![(s_lo, 1.0), (s_hi, 1.0)] } else { Vec::new() }
+                } else {
+                    vec![(0.0, 1.0), (m.length, 1.0)]
+                };
+                apply_member_span_load(&mut frame, m, &case, dir, profile);
+            }
+            if !matched_beam {
+                if let Some(wi) = walls.iter().position(|w| w.entity_id == hid) {
+                    let w = &walls[wi];
+                    let (s_lo, s_hi) = if let Some((p1, p2)) = span_pts {
+                        let u = [(w.b[0] - w.a[0]) / w.len, (w.b[1] - w.a[1]) / w.len];
+                        let s1 = (p1[0] - w.a[0]) * u[0] + (p1[1] - w.a[1]) * u[1];
+                        let s2 = (p2[0] - w.a[0]) * u[0] + (p2[1] - w.a[1]) * u[1];
+                        (s1.min(s2).max(0.0), s1.max(s2).min(w.len))
+                    } else {
+                        (0.0, w.len)
+                    };
+                    if s_hi - s_lo > TOL {
+                        walls[wi].dist_loads.push((case, vec![(s_lo, -dir[2]), (s_hi, -dir[2])]));
+                    }
+                } else {
+                    return Err(input(format!("LineLoad {name}: `host` must reference a Beam or Wall")));
+                }
+            }
+        } else if let Some((p1, p2)) = span_pts {
+            let mut matched = false;
+            for m in &mut members {
+                if let Some((s_lo, s_hi)) =
+                    span_overlap_on_member(nodes[m.i], nodes[m.j], m.section_h, m.column, p1, p2)
+                {
+                    matched = true;
+                    apply_member_span_load(&mut frame, m, &case, dir, vec![(s_lo, 1.0), (s_hi, 1.0)]);
+                }
+            }
+            for w in &mut walls {
+                if let Some((s_lo, s_hi)) = span_overlap_on_wall(w, p1, p2) {
+                    matched = true;
+                    w.dist_loads.push((case.clone(), vec![(s_lo, -dir[2]), (s_hi, -dir[2])]));
+                }
+            }
+            if !matched {
+                return Err(input(format!(
+                    "LineLoad {name}: explicit span {p1:?}..{p2:?} matches no analytical member or Wall"
+                )));
+            }
+        } else {
+            return Err(input(format!(
+                "LineLoad {name}: must specify either `host` or explicit `x1,y1,z1..x2,y2,z2`"
+            )));
+        }
+    }
+
     // ---------------------------------------------------------------- slabs and tributary areas
+    #[derive(Clone, Copy)]
+    enum SlabSupport {
+        Member(usize),
+        Wall(usize),
+    }
     struct SlabInfo {
-        /// Supporting members (indices into `members`) and their partition.
-        part: Result<Option<(Vec<usize>, tributary::Partition)>, String>,
+        /// Supporting beams/walls and their tributary partition.
+        part: Result<Option<(Vec<SlabSupport>, tributary::Partition)>, String>,
     }
     let mut slabs: HashMap<EntityId, SlabInfo> = HashMap::new();
     for (name, e) in of_kind("Slab") {
         let p = Props { ctx, name, e };
-        let part = (|| -> Result<Option<(Vec<usize>, tributary::Partition)>, EngineError> {
-            let level = p.target("level", "Level")?.id;
+        let part = (|| -> Result<Option<(Vec<SlabSupport>, tributary::Partition)>, EngineError> {
+            let (level, z_slab) = level_elevation(&p, "level")?;
+            let t_slab = p.num_or("thickness", 0.0)?.max(0.0);
             let outer = polygon(&p.nums("boundary")?, &format!("Slab {name}")).map_err(input)?;
             let mut holes = Vec::new();
             for (hn, he) in of_kind("SlabOpening") {
@@ -565,15 +1103,31 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
                     holes.push(polygon(&hp.nums("boundary")?, &format!("SlabOpening {hn}")).map_err(input)?);
                 }
             }
-            let support: Vec<usize> = (0..members.len()).filter(|&k| members[k].level == Some(level)).collect();
+            let mut support: Vec<SlabSupport> = (0..members.len())
+                .filter(|&k| members[k].level == Some(level))
+                .map(SlabSupport::Member)
+                .collect();
+            for (wi, w) in walls.iter().enumerate() {
+                // A load-bearing wall supports a slab if it rises from below to the slab soffit/datum.
+                if w.load_bearing
+                    && w.z_base < z_slab - TOL
+                    && w.z_top >= z_slab - t_slab - 0.05
+                    && w.z_top <= z_slab + 0.05
+                {
+                    support.push(SlabSupport::Wall(wi));
+                }
+            }
             if support.is_empty() {
                 return Ok(None);
             }
             let segs: Vec<Segment> = support
                 .iter()
-                .map(|&k| {
-                    let (a, b) = (nodes[members[k].i], nodes[members[k].j]);
-                    Segment { a: [a[0], a[1]], b: [b[0], b[1]] }
+                .map(|&s| match s {
+                    SlabSupport::Member(k) => {
+                        let (a, b) = (nodes[members[k].i], nodes[members[k].j]);
+                        Segment { a: [a[0], a[1]], b: [b[0], b[1]] }
+                    }
+                    SlabSupport::Wall(wi) => Segment { a: walls[wi].a, b: walls[wi].b },
                 })
                 .collect();
             let part = tributary::partition(&outer, &holes, &segs);
@@ -581,8 +1135,16 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
         })();
         let part = part.map_err(|e| e.message().to_string());
         if let Ok(Some((support, part))) = &part {
-            for (n, &k) in support.iter().enumerate() {
-                *members[k].tributary.get_or_insert(0.0) += part.area(n);
+            for (n, &sup) in support.iter().enumerate() {
+                let area = part.area(n);
+                match sup {
+                    SlabSupport::Member(k) => *members[k].tributary.get_or_insert(0.0) += area,
+                    SlabSupport::Wall(wi) => {
+                        if area > 1e-12 {
+                            *walls[wi].tributary.get_or_insert(0.0) += area;
+                        }
+                    }
+                }
             }
         }
         slabs.insert(e.id, SlabInfo { part });
@@ -599,46 +1161,40 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
             Err(msg) => return Err(EngineError::Input(msg.clone())),
             Ok(None) => {
                 return Err(input(format!(
-                    "AreaLoad {name}: slab {} has no supporting Beam on its Level",
+                    "AreaLoad {name}: slab {} has no supporting Beam or load-bearing Wall on its Level",
                     ctx.name(slab.id)
                 )))
             }
             Ok(Some(x)) => x,
         };
         let dir = [0.0, 0.0, -q];
-        for (n, &k) in support.iter().enumerate() {
-            let m = &mut members[k];
+        for (n, &sup) in support.iter().enumerate() {
             let profile = &part.profiles[n];
             if profile.is_empty() {
                 continue;
             }
-            let c = mul(&m.r, dir);
-            let w = span::nodal_weights(profile, m.length);
-            let eq = [
-                c[0] * w[0],
-                c[1] * w[2],
-                c[2] * w[2],
-                0.0,
-                -c[2] * w[3],
-                c[1] * w[3],
-                c[0] * w[1],
-                c[1] * w[4],
-                c[2] * w[4],
-                0.0,
-                -c[2] * w[5],
-                c[1] * w[5],
-            ];
-            for (node, off) in [(m.i, 0), (m.j, 6)] {
-                let f = mul_t(&m.r, [eq[off], eq[off + 1], eq[off + 2]]);
-                let mm = mul_t(&m.r, [eq[off + 3], eq[off + 4], eq[off + 5]]);
-                frame.load(node, &case, [f[0], f[1], f[2], mm[0], mm[1], mm[2]]);
+            match sup {
+                SlabSupport::Member(k) => {
+                    apply_member_span_load(&mut frame, &mut members[k], &case, dir, profile.clone());
+                }
+                SlabSupport::Wall(wi) => {
+                    let scaled: Vec<(f64, f64)> = profile.iter().map(|&(s, w)| (s, q * w)).collect();
+                    walls[wi].dist_loads.push((case.clone(), scaled));
+                }
             }
-            m.span.push(SpanLoad { case: case.clone(), local: c, profile: profile.clone(), equivalent: eq });
         }
         for &(n, end, area) in &part.caps {
-            let m = &members[support[n]];
-            let node = if end == 0 { m.i } else { m.j };
-            frame.load(node, &case, [0.0, 0.0, -q * area, 0.0, 0.0, 0.0]);
+            match support[n] {
+                SlabSupport::Member(k) => {
+                    let m = &members[k];
+                    let node = if end == 0 { m.i } else { m.j };
+                    frame.load(node, &case, [0.0, 0.0, -q * area, 0.0, 0.0, 0.0]);
+                }
+                SlabSupport::Wall(wi) => {
+                    let s = if end == 0 { 0.0 } else { walls[wi].len };
+                    walls[wi].point_loads.push((case.clone(), s, q * area));
+                }
+            }
         }
     }
 
@@ -752,6 +1308,104 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
         }));
     }
 
+    // ---------------------------------------------------------------- opening lintels
+    let mut lintel_rows: Vec<Json> = Vec::new();
+    for (op_name, op_e) in of_kind("Opening") {
+        let op = Props { ctx, name: op_name, e: op_e };
+        let Some(Value::Ref(host_id)) = op.get("host") else { continue };
+        let Some(w) = walls.iter().find(|w| w.entity_id == *host_id) else { continue };
+        if !w.masonry_or_concrete {
+            continue;
+        }
+        let (Ok(span_len), Ok(op_h), Ok(offset)) = (op.positive("width"), op.positive("height"), op.num("offset"))
+        else {
+            continue;
+        };
+        let sill = op.num_or("sill", 0.0).unwrap_or(0.0);
+        let h_above = (w.height - (sill + op_h)).max(0.0);
+        let w_self_base = w.mass_per_area * 9.81 * h_above;
+
+        let mut v_max = 0.0f64;
+        let mut m_max = 0.0f64;
+        if combos.is_empty() {
+            let dists: Vec<Vec<(f64, f64)>> = w
+                .dist_loads
+                .iter()
+                .map(|(_, prof)| clip_shift_profile(prof, offset, span_len, 1.0))
+                .filter(|p| !p.is_empty())
+                .collect();
+            let pts: Vec<(f64, f64)> = w
+                .point_loads
+                .iter()
+                .filter(|&&(_, s, _)| s > offset + TOL && s < offset + span_len - TOL)
+                .map(|&(_, s, p_down)| (s - offset, p_down))
+                .collect();
+            let (v, m) = lintel_actions(span_len, w_self_base, &dists, &pts);
+            v_max = v_max.max(v);
+            m_max = m_max.max(m);
+        } else {
+            for c in &combos {
+                // Scale wall dead weight by dead-case factor when present, else 1.0.
+                let dead_f = ["dead", "D", "DL", "G"]
+                    .iter()
+                    .find_map(|dc| {
+                        let has = c.factors.iter().any(|(n, _)| n.eq_ignore_ascii_case(dc));
+                        has.then(|| {
+                            c.factors.iter().filter(|(n, _)| n.eq_ignore_ascii_case(dc)).map(|(_, f)| *f).sum::<f64>()
+                        })
+                    })
+                    .unwrap_or(1.0);
+                let dists: Vec<Vec<(f64, f64)>> = w
+                    .dist_loads
+                    .iter()
+                    .filter_map(|(case, prof)| {
+                        let a = factor(c, case);
+                        if a == 0.0 {
+                            return None;
+                        }
+                        let shifted = clip_shift_profile(prof, offset, span_len, a);
+                        (!shifted.is_empty()).then_some(shifted)
+                    })
+                    .collect();
+                let pts: Vec<(f64, f64)> = w
+                    .point_loads
+                    .iter()
+                    .filter_map(|(case, s, p_down)| {
+                        let a = factor(c, case);
+                        if a != 0.0 && *s > offset + TOL && *s < offset + span_len - TOL {
+                            Some((s - offset, a * p_down))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                let (v, m) = lintel_actions(span_len, dead_f * w_self_base, &dists, &pts);
+                v_max = v_max.max(v);
+                m_max = m_max.max(m);
+            }
+        }
+
+        // Standard reinforced precast/RC lintel section matching structural masonry thickness.
+        let b_l = w.struct_thickness.max(0.10);
+        let h_l = (span_len / 10.0).clamp(0.15, 0.45);
+        let d_l = 0.85 * h_l;
+        let f_ck = w.material_fy.unwrap_or(25e6);
+        let f_cd = f_ck / 1.5;
+        let m_rd = 0.15 * f_cd * b_l * d_l * d_l;
+        let v_rd = 0.035 * f_ck * b_l * d_l;
+        let utilization = (m_max / m_rd).max(v_max / v_rd);
+
+        lintel_rows.push(json!({
+            "id": op_name,
+            "opening": op_name,
+            "host": w.id,
+            "span": span_len,
+            "shear": v_max,
+            "moment": m_max,
+            "utilization": utilization,
+        }));
+    }
+
     let first = combos.first().map(|c| c.name.as_str());
     let node_rows: Vec<Json> = nodes
         .iter()
@@ -772,12 +1426,23 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
             }
         }
     }
-    let tributary_rows: Vec<Json> = members
+    let mut tributary_rows: Vec<Json> = members
         .iter()
         .filter_map(|m| m.tributary.map(|a| json!({"member": m.id, "area": a})))
         .collect();
+    for w in &walls {
+        if let Some(a) = w.tributary {
+            tributary_rows.push(json!({"member": w.id, "area": a}));
+        }
+    }
 
-    let out = json!({"nodes": node_rows, "members": member_rows, "reactions": reaction_rows, "tributary": tributary_rows});
+    let out = json!({
+        "nodes": node_rows,
+        "members": member_rows,
+        "reactions": reaction_rows,
+        "tributary": tributary_rows,
+        "lintels": lintel_rows,
+    });
     if !all_finite(&out) {
         return Err(EngineError::Failed(
             "struct: the analysis produced non-finite numbers (check units and magnitudes)".to_string(),
@@ -1062,5 +1727,346 @@ mod tests {
         let err = b.solve().unwrap_err();
         assert!(matches!(err, EngineError::Input(_)), "got {err:?}");
         assert_eq!(err.exit_code(), 2);
+    }
+
+    #[test]
+    fn point_load_snap_to_beam_and_uniform_line_load_match_closed_form() {
+        let mut b = simply_supported_beam();
+        let beam_ref = b.r("B");
+        b.add(
+            "PL",
+            "PointLoad",
+            vec![
+                ("snap_to", beam_ref.clone()),
+                ("t", Value::Num(0.5)),
+                ("fz", Value::Num(-20e3)),
+                ("case", Value::Text("D".into())),
+            ],
+        );
+        b.add(
+            "LL",
+            "LineLoad",
+            vec![
+                ("host", beam_ref),
+                ("fz", Value::Num(-10e3)),
+                ("case", Value::Text("D".into())),
+            ],
+        );
+        let out = b.solve().unwrap();
+        assert_eq!(member_ids(&out), vec!["B#1", "B#2"]);
+        let total_rz: f64 = out["reactions"].as_array().unwrap().iter().map(|r| r["fz"].as_f64().unwrap()).sum();
+        assert!((total_rz - 80e3).abs() <= 1e-6, "expected 80 kN total reaction, got {total_rz}");
+        // wL^2/8 + PL/4 = 10e3 * 36 / 8 + 20e3 * 6 / 4 = 45e3 + 30e3 = 75e3 Nm
+        let my = peak_abs_my(&out);
+        assert!((my - 75e3).abs() <= 1e-5, "expected 75 kNm peak My, got {my}");
+        // Midspan nodal displacement: -(5 w L^4 / (384 EI) + P L^3 / (48 EI))
+        let e = 200e9;
+        let iy = 0.3 * 0.5_f64.powi(3) / 12.0;
+        let expected_uz = -(5.0 * 10e3 * 6.0_f64.powi(4) / (384.0 * e * iy)
+            + 20e3 * 6.0_f64.powi(3) / (48.0 * e * iy));
+        let uz_mid = out["nodes"][2]["uz"].as_f64().unwrap();
+        assert!((uz_mid - expected_uz).abs() <= 1e-9, "got uz={uz_mid}, expected {expected_uz}");
+    }
+
+    #[test]
+    fn line_load_explicit_span_partial_matches_statics() {
+        let mut b = simply_supported_beam();
+        // Uniform load -10 kN/m over [0, 3] (left half of 6 m beam): total 30 kN at x=1.5 -> R1=22.5 kN, R2=7.5 kN.
+        b.add(
+            "LL_PART",
+            "LineLoad",
+            vec![
+                ("x1", Value::Num(0.0)),
+                ("y1", Value::Num(0.0)),
+                ("z1", Value::Num(3.0)), // level datum within beam section_h/2
+                ("x2", Value::Num(3.0)),
+                ("y2", Value::Num(0.0)),
+                ("z2", Value::Num(3.0)),
+                ("fz", Value::Num(-10e3)),
+                ("case", Value::Text("D".into())),
+            ],
+        );
+        let out = b.solve().unwrap();
+        let fzs: Vec<f64> = out["reactions"].as_array().unwrap().iter().map(|r| r["fz"].as_f64().unwrap()).collect();
+        assert!((fzs[0] - 22.5e3).abs() <= 1e-5, "R1={}", fzs[0]);
+        assert!((fzs[1] - 7.5e3).abs() <= 1e-5, "R2={}", fzs[1]);
+    }
+
+    #[test]
+    fn area_load_transfers_to_beam_and_load_bearing_wall_and_evaluates_lintel() {
+        let mut b = Builder::new();
+        b.add(
+            "STEEL",
+            "Material",
+            vec![
+                ("name", Value::Text("Steel".into())),
+                ("E", Value::Num(210e9)),
+                ("G", Value::Num(80.769e9)),
+                ("density", Value::Num(7850.0)),
+                ("fy", Value::Num(250e6)),
+            ],
+        );
+        b.add(
+            "BRICK",
+            "Material",
+            vec![
+                ("name", Value::Text("Brick".into())),
+                ("E", Value::Num(10e9)),
+                ("G", Value::Num(4e9)),
+                ("density", Value::Num(1800.0)),
+            ],
+        );
+        b.add(
+            "STUD",
+            "Material",
+            vec![
+                ("name", Value::Text("Gypsum Drywall".into())),
+                ("density", Value::Num(800.0)),
+            ],
+        );
+        let (brick, stud) = (b.r("BRICK"), b.r("STUD"));
+        b.add(
+            "WT_MAS",
+            "WallType",
+            vec![
+                ("layer_thickness", Value::List(vec![Value::Num(0.2)])),
+                ("layer_material", Value::List(vec![brick.clone()])),
+            ],
+        );
+        b.add(
+            "WT_PART",
+            "WallType",
+            vec![
+                ("layer_thickness", Value::List(vec![Value::Num(0.1)])),
+                ("layer_material", Value::List(vec![stud])),
+            ],
+        );
+        b.add("L1", "Level", vec![("elevation", Value::Num(0.0))]);
+        b.add("L2", "Level", vec![("elevation", Value::Num(3.0))]);
+        let (steel, l1, l2, wt_mas, wt_part) = (b.r("STEEL"), b.r("L1"), b.r("L2"), b.r("WT_MAS"), b.r("WT_PART"));
+        b.add(
+            "B1",
+            "Beam",
+            vec![
+                ("level", l2.clone()),
+                ("x1", Value::Num(0.0)),
+                ("y1", Value::Num(0.0)),
+                ("x2", Value::Num(6.0)),
+                ("y2", Value::Num(0.0)),
+                ("section_b", Value::Num(0.2)),
+                ("section_h", Value::Num(0.4)),
+                ("material", steel),
+            ],
+        );
+        // Supports at level elevation z=3.0 (top of beam, 0.2m above centroid z=2.8).
+        b.add(
+            "SUP_1",
+            "Support",
+            vec![
+                ("x", Value::Num(0.0)),
+                ("y", Value::Num(0.0)),
+                ("z", Value::Num(3.0)),
+                ("ux", Value::Bool(true)),
+                ("uy", Value::Bool(true)),
+                ("uz", Value::Bool(true)),
+                ("rx", Value::Bool(true)),
+            ],
+        );
+        b.add(
+            "SUP_2",
+            "Support",
+            vec![
+                ("x", Value::Num(6.0)),
+                ("y", Value::Num(0.0)),
+                ("z", Value::Num(3.0)),
+                ("uy", Value::Bool(true)),
+                ("uz", Value::Bool(true)),
+            ],
+        );
+        b.add(
+            "W_MAS",
+            "Wall",
+            vec![
+                ("level", l1.clone()),
+                ("type", wt_mas),
+                ("x1", Value::Num(0.0)),
+                ("y1", Value::Num(4.0)),
+                ("x2", Value::Num(6.0)),
+                ("y2", Value::Num(4.0)),
+                ("height", Value::Num(3.0)),
+            ],
+        );
+        b.add(
+            "W_PART",
+            "Wall",
+            vec![
+                ("level", l1),
+                ("type", wt_part),
+                ("x1", Value::Num(3.0)),
+                ("y1", Value::Num(0.0)),
+                ("x2", Value::Num(3.0)),
+                ("y2", Value::Num(4.0)),
+                ("height", Value::Num(3.0)),
+            ],
+        );
+        let (w_mas, w_part) = (b.r("W_MAS"), b.r("W_PART"));
+        b.add(
+            "OP_WIN",
+            "Opening",
+            vec![
+                ("host", w_mas),
+                ("kind", Value::Text("window".into())),
+                ("offset", Value::Num(2.0)),
+                ("width", Value::Num(1.8)),
+                ("height", Value::Num(1.2)),
+                ("sill", Value::Num(0.9)),
+            ],
+        );
+        b.add(
+            "OP_DOOR_PART",
+            "Opening",
+            vec![
+                ("host", w_part),
+                ("kind", Value::Text("door".into())),
+                ("offset", Value::Num(1.0)),
+                ("width", Value::Num(0.9)),
+                ("height", Value::Num(2.1)),
+                ("sill", Value::Num(0.0)),
+            ],
+        );
+        b.add(
+            "S1",
+            "Slab",
+            vec![
+                ("level", l2),
+                ("material", brick),
+                ("thickness", Value::Num(0.2)),
+                (
+                    "boundary",
+                    Value::List(vec![
+                        Value::Num(0.0),
+                        Value::Num(0.0),
+                        Value::Num(6.0),
+                        Value::Num(0.0),
+                        Value::Num(6.0),
+                        Value::Num(4.0),
+                        Value::Num(0.0),
+                        Value::Num(4.0),
+                    ]),
+                ),
+            ],
+        );
+        let s1 = b.r("S1");
+        b.add("AL1", "AreaLoad", vec![("host", s1), ("pressure", Value::Num(2e3)), ("case", Value::Text("dead".into()))]);
+        b.add(
+            "ULS",
+            "LoadCombination",
+            vec![
+                ("name", Value::Text("ULS".into())),
+                ("cases", Value::List(vec![Value::Text("dead".into())])),
+                ("factors", Value::List(vec![Value::Num(1.0)])),
+            ],
+        );
+        let out = b.solve().unwrap();
+        // Slab 6x4 = 24 m^2 splits evenly between B1 (12 m^2) and W_MAS (12 m^2); non-structural W_PART ignored.
+        let trib: HashMap<&str, f64> = out["tributary"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r["member"].as_str().unwrap(), r["area"].as_f64().unwrap()))
+            .collect();
+        assert!((trib["B1"] - 12.0).abs() <= 1e-6, "trib={trib:?}");
+        assert!((trib["W_MAS"] - 12.0).abs() <= 1e-6, "trib={trib:?}");
+        assert!(!trib.contains_key("W_PART"), "non-structural partition should not take slab load");
+
+        // Beam receives 12 m^2 * 2 kPa = 24 kN -> reactions sum to 24 kN.
+        let total_rz: f64 = out["reactions"].as_array().unwrap().iter().map(|r| r["fz"].as_f64().unwrap()).sum();
+        assert!((total_rz - 24e3).abs() <= 1e-4, "expected 24 kN beam reaction, got {total_rz}");
+
+        // Only OP_WIN (masonry wall) gets a lintel entry, not OP_DOOR_PART (gypsum partition).
+        let lintels = out["lintels"].as_array().unwrap();
+        assert_eq!(lintels.len(), 1, "lintels={lintels:?}");
+        let l = &lintels[0];
+        assert_eq!(l["opening"].as_str().unwrap(), "OP_WIN");
+        assert_eq!(l["host"].as_str().unwrap(), "W_MAS");
+        assert!((l["span"].as_f64().unwrap() - 1.8).abs() <= 1e-9);
+        // w = 4000 (slab transfer) + 0.2*1800*9.81*0.9 (self-weight) = 7178.44 N/m
+        let w_exp = 4000.0 + 0.2 * 1800.0 * 9.81 * 0.9;
+        assert!((l["shear"].as_f64().unwrap() - w_exp * 1.8 / 2.0).abs() <= 1e-2);
+        assert!((l["moment"].as_f64().unwrap() - w_exp * 1.8 * 1.8 / 8.0).abs() <= 1e-2);
+        assert!(l["utilization"].as_f64().unwrap() > 0.0 && l["utilization"].as_f64().unwrap() < 1.0);
+    }
+
+    #[test]
+    fn wall_line_load_and_snapped_point_load_feed_lintel() {
+        let mut b = Builder::new();
+        b.add(
+            "CONC",
+            "Material",
+            vec![
+                ("name", Value::Text("Concrete".into())),
+                ("E", Value::Num(30e9)),
+                ("density", Value::Num(2400.0)),
+            ],
+        );
+        let conc = b.r("CONC");
+        b.add(
+            "WT_C",
+            "WallType",
+            vec![
+                ("layer_thickness", Value::List(vec![Value::Num(0.2)])),
+                ("layer_material", Value::List(vec![conc])),
+            ],
+        );
+        b.add("L0", "Level", vec![("elevation", Value::Num(0.0))]);
+        let (l0, wt_c) = (b.r("L0"), b.r("WT_C"));
+        b.add(
+            "W1",
+            "Wall",
+            vec![
+                ("level", l0),
+                ("type", wt_c),
+                ("x1", Value::Num(0.0)),
+                ("y1", Value::Num(0.0)),
+                ("x2", Value::Num(4.0)),
+                ("y2", Value::Num(0.0)),
+                ("height", Value::Num(2.1)), // exact opening head -> zero wall self-weight above
+            ],
+        );
+        let w1 = b.r("W1");
+        b.add(
+            "OP1",
+            "Opening",
+            vec![
+                ("host", w1.clone()),
+                ("kind", Value::Text("door".into())),
+                ("offset", Value::Num(1.0)),
+                ("width", Value::Num(2.0)),
+                ("height", Value::Num(2.1)),
+                ("sill", Value::Num(0.0)),
+            ],
+        );
+        b.add("LLW", "LineLoad", vec![("host", w1.clone()), ("fz", Value::Num(-5e3)), ("case", Value::Text("D".into()))]);
+        b.add(
+            "PLW",
+            "PointLoad",
+            vec![("snap_to", w1), ("t", Value::Num(0.5)), ("fz", Value::Num(-10e3)), ("case", Value::Text("D".into()))],
+        );
+        b.add(
+            "ULS",
+            "LoadCombination",
+            vec![
+                ("name", Value::Text("ULS".into())),
+                ("cases", Value::List(vec![Value::Text("D".into())])),
+                ("factors", Value::List(vec![Value::Num(1.0)])),
+            ],
+        );
+        let out = b.solve().unwrap();
+        let l = &out["lintels"][0];
+        // V = wL/2 + P/2 = 5e3*2/2 + 10e3/2 = 10e3 N; M = wL^2/8 + PL/4 = 5e3*4/8 + 10e3*2/4 = 7.5e3 Nm.
+        assert!((l["shear"].as_f64().unwrap() - 10e3).abs() <= 1e-3, "l={l}");
+        assert!((l["moment"].as_f64().unwrap() - 7.5e3).abs() <= 1e-3, "l={l}");
+        let metrics = StructEngine::new().metrics(&out);
+        assert!((metrics[0].value - l["utilization"].as_f64().unwrap()).abs() <= 1e-12);
     }
 }

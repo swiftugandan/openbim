@@ -111,7 +111,7 @@ def main():
     b1_members = [m for m in res["members"] if m["id"] == "B1" or m["id"].startswith("B1#")]
     if not b1_members:
         v2.fail(f"beam B1 missing from solved members: {[m['id'] for m in res['members']]}")
-    max_M = max(max(abs(v) for v in m.get("Mz", [0.0])) for m in b1_members)
+    max_M = max(max(abs(v) for v in m.get("My", [0.0])) for m in b1_members)
     if max_M < oracle_M * 0.90:
         v2.fail(f"B1 max bending moment {max_M:.1f} Nm < oracle {oracle_M:.1f} Nm")
 
