@@ -65,7 +65,7 @@ fn facade_draws_like_the_session() {
     }
     assert!(View::parse(&doc, "plan:NOPE@1").is_err());
     assert_eq!(session_svg(&session, "plan:NOPE@1"), None);
-    assert_eq!(Layer::ALL.len(), 6);
+    assert_eq!(Layer::ALL.len(), 8);
     assert_eq!(SCALE, 10.0);
 }
 

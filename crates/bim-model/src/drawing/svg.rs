@@ -11,14 +11,14 @@
 
 use std::fmt::Write;
 
-use super::paper::{dim_marks, num, Frame, TEXT};
-use super::{Drawing, Layer, Shape};
+use super::paper::{dim_marks, num, offset_dim_marks, offset_dim_points, Frame, TEXT};
+use super::{Drawing, Layer, Shape, SymbolPrim, TextAnchor, P2};
 
 /// The drawing as an SVG document.
 pub fn to_svg(drawing: &Drawing) -> String {
     let frame = Frame::of(drawing);
     let (width, height) = (frame.width, frame.height);
-    let paper = |p| frame.down(p);
+    let paper = |p: P2| frame.down(p);
 
     let mut s = String::new();
     let _ = writeln!(s, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
@@ -35,8 +35,16 @@ pub fn to_svg(drawing: &Drawing) -> String {
             "<g id=\"{}\" fill=\"none\" stroke=\"#000\" stroke-linecap=\"round\" stroke-linejoin=\"round\">",
             layer.name()
         );
-        let dash = if layer.dashed() { " stroke-dasharray=\"2.16 0.54\"" } else { "" };
-        let common = format!("stroke-width=\"{}\"{dash}", num(layer.width()));
+        let sw = num(layer.width());
+        let dash = if layer.dashed() {
+            " stroke-dasharray=\"2.16 0.54\""
+        } else if layer.dash_dot() {
+            " stroke-dasharray=\"3.12 0.39 0.13 0.39\""
+        } else {
+            ""
+        };
+        let common = format!("stroke-width=\"{sw}\"{dash}");
+        let solid_common = format!("stroke-width=\"{sw}\"");
         for it in drawing.items.iter().filter(|it| it.layer == layer) {
             let ent = escape(&it.entity);
             match &it.shape {
@@ -57,49 +65,234 @@ pub fn to_svg(drawing: &Drawing) -> String {
                         let (a, b) = (paper(seg[0]), paper(seg[1]));
                         let _ = write!(d, "M{} {} L{} {} ", num(a[0]), num(a[1]), num(b[0]), num(b[1]));
                     }
-                    let _ = writeln!(s, "<path data-entity=\"{ent}\" {common} d=\"{}\"/>", d.trim_end());
+                    if !d.is_empty() {
+                        let _ = writeln!(s, "<path data-entity=\"{ent}\" {common} d=\"{}\"/>", d.trim_end());
+                    }
+                }
+                Shape::Arc { center, radius, start_angle, end_angle, dashed } => {
+                    let style = if *dashed {
+                        format!("stroke-width=\"{sw}\" stroke-dasharray=\"2.16 0.54\"")
+                    } else {
+                        solid_common.clone()
+                    };
+                    write_svg_arc(&mut s, &ent, &style, &frame, *center, *radius, *start_angle, *end_angle);
+                }
+                Shape::Circle { center, radius, fill } => {
+                    let c = paper(*center);
+                    let r_mm = radius.abs() * frame.scale;
+                    if r_mm > 1e-6 {
+                        let fill_attr = match fill {
+                            Some(col) => format!(" fill=\"{}\"", escape(col)),
+                            None => String::new(),
+                        };
+                        let _ = writeln!(
+                            s,
+                            "<circle data-entity=\"{ent}\" {solid_common}{fill_attr} cx=\"{}\" cy=\"{}\" r=\"{}\"/>",
+                            num(c[0]),
+                            num(c[1]),
+                            num(r_mm)
+                        );
+                    }
+                }
+                Shape::Fill { rings, color, .. } => {
+                    let mut d = String::new();
+                    for ring in rings {
+                        for (i, &p) in ring.iter().enumerate() {
+                            let q = paper(p);
+                            let _ = write!(d, "{}{} {} ", if i == 0 { "M" } else { "L" }, num(q[0]), num(q[1]));
+                        }
+                        d.push_str("Z ");
+                    }
+                    if !d.is_empty() {
+                        let fill_col = color.as_deref().unwrap_or("#d9d9d9");
+                        let _ = writeln!(
+                            s,
+                            "<path data-entity=\"{ent}\" {solid_common} fill=\"{}\" fill-rule=\"evenodd\" d=\"{}\"/>",
+                            escape(fill_col),
+                            d.trim_end()
+                        );
+                    }
+                }
+                Shape::Text { at, text, height_mm, anchor, rotation } => {
+                    write_svg_text(&mut s, &ent, paper(*at), text, *height_mm, *anchor, *rotation, true);
                 }
                 Shape::Dimension { a, b, text } => {
                     let marks = dim_marks(paper(*a), paper(*b));
-                    let mut d = String::new();
-                    for [p, q] in &marks.segments {
-                        let _ = write!(d, "M{} {} L{} {} ", num(p[0]), num(p[1]), num(q[0]), num(q[1]));
+                    write_svg_dim(&mut s, &ent, &common, &marks, text);
+                }
+                Shape::OffsetDimension { a, b, offset, text } => {
+                    let (a_off, b_off) = offset_dim_points(*a, *b, *offset);
+                    let marks = offset_dim_marks(paper(*a), paper(*b), paper(a_off), paper(b_off));
+                    write_svg_dim(&mut s, &ent, &common, &marks, text);
+                }
+                Shape::Symbol { primitives, .. } => {
+                    let mut line_d = String::new();
+                    for sp in primitives {
+                        match sp {
+                            SymbolPrim::Line([a, b]) => {
+                                let (pa, pb) = (paper(*a), paper(*b));
+                                let _ = write!(line_d, "M{} {} L{} {} ", num(pa[0]), num(pa[1]), num(pb[0]), num(pb[1]));
+                            }
+                            SymbolPrim::Arc { center, radius, start_angle, end_angle, dashed } => {
+                                let style = if *dashed {
+                                    format!("stroke-width=\"{sw}\" stroke-dasharray=\"2.16 0.54\"")
+                                } else {
+                                    solid_common.clone()
+                                };
+                                write_svg_arc(&mut s, &ent, &style, &frame, *center, *radius, *start_angle, *end_angle);
+                            }
+                            SymbolPrim::Circle { center, radius, fill } => {
+                                let c = paper(*center);
+                                let r_mm = radius.abs() * frame.scale;
+                                if r_mm > 1e-6 {
+                                    let fill_attr = match fill {
+                                        Some(col) => format!(" fill=\"{}\"", escape(col)),
+                                        None => String::new(),
+                                    };
+                                    let _ = writeln!(
+                                        s,
+                                        "<circle data-entity=\"{ent}\" {solid_common}{fill_attr} cx=\"{}\" cy=\"{}\" r=\"{}\"/>",
+                                        num(c[0]),
+                                        num(c[1]),
+                                        num(r_mm)
+                                    );
+                                }
+                            }
+                            SymbolPrim::Polygon { pts, filled } => {
+                                if pts.len() >= 2 {
+                                    let mut pd = String::new();
+                                    for (i, &p) in pts.iter().enumerate() {
+                                        let q = paper(p);
+                                        let _ = write!(pd, "{}{} {} ", if i == 0 { "M" } else { "L" }, num(q[0]), num(q[1]));
+                                    }
+                                    pd.push('Z');
+                                    let fill_attr = if *filled { " fill=\"#000\"" } else { "" };
+                                    let _ = writeln!(
+                                        s,
+                                        "<path data-entity=\"{ent}\" {solid_common}{fill_attr} d=\"{pd}\"/>"
+                                    );
+                                }
+                            }
+                            SymbolPrim::Text { at, text, height_mm, anchor, rotation } => {
+                                write_svg_text(&mut s, &ent, paper(*at), text, *height_mm, *anchor, *rotation, true);
+                            }
+                        }
                     }
-                    let _ = writeln!(s, "<path data-entity=\"{ent}\" {common} d=\"{}\"/>", d.trim_end());
-                    let m = marks.text_at;
-                    let _ = writeln!(
-                        s,
-                        "<text data-entity=\"{ent}\" x=\"{}\" y=\"{}\" font-size=\"{}\" font-family=\"sans-serif\" text-anchor=\"middle\" fill=\"#000\" stroke=\"none\">{}</text>",
-                        num(m[0]),
-                        num(m[1]),
-                        num(TEXT),
-                        escape(text)
-                    );
+                    if !line_d.is_empty() {
+                        let _ = writeln!(s, "<path data-entity=\"{ent}\" {solid_common} d=\"{}\"/>", line_d.trim_end());
+                    }
                 }
             }
         }
-        s.push_str("</g>\n");
-    }
-    if !drawing.symbols.is_empty() {
-        let _ = writeln!(
-            s,
-            "<g id=\"SYMBOL\" fill=\"none\" stroke=\"#000\" stroke-linecap=\"round\" stroke-linejoin=\"round\">"
-        );
-        for (ent_name, segs) in &drawing.symbols {
-            let ent = escape(ent_name);
-            let mut d = String::new();
-            for seg in segs {
-                let (a, b) = (paper(seg[0]), paper(seg[1]));
-                let _ = write!(d, "M{} {} L{} {} ", num(a[0]), num(a[1]), num(b[0]), num(b[1]));
-            }
-            if !d.is_empty() {
-                let _ = writeln!(s, "<path data-entity=\"{ent}\" stroke-width=\"0.18\" d=\"{}\"/>", d.trim_end());
+        if layer == Layer::Symbol && !drawing.symbols.is_empty() {
+            for (ent_name, segs) in &drawing.symbols {
+                let ent = escape(ent_name);
+                let mut d = String::new();
+                for seg in segs {
+                    let (a, b) = (paper(seg[0]), paper(seg[1]));
+                    let _ = write!(d, "M{} {} L{} {} ", num(a[0]), num(a[1]), num(b[0]), num(b[1]));
+                }
+                if !d.is_empty() {
+                    let _ = writeln!(s, "<path data-entity=\"{ent}\" {solid_common} d=\"{}\"/>", d.trim_end());
+                }
             }
         }
         s.push_str("</g>\n");
     }
     s.push_str("</svg>\n");
     s
+}
+
+fn write_svg_dim(s: &mut String, ent: &str, common: &str, marks: &super::paper::DimMarks, text: &str) {
+    let mut d = String::new();
+    for [p, q] in &marks.segments {
+        let _ = write!(d, "M{} {} L{} {} ", num(p[0]), num(p[1]), num(q[0]), num(q[1]));
+    }
+    let _ = writeln!(s, "<path data-entity=\"{ent}\" {common} d=\"{}\"/>", d.trim_end());
+    let m = marks.text_at;
+    let _ = writeln!(
+        s,
+        "<text data-entity=\"{ent}\" x=\"{}\" y=\"{}\" font-size=\"{}\" font-family=\"sans-serif\" text-anchor=\"middle\" fill=\"#000\" stroke=\"none\">{}</text>",
+        num(m[0]),
+        num(m[1]),
+        num(TEXT),
+        escape(text)
+    );
+}
+
+fn write_svg_arc(
+    s: &mut String,
+    ent: &str,
+    style: &str,
+    frame: &Frame,
+    center: P2,
+    radius: f64,
+    start_angle: f64,
+    end_angle: f64,
+) {
+    let r = radius.abs();
+    let r_mm = r * frame.scale;
+    if !(r_mm > 1e-6) {
+        return;
+    }
+    let sweep = end_angle - start_angle;
+    if sweep.abs() >= std::f64::consts::TAU - 1e-5 {
+        let c = frame.down(center);
+        let _ = writeln!(
+            s,
+            "<circle data-entity=\"{ent}\" {style} cx=\"{}\" cy=\"{}\" r=\"{}\"/>",
+            num(c[0]),
+            num(c[1]),
+            num(r_mm)
+        );
+        return;
+    }
+    let p0 = frame.down([center[0] + r * start_angle.cos(), center[1] + r * start_angle.sin()]);
+    let p1 = frame.down([center[0] + r * end_angle.cos(), center[1] + r * end_angle.sin()]);
+    let large_arc = if sweep.abs() > std::f64::consts::PI { 1 } else { 0 };
+    // Model y-up CCW (sweep > 0) mirrors to counter-clockwise on y-down SVG paper (sweep_flag = 0).
+    let sweep_flag = if sweep >= 0.0 { 0 } else { 1 };
+    let _ = writeln!(
+        s,
+        "<path data-entity=\"{ent}\" {style} d=\"M{} {} A{} {} 0 {large_arc} {sweep_flag} {} {}\"/>",
+        num(p0[0]),
+        num(p0[1]),
+        num(r_mm),
+        num(r_mm),
+        num(p1[0]),
+        num(p1[1])
+    );
+}
+
+fn write_svg_text(
+    s: &mut String,
+    ent: &str,
+    at: P2,
+    text: &str,
+    height_mm: f64,
+    anchor: TextAnchor,
+    rotation: f64,
+    middle_baseline: bool,
+) {
+    let svg_anchor = match anchor {
+        TextAnchor::Left => "start",
+        TextAnchor::Center => "middle",
+        TextAnchor::Right => "end",
+    };
+    let baseline = if middle_baseline { " dominant-baseline=\"central\"" } else { "" };
+    let rot_attr = if rotation.abs() > 1e-6 {
+        format!(" transform=\"rotate({} {} {})\"", num(-rotation.to_degrees()), num(at[0]), num(at[1]))
+    } else {
+        String::new()
+    };
+    let _ = writeln!(
+        s,
+        "<text data-entity=\"{ent}\" x=\"{}\" y=\"{}\" font-size=\"{}\" font-family=\"sans-serif\" text-anchor=\"{svg_anchor}\"{baseline}{rot_attr} fill=\"#000\" stroke=\"none\">{}</text>",
+        num(at[0]),
+        num(at[1]),
+        num(height_mm),
+        escape(text)
+    );
 }
 
 fn escape(s: &str) -> String {

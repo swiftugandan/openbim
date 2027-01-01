@@ -577,7 +577,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Replace unbounded plan/elevation cuts with `ViewSpec` per `spec/cli.md`: plans clip to `[level.elevation − 0.05, cut]` with optional `underlay`/`overhead`; elevations & sections accept `depth=<m>`, `hidden=on|off` (default `off` for architectural elevations), and `discipline` filtering. Cut walls emit one closed ring per lazy `WallType` layer with that layer's `Material.hatch_pattern`.
   - Details: Updates `judges/T2.8.sh` and `judges/T2.9.sh` where v1 assumed unbounded plan projections or X-ray hidden lines on elevations. `judges/T11.1.sh` verifies zero downstairs bleed-through on upper plans, zero interior X-ray on arch elevations, and distinct multi-layer wall hatches.
 
-- [ ] T11.2: Typed `bim-draw` vector IR, architectural symbology, annotations & Unicode PDF fonts
+- [x] T11.2: Typed `bim-draw` vector IR, architectural symbology, annotations & Unicode PDF fonts
   - Files: crates/bim-model/src/drawing/, crates/bim-draw/src/lib.rs, crates/bim-draw/src/dxf.rs, crates/bim-draw/src/pdf.rs
   - Opens: T11.1, T9.2, T9.4
   - Needs: .oracles/py/bin/python

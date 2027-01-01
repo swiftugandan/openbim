@@ -7,7 +7,7 @@
 //! SVG's y mirrored inside the sheet (`y_up = height − y_down`), so all formats carry the same
 //! coordinates up to the y flip.
 
-use super::{Drawing, Shape, P2, SCALE};
+use super::{Drawing, Shape, SymbolPrim, P2, SCALE};
 
 /// Margin around the drawing, paper mm.
 pub const MARGIN: f64 = 10.0;
@@ -30,29 +30,88 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// The lower-left model coordinate bound of the frame.
+    pub fn lo(&self) -> P2 {
+        self.lo
+    }
+
+    /// The upper-right model coordinate bound of the frame.
+    pub fn hi(&self) -> P2 {
+        self.hi
+    }
+
     /// The frame of `drawing`: its bounding box plus [`MARGIN`] (an empty drawing is a
     /// `2·MARGIN` square).
     pub fn of(drawing: &Drawing) -> Frame {
         let scale = if drawing.scale > 0.0 && drawing.scale.is_finite() { drawing.scale } else { SCALE };
         let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
-        let mut grow = |p: P2| {
-            for k in 0..2 {
-                lo[k] = lo[k].min(p[k]);
-                hi[k] = hi[k].max(p[k]);
+        fn grow(lo: &mut P2, hi: &mut P2, p: P2) {
+            if p[0].is_finite() && p[1].is_finite() {
+                for k in 0..2 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
             }
-        };
+        }
+        fn grow_arc(lo: &mut P2, hi: &mut P2, center: P2, r: f64, a0: f64, a1: f64) {
+            let r = r.abs();
+            grow(lo, hi, [center[0] + r * a0.cos(), center[1] + r * a0.sin()]);
+            grow(lo, hi, [center[0] + r * a1.cos(), center[1] + r * a1.sin()]);
+            let sweep = a1 - a0;
+            for k in 1..4 {
+                let a = a0 + sweep * (k as f64) / 4.0;
+                grow(lo, hi, [center[0] + r * a.cos(), center[1] + r * a.sin()]);
+            }
+        }
         for it in &drawing.items {
             match &it.shape {
-                Shape::Region(rings) => rings.iter().flatten().for_each(|&p| grow(p)),
-                Shape::Lines(segs) => segs.iter().flatten().for_each(|&p| grow(p)),
+                Shape::Region(rings) => rings.iter().flatten().for_each(|&p| grow(&mut lo, &mut hi, p)),
+                Shape::Lines(segs) => segs.iter().flatten().for_each(|&p| grow(&mut lo, &mut hi, p)),
+                Shape::Arc { center, radius, start_angle, end_angle, .. } => {
+                    grow_arc(&mut lo, &mut hi, *center, *radius, *start_angle, *end_angle);
+                }
+                Shape::Circle { center, radius, .. } => {
+                    let r = radius.abs();
+                    grow(&mut lo, &mut hi, [center[0] - r, center[1] - r]);
+                    grow(&mut lo, &mut hi, [center[0] + r, center[1] + r]);
+                }
+                Shape::Fill { rings, .. } => rings.iter().flatten().for_each(|&p| grow(&mut lo, &mut hi, p)),
+                Shape::Text { at, .. } => grow(&mut lo, &mut hi, *at),
                 Shape::Dimension { a, b, .. } => {
-                    grow(*a);
-                    grow(*b);
+                    grow(&mut lo, &mut hi, *a);
+                    grow(&mut lo, &mut hi, *b);
+                }
+                Shape::OffsetDimension { a, b, offset, .. } => {
+                    grow(&mut lo, &mut hi, *a);
+                    grow(&mut lo, &mut hi, *b);
+                    let (ao, bo) = offset_dim_points(*a, *b, *offset);
+                    grow(&mut lo, &mut hi, ao);
+                    grow(&mut lo, &mut hi, bo);
+                }
+                Shape::Symbol { primitives, .. } => {
+                    for sp in primitives {
+                        match sp {
+                            SymbolPrim::Line([a, b]) => {
+                                grow(&mut lo, &mut hi, *a);
+                                grow(&mut lo, &mut hi, *b);
+                            }
+                            SymbolPrim::Arc { center, radius, start_angle, end_angle, .. } => {
+                                grow_arc(&mut lo, &mut hi, *center, *radius, *start_angle, *end_angle);
+                            }
+                            SymbolPrim::Circle { center, radius, .. } => {
+                                let r = radius.abs();
+                                grow(&mut lo, &mut hi, [center[0] - r, center[1] - r]);
+                                grow(&mut lo, &mut hi, [center[0] + r, center[1] + r]);
+                            }
+                            SymbolPrim::Polygon { pts, .. } => pts.iter().for_each(|&p| grow(&mut lo, &mut hi, p)),
+                            SymbolPrim::Text { at, .. } => grow(&mut lo, &mut hi, *at),
+                        }
+                    }
                 }
             }
         }
         for (_, segs) in &drawing.symbols {
-            segs.iter().flatten().for_each(|&p| grow(p));
+            segs.iter().flatten().for_each(|&p| grow(&mut lo, &mut hi, p));
         }
         if !(lo[0].is_finite() && hi[0].is_finite()) {
             lo = [0.0, 0.0];
@@ -78,10 +137,22 @@ impl Frame {
     }
 }
 
+/// Computes the offset dimension line endpoints in model `(u, v)` metres by shifting `a` and `b`
+/// by `offset` metres along the left normal of `a -> b`.
+pub fn offset_dim_points(a: P2, b: P2, offset: f64) -> (P2, P2) {
+    if offset.abs() <= 1e-9 {
+        return (a, b);
+    }
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let len = dx.hypot(dy);
+    let (nx, ny) = if len > 1e-9 { (-dy / len, dx / len) } else { (0.0, 1.0) };
+    ([a[0] + nx * offset, a[1] + ny * offset], [b[0] + nx * offset, b[1] + ny * offset])
+}
+
 /// The paper geometry of a dimension, in the y-down paper frame of [`Frame::down`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct DimMarks {
-    /// The dimension line (absent when both ends coincide) and the two 45° ticks.
+    /// The dimension line (absent when both ends coincide), optional witness lines, and 45° ticks.
     pub segments: Vec<[P2; 2]>,
     /// The text anchor: the middle of the baseline, one [`TICK`] above the line on paper.
     pub text_at: P2,
@@ -108,6 +179,26 @@ pub fn dim_marks(a: P2, b: P2) -> DimMarks {
         segments.push([[p[0] - tx, p[1] - ty], [p[0] + tx, p[1] + ty]]);
     }
     DimMarks { segments, text_at: [(a[0] + b[0]) / 2.0 + nx * TICK, (a[1] + b[1]) / 2.0 + ny * TICK] }
+}
+
+/// The marks of an offset dimension whose measured points on paper (y down) are `a`, `b` and whose
+/// offset dimension-line endpoints on paper (y down) are `a_off`, `b_off`.
+pub fn offset_dim_marks(a: P2, b: P2, a_off: P2, b_off: P2) -> DimMarks {
+    let mut marks = dim_marks(a_off, b_off);
+    for (p0, p1) in [(a, a_off), (b, b_off)] {
+        let (dx, dy) = (p1[0] - p0[0], p1[1] - p0[1]);
+        let dist = dx.hypot(dy);
+        if dist > 0.5 {
+            let (wx, wy) = (dx / dist, dy / dist);
+            let gap = 1.5f64.min(dist * 0.25);
+            let over = 1.5f64;
+            marks.segments.push([
+                [p0[0] + wx * gap, p0[1] + wy * gap],
+                [p1[0] + wx * over, p1[1] + wy * over],
+            ]);
+        }
+    }
+    marks
 }
 
 /// A number with at most four decimals, without trailing zeros (never in exponent notation).

@@ -7,7 +7,7 @@ import xml.etree.ElementTree as ET
 
 import numpy as np
 
-LAYERS = {"CUT": 0.50, "PROJECTION": 0.25, "HIDDEN": 0.18, "HATCH": 0.13, "DIMENSION": 0.18, "ANNOTATION": 0.18}
+LAYERS = {"CUT": 0.50, "PROJECTION": 0.25, "HIDDEN": 0.18, "HATCH": 0.13, "DIMENSION": 0.18, "ANNOTATION": 0.18, "GRID": 0.13, "SYMBOL": 0.18}
 SHAPES = {"line", "polyline", "polygon", "path", "rect"}
 
 

@@ -308,6 +308,33 @@ pub fn compose_sheet(doc: &Document, model: &Model, spec: &SheetSpec) -> Result<
                         });
                     }
                 }
+                (Layer::Dimension, Shape::OffsetDimension { a, b, offset, text }) => {
+                    let (a_off, b_off) = crate::paper::offset_dim_points(*a, *b, *offset);
+                    let down = |p: P2| [p[0], height - p[1]];
+                    let flip = |p: P2| [p[0], height - p[1]];
+                    let marks = crate::paper::offset_dim_marks(
+                        down(to_sheet(*a)),
+                        down(to_sheet(*b)),
+                        down(to_sheet(a_off)),
+                        down(to_sheet(b_off)),
+                    );
+                    let mut segs = Vec::new();
+                    for [p, q] in &marks.segments {
+                        if let Some(s) = clip_segment(flip(*p), flip(*q), rect) {
+                            segs.push(s);
+                        }
+                    }
+                    let anchor = flip(marks.text_at);
+                    let text_at = rect.contains(anchor).then_some(anchor);
+                    if !segs.is_empty() || text_at.is_some() {
+                        dimensions.push(ClippedDimension {
+                            entity: it.entity.clone(),
+                            segments: segs,
+                            text: text.clone(),
+                            text_at,
+                        });
+                    }
+                }
                 _ => {}
             }
         }
@@ -338,28 +365,8 @@ pub fn compose_sheet(doc: &Document, model: &Model, spec: &SheetSpec) -> Result<
 }
 
 fn drawing_bounds(drawing: &Drawing) -> (P2, P2) {
-    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
-    let mut grow = |p: P2| {
-        for k in 0..2 {
-            lo[k] = lo[k].min(p[k]);
-            hi[k] = hi[k].max(p[k]);
-        }
-    };
-    for it in &drawing.items {
-        match &it.shape {
-            Shape::Region(rings) => rings.iter().flatten().for_each(|&p| grow(p)),
-            Shape::Lines(segs) => segs.iter().flatten().for_each(|&p| grow(p)),
-            Shape::Dimension { a, b, .. } => {
-                grow(*a);
-                grow(*b);
-            }
-        }
-    }
-    if !(lo[0].is_finite() && hi[0].is_finite()) {
-        ([0.0, 0.0], [0.0, 0.0])
-    } else {
-        (lo, hi)
-    }
+    let f = crate::paper::Frame::of(drawing);
+    (f.lo(), f.hi())
 }
 
 // ------------------------------------------------------------------ clipping
@@ -1139,7 +1146,7 @@ pub fn to_svg(sheet: &Sheet) -> String {
                         }
                     }
                 }
-                Layer::Annotation => {}
+                Layer::Annotation | Layer::Grid | Layer::Symbol => {}
             }
             if !body.is_empty() {
                 s.push_str(&group_head);
@@ -1288,7 +1295,7 @@ pub fn to_pdf(sheet: &Sheet) -> Vec<u8> {
                         }
                     }
                 }
-                Layer::Annotation => {}
+                Layer::Annotation | Layer::Grid | Layer::Symbol => {}
             }
             if !body.is_empty() {
                 let _ = writeln!(c, "/OC /{} BDC", layer.name());

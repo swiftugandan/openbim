@@ -24,13 +24,15 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-use crate::paper::{dim_marks, num, Frame, TEXT};
-use crate::{Drawing, Layer, Shape, P2, HATCH_SPACING, SCALE};
+use crate::paper::{dim_marks, num, offset_dim_marks, offset_dim_points, Frame, TEXT};
+use crate::{Drawing, Layer, Shape, SymbolPrim, TextAnchor, P2, HATCH_SPACING, SCALE};
 
 /// The application name of the XDATA carrying entity ids.
 pub const APP: &str = "OPENBIM";
 /// The linetype of HIDDEN.
 pub const DASHED: &str = "DASHED";
+/// The linetype of GRID.
+pub const DASHDOT: &str = "DASHDOT";
 
 /// Group-code/value writer with a sequential handle allocator.
 pub(crate) struct Out {
@@ -224,7 +226,7 @@ fn tables(o: &mut Out, fx: &Fixed, width: f64, height: f64) {
     o.f(146, 0.0);
     o.g(0, "ENDTAB");
 
-    table_head(o, "LTYPE", fx.t_ltype, 4);
+    table_head(o, "LTYPE", fx.t_ltype, 5);
     for name in ["ByBlock", "ByLayer", "Continuous"] {
         record_head(o, "LTYPE", "AcDbLinetypeTableRecord", fx.t_ltype, name);
         o.g(3, if name == "Continuous" { "Solid line" } else { "" });
@@ -243,6 +245,21 @@ fn tables(o: &mut Out, fx: &Fixed, width: f64, height: f64) {
     o.g(74, 0);
     o.f(49, -3.0 * d);
     o.g(74, 0);
+    // ISO 128 dash-dot line for the GRID lineweight gd: dash 24·gd, gap 4·gd, dot 0, gap 4·gd.
+    let gd = Layer::Grid.width();
+    record_head(o, "LTYPE", "AcDbLinetypeTableRecord", fx.t_ltype, DASHDOT);
+    o.g(3, "ISO dash-dot __ . __ .");
+    o.g(72, 65);
+    o.g(73, 4);
+    o.f(40, 32.0 * gd);
+    o.f(49, 24.0 * gd);
+    o.g(74, 0);
+    o.f(49, -4.0 * gd);
+    o.g(74, 0);
+    o.f(49, 0.0);
+    o.g(74, 0);
+    o.f(49, -4.0 * gd);
+    o.g(74, 0);
     o.g(0, "ENDTAB");
 
     table_head(o, "LAYER", fx.t_layer, 1 + Layer::ALL.len());
@@ -253,7 +270,14 @@ fn tables(o: &mut Out, fx: &Fixed, width: f64, height: f64) {
     for layer in Layer::ALL {
         record_head(o, "LAYER", "AcDbLayerTableRecord", fx.t_layer, layer.name());
         o.g(62, 7);
-        o.g(6, if layer.dashed() { DASHED } else { "Continuous" });
+        let lt = if layer.dashed() {
+            DASHED
+        } else if layer.dash_dot() {
+            DASHDOT
+        } else {
+            "Continuous"
+        };
+        o.g(6, lt);
         o.g(370, lineweight(layer));
     }
     o.g(0, "ENDTAB");
@@ -329,15 +353,30 @@ fn blocks(o: &mut Out, fx: &Fixed) {
     o.g(0, "ENDSEC");
 }
 
-/// The common head of a model space entity.
-pub(crate) fn entity_head(o: &mut Out, fx: &Fixed, kind: &str, layer: Layer, subclass: &str) {
+/// The common head of a model space entity, with an optional per-entity linetype override.
+pub(crate) fn entity_head_lt(
+    o: &mut Out,
+    fx: &Fixed,
+    kind: &str,
+    layer: Layer,
+    linetype: Option<&str>,
+    subclass: &str,
+) {
     let h = o.handle();
     o.g(0, kind);
     o.h(5, h);
     o.h(330, fx.br_model);
     o.g(100, "AcDbEntity");
     o.g(8, layer.name());
+    if let Some(lt) = linetype {
+        o.g(6, lt);
+    }
     o.g(100, subclass);
+}
+
+/// The common head of a model space entity.
+pub(crate) fn entity_head(o: &mut Out, fx: &Fixed, kind: &str, layer: Layer, subclass: &str) {
+    entity_head_lt(o, fx, kind, layer, None, subclass);
 }
 
 /// The XDATA naming the entity shown (always the last groups of an entity).
@@ -369,8 +408,81 @@ pub(crate) fn closed_polyline(o: &mut Out, fx: &Fixed, layer: Layer, entity: &st
     xdata(o, entity);
 }
 
+pub(crate) fn circle(o: &mut Out, fx: &Fixed, layer: Layer, entity: &str, center: P2, radius: f64) {
+    if !(radius > 1e-6) {
+        return;
+    }
+    let lt = if layer.dash_dot() { Some("Continuous") } else { None };
+    entity_head_lt(o, fx, "CIRCLE", layer, lt, "AcDbCircle");
+    o.point(10, center);
+    o.f(40, radius);
+    xdata(o, entity);
+}
+
+pub(crate) fn arc(
+    o: &mut Out,
+    fx: &Fixed,
+    layer: Layer,
+    entity: &str,
+    center: P2,
+    radius: f64,
+    start_angle: f64,
+    end_angle: f64,
+    dashed: bool,
+) {
+    let r = radius.abs();
+    if !(r > 1e-6) {
+        return;
+    }
+    let sweep = end_angle - start_angle;
+    if sweep.abs() >= std::f64::consts::TAU - 1e-5 {
+        circle(o, fx, layer, entity, center, r);
+        return;
+    }
+    let (a0, a1) = if sweep >= 0.0 { (start_angle, end_angle) } else { (end_angle, start_angle) };
+    let lt = if dashed && !layer.dashed() { Some(DASHED) } else { None };
+    entity_head_lt(o, fx, "ARC", layer, lt, "AcDbCircle");
+    o.point(10, center);
+    o.f(40, r);
+    o.g(100, "AcDbArc");
+    o.f(50, a0.to_degrees().rem_euclid(360.0));
+    o.f(51, a1.to_degrees().rem_euclid(360.0));
+    xdata(o, entity);
+}
+
+pub(crate) fn mtext_item(
+    o: &mut Out,
+    fx: &Fixed,
+    layer: Layer,
+    entity: &str,
+    at: P2,
+    text: &str,
+    height_mm: f64,
+    anchor: TextAnchor,
+    rotation: f64,
+) {
+    let attach = match anchor {
+        TextAnchor::Left => 4,   // middle left
+        TextAnchor::Center => 5, // middle center
+        TextAnchor::Right => 6,  // middle right
+    };
+    entity_head(o, fx, "MTEXT", layer, "AcDbMText");
+    o.point(10, at);
+    o.f(40, height_mm.max(0.5));
+    o.f(41, 0.0);
+    o.g(71, attach);
+    o.g(72, 1);
+    o.g(1, mtext(text));
+    o.g(7, "Standard");
+    if rotation.abs() > 1e-6 {
+        o.point(11, [rotation.cos(), rotation.sin()]);
+    }
+    xdata(o, entity);
+}
+
 fn entities(o: &mut Out, fx: &Fixed, frame: &Frame, drawing: &Drawing) {
     let up = |p: P2| frame.up(p);
+    let flip = |p: P2| [p[0], frame.height - p[1]];
     // When `drawing.hatch_regions` is populated (every `draw()` call), emit one HATCH per
     // region/layer carrying that layer's material hatch pattern. Otherwise (legacy/manual
     // `Drawing` structs in unit tests), fall back to one `_USER` HATCH per cut entity.
@@ -429,9 +541,24 @@ fn entities(o: &mut Out, fx: &Fixed, frame: &Frame, drawing: &Drawing) {
                         line(o, fx, layer, &it.entity, up(seg[0]), up(seg[1]));
                     }
                 }
+                Shape::Arc { center, radius, start_angle, end_angle, dashed } => {
+                    arc(o, fx, layer, &it.entity, up(*center), *radius * frame.scale, *start_angle, *end_angle, *dashed);
+                }
+                Shape::Circle { center, radius, .. } => {
+                    circle(o, fx, layer, &it.entity, up(*center), *radius * frame.scale);
+                }
+                Shape::Fill { rings, pattern, .. } => {
+                    let paper_rings: Vec<Vec<P2>> =
+                        rings.iter().filter(|r| r.len() >= 3).map(|r| r.iter().map(|&p| up(p)).collect()).collect();
+                    if !paper_rings.is_empty() {
+                        patterned_hatch(o, fx, &it.entity, pattern, &paper_rings);
+                    }
+                }
+                Shape::Text { at, text, height_mm, anchor, rotation } => {
+                    mtext_item(o, fx, layer, &it.entity, up(*at), text, *height_mm, *anchor, *rotation);
+                }
                 Shape::Dimension { a, b, text } => {
                     // Dimension marks are built in the SVG's y-down frame and mirrored.
-                    let flip = |p: P2| [p[0], frame.height - p[1]];
                     let marks = dim_marks(frame.down(*a), frame.down(*b));
                     for [p, q] in &marks.segments {
                         line(o, fx, layer, &it.entity, flip(*p), flip(*q));
@@ -445,6 +572,63 @@ fn entities(o: &mut Out, fx: &Fixed, frame: &Frame, drawing: &Drawing) {
                     o.g(1, mtext(text));
                     o.g(7, "Standard");
                     xdata(o, &it.entity);
+                }
+                Shape::OffsetDimension { a, b, offset, text } => {
+                    let (a_off, b_off) = offset_dim_points(*a, *b, *offset);
+                    let marks = offset_dim_marks(frame.down(*a), frame.down(*b), frame.down(a_off), frame.down(b_off));
+                    for [p, q] in &marks.segments {
+                        line(o, fx, layer, &it.entity, flip(*p), flip(*q));
+                    }
+                    entity_head(o, fx, "MTEXT", layer, "AcDbMText");
+                    o.point(10, flip(marks.text_at));
+                    o.f(40, TEXT);
+                    o.f(41, 0.0);
+                    o.g(71, 8); // bottom centre
+                    o.g(72, 1); // left to right
+                    o.g(1, mtext(text));
+                    o.g(7, "Standard");
+                    xdata(o, &it.entity);
+                }
+                Shape::Symbol { primitives, .. } => {
+                    for sp in primitives {
+                        match sp {
+                            SymbolPrim::Line([a, b]) => {
+                                line(o, fx, layer, &it.entity, up(*a), up(*b));
+                            }
+                            SymbolPrim::Arc { center, radius, start_angle, end_angle, dashed } => {
+                                arc(
+                                    o,
+                                    fx,
+                                    layer,
+                                    &it.entity,
+                                    up(*center),
+                                    *radius * frame.scale,
+                                    *start_angle,
+                                    *end_angle,
+                                    *dashed,
+                                );
+                            }
+                            SymbolPrim::Circle { center, radius, .. } => {
+                                circle(o, fx, layer, &it.entity, up(*center), *radius * frame.scale);
+                            }
+                            SymbolPrim::Polygon { pts, .. } => {
+                                if pts.len() >= 2 {
+                                    let ring: Vec<P2> = pts.iter().map(|&p| up(p)).collect();
+                                    closed_polyline(o, fx, layer, &it.entity, &ring);
+                                }
+                            }
+                            SymbolPrim::Text { at, text, height_mm, anchor, rotation } => {
+                                mtext_item(o, fx, layer, &it.entity, up(*at), text, *height_mm, *anchor, *rotation);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if layer == Layer::Symbol && !drawing.symbols.is_empty() {
+            for (ent_name, segs) in &drawing.symbols {
+                for seg in segs {
+                    line(o, fx, Layer::Symbol, ent_name, up(seg[0]), up(seg[1]));
                 }
             }
         }

@@ -399,6 +399,55 @@ impl Model {
         }
     }
 
+    /// Exports a 2D view as structured typed `bim-draw` vector IR JSON (`spec/web.md`).
+    /// Accepts either a plain view string (`"plan:L0@1.2"`) or a JSON object
+    /// `{"view":"plan:L0@1.2","depth"?:...,"hidden"?:...,"discipline"?:...,"scale"?:...}`.
+    #[wasm_bindgen(js_name = drawing2d)]
+    pub fn drawing_2d(&self, view_json: &str) -> Result<String, JsValue> {
+        let doc = self.session.document();
+        let trimmed = view_json.trim();
+        let mut parsed = if trimmed.starts_with('{') {
+            let val: serde_json::Value =
+                serde_json::from_str(trimmed).map_err(|e| js_err(format!("invalid view JSON: {e}")))?;
+            let view_str = val
+                .get("view")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| js_err("view JSON object must contain string field `view`"))?;
+            let mut spec = bim_draw::View::parse(doc, view_str).map_err(|e| js_err(e.to_string()))?;
+            if let Some(d) = val.get("depth").and_then(|v| v.as_f64()).filter(|x| x.is_finite() && *x > 0.0) {
+                spec.depth = Some(d);
+            }
+            if let Some(h) = val.get("hidden").and_then(|v| v.as_bool()) {
+                spec.hidden = Some(h);
+            } else if let Some(hs) = val.get("hidden").and_then(|v| v.as_str()) {
+                spec.hidden = Some(hs == "on");
+            }
+            if let Some(ds) = val.get("discipline").and_then(|v| v.as_str()) {
+                let parsed_ds = bim_draw::parse_disciplines(ds).map_err(js_err)?;
+                spec.disciplines = Some(parsed_ds);
+            }
+            if let Some(sc) = val.get("scale").and_then(|v| v.as_f64()).filter(|x| x.is_finite() && *x > 0.0) {
+                spec.scale_denom = Some(sc);
+            } else if let Some(scs) = val.get("scale").and_then(|v| v.as_str()) {
+                spec.scale_denom = Some(bim_draw::parse_scale_denom(scs).map_err(js_err)?);
+            }
+            spec
+        } else {
+            bim_draw::View::parse(doc, trimmed).map_err(|e| js_err(e.to_string()))?
+        };
+        if let Some(ref allowed) = self.visibility.disciplines {
+            if parsed.disciplines.is_none() && !allowed.is_empty() {
+                let list = allowed.iter().cloned().collect::<Vec<_>>().join(",");
+                if let Ok(ds) = bim_draw::parse_disciplines(&list) {
+                    parsed.disciplines = Some(ds);
+                }
+            }
+        }
+        let model = self.session.model();
+        let drawing = bim_draw::draw(doc, &model, &parsed);
+        Ok(drawing.to_ir_json())
+    }
+
     /// Applies direct-modelling commands (`spec/sketch.md`) atomically through `bim_sketch::apply`.
     pub fn sketch(&mut self, json: &str) -> Result<(), JsValue> {
         let outcome = bim_sketch::apply(self.session.document(), json)
