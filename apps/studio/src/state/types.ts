@@ -1,0 +1,118 @@
+export type RefValue = { readonly ref: string };
+
+export type Value = number | string | boolean | RefValue | readonly Value[];
+
+export type DocOp =
+  | { readonly op: "create"; readonly id: string; readonly kind: string; readonly props?: Record<string, Value> }
+  | { readonly op: "set"; readonly id: string; readonly key: string; readonly value: Value }
+  | { readonly op: "delete"; readonly id: string };
+
+export interface JsonOpsDoc {
+  readonly schema: 1;
+  readonly ops: readonly DocOp[];
+}
+
+export interface Entity {
+  readonly id: string;
+  readonly kind: string;
+  readonly props: Record<string, Value>;
+}
+
+export type ToolId = "select" | "wall" | "slab" | "door" | "section-box";
+
+export type ViewMode2D = "plan" | "sheet";
+
+export interface HistoryEntry {
+  readonly id: number;
+  readonly label: string;
+  readonly timestamp: number;
+  readonly forwardOps: readonly DocOp[];
+  readonly inverseOps: readonly DocOp[];
+}
+
+export interface PersistedState {
+  readonly schema: 1;
+  readonly baseOps: readonly DocOp[];
+  readonly entities: readonly Entity[];
+  readonly history: readonly HistoryEntry[];
+  readonly historyIndex: number;
+  readonly activeLevelId: string;
+  readonly nextHistoryId: number;
+  readonly updatedAt: number;
+}
+
+export interface Point2 {
+  readonly x: number;
+  readonly y: number;
+}
+
+export interface ModelBounds {
+  readonly min: readonly [number, number, number];
+  readonly max: readonly [number, number, number];
+}
+
+export type SectionBoxState =
+  | {
+      readonly min: readonly [number, number, number];
+      readonly max: readonly [number, number, number];
+    }
+  | null;
+
+export function isRefValue(v: Value | undefined): v is RefValue {
+  return (
+    typeof v === "object" &&
+    v !== null &&
+    !Array.isArray(v) &&
+    typeof (v as RefValue).ref === "string"
+  );
+}
+
+export function asNum(v: Value | undefined, fallback = 0): number {
+  return typeof v === "number" && Number.isFinite(v) ? v : fallback;
+}
+
+export function asText(v: Value | undefined, fallback = ""): string {
+  return typeof v === "string" ? v : fallback;
+}
+
+export function asRef(v: Value | undefined): string | null {
+  return isRefValue(v) ? v.ref : null;
+}
+
+export function asNumList(v: Value | undefined): number[] {
+  if (!Array.isArray(v)) return [];
+  const out: number[] = [];
+  for (const item of v) {
+    if (typeof item === "number" && Number.isFinite(item)) {
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+export function cloneValue(v: Value): Value {
+  if (Array.isArray(v)) {
+    return v.map((item) => cloneValue(item));
+  }
+  if (isRefValue(v)) {
+    return { ref: v.ref };
+  }
+  return v;
+}
+
+export function valuesEqual(a: Value | undefined, b: Value | undefined): boolean {
+  if (a === b) return true;
+  if (a === undefined || b === undefined) return false;
+  if (typeof a !== typeof b) return false;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!valuesEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (isRefValue(a) && isRefValue(b)) {
+    return a.ref === b.ref;
+  }
+  return false;
+}

@@ -1,0 +1,257 @@
+import initWasm, { Model } from "bim-wasm";
+import { HistoryPanel } from "./panels/historyPanel";
+import { PropsPanel } from "./panels/propsPanel";
+import { StatusBarPanel } from "./panels/statusBar";
+import { ToolbarPanel } from "./panels/toolbar";
+import { StudioStore } from "./state/store";
+import { Sheet2DController } from "./views/sheet2d";
+import { Viewport3DController } from "./views/viewport3d";
+import "./styles.css";
+
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return (
+    tag === "INPUT" ||
+    tag === "TEXTAREA" ||
+    tag === "SELECT" ||
+    target.isContentEditable
+  );
+}
+
+async function bootstrap(): Promise<void> {
+  const root = document.getElementById("app");
+  if (!root) {
+    throw new Error("Missing #app container");
+  }
+
+  await initWasm();
+  const store = new StudioStore(Model);
+  await store.init();
+
+  const shell = document.createElement("div");
+  shell.className = "studio-shell";
+
+  const toolbar = new ToolbarPanel(store);
+  const propsPanel = new PropsPanel(store);
+  const historyPanel = new HistoryPanel(store);
+  const statusBar = new StatusBarPanel(store);
+
+  const workspace = document.createElement("main");
+  workspace.className = "studio-workspace";
+
+  // ------------------------------------------------------------------ 3D Viewport pane
+  const pane3D = document.createElement("section");
+  pane3D.className = "view-pane";
+  pane3D.setAttribute("aria-label", "3D viewport");
+
+  const bar3D = document.createElement("div");
+  bar3D.className = "pane-bar";
+  const title3DGroup = document.createElement("div");
+  title3DGroup.className = "pane-title-group";
+  const title3D = document.createElement("h2");
+  title3D.className = "pane-title";
+  title3D.textContent = "3D View";
+  title3DGroup.appendChild(title3D);
+
+  const actions3D = document.createElement("div");
+  actions3D.className = "pane-actions";
+  const fitBtn = document.createElement("button");
+  fitBtn.type = "button";
+  fitBtn.className = "pane-btn";
+  fitBtn.setAttribute("aria-label", "Fit 3D view to model");
+  fitBtn.textContent = "Fit";
+  actions3D.appendChild(fitBtn);
+  bar3D.append(title3DGroup, actions3D);
+
+  const host3D = document.createElement("div");
+  host3D.className = "canvas-host";
+  const canvas3D = document.createElement("canvas");
+  canvas3D.className = "viewport-canvas";
+  canvas3D.dataset.testid = "viewport-3d";
+  canvas3D.tabIndex = 0;
+  canvas3D.setAttribute("role", "img");
+  canvas3D.setAttribute("aria-label", "3D model viewport");
+  host3D.appendChild(canvas3D);
+  pane3D.append(bar3D, host3D);
+
+  // ------------------------------------------------------------------ 2D Plan / Sheet pane
+  const pane2D = document.createElement("section");
+  pane2D.className = "view-pane";
+  pane2D.setAttribute("aria-label", "2D plan and sheet view");
+
+  const bar2D = document.createElement("div");
+  bar2D.className = "pane-bar";
+  const title2DGroup = document.createElement("div");
+  title2DGroup.className = "pane-title-group";
+  const title2D = document.createElement("h2");
+  title2D.className = "pane-title";
+  title2D.textContent = "2D Plan";
+  const cutBadge = document.createElement("span");
+  cutBadge.className = "pane-badge";
+  cutBadge.textContent = `Cut ${store.getCutHeight().toFixed(2)} m`;
+  title2DGroup.append(title2D, cutBadge);
+
+  const actions2D = document.createElement("div");
+  actions2D.className = "pane-actions";
+
+  const planTab = document.createElement("button");
+  planTab.type = "button";
+  planTab.className = "pane-btn is-active";
+  planTab.setAttribute("aria-pressed", "true");
+  planTab.textContent = "Plan";
+  planTab.addEventListener("click", () => store.setViewMode2D("plan"));
+
+  const sheetTab = document.createElement("button");
+  sheetTab.type = "button";
+  sheetTab.className = "pane-btn";
+  sheetTab.setAttribute("aria-pressed", "false");
+  sheetTab.textContent = "Sheet";
+  sheetTab.addEventListener("click", () => store.setViewMode2D("sheet"));
+
+  const reset2DBtn = document.createElement("button");
+  reset2DBtn.type = "button";
+  reset2DBtn.className = "pane-btn";
+  reset2DBtn.title = "Reset 2D plan view";
+  reset2DBtn.textContent = "Reset";
+
+  actions2D.append(planTab, sheetTab, reset2DBtn);
+  bar2D.append(title2DGroup, actions2D);
+
+  const host2D = document.createElement("div");
+  host2D.className = "canvas-host";
+  const canvas2D = document.createElement("canvas");
+  canvas2D.className = "viewport-canvas";
+  canvas2D.dataset.testid = "sheet-2d";
+  canvas2D.tabIndex = 0;
+  canvas2D.setAttribute("role", "img");
+  canvas2D.setAttribute("aria-label", "2D architectural plan drafting canvas");
+
+  const svgSheetCanvas = document.createElement("canvas");
+  svgSheetCanvas.className = "viewport-canvas";
+  svgSheetCanvas.hidden = true;
+  svgSheetCanvas.setAttribute("role", "img");
+  svgSheetCanvas.setAttribute("aria-label", "2D exported SVG sheet canvas");
+
+  host2D.append(canvas2D, svgSheetCanvas);
+  pane2D.append(bar2D, host2D);
+
+  // ------------------------------------------------------------------ Inspector sidebar
+  const inspector = document.createElement("aside");
+  inspector.className = "studio-inspector";
+  inspector.setAttribute("aria-label", "Inspector");
+  inspector.append(propsPanel.element, historyPanel.element);
+
+  workspace.append(pane3D, pane2D, inspector);
+  shell.append(toolbar.element, workspace, statusBar.element);
+  root.replaceChildren(shell);
+
+  const viewport3D = new Viewport3DController(canvas3D, store);
+  const sheet2D = new Sheet2DController(canvas2D, svgSheetCanvas, store, (pt) => {
+    statusBar.setCursor(pt);
+  });
+
+  fitBtn.addEventListener("click", () => viewport3D.zoomExtents(store.getModelBounds()));
+  reset2DBtn.addEventListener("click", () => sheet2D.resetView());
+
+  const syncAll = (): void => {
+    const tool = store.getActiveTool();
+    canvas2D.dataset.tool = tool;
+    canvas3D.dataset.tool = tool;
+
+    const isSheet = store.getViewMode2D() === "sheet";
+    planTab.classList.toggle("is-active", !isSheet);
+    planTab.setAttribute("aria-pressed", !isSheet ? "true" : "false");
+    sheetTab.classList.toggle("is-active", isSheet);
+    sheetTab.setAttribute("aria-pressed", isSheet ? "true" : "false");
+    title2D.textContent = isSheet ? "2D Sheet" : "2D Plan";
+
+    toolbar.sync();
+    propsPanel.sync();
+    historyPanel.sync();
+    statusBar.sync();
+    viewport3D.syncFromStore();
+    sheet2D.syncFromStore();
+  };
+
+  store.subscribe(syncAll);
+  sheet2D.init();
+  syncAll();
+
+  const backend = await viewport3D.init();
+  statusBar.setBackend(backend);
+
+  // Keyboard shortcuts (spec/web.md): W wall, S select, Ctrl/Cmd+Z undo, Ctrl/Cmd+Shift+Z redo, Esc cancels tool.
+  const onKeyDown = (ev: KeyboardEvent): void => {
+    if (ev.key === "Escape") {
+      sheet2D.cancelActiveTool();
+      if (store.getActiveTool() !== "select") {
+        store.setTool("select");
+      }
+      store.clearError();
+      return;
+    }
+
+    if (isEditableElement(ev.target)) {
+      return;
+    }
+
+    const mod = ev.ctrlKey || ev.metaKey;
+    const key = ev.key.toLowerCase();
+
+    if (mod && key === "z") {
+      ev.preventDefault();
+      if (ev.shiftKey) {
+        store.redo();
+      } else {
+        store.undo();
+      }
+      return;
+    }
+    if (mod && key === "y") {
+      ev.preventDefault();
+      store.redo();
+      return;
+    }
+
+    if (mod || ev.altKey) return;
+
+    if (key === "w") {
+      ev.preventDefault();
+      store.setTool("wall");
+    } else if (key === "s") {
+      ev.preventDefault();
+      store.setTool("select");
+    } else if (key === "enter" && store.getActiveTool() === "slab") {
+      ev.preventDefault();
+      sheet2D.finishSlabTool();
+    } else if ((key === "delete" || key === "backspace") && store.getSelection()) {
+      const sel = store.getSelectedEntity();
+      if (sel && sel.kind !== "Level" && sel.kind !== "WallType") {
+        ev.preventDefault();
+        store.deleteEntity(sel.id);
+      }
+    }
+  };
+
+  window.addEventListener("keydown", onKeyDown);
+
+  window.addEventListener("beforeunload", () => {
+    window.removeEventListener("keydown", onKeyDown);
+    statusBar.dispose();
+    viewport3D.dispose();
+    sheet2D.dispose();
+  });
+}
+
+void bootstrap().catch((err) => {
+  const root = document.getElementById("app");
+  if (root) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const box = document.createElement("div");
+    box.style.padding = "24px";
+    box.style.fontFamily = "system-ui, sans-serif";
+    box.textContent = `OpenBIM Studio failed to start: ${msg}`;
+    root.replaceChildren(box);
+  }
+});

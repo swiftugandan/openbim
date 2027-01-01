@@ -1,0 +1,354 @@
+import {
+  type DocOp,
+  type Entity,
+  type JsonOpsDoc,
+  type ModelBounds,
+  type Point2,
+  type Value,
+  asNum,
+  asNumList,
+  asRef,
+  cloneValue,
+} from "./types";
+
+export const DEFAULT_LEVEL_ID = "L0";
+export const DEFAULT_WALL_TYPE_ID = "WT";
+export const DEFAULT_CUT_HEIGHT = 1.2;
+export const DEFAULT_WALL_HEIGHT = 3.0;
+export const DEFAULT_SLAB_THICKNESS = 0.2;
+export const DEFAULT_DOOR_WIDTH = 0.9;
+export const DEFAULT_DOOR_HEIGHT = 2.1;
+
+export function defaultProjectOps(): DocOp[] {
+  return [
+    {
+      op: "create",
+      id: DEFAULT_LEVEL_ID,
+      kind: "Level",
+      props: {
+        elevation: 0,
+      },
+    },
+    {
+      op: "create",
+      id: DEFAULT_WALL_TYPE_ID,
+      kind: "WallType",
+      props: {
+        layer_thickness: [0.2],
+        layer_material: ["concrete"],
+        layer_conductivity: [1.4],
+      },
+    },
+  ];
+}
+
+export function serializeOps(ops: readonly DocOp[]): string {
+  const doc: JsonOpsDoc = { schema: 1, ops };
+  return JSON.stringify(doc);
+}
+
+export function serializeEntitiesSnapshot(entities: ReadonlyMap<string, Entity>): string {
+  const ops: DocOp[] = [];
+  for (const entity of entities.values()) {
+    ops.push({
+      op: "create",
+      id: entity.id,
+      kind: entity.kind,
+      props: cloneProps(entity.props),
+    });
+  }
+  return serializeOps(ops);
+}
+
+export function cloneProps(props: Record<string, Value>): Record<string, Value> {
+  const out: Record<string, Value> = {};
+  for (const [k, v] of Object.entries(props)) {
+    out[k] = cloneValue(v);
+  }
+  return out;
+}
+
+export function cloneEntity(entity: Entity): Entity {
+  return {
+    id: entity.id,
+    kind: entity.kind,
+    props: cloneProps(entity.props),
+  };
+}
+
+export function applyOpsToMap(entities: Map<string, Entity>, ops: readonly DocOp[]): void {
+  for (const op of ops) {
+    switch (op.op) {
+      case "create": {
+        if (entities.has(op.id)) {
+          throw new Error(`Entity ${op.id} already exists`);
+        }
+        entities.set(op.id, {
+          id: op.id,
+          kind: op.kind,
+          props: op.props ? cloneProps(op.props) : {},
+        });
+        break;
+      }
+      case "set": {
+        const entity = entities.get(op.id);
+        if (!entity) {
+          throw new Error(`Entity ${op.id} not found`);
+        }
+        entity.props[op.key] = cloneValue(op.value);
+        break;
+      }
+      case "delete": {
+        if (!entities.delete(op.id)) {
+          throw new Error(`Entity ${op.id} not found`);
+        }
+        break;
+      }
+    }
+  }
+}
+
+/**
+ * Computes exact inverse ops that restore `before` after `forwardOps` are applied.
+ * Operates on a scratch clone so `before` is never mutated.
+ */
+export function computeInverseOps(
+  before: ReadonlyMap<string, Entity>,
+  forwardOps: readonly DocOp[],
+): DocOp[] {
+  const scratch = new Map<string, Entity>();
+  for (const [id, entity] of before) {
+    scratch.set(id, cloneEntity(entity));
+  }
+
+  const inverseSteps: DocOp[][] = [];
+  for (const op of forwardOps) {
+    if (op.op === "create") {
+      inverseSteps.push([{ op: "delete", id: op.id }]);
+      scratch.set(op.id, {
+        id: op.id,
+        kind: op.kind,
+        props: op.props ? cloneProps(op.props) : {},
+      });
+    } else if (op.op === "set") {
+      const entity = scratch.get(op.id);
+      if (!entity) {
+        throw new Error(`Entity ${op.id} not found while inverting set`);
+      }
+      if (Object.prototype.hasOwnProperty.call(entity.props, op.key)) {
+        const prev = entity.props[op.key];
+        if (prev !== undefined) {
+          inverseSteps.push([{ op: "set", id: op.id, key: op.key, value: cloneValue(prev) }]);
+        }
+      } else {
+        // bim-doc has no unset op; delete+recreate faithfully restores absent optional props.
+        const snapshot = cloneProps(entity.props);
+        inverseSteps.push([
+          { op: "delete", id: op.id },
+          { op: "create", id: op.id, kind: entity.kind, props: snapshot },
+        ]);
+      }
+      entity.props[op.key] = cloneValue(op.value);
+    } else if (op.op === "delete") {
+      const entity = scratch.get(op.id);
+      if (!entity) {
+        throw new Error(`Entity ${op.id} not found while inverting delete`);
+      }
+      inverseSteps.push([
+        { op: "create", id: entity.id, kind: entity.kind, props: cloneProps(entity.props) },
+      ]);
+      scratch.delete(op.id);
+    }
+  }
+
+  const out: DocOp[] = [];
+  for (let i = inverseSteps.length - 1; i >= 0; i--) {
+    const step = inverseSteps[i];
+    if (step) out.push(...step);
+  }
+  return out;
+}
+
+export function nextEntityId(entities: ReadonlyMap<string, Entity>, prefix: string): string {
+  let maxN = 0;
+  for (const id of entities.keys()) {
+    if (id.startsWith(prefix)) {
+      const suffix = id.slice(prefix.length);
+      if (/^\d+$/.test(suffix)) {
+        const n = Number.parseInt(suffix, 10);
+        if (n > maxN) maxN = n;
+      }
+    }
+  }
+  return `${prefix}${maxN + 1}`;
+}
+
+export function roundCoord(n: number): number {
+  return Math.round(n * 10000) / 10000;
+}
+
+export function wallThickness(entities: ReadonlyMap<string, Entity>, wall: Entity): number {
+  const typeId = asRef(wall.props.type);
+  if (!typeId) return 0.2;
+  const wallType = entities.get(typeId);
+  if (!wallType) return 0.2;
+  const layers = asNumList(wallType.props.layer_thickness);
+  if (layers.length === 0) return 0.2;
+  const sum = layers.reduce((acc, v) => acc + Math.max(0, v), 0);
+  return sum > 1e-4 ? sum : 0.2;
+}
+
+export function ensureCounterClockwise(points: readonly Point2[]): Point2[] {
+  if (points.length < 3) return [...points];
+  let area2 = 0;
+  for (let i = 0; i < points.length; i++) {
+    const a = points[i]!;
+    const b = points[(i + 1) % points.length]!;
+    area2 += a.x * b.y - b.x * a.y;
+  }
+  return area2 < 0 ? [...points].reverse() : [...points];
+}
+
+export function buildWallOps(
+  id: string,
+  levelId: string,
+  wallTypeId: string,
+  start: Point2,
+  end: Point2,
+  height = DEFAULT_WALL_HEIGHT,
+): DocOp[] {
+  return [
+    {
+      op: "create",
+      id,
+      kind: "Wall",
+      props: {
+        level: { ref: levelId },
+        type: { ref: wallTypeId },
+        x1: roundCoord(start.x),
+        y1: roundCoord(start.y),
+        x2: roundCoord(end.x),
+        y2: roundCoord(end.y),
+        height: roundCoord(height),
+        base_offset: 0,
+      },
+    },
+  ];
+}
+
+export function buildSlabOps(
+  id: string,
+  levelId: string,
+  points: readonly Point2[],
+  thickness = DEFAULT_SLAB_THICKNESS,
+): DocOp[] {
+  const ccw = ensureCounterClockwise(points);
+  const boundary: number[] = [];
+  for (const p of ccw) {
+    boundary.push(roundCoord(p.x), roundCoord(p.y));
+  }
+  return [
+    {
+      op: "create",
+      id,
+      kind: "Slab",
+      props: {
+        level: { ref: levelId },
+        boundary,
+        thickness: roundCoord(thickness),
+      },
+    },
+  ];
+}
+
+export function buildDoorOps(
+  id: string,
+  wall: Entity,
+  clickAlongWall: number,
+  wallLength: number,
+): DocOp[] {
+  const maxUsable = Math.max(0.2, wallLength - 0.1);
+  const width = Math.min(DEFAULT_DOOR_WIDTH, maxUsable);
+  const maxOffset = Math.max(0, wallLength - width);
+  const offset = Math.max(0, Math.min(maxOffset, clickAlongWall - width * 0.5));
+  const wallHeight = asNum(wall.props.height, DEFAULT_WALL_HEIGHT);
+  const height = Math.max(0.1, Math.min(DEFAULT_DOOR_HEIGHT, wallHeight));
+
+  return [
+    {
+      op: "create",
+      id,
+      kind: "Opening",
+      props: {
+        host: { ref: wall.id },
+        kind: "door",
+        offset: roundCoord(offset),
+        sill: 0,
+        width: roundCoord(width),
+        height: roundCoord(height),
+      },
+    },
+  ];
+}
+
+export function buildLevelOps(id: string, elevation: number): DocOp[] {
+  return [
+    {
+      op: "create",
+      id,
+      kind: "Level",
+      props: {
+        elevation: roundCoord(elevation),
+      },
+    },
+  ];
+}
+
+export function computeBounds(entities: ReadonlyMap<string, Entity>): ModelBounds | null {
+  let minX = Infinity;
+  let minY = Infinity;
+  let minZ = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let maxZ = -Infinity;
+
+  const include = (x: number, y: number, z: number): void => {
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (z < minZ) minZ = z;
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+    if (z > maxZ) maxZ = z;
+  };
+
+  for (const entity of entities.values()) {
+    if (entity.kind === "Wall") {
+      const level = asRef(entity.props.level);
+      const levelElev = level ? asNum(entities.get(level)?.props.elevation, 0) : 0;
+      const base = levelElev + asNum(entity.props.base_offset, 0);
+      const top = base + asNum(entity.props.height, DEFAULT_WALL_HEIGHT);
+      const t = wallThickness(entities, entity) * 0.5;
+      const x1 = asNum(entity.props.x1);
+      const y1 = asNum(entity.props.y1);
+      const x2 = asNum(entity.props.x2);
+      const y2 = asNum(entity.props.y2);
+      include(Math.min(x1, x2) - t, Math.min(y1, y2) - t, base);
+      include(Math.max(x1, x2) + t, Math.max(y1, y2) + t, top);
+    } else if (entity.kind === "Slab") {
+      const level = asRef(entity.props.level);
+      const top = level ? asNum(entities.get(level)?.props.elevation, 0) : 0;
+      const base = top - asNum(entity.props.thickness, DEFAULT_SLAB_THICKNESS);
+      const boundary = asNumList(entity.props.boundary);
+      for (let i = 0; i + 1 < boundary.length; i += 2) {
+        include(boundary[i]!, boundary[i + 1]!, base);
+        include(boundary[i]!, boundary[i + 1]!, top);
+      }
+    }
+  }
+
+  if (!Number.isFinite(minX)) return null;
+  return {
+    min: [minX, minY, minZ],
+    max: [maxX, maxY, maxZ],
+  };
+}
