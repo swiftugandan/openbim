@@ -76,7 +76,13 @@ impl TradeEngine for ArchEngine {
         out.insert("walls".into(), Json::Array(model.walls.iter().map(|w| {
             let layers: Vec<Json> =
                 w.layers.iter().map(|l| json!({"material": l.material, "volume": num(l.volume)})).collect();
-            json!({"id": w.name, "volume": num(w.volume), "side_area": num(w.side_area), "layers": layers})
+            json!({
+                "id": w.name,
+                "volume": num(w.volume),
+                "side_area": num(w.side_area),
+                "u_value": w.u_value.map_or(Json::Null, num),
+                "layers": layers
+            })
         }).collect()));
         out.insert("slabs".into(), Json::Array(model.slabs.iter().map(|s| {
             json!({"id": s.name, "volume": num(s.volume), "area": num(s.area)})

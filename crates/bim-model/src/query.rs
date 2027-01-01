@@ -63,6 +63,27 @@ impl Input for SlabOpeningsOfInput {
     type Value = Vec<EntityId>;
 }
 
+/// Input: the RoofPlanes belonging to a Roof, in name order (maintained incrementally by `Session`).
+pub struct RoofPlanesOfInput;
+impl Input for RoofPlanesOfInput {
+    type Key = EntityId;
+    type Value = Vec<EntityId>;
+}
+
+/// Input: the StairFlights belonging to a Stair, in name order (maintained incrementally by `Session`).
+pub struct StairFlightsOfInput;
+impl Input for StairFlightsOfInput {
+    type Key = EntityId;
+    type Value = Vec<EntityId>;
+}
+
+/// Input: the StairLandings belonging to a Stair, in name order (maintained incrementally by `Session`).
+pub struct StairLandingsOfInput;
+impl Input for StairLandingsOfInput {
+    type Key = EntityId;
+    type Value = Vec<EntityId>;
+}
+
 /// Input: the Dimensions whose `view` prop equals a view string, in name order.
 pub struct DimensionsForInput;
 impl Input for DimensionsForInput {
@@ -165,6 +186,12 @@ pub struct CatalogData {
     pub openings: BTreeMap<EntityId, Vec<EntityId>>,
     /// SlabOpenings by host, in name order.
     pub slab_openings: BTreeMap<EntityId, Vec<EntityId>>,
+    /// RoofPlanes by parent Roof, in name order.
+    pub roof_planes: BTreeMap<EntityId, Vec<EntityId>>,
+    /// StairFlights by parent Stair, in name order.
+    pub stair_flights: BTreeMap<EntityId, Vec<EntityId>>,
+    /// StairLandings by parent Stair, in name order.
+    pub stair_landings: BTreeMap<EntityId, Vec<EntityId>>,
     /// Dimensions by `view` prop, in name order.
     pub dimensions: BTreeMap<String, Vec<EntityId>>,
     /// Shapes referenced by a ComponentDefinition (not placed themselves).
@@ -189,6 +216,18 @@ impl Query for Catalog {
                 match e.kind.as_str() {
                     "Opening" => data.openings.entry(*host).or_default().push(e.id),
                     "SlabOpening" => data.slab_openings.entry(*host).or_default().push(e.id),
+                    _ => {}
+                }
+            }
+            if e.kind == "RoofPlane" {
+                if let Some(Value::Ref(roof)) = e.props.get("roof") {
+                    data.roof_planes.entry(*roof).or_default().push(e.id);
+                }
+            }
+            if let Some(Value::Ref(stair)) = e.props.get("stair") {
+                match e.kind.as_str() {
+                    "StairFlight" => data.stair_flights.entry(*stair).or_default().push(e.id),
+                    "StairLanding" => data.stair_landings.entry(*stair).or_default().push(e.id),
                     _ => {}
                 }
             }
@@ -234,6 +273,36 @@ impl Query for SlabOpeningsOf {
     type Value = Vec<EntityId>;
     fn execute(db: &Db, host: &EntityId) -> Self::Value {
         db.get::<Catalog>(&()).slab_openings.get(host).cloned().unwrap_or_default()
+    }
+}
+
+/// The RoofPlanes belonging to a Roof, in name order.
+pub struct RoofPlanesOf;
+impl Query for RoofPlanesOf {
+    type Key = EntityId;
+    type Value = Vec<EntityId>;
+    fn execute(db: &Db, roof: &EntityId) -> Self::Value {
+        db.get::<Catalog>(&()).roof_planes.get(roof).cloned().unwrap_or_default()
+    }
+}
+
+/// The StairFlights belonging to a Stair, in name order.
+pub struct StairFlightsOf;
+impl Query for StairFlightsOf {
+    type Key = EntityId;
+    type Value = Vec<EntityId>;
+    fn execute(db: &Db, stair: &EntityId) -> Self::Value {
+        db.get::<Catalog>(&()).stair_flights.get(stair).cloned().unwrap_or_default()
+    }
+}
+
+/// The StairLandings belonging to a Stair, in name order.
+pub struct StairLandingsOf;
+impl Query for StairLandingsOf {
+    type Key = EntityId;
+    type Value = Vec<EntityId>;
+    fn execute(db: &Db, stair: &EntityId) -> Self::Value {
+        db.get::<Catalog>(&()).stair_landings.get(stair).cloned().unwrap_or_default()
     }
 }
 

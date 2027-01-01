@@ -57,15 +57,15 @@ pub(crate) fn grid(total: f64, spacing: f64) -> Vec<f64> {
 
 /// A local frame in the model: x along the unit vector `u` from `origin`, y along its left, z up
 /// from `z0`.
-struct Frame {
-    origin: [f64; 2],
-    u: [f64; 2],
-    z0: f64,
+pub(crate) struct Frame {
+    pub origin: [f64; 2],
+    pub u: [f64; 2],
+    pub z0: f64,
 }
 
 impl Frame {
     /// The mesh moved from the local frame into the model; `None` if a coordinate overflows.
-    fn place(&self, mut mesh: Mesh) -> Option<Mesh> {
+    pub(crate) fn place(&self, mut mesh: Mesh) -> Option<Mesh> {
         let left = [-self.u[1], self.u[0]];
         for p in &mut mesh.positions {
             let x = self.origin[0] + (self.u[0] * p.x + left[0] * p.y);
@@ -79,7 +79,8 @@ impl Frame {
     }
 }
 
-/// The quantities and the solid of a `CurtainWall`.
+/// The quantities and the solid of a `CurtainWall` (superseded by `fenestration::curtain_wall`).
+#[allow(dead_code)]
 pub(crate) fn curtain_wall(cx: &Cx, e: &Entity) -> Option<(CurtainWallGeom, Mesh)> {
     let (x1, y1, x2, y2) = (num(cx, e, "x1")?, num(cx, e, "y1")?, num(cx, e, "x2")?, num(cx, e, "y2")?);
     let (h, u_spacing, v_spacing) = (num(cx, e, "height")?, num(cx, e, "u_spacing")?, num(cx, e, "v_spacing")?);

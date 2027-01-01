@@ -526,7 +526,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Every `Opening` subtracts its host-wall void AND compiles a multi-material 3D `Element` driven by effective `Product` props: `door` (perimeter frame/jamb, threshold, recessed leaf rotated by `open_angle` per `swing`, handle hardware); `window` (outer frame, projecting external sill, `mullions_x × mullions_y`, recessed transmissive glazing pane); `CurtainWall` assigns distinct `mullion_material` and transmissive `glass_material` per-triangle material ids.
   - Details: `judges/T9.2.sh` uses `manifold3d` to verify closed submeshes, zero overlap with host wall, glazing area equal to clear opening minus frame/mullions, and verifies `bim clash` excludes `(Opening, Opening.host)` while catching an MEP pipe intersecting window glass or a door frame.
 
-- [ ] T9.3: Half-space roof-attached walls, mitred `RoofPlane` assemblies, multi-flight `Stair` & `Railing`
+- [x] T9.3: Half-space roof-attached walls, mitred `RoofPlane` assemblies, multi-flight `Stair` & `Railing`
   - Files: crates/bim-model/src/roof_stair.rs, crates/bim-model/src/mesh.rs, crates/bim-model/src/arch.rs
   - Opens: T9.1
   - Needs: .oracles/py/bin/python

@@ -126,7 +126,7 @@ pub(crate) fn registry_for(dir: &Path, kinds: &bim_schema::KindRegistry) -> Regi
 }
 
 /// `bim solve <dir> --trade <trade> [--method newton|hardy-cross] [--json]`.
-pub(crate) fn solve(args: &[OsString], out: &mut dyn Write) -> Outcome {
+pub(crate) fn solve(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> Outcome {
     let form = "solve <dir> --trade <trade> [--method newton|hardy-cross] --json";
     let p = parse(args, &["--trade", "--method"], form)?;
     let trade = p.value("--trade").ok_or_else(|| CliError::Usage(format!("`bim {form}`: `--trade` is required")))?;
@@ -159,6 +159,11 @@ pub(crate) fn solve(args: &[OsString], out: &mut dyn Write) -> Outcome {
         .ok_or_else(|| CliError::Usage(format!("unknown trade `{}`", trade.to_string_lossy())))?;
     let ctx = project.engine_context();
     let result = engine.solve(&ctx).map_err(CliError::Engine)?;
+    if ctx.entities().iter().any(|(_, e)| e.kind == "Wall" && e.props.contains_key("top_attach")) {
+        for d in &ctx.model().diagnostics {
+            let _ = writeln!(err, "bim: {}", d.message);
+        }
+    }
     if p.json {
         let mut text = String::new();
         write_json(&mut text, &result);
@@ -223,7 +228,11 @@ pub(crate) fn validate(args: &[OsString], out: &mut dyn Write) -> Outcome {
             rule_set.try_check(&ctx).map_err(CliError::Engine)?
         }
     };
+    let mut has_top_attach = false;
     for (name, e) in ctx.entities() {
+        if e.kind == "Wall" && e.props.contains_key("top_attach") {
+            has_top_attach = true;
+        }
         if e.kind == "WallType" {
             if let Some(v) = e.props.get("layer_material") {
                 let valid = match v {
@@ -243,6 +252,17 @@ pub(crate) fn validate(args: &[OsString], out: &mut dyn Write) -> Outcome {
                     });
                 }
             }
+        }
+    }
+    if has_top_attach {
+        for d in &ctx.model().diagnostics {
+            violations.push(bim_plugin::Violation {
+                rule: d.rule.clone(),
+                entity: d.entity.clone(),
+                message: d.message.clone(),
+                measured: 0.0,
+                limit: 0.0,
+            });
         }
     }
     let dangling = project.dangling();
