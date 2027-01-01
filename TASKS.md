@@ -518,7 +518,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Implement schema version 2 per `spec/schema.md`: unified `Material` entity (physical + thermal + PBR + drafting hatch), `WallType.layer_material` as `Ref Material`, `Site` (`true_north_angle`, `ground_elevation`, `display_units`, optional terrain mesh), `Foundation` (`strip`/`pad`), `Grid`, `LineLoad`, `Discipline`, and `PlanRepr`. Replace single-mesh `Element` with one combined indexed mesh carrying per-triangle `material_id` and `PartRole` sub-ranges (keeping 1 opaque GPU instance per element for 100k budgets), plus lazy memoized per-layer wall solids (`PartRole::WallLayer(i)`). Update `bim clash` to exclude `(Opening, Opening.host)` and intra-element sub-part pairs while retaining foreign clashes.
   - Details: Establish disjoint builder submodules in `crates/bim-model/src/` (`material.rs`, `fenestration.rs`, `roof_stair.rs`, `catalog_geom.rs`) behind one kind-dispatch table so `T9.2`, `T9.3`, and `T9.4` execute in parallel with zero file collisions. Update v1 ops schema version checks (`_schema = 2`, `"schema": 2`) and affected v1 test fixtures cleanly (no migration shims). `judges/T9.1.sh` verifies closed 2-manifold per wall layer, `sum(layer volumes) == wall volume` within `1e-9`, deterministic `MaterialDef` precedence, `wasm32-unknown-unknown` build, and `T7.5` `incremental_ms < 50`.
 
-- [ ] T9.2: Parametric 3D fenestration assemblies (`Door`, `Window`, `CurtainWall` sub-parts)
+- [x] T9.2: Parametric 3D fenestration assemblies (`Door`, `Window`, `CurtainWall` sub-parts)
   - Files: crates/bim-model/src/fenestration.rs, crates/bim-model/src/clash.rs, crates/bim-catalog/
   - Opens: T9.1
   - Needs: .oracles/py/bin/python
