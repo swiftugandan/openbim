@@ -100,9 +100,37 @@ fn canonical_loop(loop_idx: &[usize]) -> Vec<usize> {
     out
 }
 
+use crate::MaterialUniform;
+
+#[inline]
+fn mix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn palette_hash_single(mat_id: u32) -> u64 {
+    mix64((mat_id as u64) + 1)
+}
+
+fn palette_hash_from_tris(valid_tris: &[([usize; 3], Vec3, f64, u32)]) -> u64 {
+    let Some(&(_, _, _, first)) = valid_tris.first() else {
+        return 0;
+    };
+    if valid_tris.iter().all(|&(_, _, _, m)| m == first) {
+        return palette_hash_single(first);
+    }
+    let mut mats: Vec<u32> = valid_tris.iter().map(|&(_, _, _, m)| m).collect();
+    mats.sort_unstable();
+    mats.dedup();
+    mats.into_iter().fold(0u64, |h, m| mix64(h ^ ((m as u64) + 1)))
+}
+
 #[derive(Clone, Debug)]
 struct CanonFace {
     normal: Vec3,
+    material_id: u32,
     outer: Vec<usize>,
     holes: Vec<Vec<usize>>,
     /// Sorted canonical hole loops (each rotated to its minimum vertex index).
@@ -113,6 +141,7 @@ struct CanonFace {
 #[derive(Clone, Debug)]
 struct EdgeSig {
     frame: Mat3,
+    material_id: u32,
     len: f64,
     prev_len: f64,
     face_area: f64,
@@ -125,19 +154,23 @@ struct EdgeSig {
 }
 
 /// Tessellated flat-shaded canonical mesh stored per family in centered `f64` coordinates (for
-/// high-precision world transform) plus `f32` positions and `u32` indices for direct accessors.
+/// high-precision world transform) plus `f32` positions, `u32` indices, per-triangle material IDs,
+/// and contiguous leading opaque triangle count (`0..opaque_tris` opaque, `opaque_tris..` transmissive).
 #[derive(Clone, Debug)]
 pub(crate) struct FamilyMesh {
     pub(crate) positions_f64: Vec<Vec3>,
     pub(crate) normals_f64: Vec<Vec3>,
     pub(crate) positions_f32: Vec<f32>,
     pub(crate) indices: Vec<u32>,
+    pub(crate) triangle_materials: Vec<u32>,
+    pub(crate) opaque_tris: u32,
 }
 
 /// Intrinsic rigid-motion description of a solid, centered at its volume (or area/vertex) centroid.
 #[derive(Clone, Debug)]
 pub(crate) struct PreparedSolid {
     pub(crate) center: Vec3,
+    palette_hash: u64,
     scale: f64,
     volume: f64,
     area: f64,
@@ -156,7 +189,7 @@ pub(crate) struct PreparedSolid {
 }
 
 impl PreparedSolid {
-    pub(crate) fn from_solid(solid: &Solid) -> Self {
+    pub(crate) fn from_solid_with_material(solid: &Solid, material_id: u32, is_transmissive: bool) -> Self {
         let mut valid_faces: Vec<(usize, Vec3, f64, Vec<Vec<usize>>)> = Vec::new();
         let mut used_verts: HashMap<usize, usize> = HashMap::new();
         let mut raw_points: Vec<Vec3> = Vec::new();
@@ -203,27 +236,7 @@ impl PreparedSolid {
         }
 
         if valid_faces.is_empty() {
-            return PreparedSolid {
-                center: Vec3::ZERO,
-                scale: 1.0,
-                volume: 0.0,
-                area: 0.0,
-                verts: Vec::new(),
-                verts_sorted_x: Vec::new(),
-                sorted_radii: Vec::new(),
-                sorted_edge_lens: Vec::new(),
-                faces: Vec::new(),
-                face_map: HashMap::new(),
-                total_loops: 0,
-                edge_sigs: Vec::new(),
-                anchor_edge: 0,
-                mesh: FamilyMesh {
-                    positions_f64: Vec::new(),
-                    normals_f64: Vec::new(),
-                    positions_f32: Vec::new(),
-                    indices: Vec::new(),
-                },
-            };
+            return empty_prepared();
         }
 
         // Compute volume, surface area, and centroid using a vertex-average reference point for
@@ -306,6 +319,7 @@ impl PreparedSolid {
             face_map.insert((canon_outer.clone(), canon_holes.clone()), local_fi);
             faces.push(CanonFace {
                 normal,
+                material_id,
                 outer,
                 holes,
                 canon_outer,
@@ -407,6 +421,7 @@ impl PreparedSolid {
             sorted_edge_lens.push(re.len);
             edge_sigs.push(EdgeSig {
                 frame,
+                material_id,
                 len: re.len,
                 prev_len: re.prev_len,
                 face_area: re.face_area,
@@ -420,8 +435,13 @@ impl PreparedSolid {
         }
         sorted_edge_lens.sort_by(f64::total_cmp);
 
+        let nt = indices.len() / 3;
+        let triangle_materials = vec![material_id; nt];
+        let opaque_tris = if is_transmissive { 0 } else { nt as u32 };
+
         PreparedSolid {
             center,
+            palette_hash: palette_hash_single(material_id),
             scale,
             volume,
             area: total_area,
@@ -439,6 +459,8 @@ impl PreparedSolid {
                 normals_f64,
                 positions_f32,
                 indices,
+                triangle_materials,
+                opaque_tris,
             },
         }
     }
@@ -458,6 +480,7 @@ impl PreparedSolid {
         };
         Family {
             shape: FamilyShape {
+                palette_hash: self.palette_hash,
                 scale: self.scale,
                 volume: self.volume,
                 area: self.area,
@@ -476,12 +499,17 @@ impl PreparedSolid {
     }
 
     /// Builds a [`PreparedSolid`] directly from an indexed triangle mesh (skipping half-edge `Solid` construction).
-    pub(crate) fn from_mesh(positions: &[Point3], triangles: &[[u32; 3]]) -> Self {
-        let mut valid_tris: Vec<([usize; 3], Vec3, f64)> = Vec::with_capacity(triangles.len());
+    pub(crate) fn from_mesh_with_materials(
+        positions: &[Point3],
+        triangles: &[[u32; 3]],
+        material_ids: &[u32],
+        materials: &[MaterialUniform],
+    ) -> Self {
+        let mut valid_tris: Vec<([usize; 3], Vec3, f64, u32)> = Vec::with_capacity(triangles.len());
         let mut remap = vec![usize::MAX; positions.len()];
         let mut raw_points: Vec<Vec3> = Vec::with_capacity(positions.len());
 
-        for t in triangles {
+        for (ti, t) in triangles.iter().enumerate() {
             let (i0, i1, i2) = (t[0] as usize, t[1] as usize, t[2] as usize);
             if i0 >= positions.len() || i1 >= positions.len() || i2 >= positions.len() {
                 continue;
@@ -508,13 +536,15 @@ impl PreparedSolid {
             let v0 = map_v(i0);
             let v1 = map_v(i1);
             let v2 = map_v(i2);
-            valid_tris.push(([v0, v1, v2], normal, 0.5 * n_norm));
+            let mat_id = material_ids.get(ti).copied().unwrap_or(0);
+            valid_tris.push(([v0, v1, v2], normal, 0.5 * n_norm, mat_id));
         }
 
         if valid_tris.is_empty() {
             return empty_prepared();
         }
 
+        let palette_hash = palette_hash_from_tris(&valid_tris);
         let (center, volume, total_area) = compute_mesh_mass_props(&raw_points, &valid_tris);
         let verts: Vec<Vec3> = raw_points.iter().map(|&p| p - center).collect();
         let mut sorted_radii: Vec<f64> = verts.iter().map(|v| v.norm()).collect();
@@ -530,10 +560,12 @@ impl PreparedSolid {
         let mut normals_f64 = Vec::with_capacity(nt * 3);
         let mut positions_f32 = Vec::with_capacity(nt * 9);
         let mut indices = Vec::with_capacity(nt * 3);
+        let mut triangle_materials = Vec::with_capacity(nt);
 
         struct RawEdge {
             origin: usize,
             dest: usize,
+            material_id: u32,
             dir: Vec3,
             len: f64,
             prev_dir: Vec3,
@@ -545,11 +577,15 @@ impl PreparedSolid {
         let mut directed_map: HashMap<(usize, usize), usize> = HashMap::with_capacity(nt * 3);
         let mut flat_cache: Vec<Vec<(u32, Vec3)>> = vec![Vec::new(); raw_points.len()];
 
-        for (local_fi, &(lp, normal, f_area)) in valid_tris.iter().enumerate() {
+        let is_trans = |m: u32| materials.get(m as usize).is_some_and(|u| u.is_transmissive());
+        let any_trans = !materials.is_empty() && valid_tris.iter().any(|&(_, _, _, m)| is_trans(m));
+
+        for (local_fi, &(lp, normal, f_area, mat_id)) in valid_tris.iter().enumerate() {
             let canon_outer = canonical_tri(lp);
             face_map.insert((canon_outer.to_vec(), Vec::new()), local_fi);
             faces.push(CanonFace {
                 normal,
+                material_id: mat_id,
                 outer: lp.to_vec(),
                 holes: Vec::new(),
                 canon_outer: canon_outer.to_vec(),
@@ -569,6 +605,7 @@ impl PreparedSolid {
                     raw_edges.push(RawEdge {
                         origin,
                         dest,
+                        material_id: mat_id,
                         dir,
                         len,
                         prev_dir,
@@ -577,21 +614,53 @@ impl PreparedSolid {
                         normal,
                     });
                 }
-                let lv = match flat_cache[origin].iter().find(|&&(_, n)| n.dot(normal) > 1.0 - 1e-12) {
-                    Some(&(cached, _)) => cached,
-                    None => {
-                        let idx = positions_f64.len() as u32;
-                        let p = verts[origin];
-                        positions_f64.push(p);
-                        normals_f64.push(normal);
-                        positions_f32.push(p.x as f32);
-                        positions_f32.push(p.y as f32);
-                        positions_f32.push(p.z as f32);
-                        flat_cache[origin].push((idx, normal));
-                        idx
-                    }
-                };
-                indices.push(lv);
+            }
+            if !any_trans || !is_trans(mat_id) {
+                for &origin in &lp {
+                    let lv = match flat_cache[origin].iter().find(|&&(_, n)| n.dot(normal) > 1.0 - 1e-12) {
+                        Some(&(cached, _)) => cached,
+                        None => {
+                            let idx = positions_f64.len() as u32;
+                            let p = verts[origin];
+                            positions_f64.push(p);
+                            normals_f64.push(normal);
+                            positions_f32.push(p.x as f32);
+                            positions_f32.push(p.y as f32);
+                            positions_f32.push(p.z as f32);
+                            flat_cache[origin].push((idx, normal));
+                            idx
+                        }
+                    };
+                    indices.push(lv);
+                }
+                triangle_materials.push(mat_id);
+            }
+        }
+
+        let opaque_tris = triangle_materials.len() as u32;
+        if any_trans {
+            for &(lp, normal, _, mat_id) in &valid_tris {
+                if !is_trans(mat_id) {
+                    continue;
+                }
+                for &origin in &lp {
+                    let lv = match flat_cache[origin].iter().find(|&&(_, n)| n.dot(normal) > 1.0 - 1e-12) {
+                        Some(&(cached, _)) => cached,
+                        None => {
+                            let idx = positions_f64.len() as u32;
+                            let p = verts[origin];
+                            positions_f64.push(p);
+                            normals_f64.push(normal);
+                            positions_f32.push(p.x as f32);
+                            positions_f32.push(p.y as f32);
+                            positions_f32.push(p.z as f32);
+                            flat_cache[origin].push((idx, normal));
+                            idx
+                        }
+                    };
+                    indices.push(lv);
+                }
+                triangle_materials.push(mat_id);
             }
         }
 
@@ -625,6 +694,7 @@ impl PreparedSolid {
             sorted_edge_lens.push(re.len);
             edge_sigs.push(EdgeSig {
                 frame,
+                material_id: re.material_id,
                 len: re.len,
                 prev_len: re.prev_len,
                 face_area: re.face_area,
@@ -640,6 +710,7 @@ impl PreparedSolid {
 
         PreparedSolid {
             center,
+            palette_hash,
             scale,
             volume,
             area: total_area,
@@ -652,7 +723,14 @@ impl PreparedSolid {
             total_loops: nt,
             edge_sigs,
             anchor_edge,
-            mesh: FamilyMesh { positions_f64, normals_f64, positions_f32, indices },
+            mesh: FamilyMesh {
+                positions_f64,
+                normals_f64,
+                positions_f32,
+                indices,
+                triangle_materials,
+                opaque_tris,
+            },
         }
     }
 }
@@ -660,6 +738,7 @@ impl PreparedSolid {
 fn empty_prepared() -> PreparedSolid {
     PreparedSolid {
         center: Vec3::ZERO,
+        palette_hash: 0,
         scale: 1.0,
         volume: 0.0,
         area: 0.0,
@@ -677,6 +756,8 @@ fn empty_prepared() -> PreparedSolid {
             normals_f64: Vec::new(),
             positions_f32: Vec::new(),
             indices: Vec::new(),
+            triangle_materials: Vec::new(),
+            opaque_tris: 0,
         },
     }
 }
@@ -692,13 +773,13 @@ fn canonical_tri(t: [usize; 3]) -> [usize; 3] {
     }
 }
 
-fn compute_mesh_mass_props(raw_points: &[Vec3], valid_tris: &[([usize; 3], Vec3, f64)]) -> (Vec3, f64, f64) {
+fn compute_mesh_mass_props(raw_points: &[Vec3], valid_tris: &[([usize; 3], Vec3, f64, u32)]) -> (Vec3, f64, f64) {
     let v_avg = raw_points.iter().fold(Vec3::ZERO, |acc, &p| acc + p) / raw_points.len() as f64;
     let mut vol6 = 0.0;
     let mut area2 = 0.0;
     let mut vol_moment = Vec3::ZERO;
     let mut area_moment = Vec3::ZERO;
-    for &(lp, _, _) in valid_tris {
+    for &(lp, _, _, _) in valid_tris {
         let a = raw_points[lp[0]] - v_avg;
         let b = raw_points[lp[1]] - v_avg;
         let c = raw_points[lp[2]] - v_avg;
@@ -733,6 +814,7 @@ const CARDINAL_Z_ROTS: [Mat3; 4] = [
 
 #[derive(Clone, Debug)]
 struct FamilyShape {
+    palette_hash: u64,
     scale: f64,
     volume: f64,
     area: f64,
@@ -753,12 +835,12 @@ pub(crate) struct Family {
     pub(crate) mesh: FamilyMesh,
 }
 
-/// Registry of congruence families indexed by surface area for fast candidate lookup.
+/// Registry of congruence families indexed by `(palette_hash, surface_area_bits, fam_id)`.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FamilyRegistry {
     families: Vec<Family>,
-    /// Ordered by surface area bits (non-negative finite `f64::to_bits` preserves numeric order).
-    by_area: BTreeMap<(u64, u32), ()>,
+    /// Ordered by `(palette_hash, surface_area_bits, fam_id)`.
+    by_area: BTreeMap<(u64, u64, u32), ()>,
 }
 
 impl FamilyRegistry {
@@ -766,14 +848,15 @@ impl FamilyRegistry {
         &self.families[fam as usize].mesh
     }
 
-    /// Fast exact check for whether `(positions, triangles)` equals family `fam` rotated by `rot`
-    /// plus a pure translation (avoids congruence search during vertical level shifts).
+    /// Fast exact check for whether `(positions, triangles, material_ids)` equals family `fam`
+    /// rotated by `rot` plus a pure translation (avoids congruence search during vertical level shifts).
     pub(crate) fn try_match_translation(
         &self,
         fam: u32,
         rot: Mat3,
         positions: &[Point3],
         triangles: &[[u32; 3]],
+        material_ids: &[u32],
     ) -> Option<Vec3> {
         let shape = &self.families[fam as usize].shape;
         if !shape.is_tri_only || shape.verts.is_empty() || positions.len() != shape.verts.len() || triangles.len() != shape.faces.len() {
@@ -790,8 +873,9 @@ impl FamilyRegistry {
             }
         }
         for (i, t) in triangles.iter().enumerate() {
-            let fo = &shape.faces[i].outer;
-            if t[0] as usize != fo[0] || t[1] as usize != fo[1] || t[2] as usize != fo[2] {
+            let f = &shape.faces[i];
+            let mat = material_ids.get(i).copied().unwrap_or(0);
+            if f.material_id != mat || t[0] as usize != f.outer[0] || t[1] as usize != f.outer[1] || t[2] as usize != f.outer[2] {
                 return None;
             }
         }
@@ -800,15 +884,21 @@ impl FamilyRegistry {
 
     /// Fast path for indexed triangle meshes: checks cardinal Z-rotations (`0, 90, 180, 270 deg`)
     /// without building `edge_sigs` or `FamilyMesh`, falling back to full congruence matching on miss.
-    pub(crate) fn find_or_insert_mesh(&mut self, positions: &[Point3], triangles: &[[u32; 3]]) -> (u32, Mat3, Vec3) {
+    pub(crate) fn find_or_insert_mesh_with_materials(
+        &mut self,
+        positions: &[Point3],
+        triangles: &[[u32; 3]],
+        material_ids: &[u32],
+        materials: &[MaterialUniform],
+    ) -> (u32, Mat3, Vec3) {
         if triangles.is_empty() || positions.is_empty() {
             return self.find_or_insert(empty_prepared());
         }
         if !self.families.is_empty() {
-            let mut valid_tris: Vec<([usize; 3], Vec3, f64)> = Vec::with_capacity(triangles.len());
+            let mut valid_tris: Vec<([usize; 3], Vec3, f64, u32)> = Vec::with_capacity(triangles.len());
             let mut remap = vec![usize::MAX; positions.len()];
             let mut raw_points: Vec<Vec3> = Vec::with_capacity(positions.len());
-            for t in triangles {
+            for (ti, t) in triangles.iter().enumerate() {
                 let (i0, i1, i2) = (t[0] as usize, t[1] as usize, t[2] as usize);
                 if i0 >= positions.len() || i1 >= positions.len() || i2 >= positions.len() {
                     continue;
@@ -830,11 +920,13 @@ impl FamilyRegistry {
                         idx
                     }
                 };
-                valid_tris.push(([map_v(i0), map_v(i1), map_v(i2)], normal, 0.5 * n_norm));
+                let mat_id = material_ids.get(ti).copied().unwrap_or(0);
+                valid_tris.push(([map_v(i0), map_v(i1), map_v(i2)], normal, 0.5 * n_norm, mat_id));
             }
             if valid_tris.is_empty() {
                 return self.find_or_insert(empty_prepared());
             }
+            let palette_hash = palette_hash_from_tris(&valid_tris);
             let (center, volume, total_area) = compute_mesh_mass_props(&raw_points, &valid_tris);
             let verts: Vec<Vec3> = raw_points.iter().map(|&p| p - center).collect();
             let scale = verts.iter().map(|v| v.norm()).fold(1.0f64, f64::max);
@@ -847,7 +939,7 @@ impl FamilyRegistry {
             let mut v_map = Vec::new();
             let mut inv_map = Vec::new();
             let mut sorted_x: Vec<(f64, usize)> = Vec::new();
-            for &(_, fam_id) in self.by_area.range((lo, 0)..=(hi, u32::MAX)).map(|(k, _)| k) {
+            for &(_, _, fam_id) in self.by_area.range((palette_hash, lo, 0)..=(palette_hash, hi, u32::MAX)).map(|(k, _)| k) {
                 let rep = &self.families[fam_id as usize].shape;
                 if !rep.is_tri_only || rep.verts.len() != verts.len() || rep.faces.len() != valid_tris.len() {
                     continue;
@@ -915,15 +1007,16 @@ impl FamilyRegistry {
                     if !ok {
                         continue;
                     }
-                    // Verify triangle bijection + outward normals using `rep.tri_map` (zero alloc!).
+                    // Verify triangle bijection + outward normals + per-triangle material using `rep.tri_map` (zero alloc!).
                     let mut faces_ok = true;
-                    for &(lp, onorm, _) in &valid_tris {
+                    for &(lp, onorm, _, omat) in &valid_tris {
                         let mapped = canonical_tri([inv_map[lp[0]], inv_map[lp[1]], inv_map[lp[2]]]);
                         let Some(&rep_fi) = rep.tri_map.get(&mapped) else {
                             faces_ok = false;
                             break;
                         };
-                        if mul_mat3_vec(rt, onorm).dot(rep.faces[rep_fi].normal) < 1.0 - 1e-4 {
+                        let rf = &rep.faces[rep_fi];
+                        if rf.material_id != omat || mul_mat3_vec(rt, onorm).dot(rf.normal) < 1.0 - 1e-4 {
                             faces_ok = false;
                             break;
                         }
@@ -934,19 +1027,25 @@ impl FamilyRegistry {
                 }
             }
         }
-        self.find_or_insert(PreparedSolid::from_mesh(positions, triangles))
+        self.find_or_insert(PreparedSolid::from_mesh_with_materials(
+            positions,
+            triangles,
+            material_ids,
+            materials,
+        ))
     }
 
     /// Finds an existing family congruent to `solid` under a proper rigid motion (`det(R) = +1`),
     /// or inserts `solid` as a new family. Returns `(family_id, rotation, translation)`.
     pub(crate) fn find_or_insert(&mut self, solid: PreparedSolid) -> (u32, Mat3, Vec3) {
+        let ph = solid.palette_hash;
         let area = solid.area.max(0.0);
         let center = solid.center;
         let area_window = (1e-4 * area).max(1e-4 * solid.scale * CONGRUENCE_TOL * solid.scale).max(1e-5);
         let lo = (area - area_window).max(0.0).to_bits();
         let hi = (area + area_window).to_bits();
 
-        for &(_, fam_id) in self.by_area.range((lo, 0)..=(hi, u32::MAX)).map(|(k, _)| k) {
+        for &(_, _, fam_id) in self.by_area.range((ph, lo, 0)..=(ph, hi, u32::MAX)).map(|(k, _)| k) {
             let fam = &self.families[fam_id as usize];
             if let Some(rot) = match_proper_rigid(&fam.shape, &solid) {
                 return (fam_id, rot, center);
@@ -954,16 +1053,17 @@ impl FamilyRegistry {
         }
 
         let fam_id = self.families.len() as u32;
-        self.by_area.insert((area.to_bits(), fam_id), ());
+        self.by_area.insert((ph, area.to_bits(), fam_id), ());
         self.families.push(solid.into_family());
         (fam_id, MAT3_IDENTITY, center)
     }
 }
 
 /// Attempts to find a proper rigid rotation `R` (`R^T R = I`, `det(R) = +1`) such that
-/// `R * rep ≈ other` within `CONGRUENCE_TOL * rep.scale` on all vertices and faces.
+/// `R * rep ≈ other` within `CONGRUENCE_TOL * rep.scale` on all vertices, faces, and materials.
 fn match_proper_rigid(rep: &FamilyShape, other: &PreparedSolid) -> Option<Mat3> {
-    if rep.verts.len() != other.verts.len()
+    if rep.palette_hash != other.palette_hash
+        || rep.verts.len() != other.verts.len()
         || rep.faces.len() != other.faces.len()
         || rep.total_loops != other.total_loops
         || rep.edge_sigs.len() != other.edge_sigs.len()
@@ -1016,7 +1116,8 @@ fn match_proper_rigid(rep: &FamilyShape, other: &PreparedSolid) -> Option<Mat3> 
     let trig_tol = 1e-3;
 
     for cand in &other.edge_sigs {
-        if cand.has_twin != anchor.has_twin
+        if cand.material_id != anchor.material_id
+            || cand.has_twin != anchor.has_twin
             || (cand.len - anchor.len).abs() > len_tol
             || (cand.prev_len - anchor.prev_len).abs() > len_tol
             || (cand.face_area - anchor.face_area).abs() > farea_tol
@@ -1120,6 +1221,9 @@ fn match_faces(rep: &FamilyShape, other: &PreparedSolid, r: Mat3, v_map: &[usize
             return false;
         };
         let of = &other.faces[other_fi];
+        if f.material_id != of.material_id {
+            return false;
+        }
         // Verify outward normal agrees (rejects any inside-out or mirrored face mapping).
         if mul_mat3_vec(r, f.normal).dot(of.normal) < 1.0 - 1e-4 {
             return false;

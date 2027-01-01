@@ -8,13 +8,14 @@
 mod infer;
 mod ops;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use bim_arch::ArchEngine;
-use bim_doc::{EntityId, Op, Value};
+use bim_doc::{Document, EntityId, Op, Value};
 use bim_mep::MepEngine;
 use bim_model::Session;
 use bim_plugin::{EngineContext, Registry};
+use bim_schema::kind_discipline;
 use bim_sketch::{InferScene, Measurement};
 use bim_struct::StructEngine;
 use js_sys::{Float32Array, Uint32Array};
@@ -22,6 +23,88 @@ use wasm_bindgen::prelude::*;
 
 fn js_err(msg: impl Into<String>) -> JsValue {
     js_sys::Error::new(&msg.into()).into()
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct VisibilityMask {
+    disciplines: Option<BTreeSet<String>>,
+    hide_kinds: BTreeSet<String>,
+    hide_levels: BTreeSet<String>,
+}
+
+impl VisibilityMask {
+    fn parse(json: &str) -> Result<Self, String> {
+        let val: serde_json::Value =
+            serde_json::from_str(json).map_err(|e| format!("invalid visibility JSON: {e}"))?;
+        let Some(obj) = val.as_object() else {
+            return Err("visibility mask must be a JSON object".into());
+        };
+        let parse_str_set = |val: &serde_json::Value, field: &str| -> Result<BTreeSet<String>, String> {
+            let Some(arr) = val.as_array() else {
+                return Err(format!("`{field}` must be an array of strings"));
+            };
+            let mut set = BTreeSet::new();
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return Err(format!("`{field}` entries must be strings"));
+                };
+                set.insert(s.to_string());
+            }
+            Ok(set)
+        };
+
+        let disciplines = match obj.get("disciplines") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => Some(parse_str_set(v, "disciplines")?),
+        };
+        let hide_kinds = match obj.get("hideKinds").or_else(|| obj.get("hide_kinds")) {
+            None | Some(serde_json::Value::Null) => BTreeSet::new(),
+            Some(v) => parse_str_set(v, "hideKinds")?,
+        };
+        let hide_levels = match obj.get("hideLevels").or_else(|| obj.get("hide_levels")) {
+            None | Some(serde_json::Value::Null) => BTreeSet::new(),
+            Some(v) => parse_str_set(v, "hideLevels")?,
+        };
+        Ok(Self {
+            disciplines,
+            hide_kinds,
+            hide_levels,
+        })
+    }
+}
+
+fn hatch_id(pattern: &str) -> f32 {
+    bim_model::material::HATCH_PATTERNS
+        .iter()
+        .position(|&h| h == pattern)
+        .unwrap_or(0) as f32
+}
+
+fn element_level(doc: &Document, id: EntityId) -> Option<EntityId> {
+    let mut cur = doc.get(id)?;
+    for _ in 0..4 {
+        for key in ["level", "base"] {
+            if let Some(Value::Ref(lid)) = cur.props.get(key) {
+                if doc.get(*lid).is_some_and(|e| e.kind == "Level") {
+                    return Some(*lid);
+                }
+            }
+        }
+        let parent = match cur.kind.as_str() {
+            "Opening" | "Foundation" | "SlabOpening" => cur.props.get("host"),
+            "RoofPlane" => cur.props.get("roof"),
+            "StairFlight" | "StairLanding" | "Railing" => cur.props.get("stair"),
+            _ => None,
+        };
+        match parent {
+            Some(Value::Ref(pid)) => {
+                let Some(next) = doc.get(*pid) else { break };
+                cur = next;
+            }
+            _ => break,
+        }
+    }
+    None
 }
 
 fn trade_registry() -> Registry {
@@ -56,10 +139,13 @@ pub struct Model {
     session: Session,
     names: HashMap<EntityId, String>,
     generation: u32,
+    visibility: VisibilityMask,
     positions: Vec<f32>,
     normals: Vec<f32>,
     indices: Vec<u32>,
     triangle_entity: Vec<u32>,
+    triangle_material: Vec<u32>,
+    materials: Vec<f32>,
     entity_names: Vec<String>,
     instances: Vec<f32>,
     instance_mesh: Vec<u32>,
@@ -75,10 +161,13 @@ impl Model {
             session: Session::new(),
             names: HashMap::new(),
             generation: 0,
+            visibility: VisibilityMask::default(),
             positions: Vec::new(),
             normals: Vec::new(),
             indices: Vec::new(),
             triangle_entity: Vec::new(),
+            triangle_material: Vec::new(),
+            materials: Vec::new(),
             entity_names: Vec::new(),
             instances: Vec::new(),
             instance_mesh: Vec::new(),
@@ -101,34 +190,60 @@ impl Model {
         format!("{:016x}", self.session.document().content_hash())
     }
 
-    /// Monotonic counter bumped on every successful `apply`.
+    /// Monotonic counter bumped on every successful `apply` or visibility change.
     pub fn generation(&self) -> u32 {
         self.generation
     }
 
     /// Zero-copy view of flattened world-space vertex coordinates (metres, z-up).
     pub fn positions(&self) -> Float32Array {
-        // SAFETY: the caller must re-fetch views after `apply`; no allocations occur before returning.
+        // SAFETY: the caller must re-fetch views after `apply`/`setVisibility`; no allocations occur before returning.
         unsafe { Float32Array::view(&self.positions) }
     }
 
     /// Zero-copy view of unit outward vertex normals matching `positions()`.
     pub fn normals(&self) -> Float32Array {
-        // SAFETY: the caller must re-fetch views after `apply`; no allocations occur before returning.
+        // SAFETY: the caller must re-fetch views after `apply`/`setVisibility`; no allocations occur before returning.
         unsafe { Float32Array::view(&self.normals) }
     }
 
     /// Zero-copy view of triangle vertex indices into `positions()`.
     pub fn indices(&self) -> Uint32Array {
-        // SAFETY: the caller must re-fetch views after `apply`; no allocations occur before returning.
+        // SAFETY: the caller must re-fetch views after `apply`/`setVisibility`; no allocations occur before returning.
         unsafe { Uint32Array::view(&self.indices) }
     }
 
     /// Zero-copy view mapping each triangle index to its entity index.
     #[wasm_bindgen(js_name = triangleEntity)]
     pub fn triangle_entity(&self) -> Uint32Array {
-        // SAFETY: the caller must re-fetch views after `apply`; no allocations occur before returning.
+        // SAFETY: the caller must re-fetch views after `apply`/`setVisibility`; no allocations occur before returning.
         unsafe { Uint32Array::view(&self.triangle_entity) }
+    }
+
+    /// Zero-copy view mapping each triangle index to its material index into `materials()`.
+    #[wasm_bindgen(js_name = triangleMaterial)]
+    pub fn triangle_material(&self) -> Uint32Array {
+        // SAFETY: the caller must re-fetch views after `apply`/`setVisibility`; no allocations occur before returning.
+        unsafe { Uint32Array::view(&self.triangle_material) }
+    }
+
+    /// Zero-copy view of the packed PBR material table (`8` floats per material: `base_color` RGBA,
+    /// `roughness`, `metallic`, `transmission`, `hatch`).
+    pub fn materials(&self) -> Float32Array {
+        // SAFETY: the caller must re-fetch views after `apply`/`setVisibility`; no allocations occur before returning.
+        unsafe { Float32Array::view(&self.materials) }
+    }
+
+    /// Applies a JSON visibility filter (`{disciplines?, hideKinds?, hideLevels?}`), refreshing views.
+    #[wasm_bindgen(js_name = setVisibility)]
+    pub fn set_visibility(&mut self, json: &str) -> Result<(), JsValue> {
+        let mask = VisibilityMask::parse(json).map_err(js_err)?;
+        if self.visibility != mask {
+            self.visibility = mask;
+            self.generation = self.generation.wrapping_add(1);
+            self.rebuild_buffers();
+        }
+        Ok(())
     }
 
     /// Returns the entity `_name` (or id string) for an entity index from `triangleEntity()`.
@@ -139,14 +254,14 @@ impl Model {
 
     /// Zero-copy view of column-major 4x4 instance transforms (16 floats per instance).
     pub fn instances(&self) -> Float32Array {
-        // SAFETY: the caller must re-fetch views after `apply`; no allocations occur before returning.
+        // SAFETY: the caller must re-fetch views after `apply`/`setVisibility`; no allocations occur before returning.
         unsafe { Float32Array::view(&self.instances) }
     }
 
     /// Zero-copy view mapping each instance index to its family mesh index.
     #[wasm_bindgen(js_name = instanceMesh)]
     pub fn instance_mesh(&self) -> Uint32Array {
-        // SAFETY: the caller must re-fetch views after `apply`; no allocations occur before returning.
+        // SAFETY: the caller must re-fetch views after `apply`/`setVisibility`; no allocations occur before returning.
         unsafe { Uint32Array::view(&self.instance_mesh) }
     }
 
@@ -411,27 +526,79 @@ impl Model {
         self.rebuild_buffers();
     }
 
+    fn is_element_visible(&self, doc: &Document, id: EntityId, kind: &str) -> bool {
+        if let Some(allowed) = &self.visibility.disciplines {
+            let disc = kind_discipline(kind).name();
+            if !allowed.contains(disc) {
+                return false;
+            }
+        }
+        if self.visibility.hide_kinds.contains(kind) {
+            return false;
+        }
+        if !self.visibility.hide_levels.is_empty() {
+            if let Some(lid) = element_level(doc, id) {
+                let lname = self.name_of(lid);
+                if self.visibility.hide_levels.contains(&lname)
+                    || self.visibility.hide_levels.contains(&lid.to_ulid_string())
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     fn rebuild_buffers(&mut self) {
         self.positions.clear();
         self.normals.clear();
         self.indices.clear();
         self.triangle_entity.clear();
+        self.triangle_material.clear();
+        self.materials.clear();
         self.entity_names.clear();
         self.instances.clear();
         self.instance_mesh.clear();
 
         let model = self.session.model();
+        let default_mat;
+        let mat_slice: &[bim_model::MaterialDef] = if model.materials.is_empty() {
+            default_mat = [bim_model::MaterialDef::default()];
+            &default_mat
+        } else {
+            &model.materials
+        };
+        self.materials.reserve(mat_slice.len() * 8);
+        for m in mat_slice {
+            self.materials.extend_from_slice(&[
+                m.base_color[0].clamp(0.0, 1.0),
+                m.base_color[1].clamp(0.0, 1.0),
+                m.base_color[2].clamp(0.0, 1.0),
+                m.base_color[3].clamp(0.0, 1.0),
+                m.roughness.clamp(0.0, 1.0),
+                m.metallic.clamp(0.0, 1.0),
+                m.transmission.clamp(0.0, 1.0),
+                hatch_id(&m.hatch_pattern),
+            ]);
+        }
+        let n_mats = mat_slice.len() as u32;
+
+        let doc = self.session.document();
         let total_tris: usize = model.elements.iter().map(|el| el.mesh.triangles.len()).sum();
         self.positions.reserve(total_tris * 9);
         self.normals.reserve(total_tris * 9);
         self.indices.reserve(total_tris * 3);
         self.triangle_entity.reserve(total_tris);
+        self.triangle_material.reserve(total_tris);
         self.entity_names.reserve(model.elements.len());
         self.instances.reserve(model.elements.len() * 16);
         self.instance_mesh.reserve(model.elements.len());
 
         for el in &model.elements {
             if el.mesh.bounds().is_none() || el.mesh.triangles.is_empty() {
+                continue;
+            }
+            if !self.is_element_visible(doc, el.id, &el.kind) {
                 continue;
             }
             let ent_idx = self.entity_names.len() as u32;
@@ -445,7 +612,7 @@ impl Model {
             ]);
             self.instance_mesh.push(ent_idx);
 
-            for tri in &el.mesh.triangles {
+            for (ti, tri) in el.mesh.triangles.iter().enumerate() {
                 let a = el.mesh.positions[tri[0] as usize];
                 let b = el.mesh.positions[tri[1] as usize];
                 let c = el.mesh.positions[tri[2] as usize];
@@ -472,7 +639,26 @@ impl Model {
                 }
                 self.indices.extend_from_slice(&[base, base + 1, base + 2]);
                 self.triangle_entity.push(ent_idx);
+                let raw_mat = el.mesh.material_ids.get(ti).copied().unwrap_or(0);
+                self.triangle_material.push(if raw_mat < n_mats { raw_mat } else { 0 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visibility_mask_parsing_and_rejection() {
+        assert_eq!(VisibilityMask::parse("{}").unwrap(), VisibilityMask::default());
+        let m = VisibilityMask::parse(r#"{"disciplines":["struct"],"hideKinds":["Opening"],"hideLevels":["L2"]}"#).unwrap();
+        assert_eq!(m.disciplines.as_ref().unwrap().iter().cloned().collect::<Vec<_>>(), vec!["struct"]);
+        assert!(m.hide_kinds.contains("Opening"));
+        assert!(m.hide_levels.contains("L2"));
+        assert!(VisibilityMask::parse("{not json").is_err());
+        assert!(VisibilityMask::parse("[]").is_err());
+        assert!(VisibilityMask::parse(r#"{"hideKinds":123}"#).is_err());
     }
 }
