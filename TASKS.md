@@ -415,7 +415,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
 
 ## M7 Rendering and WebAssembly
 
-- [ ] T7.1: bim-wasm: WebAssembly build with zero-copy typed-array views
+- [x] T7.1: bim-wasm: WebAssembly build with zero-copy typed-array views
   - Files: Cargo.toml, Cargo.lock, crates/bim-wasm/, packages/bim-wasm/
   - Opens: T3.1, T4.2
   - Needs: .oracles/node/node_modules
