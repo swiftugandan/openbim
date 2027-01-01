@@ -12,6 +12,7 @@ export class StatusBarPanel {
   private readonly hintEl: HTMLSpanElement;
   private readonly cursorEl: HTMLSpanElement;
   private readonly errorEl: HTMLSpanElement;
+  private readonly measureInput: HTMLInputElement;
 
   private backend = "init";
   private fps = 0;
@@ -20,7 +21,14 @@ export class StatusBarPanel {
   private windowStart = 0;
   private disposed = false;
 
-  constructor(store: StudioStore) {
+  constructor(
+    store: StudioStore,
+    measureHandlers?: {
+      onInput: (text: string) => void;
+      onSubmit: () => void;
+      onCancel: () => void;
+    },
+  ) {
     this.store = store;
 
     const footer = document.createElement("footer");
@@ -62,12 +70,54 @@ export class StatusBarPanel {
     this.errorEl.setAttribute("role", "alert");
     this.errorEl.hidden = true;
 
+    const right = document.createElement("div");
+    right.className = "status-group status-right";
+
+    const measureWrap = document.createElement("div");
+    measureWrap.className = "measurements-wrap";
+    const measureLabel = document.createElement("label");
+    measureLabel.className = "measurements-label";
+    measureLabel.htmlFor = "studio-measurements";
+    measureLabel.textContent = "Measure";
+    this.measureInput = document.createElement("input");
+    this.measureInput.id = "studio-measurements";
+    this.measureInput.type = "text";
+    this.measureInput.className = "measurements-input";
+    this.measureInput.dataset.testid = "measurements";
+    this.measureInput.setAttribute("aria-label", "Measurements");
+    this.measureInput.placeholder = "mm";
+    this.measureInput.autocomplete = "off";
+    this.measureInput.spellcheck = false;
+    this.measureInput.addEventListener("input", () => {
+      measureHandlers?.onInput(this.measureInput.value);
+    });
+    this.measureInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        measureHandlers?.onSubmit();
+        this.measureInput.blur();
+      } else if (ev.key === "Escape") {
+        ev.preventDefault();
+        this.measureInput.blur();
+        measureHandlers?.onCancel();
+      }
+    });
+    measureWrap.append(measureLabel, this.measureInput);
+
     this.cursorEl = document.createElement("span");
     this.cursorEl.className = "status-coords";
     this.cursorEl.textContent = "x 0.00 m  y 0.00 m";
 
-    footer.append(left, this.hintEl, this.errorEl, this.cursorEl);
+    right.append(measureWrap, this.cursorEl);
+
+    footer.append(left, this.hintEl, this.errorEl, right);
     this.element = footer;
+  }
+
+  setMeasurements(text: string): void {
+    if (this.measureInput.value !== text) {
+      this.measureInput.value = text;
+    }
   }
 
   setBackend(backend: string): void {

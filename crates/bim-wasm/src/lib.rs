@@ -5,15 +5,17 @@
 //! memory. Views remain valid until the next successful `apply`; callers re-fetch after
 //! `generation()` changes.
 
+mod infer;
 mod ops;
 
 use std::collections::HashMap;
 
 use bim_arch::ArchEngine;
-use bim_doc::{EntityId, Value};
+use bim_doc::{EntityId, Op, Value};
 use bim_mep::MepEngine;
 use bim_model::Session;
 use bim_plugin::{EngineContext, Registry};
+use bim_sketch::{InferScene, Measurement};
 use bim_struct::StructEngine;
 use js_sys::{Float32Array, Uint32Array};
 use wasm_bindgen::prelude::*;
@@ -33,6 +35,21 @@ fn trade_registry() -> Registry {
     registry
 }
 
+/// Parses a direct-modelling measurement string via `bim_sketch::parse_measurement` (`spec/sketch.md`).
+#[wasm_bindgen(js_name = parseMeasurement)]
+pub fn parse_measurement(text: &str, default_unit: &str, angle: bool) -> Result<String, JsValue> {
+    let parsed = bim_sketch::parse_measurement(text, default_unit, angle)
+        .map_err(|e| js_err(e.to_string()))?;
+    let val = match parsed {
+        Measurement::Length(v) => serde_json::json!({ "kind": "length", "value": v }),
+        Measurement::Lengths(a, b) => serde_json::json!({ "kind": "lengths", "a": a, "b": b }),
+        Measurement::Angle(v) => serde_json::json!({ "kind": "angle", "value": v }),
+        Measurement::Array(n) => serde_json::json!({ "kind": "array", "count": n }),
+        Measurement::Divide(n) => serde_json::json!({ "kind": "divide", "count": n }),
+    };
+    serde_json::to_string(&val).map_err(|e| js_err(format!("JSON serialization failed: {e}")))
+}
+
 /// WebAssembly BIM document, incremental geometry compiler, trade solver, and drawing exporter.
 #[wasm_bindgen]
 pub struct Model {
@@ -46,6 +63,7 @@ pub struct Model {
     entity_names: Vec<String>,
     instances: Vec<f32>,
     instance_mesh: Vec<u32>,
+    infer_scene: Option<InferScene>,
 }
 
 #[wasm_bindgen]
@@ -64,6 +82,7 @@ impl Model {
             entity_names: Vec::new(),
             instances: Vec::new(),
             instance_mesh: Vec::new(),
+            infer_scene: None,
         };
         let (doc_ops, names) = ops::validate_and_prepare(model.session.document(), json).map_err(js_err)?;
         model.commit(doc_ops, names, false);
@@ -264,6 +283,104 @@ impl Model {
             _ => unreachable!(),
         }
     }
+
+    /// Applies direct-modelling commands (`spec/sketch.md`) atomically through `bim_sketch::apply`.
+    pub fn sketch(&mut self, json: &str) -> Result<(), JsValue> {
+        let outcome = bim_sketch::apply(self.session.document(), json)
+            .map_err(|e| js_err(e.to_string()))?;
+        self.commit(outcome.ops, outcome.names.into_iter().collect(), true);
+        Ok(())
+    }
+
+    /// Dry-runs direct-modelling commands and returns the resulting JSON ops (`spec/cli.md`) without
+    /// mutating the model, so the Studio can feed them through undo/redo and WebSocket sync.
+    #[wasm_bindgen(js_name = planSketch)]
+    pub fn plan_sketch(&self, json: &str) -> Result<String, JsValue> {
+        let outcome = bim_sketch::apply(self.session.document(), json)
+            .map_err(|e| js_err(e.to_string()))?;
+        let name_for = |id: EntityId| -> String {
+            outcome
+                .names
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| self.name_of(id))
+        };
+        let mut out_ops: Vec<serde_json::Value> = Vec::new();
+        let mut created_idx: HashMap<EntityId, usize> = HashMap::new();
+        for op in outcome.ops {
+            match op {
+                Op::Create { id, kind } => {
+                    let idx = out_ops.len();
+                    created_idx.insert(id, idx);
+                    out_ops.push(serde_json::json!({
+                        "op": "create",
+                        "id": name_for(id),
+                        "kind": kind,
+                        "props": serde_json::Map::new(),
+                    }));
+                }
+                Op::Set { id, key, value } => {
+                    if key.starts_with('_') {
+                        continue;
+                    }
+                    let json_val = doc_value_to_json(&value, &name_for);
+                    if let Some(&idx) = created_idx.get(&id) {
+                        if let Some(props) = out_ops[idx]
+                            .as_object_mut()
+                            .and_then(|o| o.get_mut("props"))
+                            .and_then(|p| p.as_object_mut())
+                        {
+                            props.insert(key, json_val);
+                            continue;
+                        }
+                    }
+                    out_ops.push(serde_json::json!({
+                        "op": "set",
+                        "id": name_for(id),
+                        "key": key,
+                        "value": json_val,
+                    }));
+                }
+                Op::Delete { id } => {
+                    created_idx.remove(&id);
+                    out_ops.push(serde_json::json!({
+                        "op": "delete",
+                        "id": name_for(id),
+                    }));
+                }
+            }
+        }
+        let doc = serde_json::json!({
+            "schema": 1,
+            "ops": out_ops,
+        });
+        serde_json::to_string(&doc).map_err(|e| js_err(format!("JSON serialization failed: {e}")))
+    }
+
+    /// Runs the `bim_sketch::infer` inference query against the model's world-space edges, faces,
+    /// and guides, caching the spatial BVH index across queries until the next mutation.
+    pub fn infer(&mut self, json: &str) -> Result<String, JsValue> {
+        let (query, level_elevation) = infer::parse_query(json).map_err(js_err)?;
+        if self.infer_scene.is_none() {
+            self.infer_scene = Some(infer::build_scene(self.session.document(), &self.names));
+        }
+        let scene = self.infer_scene.as_ref().expect("infer scene populated");
+        let inf = scene.infer(&query).map_err(|e| js_err(e.to_string()))?;
+        let adjusted = infer::apply_level_elevation(inf, &query, level_elevation);
+        Ok(adjusted.to_json())
+    }
+}
+
+fn doc_value_to_json(value: &Value, name_for: &impl Fn(EntityId) -> String) -> serde_json::Value {
+    match value {
+        Value::Num(x) => serde_json::json!(if *x == 0.0 { 0.0 } else { *x }),
+        Value::Text(s) => serde_json::Value::String(s.clone()),
+        Value::Bool(b) => serde_json::Value::Bool(*b),
+        Value::Ref(id) => serde_json::json!({ "ref": name_for(*id) }),
+        Value::List(items) => serde_json::Value::Array(
+            items.iter().map(|v| doc_value_to_json(v, name_for)).collect(),
+        ),
+    }
 }
 
 impl Model {
@@ -282,7 +399,7 @@ impl Model {
             .unwrap_or_else(|| id.to_ulid_string())
     }
 
-    fn commit(&mut self, doc_ops: Vec<bim_doc::Op>, names: Vec<(EntityId, String)>, bump: bool) {
+    fn commit(&mut self, doc_ops: Vec<Op>, names: Vec<(EntityId, String)>, bump: bool) {
         self.session.apply(doc_ops);
         for (id, name) in names {
             self.names.entry(id).or_insert(name);
@@ -290,6 +407,7 @@ impl Model {
         if bump {
             self.generation = self.generation.wrapping_add(1);
         }
+        self.infer_scene = None;
         self.rebuild_buffers();
     }
 

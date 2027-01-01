@@ -1,6 +1,8 @@
 import { type Viewport, createViewport } from "web-viewport";
 import type { StudioStore } from "../state/store";
 import type { ModelBounds, SectionBoxState } from "../state/types";
+import { type DirectModelCallbacks, DirectModelController, isDirectModelTool } from "../tools/directModel";
+import { add3, cameraBasis, dot3, normalize3, scale3, sub3 } from "../tools/sketchMath";
 
 interface Camera {
   eye: [number, number, number];
@@ -10,40 +12,14 @@ interface Camera {
 
 function initialCamera(): Camera {
   return {
-    eye: [10, -10, 8],
-    target: [0, 0, 1.5],
+    eye: [10, -10, 14],
+    target: [0, 0, 1.0],
     fov: 0.8,
   };
 }
 
-function sub3(a: readonly [number, number, number], b: readonly [number, number, number]): [number, number, number] {
-  return [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-}
-
-function add3(a: readonly [number, number, number], b: readonly [number, number, number]): [number, number, number] {
-  return [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
-}
-
-function scale3(a: readonly [number, number, number], s: number): [number, number, number] {
-  return [a[0] * s, a[1] * s, a[2] * s];
-}
-
-function cross3(a: readonly [number, number, number], b: readonly [number, number, number]): [number, number, number] {
-  return [
-    a[1] * b[2] - a[2] * b[1],
-    a[2] * b[0] - a[0] * b[2],
-    a[0] * b[1] - a[1] * b[0],
-  ];
-}
-
-function normalize3(a: readonly [number, number, number]): [number, number, number] {
-  const len = Math.hypot(a[0], a[1], a[2]);
-  if (len < 1e-12) return [0, 0, 1];
-  return [a[0] / len, a[1] / len, a[2] / len];
-}
-
 function roundCam(n: number): number {
-  return Math.round(n * 10000) / 10000;
+  return Math.round(n * 1e6) / 1e6;
 }
 
 function serializeSectionBox(box: SectionBoxState): string {
@@ -54,6 +30,7 @@ function serializeSectionBox(box: SectionBoxState): string {
 export class Viewport3DController {
   readonly canvas: HTMLCanvasElement;
   private readonly store: StudioStore;
+  private readonly directModel: DirectModelController;
   private viewport: Viewport | null = null;
   private camera: Camera = initialCamera();
   private lastSectionKey = "null";
@@ -68,10 +45,28 @@ export class Viewport3DController {
   private dragLastY = 0;
   private dragMoved = false;
   private dragMode: "orbit" | "pan" = "orbit";
+  private directPointerId: number | null = null;
 
-  constructor(canvas: HTMLCanvasElement, store: StudioStore) {
+  constructor(
+    canvas: HTMLCanvasElement,
+    overlayCanvas: HTMLCanvasElement,
+    store: StudioStore,
+    callbacks: Pick<DirectModelCallbacks, "onTipChange" | "onMeasurementsChange">,
+  ) {
     this.canvas = canvas;
     this.store = store;
+    this.directModel = new DirectModelController(overlayCanvas, store, {
+      getCamera: () => this.camera,
+      getViewportSize: () => {
+        const rect = this.canvas.getBoundingClientRect();
+        return {
+          width: rect.width > 0 ? rect.width : this.canvas.clientWidth || 640,
+          height: rect.height > 0 ? rect.height : this.canvas.clientHeight || 480,
+        };
+      },
+      onTipChange: callbacks.onTipChange,
+      onMeasurementsChange: callbacks.onMeasurementsChange,
+    });
     this.syncCameraAttr();
   }
 
@@ -107,30 +102,93 @@ export class Viewport3DController {
     this.applyCamera();
   }
 
-  zoomExtents(bounds: ModelBounds | null): void {
+  cancelActiveTool(): void {
+    this.directModel.cancel();
+  }
+
+  handleDirectModelKeyDown(ev: KeyboardEvent): boolean {
+    return this.directModel.handleKeyDown(ev);
+  }
+
+  handleModifierKeyDown(ev: KeyboardEvent): void {
+    this.directModel.onModifierKeyDown(ev);
+  }
+
+  handleModifierKeyUp(ev: KeyboardEvent): void {
+    this.directModel.onModifierKeyUp(ev);
+  }
+
+  setMeasurementsText(text: string): void {
+    this.directModel.setMeasurementsFromInput(text);
+  }
+
+  submitMeasurements(): void {
+    this.directModel.submitMeasurementsFromInput();
+  }
+
+  zoomExtents(bounds: ModelBounds | null, extraPoints?: readonly (readonly [number, number, number])[]): void {
     if (!bounds) {
       this.camera = initialCamera();
       this.applyCamera();
       return;
     }
-    const cx = (bounds.min[0] + bounds.max[0]) * 0.5;
-    const cy = (bounds.min[1] + bounds.max[1]) * 0.5;
-    const cz = (bounds.min[2] + bounds.max[2]) * 0.5;
-    const sx = bounds.max[0] - bounds.min[0];
-    const sy = bounds.max[1] - bounds.min[1];
-    const sz = bounds.max[2] - bounds.min[2];
-    const radius = Math.max(2, Math.hypot(sx, sy, sz) * 0.5);
-    const dist = (radius / Math.sin(this.camera.fov * 0.5)) * 1.15;
-    const dir = normalize3(sub3(this.camera.eye, this.camera.target));
-    const target: [number, number, number] = [cx, cy, cz];
-    const eye = add3(target, scale3(dir, dist));
-    this.setCamera(eye, target, this.camera.fov);
+    const target: [number, number, number] = [
+      (bounds.min[0] + bounds.max[0]) * 0.5,
+      (bounds.min[1] + bounds.max[1]) * 0.5,
+      (bounds.min[2] + bounds.max[2]) * 0.5,
+    ];
+    const viewDir = normalize3(sub3(this.camera.eye, this.camera.target)) ?? [0.6, -0.6, 0.5];
+    const rect = this.canvas.getBoundingClientRect();
+    const w = rect.width > 0 ? rect.width : this.canvas.clientWidth || 640;
+    const h = rect.height > 0 ? rect.height : this.canvas.clientHeight || 480;
+    const probeEye = add3(target, scale3(viewDir, 10));
+    const basis = cameraBasis({ eye: probeEye, target, fov: this.camera.fov }, w, h);
+
+    const pts: readonly (readonly [number, number, number])[] =
+      extraPoints && extraPoints.length > 0
+        ? extraPoints
+        : [
+            [bounds.min[0], bounds.min[1], bounds.min[2]],
+            [bounds.max[0], bounds.min[1], bounds.min[2]],
+            [bounds.min[0], bounds.max[1], bounds.min[2]],
+            [bounds.max[0], bounds.max[1], bounds.min[2]],
+            [bounds.min[0], bounds.min[1], bounds.max[2]],
+            [bounds.max[0], bounds.min[1], bounds.max[2]],
+            [bounds.min[0], bounds.max[1], bounds.max[2]],
+            [bounds.max[0], bounds.max[1], bounds.max[2]],
+          ];
+
+    if (!basis) {
+      const sx = bounds.max[0] - bounds.min[0];
+      const sy = bounds.max[1] - bounds.min[1];
+      const sz = bounds.max[2] - bounds.min[2];
+      const radius = Math.max(1, Math.hypot(sx, sy, sz) * 0.5);
+      const dist = (radius / Math.sin(this.camera.fov * 0.5)) * 1.25;
+      this.setCamera(add3(target, scale3(viewDir, dist)), target, this.camera.fov);
+      return;
+    }
+
+    const tanV = basis.tanHalfFov;
+    const tanH = tanV * (w / h);
+    const fill = 0.90;
+    let dist = 1.0;
+    for (const p of pts) {
+      const d = sub3(p, target);
+      const px = Math.abs(dot3(d, basis.r));
+      const py = Math.abs(dot3(d, basis.u));
+      const pz = dot3(d, basis.f);
+      const need = Math.max(px / (fill * tanH) - pz, py / (fill * tanV) - pz, -pz + 0.5);
+      if (need > dist) dist = need;
+    }
+    this.setCamera(add3(target, scale3(viewDir, dist)), target, this.camera.fov);
   }
 
   syncFromStore(): void {
+    this.directModel.syncTool(this.store.getActiveTool());
     if (!this.viewport) return;
     this.syncSectionBox();
     this.viewport.refresh();
+    this.directModel.render();
   }
 
   async runBenchOrbit(): Promise<{ p50: number; p95: number; rafP95: number; frames: number } | null> {
@@ -214,6 +272,7 @@ export class Viewport3DController {
   private applyCamera(): void {
     this.syncCameraAttr();
     this.viewport?.setCamera(this.camera.eye, this.camera.target, this.camera.fov);
+    this.directModel.onCameraChanged();
   }
 
   private syncBackingSize(): boolean {
@@ -223,6 +282,7 @@ export class Viewport3DController {
     const cssH = rect.height > 0 ? rect.height : this.canvas.clientHeight || 480;
     const targetW = Math.max(1, Math.round(cssW * dpr));
     const targetH = Math.max(1, Math.round(cssH * dpr));
+    this.directModel.syncSize();
     if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
       this.canvas.width = targetW;
       this.canvas.height = targetH;
@@ -238,11 +298,16 @@ export class Viewport3DController {
         if (this.syncBackingSize()) {
           this.viewport?.setCamera(this.camera.eye, this.camera.target, this.camera.fov);
         }
+        this.directModel.render();
       });
       this.resizeObserver.observe(this.canvas);
     }
 
     this.canvas.addEventListener("pointerdown", this.onPointerDown);
+    this.canvas.addEventListener("pointermove", this.onCanvasHover);
+    this.canvas.addEventListener("pointerleave", this.onPointerLeave);
+    this.canvas.addEventListener("dblclick", this.onDoubleClick);
+    this.canvas.addEventListener("mousedown", this.onMouseDown);
     window.addEventListener("pointermove", this.onPointerMove);
     window.addEventListener("pointerup", this.onPointerUp);
     window.addEventListener("pointercancel", this.onPointerUp);
@@ -254,16 +319,51 @@ export class Viewport3DController {
     ev.preventDefault();
   };
 
+  private readonly onMouseDown = (ev: MouseEvent): void => {
+    if (ev.button === 1) {
+      ev.preventDefault();
+    }
+  };
+
   private readonly onPointerDown = (ev: PointerEvent): void => {
     if (this.disposed) return;
     if (ev.button !== 0 && ev.button !== 1 && ev.button !== 2) return;
+    if (ev.button === 1) {
+      ev.preventDefault();
+    }
+    const tool = this.store.getActiveTool();
+    if (ev.button === 0 && isDirectModelTool(tool)) {
+      this.directPointerId = ev.pointerId;
+      return;
+    }
     this.activePointerId = ev.pointerId;
     this.dragStartX = ev.clientX;
     this.dragStartY = ev.clientY;
     this.dragLastX = ev.clientX;
     this.dragLastY = ev.clientY;
     this.dragMoved = false;
-    this.dragMode = ev.button === 2 || (ev.shiftKey && (ev.button === 0 || ev.button === 1)) ? "pan" : "orbit";
+    if (ev.button === 2 || (ev.shiftKey && (ev.button === 0 || ev.button === 1)) || (ev.button === 0 && tool === "pan")) {
+      this.dragMode = "pan";
+    } else {
+      this.dragMode = "orbit";
+    }
+  };
+
+  private readonly onCanvasHover = (ev: PointerEvent): void => {
+    if (this.disposed || this.activePointerId !== null) return;
+    const rect = this.canvas.getBoundingClientRect();
+    this.directModel.onPointerMove(ev.clientX - rect.left, ev.clientY - rect.top);
+  };
+
+  private readonly onPointerLeave = (): void => {
+    if (this.disposed) return;
+    this.directModel.onPointerLeave();
+  };
+
+  private readonly onDoubleClick = (ev: MouseEvent): void => {
+    if (this.disposed || ev.button !== 0) return;
+    const rect = this.canvas.getBoundingClientRect();
+    this.directModel.onDoubleClick(ev.clientX - rect.left, ev.clientY - rect.top);
   };
 
   private readonly onPointerMove = (ev: PointerEvent): void => {
@@ -287,7 +387,16 @@ export class Viewport3DController {
   };
 
   private readonly onPointerUp = (ev: PointerEvent): void => {
-    if (this.disposed || this.activePointerId !== ev.pointerId) return;
+    if (this.disposed) return;
+    if (this.directPointerId === ev.pointerId) {
+      this.directPointerId = null;
+      if (ev.button === 0 && isDirectModelTool(this.store.getActiveTool())) {
+        const rect = this.canvas.getBoundingClientRect();
+        this.directModel.onClick(ev.clientX - rect.left, ev.clientY - rect.top);
+      }
+      return;
+    }
+    if (this.activePointerId !== ev.pointerId) return;
     const wasMoved = this.dragMoved;
     const button = ev.button;
     this.activePointerId = null;
@@ -337,10 +446,9 @@ export class Viewport3DController {
   private panBy(dx: number, dy: number): void {
     const offset = sub3(this.camera.eye, this.camera.target);
     const dist = Math.hypot(offset[0], offset[1], offset[2]);
-    const forward = normalize3(scale3(offset, -1));
-    const upHint: [number, number, number] = Math.abs(forward[2]) > 0.99 ? [0, 1, 0] : [0, 0, 1];
-    const right = normalize3(cross3(forward, upHint));
-    const up = normalize3(cross3(right, forward));
+    const basis = cameraBasis(this.camera, 100, 100);
+    const right: readonly [number, number, number] = basis ? basis.r : [1, 0, 0];
+    const up: readonly [number, number, number] = basis ? basis.u : [0, 0, 1];
     const rect = this.canvas.getBoundingClientRect();
     const viewH = Math.max(1, rect.height || this.canvas.height);
     const worldPerPx = (2 * dist * Math.tan(this.camera.fov * 0.5)) / viewH;
@@ -354,6 +462,10 @@ export class Viewport3DController {
     this.disposed = true;
     this.resizeObserver?.disconnect();
     this.canvas.removeEventListener("pointerdown", this.onPointerDown);
+    this.canvas.removeEventListener("pointermove", this.onCanvasHover);
+    this.canvas.removeEventListener("pointerleave", this.onPointerLeave);
+    this.canvas.removeEventListener("dblclick", this.onDoubleClick);
+    this.canvas.removeEventListener("mousedown", this.onMouseDown);
     window.removeEventListener("pointermove", this.onPointerMove);
     window.removeEventListener("pointerup", this.onPointerUp);
     window.removeEventListener("pointercancel", this.onPointerUp);

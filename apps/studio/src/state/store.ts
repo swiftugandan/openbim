@@ -1,4 +1,5 @@
 import type { Model as WasmModel } from "bim-wasm";
+import { collectPlacedShapeVertices } from "../tools/sketchMath";
 import { loadPersistedState, savePersistedState } from "./idb";
 import {
   type Catalog,
@@ -333,6 +334,67 @@ export class StudioStore {
     return computeBounds(this.entities);
   }
 
+  getShapeExtentsPoints(): [number, number, number][] {
+    const out: [number, number, number][] = [];
+    const bounds = computeBounds(this.entities);
+    if (bounds) {
+      let hasNonShape = false;
+      for (const e of this.entities.values()) {
+        if (
+          e.kind === "Wall" ||
+          e.kind === "Slab" ||
+          e.kind === "Roof" ||
+          e.kind === "Furniture" ||
+          e.kind === "Column" ||
+          e.kind === "Beam" ||
+          e.kind === "Stair"
+        ) {
+          hasNonShape = true;
+          break;
+        }
+      }
+      if (!hasNonShape) {
+        const verts = collectPlacedShapeVertices(this.entities);
+        if (verts.length > 0 && verts.length <= 20_000) {
+          return verts;
+        }
+      }
+      const [lo, hi] = [bounds.min, bounds.max];
+      for (const x of [lo[0], hi[0]]) {
+        for (const y of [lo[1], hi[1]]) {
+          for (const z of [lo[2], hi[2]]) {
+            out.push([x, y, z]);
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  setLastError(message: string | null): void {
+    if (this.lastError === message) return;
+    this.lastError = message;
+    this.emit();
+  }
+
+  allocateShapeId(): string {
+    return this.allocateId("SH");
+  }
+
+  commitSketch(label: string, commands: readonly Record<string, unknown>[]): boolean {
+    if (commands.length === 0) return true;
+    const model = this.getModel();
+    try {
+      const raw = model.planSketch(JSON.stringify({ schema: 1, commands }));
+      const planned = JSON.parse(raw) as { schema: 1; ops: DocOp[] };
+      return this.commit(label, planned.ops);
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : String(err);
+      this.emit();
+      return false;
+    }
+  }
+
   getElementCount(): number {
     let count = 0;
     for (const entity of this.entities.values()) {
@@ -343,7 +405,9 @@ export class StudioStore {
         entity.kind === "Column" ||
         entity.kind === "Beam" ||
         entity.kind === "Roof" ||
-        entity.kind === "Furniture"
+        entity.kind === "Furniture" ||
+        entity.kind === "Shape" ||
+        entity.kind === "ComponentInstance"
       ) {
         count++;
       }

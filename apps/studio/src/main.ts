@@ -43,13 +43,26 @@ async function bootstrap(): Promise<void> {
   const shell = document.createElement("div");
   shell.className = "studio-shell";
 
-  const toolbar = new ToolbarPanel(store);
+  let viewport3D!: Viewport3DController;
+  const doZoomExtents = (): void => {
+    viewport3D.zoomExtents(store.getModelBounds(), store.getShapeExtentsPoints());
+  };
+
+  const toolbar = new ToolbarPanel(store, doZoomExtents);
   const propsPanel = new PropsPanel(store);
   const catalogPanel = new CatalogPanel(store);
   const issuesPanel = new IssuesPanel(store);
   const validatePanel = new ValidatePanel(store);
   const historyPanel = new HistoryPanel(store);
-  const statusBar = new StatusBarPanel(store);
+  const statusBar = new StatusBarPanel(store, {
+    onInput: (text) => viewport3D.setMeasurementsText(text),
+    onSubmit: () => viewport3D.submitMeasurements(),
+    onCancel: () => {
+      viewport3D.cancelActiveTool();
+      if (store.getActiveTool() !== "select") store.setTool("select");
+      store.clearError();
+    },
+  });
 
   const workspace = document.createElement("main");
   workspace.className = "studio-workspace";
@@ -66,7 +79,12 @@ async function bootstrap(): Promise<void> {
   const title3D = document.createElement("h2");
   title3D.className = "pane-title";
   title3D.textContent = "3D View";
-  title3DGroup.appendChild(title3D);
+  const inferenceTip = document.createElement("span");
+  inferenceTip.className = "inference-tip";
+  inferenceTip.dataset.testid = "inference-tip";
+  inferenceTip.setAttribute("aria-live", "polite");
+  inferenceTip.textContent = "";
+  title3DGroup.append(title3D, inferenceTip);
 
   const actions3D = document.createElement("div");
   actions3D.className = "pane-actions";
@@ -86,7 +104,12 @@ async function bootstrap(): Promise<void> {
   canvas3D.tabIndex = 0;
   canvas3D.setAttribute("role", "img");
   canvas3D.setAttribute("aria-label", "3D model viewport");
-  host3D.appendChild(canvas3D);
+
+  const overlay3D = document.createElement("canvas");
+  overlay3D.className = "viewport-overlay";
+  overlay3D.setAttribute("aria-hidden", "true");
+
+  host3D.append(canvas3D, overlay3D);
   pane3D.append(bar3D, host3D);
 
   // ------------------------------------------------------------------ 2D Plan / Sheet pane
@@ -166,12 +189,19 @@ async function bootstrap(): Promise<void> {
   shell.append(toolbar.element, workspace, statusBar.element);
   root.replaceChildren(shell);
 
-  const viewport3D = new Viewport3DController(canvas3D, store);
+  viewport3D = new Viewport3DController(canvas3D, overlay3D, store, {
+    onTipChange: (tip) => {
+      inferenceTip.textContent = tip;
+    },
+    onMeasurementsChange: (text) => {
+      statusBar.setMeasurements(text);
+    },
+  });
   const sheet2D = new Sheet2DController(canvas2D, svgSheetCanvas, store, (pt) => {
     statusBar.setCursor(pt);
   });
 
-  fitBtn.addEventListener("click", () => viewport3D.zoomExtents(store.getModelBounds()));
+  fitBtn.addEventListener("click", doZoomExtents);
   reset2DBtn.addEventListener("click", () => sheet2D.resetView());
 
   let viewportReady = false;
@@ -231,9 +261,14 @@ async function bootstrap(): Promise<void> {
   }
   maybeStartBench();
 
-  // Keyboard shortcuts (spec/web.md): W wall, S select, Ctrl/Cmd+Z undo, Ctrl/Cmd+Shift+Z redo, Esc cancels tool.
+  // Keyboard shortcuts (spec/web.md):
+  // W wall, S/Space select, L line, R rect, C circle, A arc, P push/pull, Shift+Z zoom extents,
+  // Ctrl/Cmd+Z undo, Ctrl/Cmd+Shift+Z redo, Esc cancels a tool.
   const onKeyDown = (ev: KeyboardEvent): void => {
+    viewport3D.handleModifierKeyDown(ev);
+
     if (ev.key === "Escape") {
+      viewport3D.cancelActiveTool();
       sheet2D.cancelActiveTool();
       if (store.getActiveTool() !== "select") {
         store.setTool("select");
@@ -266,12 +301,40 @@ async function bootstrap(): Promise<void> {
 
     if (mod || ev.altKey) return;
 
-    if (key === "w") {
+    if (ev.shiftKey && key === "z") {
+      ev.preventDefault();
+      doZoomExtents();
+      return;
+    }
+
+    if (viewport3D.handleDirectModelKeyDown(ev)) {
+      return;
+    }
+
+    if (ev.key === " " || ev.code === "Space") {
+      ev.preventDefault();
+      store.setTool("select");
+    } else if (key === "w") {
       ev.preventDefault();
       store.setTool("wall");
     } else if (key === "s") {
       ev.preventDefault();
       store.setTool("select");
+    } else if (key === "l") {
+      ev.preventDefault();
+      store.setTool("line");
+    } else if (key === "r") {
+      ev.preventDefault();
+      store.setTool("rect");
+    } else if (key === "c") {
+      ev.preventDefault();
+      store.setTool("circle");
+    } else if (key === "a") {
+      ev.preventDefault();
+      store.setTool("arc");
+    } else if (key === "p") {
+      ev.preventDefault();
+      store.setTool("pushpull");
     } else if (key === "enter" && store.getActiveTool() === "slab") {
       ev.preventDefault();
       sheet2D.finishSlabTool();
@@ -284,10 +347,16 @@ async function bootstrap(): Promise<void> {
     }
   };
 
+  const onKeyUp = (ev: KeyboardEvent): void => {
+    viewport3D.handleModifierKeyUp(ev);
+  };
+
   window.addEventListener("keydown", onKeyDown);
+  window.addEventListener("keyup", onKeyUp);
 
   window.addEventListener("beforeunload", () => {
     window.removeEventListener("keydown", onKeyDown);
+    window.removeEventListener("keyup", onKeyUp);
     syncClient?.dispose();
     statusBar.dispose();
     viewport3D.dispose();

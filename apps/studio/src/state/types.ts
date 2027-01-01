@@ -18,7 +18,46 @@ export interface Entity {
   readonly props: Record<string, Value>;
 }
 
-export type ToolId = "select" | "wall" | "slab" | "door" | "furniture" | "section-box";
+export type ToolId =
+  | "select"
+  | "wall"
+  | "slab"
+  | "door"
+  | "furniture"
+  | "section-box"
+  | "line"
+  | "rect"
+  | "circle"
+  | "arc"
+  | "pushpull"
+  | "orbit"
+  | "pan";
+
+export type InferKind =
+  | "endpoint"
+  | "midpoint"
+  | "intersection"
+  | "on_edge"
+  | "guide"
+  | "axis_x"
+  | "axis_y"
+  | "axis_z"
+  | "parallel"
+  | "perpendicular"
+  | "on_face"
+  | "ground"
+  | "none";
+
+export type InferRef =
+  | { readonly entity: string; readonly index: number }
+  | { readonly entity: string; readonly id: number }
+  | { readonly entity: string };
+
+export interface InferResult {
+  readonly point: readonly [number, number, number] | null;
+  readonly kind: InferKind;
+  readonly ref: InferRef | null;
+}
 
 export type ViewMode2D = "plan" | "sheet";
 

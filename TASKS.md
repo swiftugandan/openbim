@@ -495,7 +495,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Verification: bash judges/T8.5.sh
   - Spec: The Studio imports a `catalog.json` (spec/catalogs.md) through `catalog-import`, lists products by category in `catalog-products` (one `product-<catalog>:<sku>` item each, showing name and manufacturer), places the selected furniture product with `tool-furniture` by clicking in the plan, and `assign-product` applies the selected product to the selected element by category: door or window to an Opening's `product`; wall finish to both faces of a Wall; floor finish to a Slab's `finish_top`; ceiling finish to `finish_bottom`; roof covering to a Roof's `covering`. Placing or assigning creates the Product entity exactly as `bim catalog use` would. `props-panel` shows effective props. Zero serious/critical axe-core violations with the catalogue panel open.
 
-- [ ] T8.6: Studio direct modelling I: drawing tools, push/pull, inference feedback, measurements box
+- [x] T8.6: Studio direct modelling I: drawing tools, push/pull, inference feedback, measurements box
   - Files: Cargo.lock, package-lock.json, apps/studio/, packages/web-viewport/, crates/bim-wasm/, packages/bim-wasm/
   - Opens: T8.4, T2.12
   - Verification: bash judges/T8.6.sh

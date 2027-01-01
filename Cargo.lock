@@ -347,6 +347,7 @@ dependencies = [
  "bim-model",
  "bim-plugin",
  "bim-schema",
+ "bim-sketch",
  "bim-struct",
  "js-sys",
  "serde",

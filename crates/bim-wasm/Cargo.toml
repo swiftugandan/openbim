@@ -18,6 +18,7 @@ bim-mep = { path = "../engines/mep" }
 bim-model = { path = "../bim-model" }
 bim-plugin = { path = "../bim-plugin" }
 bim-schema = { path = "../bim-schema" }
+bim-sketch = { path = "../bim-sketch" }
 bim-struct = { path = "../engines/structural", features = ["engine"] }
 js-sys = "=0.3.107"
 serde = "=1.0.229"

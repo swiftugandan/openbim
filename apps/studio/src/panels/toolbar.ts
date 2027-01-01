@@ -15,6 +15,20 @@ function toolIconSvg(id: string): string {
       return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 16V4h9v12M4 16h12M10 10.5h.01" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
     case "furniture":
       return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 10V7.5A2 2 0 016 5.5h8a2 2 0 012 2V10M2.5 10h15v4.5h-15V10zM4.5 14.5v2M15.5 14.5v2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    case "line":
+      return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 16L16 4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="4" cy="16" r="1.6" fill="currentColor"/><circle cx="16" cy="4" r="1.6" fill="currentColor"/></svg>';
+    case "rect":
+      return '<svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3.5" y="4.5" width="13" height="11" rx="0.8" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>';
+    case "circle":
+      return '<svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="6.5" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>';
+    case "arc":
+      return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 14A7.5 7.5 0 0116 14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="4" cy="14" r="1.4" fill="currentColor"/><circle cx="16" cy="14" r="1.4" fill="currentColor"/></svg>';
+    case "pushpull":
+      return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 13l7-4 7 4-7 4-7-4z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M10 11V3m0 0l-3 3m3-3l3 3" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    case "orbit":
+      return '<svg viewBox="0 0 20 20" aria-hidden="true"><ellipse cx="10" cy="10" rx="7" ry="3.6" fill="none" stroke="currentColor" stroke-width="1.4"/><ellipse cx="10" cy="10" rx="3.6" ry="7" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>';
+    case "pan":
+      return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5v15M2.5 10h15M10 2.5L7.8 4.7M10 2.5l2.2 2.2M10 17.5l-2.2-2.2M10 17.5l2.2-2.2M2.5 10l2.2-2.2M2.5 10l2.2 2.2M17.5 10l-2.2-2.2M17.5 10l-2.2 2.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
     case "section-box":
       return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5L16.5 6v8L10 17.5 3.5 14V6L10 2.5zM3.5 6L10 9.5 16.5 6M10 9.5v8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M2.5 10h15" stroke="currentColor" stroke-width="1.4" stroke-dasharray="2 2"/></svg>';
     default:
@@ -26,12 +40,13 @@ export class ToolbarPanel {
   readonly element: HTMLElement;
   private readonly store: StudioStore;
   private readonly toolButtons = new Map<string, HTMLButtonElement>();
+  private readonly zoomExtentsBtn: HTMLButtonElement;
   private readonly undoBtn: HTMLButtonElement;
   private readonly redoBtn: HTMLButtonElement;
   private readonly levelSelect: HTMLSelectElement;
   private readonly presencePanel: PresencePanel;
 
-  constructor(store: StudioStore) {
+  constructor(store: StudioStore, onZoomExtents: () => void) {
     this.store = store;
 
     const header = document.createElement("header");
@@ -67,6 +82,19 @@ export class ToolbarPanel {
       toolbar.appendChild(btn);
       this.toolButtons.set(def.id, btn);
     }
+
+    this.zoomExtentsBtn = document.createElement("button");
+    this.zoomExtentsBtn.type = "button";
+    this.zoomExtentsBtn.className = "tool-btn";
+    this.zoomExtentsBtn.dataset.testid = "zoom-extents";
+    this.zoomExtentsBtn.setAttribute("aria-label", "Zoom extents");
+    this.zoomExtentsBtn.setAttribute("aria-keyshortcuts", "Shift+Z");
+    this.zoomExtentsBtn.title = "Zoom Extents (Shift+Z)";
+    this.zoomExtentsBtn.innerHTML =
+      '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 7.5V3h4.5M12.5 3H17v4.5M17 12.5V17h-4.5M7.5 17H3v-4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><rect x="7" y="7" width="6" height="6" fill="none" stroke="currentColor" stroke-width="1.4"/></svg><span class="tool-label">Zoom Extents</span>';
+    this.zoomExtentsBtn.addEventListener("click", onZoomExtents);
+    toolbar.appendChild(this.zoomExtentsBtn);
+
     header.appendChild(toolbar);
 
     const actions = document.createElement("div");
