@@ -442,7 +442,15 @@ canvas:focus-visible {
 .viewport-canvas[data-tool="wall"],
 .viewport-canvas[data-tool="slab"],
 .viewport-canvas[data-tool="door"],
+.viewport-canvas[data-tool="window"],
+.viewport-canvas[data-tool="roof"],
+.viewport-canvas[data-tool="stair"],
+.viewport-canvas[data-tool="column"],
+.viewport-canvas[data-tool="beam"],
 .viewport-canvas[data-tool="furniture"],
+.viewport-canvas[data-tool="space"],
+.viewport-canvas[data-tool="grid"],
+.viewport-canvas[data-tool="dimension"],
 .viewport-canvas[data-tool="line"],
 .viewport-canvas[data-tool="rect"],
 .viewport-canvas[data-tool="circle"],
@@ -1253,6 +1261,115 @@ canvas:focus-visible {
   border-color: var(--danger-border);
 }
 
+/* ---------------------------------------------------------------- Trade Panels (v2) */
+
+.trade-tabs,
+.trade-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 12px 0;
+  min-width: 0;
+}
+
+.trade-body {
+  max-height: 22vh;
+  overflow-x: auto;
+  overflow-y: auto;
+}
+
+.trade-subheading {
+  margin: 8px 0 4px;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-secondary);
+}
+
+.trade-subheading:first-child {
+  margin-top: 0;
+}
+
+.trade-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+  table-layout: fixed;
+}
+
+.trade-table th,
+.trade-table td {
+  padding: 3px 4px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.trade-table th {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-secondary);
+}
+
+.trade-table .num-cell {
+  text-align: right;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.trade-table .mono-cell {
+  font-family: var(--font-mono);
+}
+
+.util-ok {
+  color: var(--ok);
+  font-weight: 600;
+}
+
+.util-mid {
+  color: #b45309;
+  font-weight: 600;
+}
+
+.util-high {
+  color: var(--danger);
+  font-weight: 700;
+}
+
+@media (prefers-color-scheme: dark) {
+  .util-mid {
+    color: #fbbf24;
+  }
+}
+
+.vis-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+.vis-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.vis-check input[type="checkbox"] {
+  margin: 0;
+  width: 13px;
+  height: 13px;
+  cursor: pointer;
+}
+
 /* ---------------------------------------------------------------- Responsive (390 px & narrow) */
 
 @media (max-width: 1080px) {
@@ -1295,11 +1412,11 @@ canvas:focus-visible {
     order: 3;
     width: 100%;
     flex-wrap: wrap;
-    justify-content: space-between;
+    justify-content: flex-start;
   }
 
   .tool-btn {
-    padding: 0 7px;
+    padding: 0 6px;
     gap: 4px;
     font-size: 11px;
   }
@@ -1308,7 +1425,8 @@ canvas:focus-visible {
   .btn-text,
   .level-label,
   .status-hint,
-  .status-count {
+  .status-count,
+  .status-tier {
     display: none;
   }
 
@@ -1325,7 +1443,7 @@ canvas:focus-visible {
   }
 
   .level-select {
-    max-width: 110px;
+    max-width: 96px;
     font-size: 11px;
   }
 

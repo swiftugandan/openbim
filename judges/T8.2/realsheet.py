@@ -43,7 +43,7 @@ with tempfile.TemporaryDirectory() as tmp:
     with open(os.path.join(tmp, "ops.json"), "w") as fh:
         json.dump({"schema": 2, "ops": ops}, fh)
     sheet = {"size": [100, 60], "title": {"project": "T82"},
-             "viewports": [{"view": "plan:L0@1.2", "scale": 20, "x": 5, "y": 5, "w": 90, "h": 50}]}
+             "viewports": [{"view": "plan:L0@1.2", "scale": 20, "x": 5, "y": 20, "w": 90, "h": 35}]}
     with open(os.path.join(tmp, "sheet.json"), "w") as fh:
         json.dump(sheet, fh)
     must("init", d)

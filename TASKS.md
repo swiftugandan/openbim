@@ -654,7 +654,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Upgrade `BIMS` wire protocol to v2 (`SessionMode::OneShot` for CLI `bim sync`; `SessionMode::Live` persistent WebSocket for Studio) with server-pushed `OpsBroadcast` (replacing polling), connection-scoped in-memory `PresenceUpdate` (cleared immediately on disconnect; zero `OpLog` tombstones or `content_hash` changes), and `CatalogManifest`/`CatalogBlob` serving `<dir>/catalogs/`.
   - Details: Updates `judges/T3.3.sh` for v2 header tag (`PROTOCOL_VERSION = 2`). `judges/T14.1.sh` connects two Playwright peers + disconnects one, asserting instant avatar removal, real-time push convergence, automatic catalogue arrival, and untouched `bim log` / `content_hash`.
 
-- [ ] T14.2: Unified Studio UI: `bim-draw` 2D viewport, auto-fit, full parametric authoring & trade panels
+- [x] T14.2: Unified Studio UI: `bim-draw` 2D viewport, auto-fit, full parametric authoring & trade panels
   - Files: crates/bim-wasm/, packages/bim-wasm/, packages/web-viewport/, apps/studio/
   - Opens: T10.3, T11.2, T13.1, T13.4, T14.1
   - Needs: .oracles/node/node_modules/playwright-core, .oracles/node/node_modules/@axe-core/playwright

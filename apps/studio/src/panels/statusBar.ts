@@ -1,5 +1,6 @@
 import type { StudioStore } from "../state/store";
 import type { Point2 } from "../state/types";
+import { formatCoords } from "../state/units";
 import { getToolDef } from "../tools";
 
 export class StatusBarPanel {
@@ -7,6 +8,7 @@ export class StatusBarPanel {
   private readonly store: StudioStore;
   private readonly backendEl: HTMLSpanElement;
   private readonly fpsEl: HTMLSpanElement;
+  private readonly tierEl: HTMLSpanElement;
   private readonly p95El: HTMLSpanElement;
   private readonly countEl: HTMLSpanElement;
   private readonly hintEl: HTMLSpanElement;
@@ -20,6 +22,7 @@ export class StatusBarPanel {
   private frames = 0;
   private windowStart = 0;
   private disposed = false;
+  private lastCursor: Point2 | null = null;
 
   constructor(
     store: StudioStore,
@@ -52,6 +55,10 @@ export class StatusBarPanel {
     this.fpsEl.className = "status-metric";
     this.fpsEl.textContent = "-- fps";
 
+    this.tierEl = document.createElement("span");
+    this.tierEl.className = "status-metric status-tier";
+    this.tierEl.textContent = "realistic";
+
     this.p95El = document.createElement("span");
     this.p95El.className = "status-metric";
     this.p95El.hidden = true;
@@ -60,7 +67,7 @@ export class StatusBarPanel {
     this.countEl.className = "status-metric status-count";
     this.countEl.textContent = "0 elements";
 
-    left.append(backendWrap, this.fpsEl, this.p95El, this.countEl);
+    left.append(backendWrap, this.fpsEl, this.tierEl, this.p95El, this.countEl);
 
     this.hintEl = document.createElement("span");
     this.hintEl.className = "status-hint";
@@ -106,7 +113,7 @@ export class StatusBarPanel {
 
     this.cursorEl = document.createElement("span");
     this.cursorEl.className = "status-coords";
-    this.cursorEl.textContent = "x 0.00 m  y 0.00 m";
+    this.cursorEl.textContent = "x 0 mm  y 0 mm";
 
     right.append(measureWrap, this.cursorEl);
 
@@ -137,16 +144,26 @@ export class StatusBarPanel {
   }
 
   setCursor(point: Point2 | null): void {
+    this.lastCursor = point;
     if (!point) {
       this.cursorEl.textContent = "x —  y —";
       return;
     }
-    this.cursorEl.textContent = `x ${point.x.toFixed(2)} m  y ${point.y.toFixed(2)} m`;
+    this.cursorEl.textContent = formatCoords(point.x, point.y, this.store.getDisplayUnits());
   }
 
   sync(): void {
     const count = this.store.getElementCount();
     this.countEl.textContent = `${count} element${count === 1 ? "" : "s"}`;
+    this.tierEl.textContent = this.store.getRenderStyle();
+    this.measureInput.placeholder = this.store.getDisplayUnits();
+    if (this.lastCursor) {
+      this.cursorEl.textContent = formatCoords(
+        this.lastCursor.x,
+        this.lastCursor.y,
+        this.store.getDisplayUnits(),
+      );
+    }
 
     const def = getToolDef(this.store.getActiveTool());
     this.hintEl.textContent = def.hint;

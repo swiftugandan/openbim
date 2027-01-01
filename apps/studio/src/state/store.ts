@@ -16,16 +16,25 @@ import {
   DEFAULT_MATERIAL_ID,
   DEFAULT_WALL_TYPE_ID,
   applyOpsToMap,
+  buildBeamOps,
+  buildColumnOps,
+  buildDimensionOps,
   buildDoorOps,
   buildFurnitureOps,
+  buildGridOps,
   buildLevelOps,
+  buildRoofOps,
   buildSlabOps,
+  buildSpaceOps,
+  buildStairOps,
   buildWallOps,
+  buildWindowOps,
   cloneEntity,
   computeBounds,
   computeInverseOps,
   defaultMaterialOp,
   defaultProjectOps,
+  defaultStructuralMaterialOp,
   defaultWallTypeOp,
   nextEntityId,
   roundCoord,
@@ -41,18 +50,23 @@ import {
   type ModelBounds,
   type PersistedState,
   type Point2,
+  type RenderStyle,
   type SectionBoxState,
   type SyncStatus,
   type ToolId,
   type ValidationResult,
   type Value,
   type ViewMode2D,
+  type VisibilityMaskState,
   asNum,
   asRef,
   valuesEqual,
 } from "./types";
+import { type DisplayUnits, isDisplayUnits } from "./units";
 
 export type StoreListener = () => void;
+
+export const ALL_DISCIPLINES: readonly string[] = ["arch", "struct", "mep", "site", "annotation"];
 
 export interface WasmModelCtor {
   fromOps(json: string): WasmModel;
@@ -91,6 +105,17 @@ export class StudioStore {
   private catalogs = new Map<string, Catalog>();
   private selectedProductId: string | null = null;
   private catalogError: string | null = null;
+  private displayUnits: DisplayUnits = "mm";
+  private userSetDisplayUnits = false;
+  private renderStyle: RenderStyle = "realistic";
+  private visibility: VisibilityMaskState = {
+    disciplines: [...ALL_DISCIPLINES],
+    hideKinds: [],
+    hideLevels: [],
+  };
+  private structHeatmap = false;
+  private tradeCache = new Map<string, { gen: number; hash: string; data: unknown; error: string | null }>();
+  private onSnapshotLoaded: (() => void) | null = null;
 
   constructor(modelCtor: WasmModelCtor, opts?: { persist?: boolean; deferSeed?: boolean }) {
     this.modelCtor = modelCtor;
@@ -154,7 +179,116 @@ export class StudioStore {
     // Fresh load and reload always start with no selection (spec/web.md).
     this.selection = null;
     this.activeTool = "select";
+    this.syncDisplayUnitsFromSite();
     this.persist();
+  }
+
+  private syncDisplayUnitsFromSite(): void {
+    if (this.userSetDisplayUnits) return;
+    for (const ent of this.entities.values()) {
+      if (ent.kind === "Site" && isDisplayUnits(ent.props.display_units)) {
+        this.displayUnits = ent.props.display_units;
+        return;
+      }
+    }
+  }
+
+  setOnSnapshotLoaded(cb: (() => void) | null): void {
+    this.onSnapshotLoaded = cb;
+  }
+
+  getDisplayUnits(): DisplayUnits {
+    return this.displayUnits;
+  }
+
+  setDisplayUnits(units: DisplayUnits): void {
+    if (this.displayUnits === units) return;
+    this.displayUnits = units;
+    this.userSetDisplayUnits = true;
+    this.emit();
+  }
+
+  getRenderStyle(): RenderStyle {
+    return this.renderStyle;
+  }
+
+  setRenderStyle(style: RenderStyle): void {
+    if (this.renderStyle === style) return;
+    this.renderStyle = style;
+    this.emit();
+  }
+
+  getVisibility(): VisibilityMaskState {
+    return this.visibility;
+  }
+
+  setVisibility(mask: VisibilityMaskState): void {
+    this.visibility = {
+      disciplines: [...mask.disciplines],
+      hideKinds: [...mask.hideKinds],
+      hideLevels: [...mask.hideLevels],
+    };
+    const payload = {
+      disciplines:
+        this.visibility.disciplines.length === ALL_DISCIPLINES.length
+          ? null
+          : this.visibility.disciplines,
+      hideKinds: this.visibility.hideKinds,
+      hideLevels: this.visibility.hideLevels,
+    };
+    try {
+      this.getModel().setVisibility(JSON.stringify(payload));
+    } catch {
+      // Ignore visibility mask errors on uninitialized model.
+    }
+    this.emit();
+  }
+
+  isStructHeatmapEnabled(): boolean {
+    return this.structHeatmap;
+  }
+
+  setStructHeatmap(enabled: boolean): void {
+    if (this.structHeatmap === enabled) return;
+    this.structHeatmap = enabled;
+    this.emit();
+  }
+
+  solveTrade<T = Record<string, unknown>>(trade: "arch" | "struct" | "mep"): { data: T | null; error: string | null } {
+    const model = this.getModel();
+    const gen = model.generation();
+    const hash = model.hash();
+    const cached = this.tradeCache.get(trade);
+    if (cached && cached.gen === gen && cached.hash === hash) {
+      return { data: cached.data as T | null, error: cached.error };
+    }
+    try {
+      const parsed = JSON.parse(model.solve(trade)) as T;
+      this.tradeCache.set(trade, { gen, hash, data: parsed, error: null });
+      return { data: parsed, error: null };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.tradeCache.set(trade, { gen, hash, data: null, error: msg });
+      return { data: null, error: msg };
+    }
+  }
+
+  getStructHeatmapColors(): ReadonlyMap<string, string> {
+    const map = new Map<string, string>();
+    if (!this.structHeatmap) return map;
+    const res = this.solveTrade<{ members?: Array<{ id?: string; utilization?: number }> }>("struct");
+    if (!res.data?.members) return map;
+    for (const m of res.data.members) {
+      if (!m.id || typeof m.utilization !== "number" || !Number.isFinite(m.utilization)) continue;
+      if (m.utilization > 1.0) {
+        map.set(m.id, "#dc2626");
+      } else if (m.utilization >= 0.7) {
+        map.set(m.id, "#d97706");
+      } else {
+        map.set(m.id, "#16a34a");
+      }
+    }
+    return map;
   }
 
   private seedDefault(): void {
@@ -638,7 +772,15 @@ export class StudioStore {
         entity.kind === "Column" ||
         entity.kind === "Beam" ||
         entity.kind === "Roof" ||
+        entity.kind === "RoofPlane" ||
+        entity.kind === "Stair" ||
+        entity.kind === "StairFlight" ||
         entity.kind === "Furniture" ||
+        entity.kind === "Space" ||
+        entity.kind === "Grid" ||
+        entity.kind === "Dimension" ||
+        entity.kind === "Foundation" ||
+        entity.kind === "Segment" ||
         entity.kind === "Shape" ||
         entity.kind === "ComponentInstance"
       ) {
@@ -847,6 +989,144 @@ export class StudioStore {
     const ops = buildDoorOps(id, wall, clickAlongWall, wallLength);
     if (this.commit(`Add Door ${id} in ${wallId}`, ops)) {
       return this.entities.get(id) ?? null;
+    }
+    return null;
+  }
+
+  createWindow(wallId: string, clickAlongWall: number, wallLength: number): Entity | null {
+    const wall = this.entities.get(wallId);
+    if (!wall || wall.kind !== "Wall") return null;
+    const id = this.allocateId("WIN");
+    const ops = buildWindowOps(id, wall, clickAlongWall, wallLength);
+    if (this.commit(`Add Window ${id} in ${wallId}`, ops)) {
+      return this.entities.get(id) ?? null;
+    }
+    return null;
+  }
+
+  createRoof(points: readonly Point2[]): Entity | null {
+    if (points.length < 3) return null;
+    const roofId = this.allocateId("R");
+    const planeId = this.allocateId("RP");
+    const ops = buildRoofOps(roofId, planeId, this.activeLevelId, points);
+    if (this.commit(`Create Roof ${roofId}`, ops)) {
+      return this.entities.get(roofId) ?? null;
+    }
+    return null;
+  }
+
+  private ensureTopLevelFor(baseLevelId: string): { topLevelId: string; ops: DocOp[] } {
+    const levels = this.getLevels();
+    const baseEnt = this.entities.get(baseLevelId);
+    const baseElev = asNum(baseEnt?.props.elevation, 0);
+    const above = levels.find((l) => asNum(l.props.elevation, 0) > baseElev + 0.1);
+    if (above) {
+      return { topLevelId: above.id, ops: [] };
+    }
+    const newId = this.allocateId("L");
+    return {
+      topLevelId: newId,
+      ops: buildLevelOps(newId, roundCoord(baseElev + 3.0)),
+    };
+  }
+
+  private ensureStructuralMaterial(): { materialId: string; ops: DocOp[] } {
+    for (const ent of this.entities.values()) {
+      if (ent.kind === "Material" && typeof ent.props.E === "number" && ent.props.E > 0) {
+        return { materialId: ent.id, ops: [] };
+      }
+    }
+    const id = this.entities.has("MAT_steel") ? this.allocateId("MAT") : "MAT_steel";
+    return { materialId: id, ops: [defaultStructuralMaterialOp(id)] };
+  }
+
+  createStair(start: Point2, directionPt?: Point2): Entity | null {
+    const angle = directionPt
+      ? Math.atan2(directionPt.y - start.y, directionPt.x - start.x)
+      : 0;
+    const { topLevelId, ops: levelOps } = this.ensureTopLevelFor(this.activeLevelId);
+    const stairId = this.allocateId("ST");
+    const flightId = this.allocateId("SF");
+    const ops = [
+      ...levelOps,
+      ...buildStairOps(stairId, flightId, this.activeLevelId, topLevelId, start, angle),
+    ];
+    if (this.commit(`Create Stair ${stairId}`, ops)) {
+      return this.entities.get(stairId) ?? null;
+    }
+    return null;
+  }
+
+  createColumn(pt: Point2): Entity | null {
+    const { topLevelId, ops: levelOps } = this.ensureTopLevelFor(this.activeLevelId);
+    const { materialId, ops: matOps } = this.ensureStructuralMaterial();
+    const id = this.allocateId("COL");
+    const ops = [
+      ...levelOps,
+      ...matOps,
+      ...buildColumnOps(id, this.activeLevelId, topLevelId, pt, materialId),
+    ];
+    if (this.commit(`Create Column ${id}`, ops)) {
+      return this.entities.get(id) ?? null;
+    }
+    return null;
+  }
+
+  createBeam(start: Point2, end: Point2): Entity | null {
+    const len = Math.hypot(end.x - start.x, end.y - start.y);
+    if (len < 0.05) return null;
+    const { materialId, ops: matOps } = this.ensureStructuralMaterial();
+    const id = this.allocateId("BM");
+    const ops = [
+      ...matOps,
+      ...buildBeamOps(id, this.activeLevelId, start, end, materialId),
+    ];
+    if (this.commit(`Create Beam ${id} (${len.toFixed(2)} m)`, ops)) {
+      return this.entities.get(id) ?? null;
+    }
+    return null;
+  }
+
+  createSpace(pt: Point2): Entity | null {
+    let count = 0;
+    for (const ent of this.entities.values()) {
+      if (ent.kind === "Space") count++;
+    }
+    const id = this.allocateId("SP");
+    const name = `Room ${count + 1}`;
+    const ops = buildSpaceOps(id, this.activeLevelId, pt, name);
+    if (this.commit(`Create Space ${name}`, ops)) {
+      return this.entities.get(id) ?? null;
+    }
+    return null;
+  }
+
+  createGrid(start: Point2, end: Point2): Entity | null {
+    const len = Math.hypot(end.x - start.x, end.y - start.y);
+    if (len < 0.05) return null;
+    let count = 0;
+    for (const ent of this.entities.values()) {
+      if (ent.kind === "Grid") count++;
+    }
+    const id = this.allocateId("GR");
+    const label = String.fromCharCode(65 + (count % 26)) + (count >= 26 ? String(Math.floor(count / 26)) : "");
+    const ops = buildGridOps(id, label, start, end);
+    if (this.commit(`Create Grid ${label}`, ops)) {
+      return this.entities.get(id) ?? null;
+    }
+    return null;
+  }
+
+  createDimension(a: Point2, b: Point2): Entity | null {
+    const len = Math.hypot(b.x - a.x, b.y - a.y);
+    if (len < 0.05) return null;
+    const pAId = this.allocateId("PT");
+    const pBId = `${pAId}_b`;
+    const dimId = this.allocateId("DIM");
+    const view = `plan:${this.activeLevelId}@${this.cutHeight}`;
+    const ops = buildDimensionOps(pAId, pBId, dimId, a, b, view);
+    if (this.commit(`Create Dimension ${dimId} (${len.toFixed(2)} m)`, ops)) {
+      return this.entities.get(dimId) ?? null;
     }
     return null;
   }
@@ -1084,10 +1364,12 @@ export class StudioStore {
         this.recomputeSectionBox();
       }
       this.lastError = null;
+      this.syncDisplayUnitsFromSite();
       if (shouldPersist) {
         this.persist();
       }
       this.emit();
+      this.onSnapshotLoaded?.();
       return true;
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : String(err);

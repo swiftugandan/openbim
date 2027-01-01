@@ -448,6 +448,94 @@ impl Model {
         Ok(drawing.to_ir_json())
     }
 
+    /// Returns JSON containing all `Product` entities and loaded catalog metadata (`spec/web.md`).
+    pub fn catalogs(&self) -> Result<String, JsValue> {
+        let doc = self.session.document();
+        let name_for = |id: EntityId| -> String { self.name_of(id) };
+        let mut products: Vec<serde_json::Value> = Vec::new();
+        let mut by_catalog: std::collections::BTreeMap<String, (String, Vec<String>)> =
+            std::collections::BTreeMap::new();
+
+        for entity in doc.entities() {
+            if entity.kind != "Product" {
+                continue;
+            }
+            let id = self.name_of(entity.id);
+            let str_prop = |k: &str| -> String {
+                match entity.props.get(k) {
+                    Some(Value::Text(s)) => s.clone(),
+                    _ => String::new(),
+                }
+            };
+            let catalog = str_prop("catalog");
+            let catalog_version = str_prop("catalog_version");
+            let sku = str_prop("sku");
+            let category = str_prop("category");
+            let name = str_prop("name");
+            let manufacturer = str_prop("manufacturer");
+            let material = match entity.props.get("material") {
+                Some(Value::Ref(mid)) => serde_json::Value::String(self.name_of(*mid)),
+                _ => serde_json::Value::Null,
+            };
+
+            let mut props_map = serde_json::Map::new();
+            for (k, v) in &entity.props {
+                if k.starts_with('_') {
+                    continue;
+                }
+                props_map.insert(k.clone(), doc_value_to_json(v, &name_for));
+            }
+
+            if !catalog.is_empty() {
+                let entry = by_catalog
+                    .entry(catalog.clone())
+                    .or_insert_with(|| (catalog_version.clone(), Vec::new()));
+                if entry.0.is_empty() && !catalog_version.is_empty() {
+                    entry.0 = catalog_version.clone();
+                }
+                entry.1.push(sku.clone());
+            }
+
+            products.push(serde_json::json!({
+                "id": id,
+                "catalog": catalog,
+                "catalog_version": catalog_version,
+                "sku": sku,
+                "category": category,
+                "name": name,
+                "manufacturer": manufacturer,
+                "material": material,
+                "props": props_map,
+            }));
+        }
+
+        products.sort_by(|a, b| {
+            a.get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .cmp(b.get("id").and_then(|v| v.as_str()).unwrap_or(""))
+        });
+
+        let catalogs_meta: Vec<serde_json::Value> = by_catalog
+            .into_iter()
+            .map(|(cat, (ver, mut skus))| {
+                skus.sort();
+                serde_json::json!({
+                    "catalog": cat,
+                    "version": ver,
+                    "count": skus.len(),
+                    "skus": skus,
+                })
+            })
+            .collect();
+
+        let out = serde_json::json!({
+            "catalogs": catalogs_meta,
+            "products": products,
+        });
+        serde_json::to_string(&out).map_err(|e| js_err(format!("JSON serialization failed: {e}")))
+    }
+
     /// Applies direct-modelling commands (`spec/sketch.md`) atomically through `bim_sketch::apply`.
     pub fn sketch(&mut self, json: &str) -> Result<(), JsValue> {
         let outcome = bim_sketch::apply(self.session.document(), json)

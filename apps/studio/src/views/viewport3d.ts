@@ -34,6 +34,8 @@ export class Viewport3DController {
   private viewport: Viewport | null = null;
   private camera: Camera = initialCamera();
   private lastSectionKey = "null";
+  private lastRenderStyle = "realistic";
+  private lastVisibilityKey = "";
   private resizeObserver: ResizeObserver | null = null;
   private disposed = false;
 
@@ -81,6 +83,8 @@ export class Viewport3DController {
     this.viewport = viewport;
     this.applyCamera();
     this.syncSectionBox();
+    this.syncRenderStyle();
+    this.syncVisibility();
     this.bindEvents();
     return viewport.backend;
   }
@@ -187,12 +191,19 @@ export class Viewport3DController {
     this.directModel.syncTool(this.store.getActiveTool());
     if (!this.viewport) return;
     this.syncSectionBox();
+    this.syncRenderStyle();
+    this.syncVisibility();
     this.viewport.refresh();
     this.directModel.render();
   }
 
+  setQuality(mode: "interactive" | "presentation"): void {
+    this.viewport?.setQuality(mode);
+  }
+
   async runBenchOrbit(): Promise<{ p50: number; p95: number; rafP95: number; frames: number } | null> {
     if (!this.viewport || this.disposed) return null;
+    this.viewport.setQuality("interactive");
     const bounds = this.store.getModelBounds();
     if (bounds) {
       // Frame a rich 3/4 view across the loaded model so geometry fills the viewport clearly.
@@ -259,6 +270,27 @@ export class Viewport3DController {
     } else {
       this.viewport.setSectionBox([0, 0, 0], null);
     }
+  }
+
+  private syncRenderStyle(): void {
+    if (!this.viewport) return;
+    const style = this.store.getRenderStyle();
+    if (style === this.lastRenderStyle) return;
+    this.lastRenderStyle = style;
+    this.viewport.setStyle(style);
+  }
+
+  private syncVisibility(): void {
+    if (!this.viewport) return;
+    const vis = this.store.getVisibility();
+    const key = JSON.stringify(vis);
+    if (key === this.lastVisibilityKey) return;
+    this.lastVisibilityKey = key;
+    this.viewport.setVisibility({
+      disciplines: vis.disciplines.length >= 5 ? null : [...vis.disciplines],
+      hideKinds: [...vis.hideKinds],
+      hideLevels: [...vis.hideLevels],
+    });
   }
 
   private syncCameraAttr(): void {
