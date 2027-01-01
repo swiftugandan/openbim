@@ -167,7 +167,7 @@ flows(A, B) :- feeds(A, B).
     "unreach(X, Y)": unreachRows,
     "wall(W)": walls.map((w) => [w]),
     "height(W, H)": walls.map((w) => [w, 2.8]),
-    "hosted(D, W)": [["D1", "W1"]],
+    "hosted(D, W)": [["AL1", "S2"], ["D1", "W1"]],
     "rooms(R, L)": [["L1/1", "L1"]],
     "bounding(W, R)": walls.map((w) => [w, "L1/1"]),
     "flows(A, B)": [["P1", "P2"]],
