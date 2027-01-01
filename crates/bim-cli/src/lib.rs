@@ -77,6 +77,7 @@ pub const USAGE: &str = "usage:
   bim init <dir>
   bim apply <dir> <ops-file>
   bim hash <dir>
+  bim list <dir> [--json]
   bim show <dir> <id> --json
   bim validate <dir> [--standard <pack>] [--json]
   bim commit <dir> -m <msg>
@@ -173,6 +174,7 @@ fn dispatch(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> Resu
         Some("init") => commands::init(operands, out),
         Some("apply") => commands::apply(operands, out),
         Some("hash") => commands::hash(operands, out),
+        Some("list") => commands::list(operands, out),
         Some("show") => commands::show(operands, out),
         Some("validate") => engines::validate(operands, out),
         Some("commit") => commands::commit(operands, out),

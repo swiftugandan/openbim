@@ -284,6 +284,35 @@ fn write_strings<'a>(out: &mut String, items: impl IntoIterator<Item = &'a str>)
     out.push(']');
 }
 
+/// `bim list <dir> [--json]`: lists all live entities in the project.
+/// With `--json`, prints `{"entities":[{"id","kind"},...]}` in deterministic id order;
+/// without `--json`, prints one `<id> <kind>` line per entity.
+pub(crate) fn list(args: &[OsString], out: &mut dyn Write) -> Outcome {
+    let (operands_only, as_json) = split_json_flag(args);
+    let [dir] = operands::<1>(&operands_only, "list <dir> [--json]")?;
+    let project = Project::open(Path::new(dir))?;
+    if as_json {
+        let mut text = String::from("{\"entities\":[");
+        for (i, entity) in project.doc.entities().enumerate() {
+            if i > 0 {
+                text.push(',');
+            }
+            text.push_str("{\"id\":");
+            json::write_str(&mut text, &project.name(entity.id));
+            text.push_str(",\"kind\":");
+            json::write_str(&mut text, &entity.kind);
+            text.push('}');
+        }
+        text.push_str("]}");
+        emit(out, &text)?;
+    } else {
+        for entity in project.doc.entities() {
+            emit(out, &format!("{} {}", project.name(entity.id), entity.kind))?;
+        }
+    }
+    Ok(0)
+}
+
 /// `bim show <dir> <id> [--json]`: prints the live entity named `<id>` (a ULID or a seed) as
 /// `{"id","kind","props"}` (spec/cli.md): `id` is its `_name`, `props` every prop in key order,
 /// reserved ones included, with values in their JSON encoding (spec/schema.md) and Refs naming
@@ -811,5 +840,21 @@ mod tests {
         assert_eq!(code, 2);
         assert!(err.contains("holds it as a Level"), "{err}");
         assert_eq!(journal(&other), before);
+    }
+
+    #[test]
+    fn list_command_reports_entities_json_and_text() {
+        let tmp = TempDir::new();
+        let d = tmp.path().join("p");
+        let ds = d.to_str().unwrap();
+        assert_eq!(run(&["init", ds]).0, 0);
+        let ops = tmp.path().join("ops.json");
+        fs::write(&ops, r#"{"schema":2,"ops":[{"op":"create","id":"L0","kind":"Level","props":{"elevation":0}},{"op":"create","id":"M1","kind":"Material","props":{"name":"Brick"}}]}"#).unwrap();
+        assert_eq!(run(&["apply", ds, ops.to_str().unwrap()]).0, 0);
+        let args: Vec<OsString> = ["list", ds, "--json"].iter().map(OsString::from).collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(crate::run(&args, &mut out, &mut err), 0, "{}", String::from_utf8_lossy(&err));
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("\"entities\":[") && text.contains("\"id\":\"L0\",\"kind\":\"Level\"") && text.contains("\"id\":\"M1\",\"kind\":\"Material\""), "{text}");
     }
 }
