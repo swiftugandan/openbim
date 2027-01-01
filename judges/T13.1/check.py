@@ -25,8 +25,8 @@ def main():
     lam_brick, lam_ins, lam_block = 0.77, 0.035, 0.51
     t_brick, t_ins, t_block = 0.10, 0.10, 0.10
 
-    # Upper-level landing room: outer 6.0 x 5.0 = 30.0 m2, stairwell void 2.5 x 2.1 = 5.25 m2
-    outer_poly = Polygon([(0.0, 0.0), (6.0, 0.0), (6.0, 5.0), (0.0, 5.0)])
+    # Upper-level landing room: inner face 5.7 x 4.7 = 26.79 m2 (6.0 x 5.0 centrelines minus 0.15m half-wall thickness), stairwell void 2.5 x 2.1 = 5.25 m2
+    outer_poly = Polygon([(0.15, 0.15), (5.85, 0.15), (5.85, 4.85), (0.15, 4.85)])
     void_poly = Polygon([(1.0, 1.0), (3.5, 1.0), (3.5, 3.1), (1.0, 3.1)])
     expected_net_area = outer_poly.difference(void_poly).area
     story_h = 3.0

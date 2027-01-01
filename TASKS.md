@@ -613,7 +613,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
 
 ## M13 Multi-trade engineering and real code compliance
 
-- [ ] T13.1: Arch engine: `SlabOpening` room subtraction, `Space.name`, glazing schedules & material BOQ
+- [x] T13.1: Arch engine: `SlabOpening` room subtraction, `Space.name`, glazing schedules & material BOQ
   - Files: crates/engines/arch/, crates/bim-model/src/arch.rs
   - Opens: T9.1, T9.2, T9.3
   - Needs: .oracles/py/bin/python
