@@ -11,6 +11,7 @@ pub mod resources;
 pub mod rpc;
 pub mod server;
 pub mod tools;
+pub mod tx;
 
 use std::io;
 use std::path::Path;

@@ -1,0 +1,304 @@
+//! Transactional dry-run proposals and atomic commits (`propose_transaction` / `commit_transaction`).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+
+use bim_cli::ops::{self, LineOp};
+use bim_doc::{Document, EntityId, Value as DocValue};
+use bim_model::clash::{clash, DEFAULT_CLEARANCE};
+use bim_plugin::EngineContext;
+use bim_schema::{KindRegistry, SchemaError};
+use bim_solver::{Constraint as SolverConstraint, Sketch};
+use serde_json::{json, Map, Value};
+
+use crate::project;
+
+/// Coordinates and constraint values whose magnitude exceeds this are skipped by the solver check
+/// (matching `bim-crdt`'s `MAX_MAGNITUDE`).
+const MAX_MAGNITUDE: f64 = 1e100;
+
+/// Shipped declarative standards packs summed in `violations` (spec/mcp.md, TASKS.md T6.3).
+const SHIPPED_PACKS: [&str; 3] = ["ibc", "eurocode", "accessibility"];
+
+struct PendingTx {
+    base_hash: u64,
+    ops: Vec<LineOp>,
+}
+
+/// Per-server session state holding valid, uncommitted transaction proposals.
+#[derive(Default)]
+pub struct TxStore {
+    next_id: u64,
+    pending: HashMap<String, PendingTx>,
+}
+
+impl TxStore {
+    /// Creates an empty transaction store.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn insert(&mut self, base_hash: u64, ops: Vec<LineOp>) -> String {
+        self.next_id += 1;
+        let id = format!("tx-{}", self.next_id);
+        self.pending.insert(id.clone(), PendingTx { base_hash, ops });
+        id
+    }
+}
+
+/// Validates `ops_value` against `<dir>` without modifying disk and returns either
+/// `{"valid": false, "reasons": [...]}` or the full before/after diff report with a `tx` id.
+pub fn propose(dir: &Path, store: &mut TxStore, ops_value: &Value) -> Result<Value, String> {
+    if !ops_value.is_array() {
+        return Err("argument `ops` must be an array".to_string());
+    }
+    let project = project::open(dir)?;
+
+    let wrapped = json!({
+        "schema": Document::SCHEMA_VERSION,
+        "ops": ops_value,
+    });
+    let wrapped_text = serde_json::to_string(&wrapped).map_err(|e| e.to_string())?;
+    let parsed = match ops::parse_json_ops(&wrapped_text) {
+        Ok(parsed) => parsed,
+        Err(reason) => return Ok(invalid(vec![reason])),
+    };
+
+    let reserved_reasons: Vec<String> = parsed
+        .iter()
+        .filter_map(|(index, op)| {
+            op.key().filter(|key| key.starts_with('_')).map(|key| {
+                format!(
+                    "ops[{index}]: key `{key}` is reserved (keys starting with `_` are set by bim itself)"
+                )
+            })
+        })
+        .collect();
+    if !reserved_reasons.is_empty() {
+        return Ok(invalid(reserved_reasons));
+    }
+
+    let mut after_doc = project.doc.clone();
+    for (index, op) in &parsed {
+        if let Err(err) = check_kinds(&project.kinds, &after_doc, op) {
+            return Ok(invalid(vec![format!("ops[{index}]: {err}")]));
+        }
+        if let Err(err) = op.apply_to(&mut after_doc) {
+            return Ok(invalid(vec![format!("ops[{index}]: {}", op.describe_error(&err))]));
+        }
+    }
+
+    let ops: Vec<LineOp> = parsed.into_iter().map(|(_, op)| op).collect();
+    let mut after_names: HashMap<EntityId, String> =
+        project.doc.entities().map(|e| (e.id, project.name(e.id))).collect();
+    for d in project.dangling() {
+        after_names.entry(d.target).or_insert_with(|| project.name(d.target));
+    }
+    for op in &ops {
+        for name in op.names() {
+            after_names
+                .entry(ops::resolve_id(name))
+                .or_insert_with(|| name.to_string());
+        }
+    }
+
+    let before_ctx = project.engine_context();
+    let after_ctx = EngineContext::new(&after_doc)
+        .with_names(after_names)
+        .with_kinds(&project.kinds)
+        .with_rooms_fn(project::arch_rooms);
+
+    let registry = project::registry_for(&project.dir, &project.kinds);
+
+    let solver = evaluate_solver(&after_doc);
+
+    let mut trades = Map::new();
+    for name in registry.engine_names() {
+        let Some(engine) = registry.engine(&name) else {
+            continue;
+        };
+        let before_res = engine
+            .solve(&before_ctx)
+            .map_err(|e| format!("engine `{name}` failed: {e}"))?;
+        let before_metrics = engine.metrics(&before_res);
+        let after_res = engine
+            .solve(&after_ctx)
+            .map_err(|e| format!("engine `{name}` failed: {e}"))?;
+        let after_metrics = engine.metrics(&after_res);
+
+        let mut pairs: BTreeMap<String, (f64, f64)> = BTreeMap::new();
+        for m in before_metrics {
+            pairs.entry(m.key).or_insert((0.0, 0.0)).0 = m.value;
+        }
+        for m in after_metrics {
+            pairs.entry(m.key).or_insert((0.0, 0.0)).1 = m.value;
+        }
+
+        let mut trade_obj = Map::new();
+        for (key, (before, after)) in pairs {
+            trade_obj.insert(
+                key,
+                json!({
+                    "before": project::json_num(before),
+                    "after": project::json_num(after),
+                }),
+            );
+        }
+        trades.insert(name, Value::Object(trade_obj));
+    }
+
+    let clashes_before = clash(&project.doc, before_ctx.model(), DEFAULT_CLEARANCE).hard.len();
+    let clashes_after = clash(&after_doc, after_ctx.model(), DEFAULT_CLEARANCE).hard.len();
+
+    let mut before_violations = Vec::new();
+    let mut after_violations = Vec::new();
+    for pack in SHIPPED_PACKS {
+        let rule_set = registry
+            .rule_set(pack)
+            .ok_or_else(|| format!("rule set `{pack}` is not registered"))?;
+        before_violations.extend(
+            rule_set
+                .try_check(&before_ctx)
+                .map_err(|e| format!("rule set `{pack}` failed: {e}"))?,
+        );
+        after_violations.extend(
+            rule_set
+                .try_check(&after_ctx)
+                .map_err(|e| format!("rule set `{pack}` failed: {e}"))?,
+        );
+    }
+    let old_keys: HashSet<(String, String)> = before_violations
+        .iter()
+        .map(|v| (v.rule.clone(), v.entity.clone()))
+        .collect();
+    let new_violations: Vec<Value> = after_violations
+        .iter()
+        .filter(|v| !old_keys.contains(&(v.rule.clone(), v.entity.clone())))
+        .map(project::violation_json)
+        .collect();
+
+    let conflicts = project::conflicts_json(&after_ctx);
+    let tx_id = store.insert(project.doc.content_hash(), ops);
+
+    Ok(json!({
+        "tx": tx_id,
+        "valid": true,
+        "solver": solver,
+        "trades": Value::Object(trades),
+        "clashes": {
+            "before": clashes_before,
+            "after": clashes_after,
+        },
+        "violations": {
+            "before": before_violations.len(),
+            "after": after_violations.len(),
+            "new": new_violations,
+        },
+        "conflicts": conflicts,
+    }))
+}
+
+/// Atomically applies a previously proposed transaction if `<dir>` still matches its `base_hash`.
+pub fn commit(dir: &Path, store: &mut TxStore, tx_id: &str) -> Result<Value, String> {
+    if !store.pending.contains_key(tx_id) {
+        return Err(format!("unknown transaction `{tx_id}`"));
+    }
+    let project = project::open(dir)?;
+    let pending = store
+        .pending
+        .remove(tx_id)
+        .ok_or_else(|| format!("unknown transaction `{tx_id}`"))?;
+
+    let current_hash = project.doc.content_hash();
+    if current_hash != pending.base_hash {
+        return Err(format!(
+            "transaction `{tx_id}` is stale (expected hash {:016x}, found {:016x})",
+            pending.base_hash, current_hash
+        ));
+    }
+
+    let mut scratch = project.doc.clone();
+    for op in &pending.ops {
+        check_kinds(&project.kinds, &scratch, op).map_err(|e| e.to_string())?;
+        op.apply_to(&mut scratch).map_err(|e| op.describe_error(&e))?;
+    }
+    project
+        .apply_ops(&pending.ops, &scratch)
+        .map_err(|e| e.to_string())?;
+
+    Ok(json!({ "hash": format!("{:016x}", scratch.content_hash()) }))
+}
+
+fn invalid(reasons: Vec<String>) -> Value {
+    json!({
+        "valid": false,
+        "reasons": reasons,
+    })
+}
+
+/// Mirrors `bim apply`'s kind-registry validation (spec/schema.md, Extension kinds).
+fn check_kinds(kinds: &KindRegistry, doc: &Document, op: &LineOp) -> Result<(), SchemaError> {
+    match op {
+        LineOp::Create { kind, .. } => kinds.check_create(kind, &[]),
+        LineOp::Set { seed, key, value } => match doc.get(ops::resolve_id(seed)) {
+            Some(entity) if kinds.kind(&entity.kind).is_some() => {
+                kinds.check_set(&entity.kind, key, &value.to_value())
+            }
+            _ => Ok(()),
+        },
+        LineOp::Delete { .. } => Ok(()),
+    }
+}
+
+fn finite_num(v: Option<&DocValue>) -> Option<f64> {
+    match v {
+        Some(DocValue::Num(x)) if x.is_finite() && x.abs() <= MAX_MAGNITUDE => Some(*x),
+        _ => None,
+    }
+}
+
+fn point_xy(doc: &Document, id: EntityId) -> Option<(f64, f64)> {
+    let e = doc.get(id)?;
+    if e.kind != "Point" {
+        return None;
+    }
+    Some((finite_num(e.props.get("x"))?, finite_num(e.props.get("y"))?))
+}
+
+fn evaluate_solver(doc: &Document) -> Value {
+    let mut sketch = Sketch::new();
+    let mut handles = BTreeMap::new();
+
+    for e in doc.entities() {
+        if e.kind != "Constraint" {
+            continue;
+        }
+        let kind = match e.props.get("kind") {
+            Some(DocValue::Text(k)) if k == "coincident" => None,
+            Some(DocValue::Text(k)) if k == "distance" => match finite_num(e.props.get("value")) {
+                Some(d) => Some(d),
+                None => continue,
+            },
+            _ => continue,
+        };
+        let (Some(DocValue::Ref(a)), Some(DocValue::Ref(b))) = (e.props.get("a"), e.props.get("b"))
+        else {
+            continue;
+        };
+        let (Some(axy), Some(bxy)) = (point_xy(doc, *a), point_xy(doc, *b)) else {
+            continue;
+        };
+        let pa = *handles.entry(*a).or_insert_with(|| sketch.add_point(axy.0, axy.1));
+        let pb = *handles.entry(*b).or_insert_with(|| sketch.add_point(bxy.0, bxy.1));
+        sketch.add(match kind {
+            None => SolverConstraint::Coincident(pa, pb),
+            Some(d) => SolverConstraint::Distance(pa, pb, d),
+        });
+    }
+
+    let report = sketch.solve();
+    json!({
+        "status": format!("{:?}", report.status),
+        "dof": report.dof,
+    })
+}
