@@ -313,6 +313,26 @@ pub(crate) static IFC4: &[EntityDef] = &[
     EntityDef { name: "IfcWindowStandardCase", supertype: Some("IfcWindow"), is_abstract: false, attributes: &["GlobalId", "OwnerHistory", "Name", "Description", "ObjectType", "ObjectPlacement", "Representation", "Tag", "OverallHeight", "OverallWidth", "PredefinedType", "PartitioningType", "UserDefinedPartitioningType"] },
     EntityDef { name: "IfcWindowType", supertype: Some("IfcBuildingElementType"), is_abstract: false, attributes: &["GlobalId", "OwnerHistory", "Name", "Description", "ApplicableOccurrence", "HasPropertySets", "RepresentationMaps", "Tag", "ElementType", "PredefinedType", "PartitioningType", "ParameterTakesPrecedence", "UserDefinedPartitioningType"] },
     EntityDef { name: "IfcZone", supertype: Some("IfcSystem"), is_abstract: false, attributes: &["GlobalId", "OwnerHistory", "Name", "Description", "ObjectType", "LongName"] },
+    // v2 architectural, structural, site, grid & MEP entities
+    EntityDef { name: "IfcChimney", supertype: Some("IfcBuildingElement"), is_abstract: false, attributes: &["GlobalId", "OwnerHistory", "Name", "Description", "ObjectType", "ObjectPlacement", "Representation", "Tag", "PredefinedType"] },
+    EntityDef { name: "IfcCoordinateOperation", supertype: None, is_abstract: true, attributes: &["SourceCRS", "TargetCRS"] },
+    EntityDef { name: "IfcCoordinateReferenceSystem", supertype: None, is_abstract: true, attributes: &["Name", "Description", "GeodeticDatum", "VerticalDatum"] },
+    EntityDef { name: "IfcDistributionCircuit", supertype: Some("IfcDistributionSystem"), is_abstract: false, attributes: &["GlobalId", "OwnerHistory", "Name", "Description", "ObjectType", "LongName", "PredefinedType"] },
+    EntityDef { name: "IfcDistributionElement", supertype: Some("IfcElement"), is_abstract: false, attributes: &["GlobalId", "OwnerHistory", "Name", "Description", "ObjectType", "ObjectPlacement", "Representation", "Tag"] },
+    EntityDef { name: "IfcDistributionFlowElement", supertype: Some("IfcDistributionElement"), is_abstract: false, attributes: &["GlobalId", "OwnerHistory", "Name", "Description", "ObjectType", "ObjectPlacement", "Representation", "Tag"] },
+    EntityDef { name: "IfcDistributionPort", supertype: Some("IfcPort"), is_abstract: false, attributes: &["GlobalId", "OwnerHistory", "Name", "Description", "ObjectType", "ObjectPlacement", "Representation", "FlowDirection", "PredefinedType", "SystemType"] },
+    EntityDef { name: "IfcDistributionSystem", supertype: Some("IfcSystem"), is_abstract: false, attributes: &["GlobalId", "OwnerHistory", "Name", "Description", "ObjectType", "LongName", "PredefinedType"] },
+    EntityDef { name: "IfcDuctSegment", supertype: Some("IfcFlowSegment"), is_abstract: false, attributes: &["GlobalId", "OwnerHistory", "Name", "Description", "ObjectType", "ObjectPlacement", "Representation", "Tag", "PredefinedType"] },
+    EntityDef { name: "IfcElectricalCircuit", supertype: Some("IfcDistributionSystem"), is_abstract: false, attributes: &["GlobalId", "OwnerHistory", "Name", "Description", "ObjectType", "LongName", "PredefinedType"] },
+    EntityDef { name: "IfcFlowSegment", supertype: Some("IfcDistributionFlowElement"), is_abstract: false, attributes: &["GlobalId", "OwnerHistory", "Name", "Description", "ObjectType", "ObjectPlacement", "Representation", "Tag"] },
+    EntityDef { name: "IfcGrid", supertype: Some("IfcProduct"), is_abstract: false, attributes: &["GlobalId", "OwnerHistory", "Name", "Description", "ObjectType", "ObjectPlacement", "Representation", "UAxes", "VAxes", "WAxes", "PredefinedType"] },
+    EntityDef { name: "IfcGridAxis", supertype: None, is_abstract: false, attributes: &["AxisTag", "AxisCurve", "SameSense"] },
+    EntityDef { name: "IfcMapConversion", supertype: Some("IfcCoordinateOperation"), is_abstract: false, attributes: &["SourceCRS", "TargetCRS", "Eastings", "Northings", "OrthogonalHeight", "XAxisAbscissa", "XAxisOrdinate", "Scale"] },
+    EntityDef { name: "IfcPipeSegment", supertype: Some("IfcFlowSegment"), is_abstract: false, attributes: &["GlobalId", "OwnerHistory", "Name", "Description", "ObjectType", "ObjectPlacement", "Representation", "Tag", "PredefinedType"] },
+    EntityDef { name: "IfcPort", supertype: Some("IfcProduct"), is_abstract: true, attributes: &["GlobalId", "OwnerHistory", "Name", "Description", "ObjectType", "ObjectPlacement", "Representation"] },
+    EntityDef { name: "IfcProjectedCRS", supertype: Some("IfcCoordinateReferenceSystem"), is_abstract: false, attributes: &["Name", "Description", "GeodeticDatum", "VerticalDatum", "MapProjection", "MapZone", "MapUnit"] },
+    EntityDef { name: "IfcRampFlight", supertype: Some("IfcBuildingElement"), is_abstract: false, attributes: &["GlobalId", "OwnerHistory", "Name", "Description", "ObjectType", "ObjectPlacement", "Representation", "Tag", "PredefinedType"] },
+    EntityDef { name: "IfcRelConnectsPorts", supertype: Some("IfcRelConnects"), is_abstract: false, attributes: &["GlobalId", "OwnerHistory", "Name", "Description", "RelatingPort", "RelatedPort", "RealizingElement"] },
 ];
 
 pub(crate) static IFC2X3: &[EntityDef] = &[

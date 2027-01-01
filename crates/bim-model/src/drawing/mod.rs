@@ -46,6 +46,7 @@ mod clip;
 pub mod ir;
 pub mod paper;
 mod rooms;
+pub use rooms::space_rooms;
 pub mod svg;
 mod symbology;
 
