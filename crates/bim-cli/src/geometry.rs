@@ -92,7 +92,7 @@ pub(crate) fn export(args: &[OsString], _out: &mut dyn Write) -> Outcome {
     let project = Project::open(Path::new(p.positional[0]))?;
     let bytes = if format == "ifc" {
         let name = Path::new(file).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let text = bim_ifc::export::export_ifc4_string(&project.doc, &name);
+        let text = bim_ifc::export::export_ifc4_with_kinds_string(&project.doc, &project.kinds, &name);
         if text.is_empty() {
             return Err(CliError::Input(format!("{}: the model has values IFC cannot represent", Path::new(file).display())));
         }

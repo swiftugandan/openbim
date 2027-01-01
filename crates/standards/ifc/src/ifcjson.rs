@@ -595,6 +595,7 @@ pub const ENUM_ATTRIBUTES: &[&str] = &[
     "TextureType",
     "ProxyType",
     "IsVentilated",
+    "AssemblyPlace",
 ];
 
 fn is_enum_attribute(schema: Schema, entity: &str, attribute: &str) -> bool {

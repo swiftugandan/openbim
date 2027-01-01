@@ -371,7 +371,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Crate `bim-codes` (StandardRuleSet) loading packs per spec/plugins.md with the full check vocabulary and the three shipped packs. `bim validate --standard ibc|eurocode|accessibility|<path>`. Judge fixtures: corridors, doors, stairs, ramps and walls just inside and just outside each limit (closed-form measured values within 1e-9), a pack file edited between two runs changes the result with no rebuild, unknown check names exit 2.
   - Details: Pack semantics, exit codes and the shipped rules are in spec/plugins.md.
 
-- [ ] T5.8: IFC4 export of catalogue products, furniture, roofs, finishes and extension kinds
+- [x] T5.8: IFC4 export of catalogue products, furniture, roofs, finishes and extension kinds
   - Files: Cargo.lock, crates/standards/ifc/, crates/bim-cli/
   - Opens: T5.3, T4.8, T4.9
   - Verification: bash judges/T5.8.sh

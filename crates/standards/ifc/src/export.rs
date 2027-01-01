@@ -12,6 +12,11 @@
 //! | `Column` | `IfcColumn` (`Pset_ColumnCommon`, its `Material` as `IfcMaterial`) | the column prism | its `base` level |
 //! | `Beam` | `IfcBeam` (`Pset_BeamCommon`, its `Material`) | the beam prism | its `level` |
 //! | `Space` | `IfcSpace` (`Pset_SpaceCommon`), placed at its `x y` | none (room geometry is derived) | aggregated into its `level` |
+//! | `Furniture` | `IfcFurniture` (typed by its `product` if any) | the furniture cuboid | its `level` |
+//! | `Roof` | `IfcRoof` (with `IfcCovering` if `covering` is set) | the roof solid | its `level` |
+//! | `Product` | type object by category (`IfcDoorType`, `IfcWindowType`, `IfcFurnitureType`, `IfcCoveringType`, else `IfcBuildingElementProxyType`) with `Pset_ManufacturerTypeInformation` and `openbim_Catalogue`, linked by `IfcRelDefinesByType` | none | none |
+//! | finish refs (`finish_left`/`right`/`top`/`bottom`, `covering`) | `IfcCovering` linked to host by `IfcRelCoversBldgElements`, typed by its `Product` | none | its host's storey |
+//! | extension `<package>:<Kind>` | `IfcBuildingElementProxy` (`ObjectType` = full kind, property set `<package>_<Kind>`) | its template solid, if any | its `level`, if any |
 //! | placed, closed `Shape` (spec/sketch.md) | an occurrence of its `classification` class (`IfcBuildingElementProxy` when absent or not an IFC4 element class; the requested class then goes into `ObjectType`) | an `IfcFacetedBrep` with one `IfcFace` per Shape face (holes as inner bounds), vertices = the Shape's under its `transform`, placed at the world origin | its `level` |
 //!
 //! **Geometry.** Bodies come from the bim-model meshes, so IFC volumes equal `bim solve` volumes: a
@@ -36,6 +41,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use bim_doc::{Document, Entity, EntityId, Op, Value};
 use bim_model::{Mesh, Model};
+use bim_schema::KindRegistry;
 
 use crate::guid;
 use crate::model::{Param, StepFile};
@@ -47,17 +53,30 @@ const TIME_STAMP: &str = "1970-01-01T00:00:00";
 const OPENING_MARGIN: f64 = 0.01;
 /// Tolerance for the vertical-prism test of a mesh.
 const PRISM_TOL: f64 = 1e-9;
+/// Metadata props of a `Product` entity excluded from `openbim_Catalogue` (spec/catalogs.md).
+const PRODUCT_META_PROPS: [&str; 6] = ["catalog", "catalog_version", "sku", "category", "name", "manufacturer"];
 
-/// The IFC4 file of `doc`. `file_name` goes into the `FILE_NAME` header entry.
+/// The IFC4 file of `doc` (using only core kinds). `file_name` goes into the `FILE_NAME` header entry.
 pub fn export_ifc4(doc: &Document, file_name: &str) -> StepFile {
-    let mut x = Exporter::new(doc, file_name);
-    x.run();
-    x.f
+    export_ifc4_with_kinds(doc, &KindRegistry::core(), file_name)
 }
 
 /// [`export_ifc4`] serialised as ISO 10303-21 text.
 pub fn export_ifc4_string(doc: &Document, file_name: &str) -> String {
     export_ifc4(doc, file_name).to_step_string()
+}
+
+/// The IFC4 file of `doc`, compiling extension kinds declared in `kinds`. `file_name` goes into
+/// the `FILE_NAME` header entry.
+pub fn export_ifc4_with_kinds(doc: &Document, kinds: &KindRegistry, file_name: &str) -> StepFile {
+    let mut x = Exporter::new(doc, kinds, file_name);
+    x.run();
+    x.f
+}
+
+/// [`export_ifc4_with_kinds`] serialised as ISO 10303-21 text.
+pub fn export_ifc4_with_kinds_string(doc: &Document, kinds: &KindRegistry, file_name: &str) -> String {
+    export_ifc4_with_kinds(doc, kinds, file_name).to_step_string()
 }
 
 /// The GlobalId of the object exported for entity `id`.
@@ -117,6 +136,20 @@ fn target<'a>(doc: &'a Document, e: &Entity, key: &str, kind: &str) -> Option<&'
     match e.props.get(key) {
         Some(Value::Ref(id)) => doc.get(*id).filter(|t| t.kind == kind),
         _ => None,
+    }
+}
+
+fn scalar_text_param(s: &str) -> Param {
+    let ty = if s.chars().count() <= 255 { "IfcLabel" } else { "IfcText" };
+    Param::typed(ty, Param::string(s.to_string()))
+}
+
+fn scalar_value(v: &Value) -> Option<Param> {
+    match v {
+        Value::Num(x) if x.is_finite() => Some(Param::typed("IfcReal", Param::Real(*x))),
+        Value::Text(s) => Some(scalar_text_param(s)),
+        Value::Bool(b) => Some(Param::typed("IfcBoolean", Param::boolean(*b))),
+        Value::List(_) | Value::Ref(_) | Value::Num(_) => None,
     }
 }
 
@@ -251,6 +284,7 @@ struct Storey {
 
 struct Exporter<'a> {
     doc: &'a Document,
+    kinds: &'a KindRegistry,
     f: StepFile,
     /// Owner of the project / site / building GlobalIds.
     doc_key: u128,
@@ -264,11 +298,12 @@ struct Exporter<'a> {
 }
 
 impl<'a> Exporter<'a> {
-    fn new(doc: &'a Document, file_name: &str) -> Exporter<'a> {
+    fn new(doc: &'a Document, kinds: &'a KindRegistry, file_name: &str) -> Exporter<'a> {
         let f = StepFile::with_schema(Schema::Ifc4.identifier(), file_name, TIME_STAMP, "openbim bim-ifc");
         let doc_key = doc.entities().map(|e| e.id.0).min().unwrap_or(0);
         Exporter {
             doc,
+            kinds,
             f,
             doc_key,
             body_ctx: 0,
@@ -432,7 +467,7 @@ impl<'a> Exporter<'a> {
         }
 
         // Elements.
-        let model = Model::compile(doc);
+        let model = Model::compile_with_kinds(doc, self.kinds);
         let mut unopened = doc.clone();
         let openings: Vec<EntityId> = doc.entities().filter(|e| e.kind == "Opening").map(|e| e.id).collect();
         for id in &openings {
@@ -444,6 +479,7 @@ impl<'a> Exporter<'a> {
         let mut walls: BTreeMap<EntityId, WallOut> = BTreeMap::new();
         let mut walls_by_type: BTreeMap<EntityId, Vec<u64>> = BTreeMap::new();
         let mut by_material: BTreeMap<EntityId, Vec<u64>> = BTreeMap::new();
+        let mut type_occurrences: BTreeMap<EntityId, Vec<u64>> = BTreeMap::new();
         let mut elements: Vec<&bim_model::Element> = model.elements.iter().collect();
         elements.sort_by_key(|el| el.id);
         for el in elements {
@@ -455,25 +491,40 @@ impl<'a> Exporter<'a> {
                         if let Some(wt) = target(doc, e, "type", "WallType") {
                             walls_by_type.entry(wt.id).or_default().push(w.ifc);
                         }
+                        self.coverings(e, w.ifc, w.placement, w.level, &[("finish_left", "CLADDING"), ("finish_right", "CLADDING")], &mut type_occurrences);
                         walls.insert(e.id, w);
                     }
                 }
-                "Slab" | "Column" | "Beam" => {
+                "Slab" | "Column" | "Beam" | "Roof" | "Furniture" => {
                     let (class, level_key, pset) = match el.kind.as_str() {
-                        "Slab" => ("IfcSlab", "level", "Pset_SlabCommon"),
-                        "Column" => ("IfcColumn", "base", "Pset_ColumnCommon"),
-                        _ => ("IfcBeam", "level", "Pset_BeamCommon"),
+                        "Slab" => ("IfcSlab", "level", Some("Pset_SlabCommon")),
+                        "Column" => ("IfcColumn", "base", Some("Pset_ColumnCommon")),
+                        "Beam" => ("IfcBeam", "level", Some("Pset_BeamCommon")),
+                        "Roof" => ("IfcRoof", "level", None),
+                        _ => ("IfcFurniture", "level", None),
                     };
                     let Some(level) = target(doc, e, level_key, "Level").map(|l| l.id) else { continue };
-                    let Some(ifc) = self.simple_element(e, class, level, &el.mesh) else { continue };
-                    let mut props = vec![("Reference", Param::typed("IfcIdentifier", Param::string(entity_name(e))))];
-                    if class != "IfcSlab" {
-                        props.push(("LoadBearing", Param::typed("IfcBoolean", Param::boolean(true))));
-                        if let Some(m) = target(doc, e, "material", "Material") {
-                            by_material.entry(m.id).or_default().push(ifc);
+                    let Some((ifc, pl)) = self.simple_element(e, class, level, &el.mesh) else { continue };
+                    if let Some(pset) = pset {
+                        let mut props = vec![("Reference", Param::typed("IfcIdentifier", Param::string(entity_name(e))))];
+                        if class != "IfcSlab" {
+                            props.push(("LoadBearing", Param::typed("IfcBoolean", Param::boolean(true))));
+                            if let Some(m) = target(doc, e, "material", "Material") {
+                                by_material.entry(m.id).or_default().push(ifc);
+                            }
                         }
+                        self.pset(e.id, ifc, pset, props);
                     }
-                    self.pset(e.id, ifc, pset, props);
+                    match el.kind.as_str() {
+                        "Slab" => self.coverings(e, ifc, pl, level, &[("finish_top", "FLOORING"), ("finish_bottom", "CEILING")], &mut type_occurrences),
+                        "Roof" => self.coverings(e, ifc, pl, level, &[("covering", "ROOFING")], &mut type_occurrences),
+                        "Furniture" => {
+                            if let Some(p) = target(doc, e, "product", "Product") {
+                                type_occurrences.entry(p.id).or_default().push(ifc);
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 "Shape" => self.shape_element(e),
                 _ => {}
@@ -484,7 +535,7 @@ impl<'a> Exporter<'a> {
         for e in doc.entities().filter(|e| e.kind == "Opening") {
             let Some(host) = target(doc, e, "host", "Wall") else { continue };
             let Some(w) = walls.get(&host.id) else { continue };
-            self.opening(e, w);
+            self.opening(e, w, &mut type_occurrences);
         }
 
         // Wall materials: one layer set (and usage) per WallType.
@@ -507,6 +558,18 @@ impl<'a> Exporter<'a> {
         // Spaces.
         for e in doc.entities().filter(|e| e.kind == "Space") {
             self.space(e);
+        }
+
+        // Extension entities (with or without geometry templates).
+        for e in doc.entities() {
+            if let Some((pkg, short)) = extension_kind(self.kinds, &e.kind) {
+                self.extension_element(e, pkg, short, model.element(e.id).map(|el| &el.mesh));
+            }
+        }
+
+        // Catalogue products as type objects linked to their occurrences.
+        for e in doc.entities().filter(|e| e.kind == "Product") {
+            self.product(e, type_occurrences.get(&e.id).map(Vec::as_slice).unwrap_or(&[]));
         }
 
         // Spatial containment.
@@ -556,6 +619,41 @@ impl<'a> Exporter<'a> {
             "",
             vec![("RelatedObjects", Param::refs([object])), ("RelatingPropertyDefinition", Param::Ref(ps))],
         );
+    }
+
+    fn property_of(&mut self, name: &str, value: &Value) -> Option<u64> {
+        match value {
+            Value::List(items) => {
+                let vals: Vec<Param> = items.iter().filter_map(scalar_value).collect();
+                if !items.is_empty() && vals.is_empty() {
+                    return None;
+                }
+                let list_param = if vals.is_empty() { Param::Unset } else { Param::List(vals) };
+                Some(self.add("IfcPropertyListValue", &[("Name", Param::string(name)), ("ListValues", list_param)]))
+            }
+            other => {
+                let nominal = scalar_value(other)?;
+                Some(self.add("IfcPropertySingleValue", &[("Name", Param::string(name)), ("NominalValue", nominal)]))
+            }
+        }
+    }
+
+    /// Creates an `IfcPropertySet` from property instance ids (when non-empty).
+    fn make_pset(&mut self, owner: EntityId, name: &str, prop_ids: Vec<u64>) -> Option<u64> {
+        if prop_ids.is_empty() {
+            return None;
+        }
+        Some(self.add_rooted("IfcPropertySet", derived_guid(name, owner.0), name, vec![("HasProperties", Param::refs(prop_ids))]))
+    }
+
+    /// Builds an `IfcPropertySet` from a document prop map (skipping `_` keys, `skip` keys and Refs).
+    fn pset_from_props(&mut self, owner: EntityId, name: &str, props: &BTreeMap<String, Value>, skip: &[&str]) -> Option<u64> {
+        let prop_ids: Vec<u64> = props
+            .iter()
+            .filter(|(k, _)| !k.starts_with('_') && !skip.contains(&k.as_str()))
+            .filter_map(|(k, v)| self.property_of(k, v))
+            .collect();
+        self.make_pset(owner, name, prop_ids)
     }
 
     /// The `Body` shape representation of `body`.
@@ -653,8 +751,8 @@ impl<'a> Exporter<'a> {
         self.add("IfcProductDefinitionShape", &[("Representations", Param::refs([body_rep, axis_rep]))])
     }
 
-    /// A slab, column or beam: placed at its storey, body from its mesh in storey coordinates.
-    fn simple_element(&mut self, e: &Entity, class: &str, level: EntityId, mesh: &Mesh) -> Option<u64> {
+    /// A slab, column, beam, roof or furniture item: placed at its storey, body from its mesh in storey coordinates.
+    fn simple_element(&mut self, e: &Entity, class: &str, level: EntityId, mesh: &Mesh) -> Option<(u64, u64)> {
         let (st_pl, elev) = self.storeys.get(&level).map(|s| (s.placement, s.elevation))?;
         let frame = Frame { o: [0.0, 0.0, elev], u: [1.0, 0.0] };
         let body = match class {
@@ -679,7 +777,7 @@ impl<'a> Exporter<'a> {
             ],
         );
         self.storeys.get_mut(&level)?.contained.push(ifc);
-        Some(ifc)
+        Some((ifc, pl))
     }
 
     /// A placed, closed `Shape` (spec/sketch.md): an occurrence of its `classification` class
@@ -795,7 +893,7 @@ impl<'a> Exporter<'a> {
     }
 
     /// An opening of a wall: the void box, the voids relationship and its door or window.
-    fn opening(&mut self, e: &Entity, w: &WallOut) {
+    fn opening(&mut self, e: &Entity, w: &WallOut, type_occurrences: &mut BTreeMap<EntityId, Vec<u64>>) {
         let doc = self.doc;
         let (Some(offset), Some(width), Some(sill), Some(height)) =
             (num(doc, e, "offset"), num(doc, e, "width"), num(doc, e, "sill"), num(doc, e, "height"))
@@ -866,6 +964,9 @@ impl<'a> Exporter<'a> {
             _ => name.clone(),
         };
         self.pset(e.id, fill, pset, vec![("Reference", Param::typed("IfcIdentifier", Param::string(reference)))]);
+        if let Some(p) = target(doc, e, "product", "Product") {
+            type_occurrences.entry(p.id).or_default().push(fill);
+        }
     }
 
     /// The WallType's layer set (left layer first) and its usage, associated with its walls.
@@ -934,6 +1035,149 @@ impl<'a> Exporter<'a> {
         let props = vec![("Reference", Param::typed("IfcIdentifier", Param::string(entity_name(e))))];
         self.pset(e.id, sp, "Pset_SpaceCommon", props);
     }
+
+    /// Creates one `IfcCovering` per finish reference on `host`, contained in `level`, linked to
+    /// `host_ifc` by `IfcRelCoversBldgElements` and recorded against each referenced `Product`.
+    fn coverings(
+        &mut self,
+        host: &Entity,
+        host_ifc: u64,
+        host_pl: u64,
+        level: EntityId,
+        slots: &[(&str, &str)],
+        type_occurrences: &mut BTreeMap<EntityId, Vec<u64>>,
+    ) {
+        let doc = self.doc;
+        let mut created = Vec::new();
+        for &(slot, default_predefined) in slots {
+            let Some(prod) = target(doc, host, slot, "Product") else { continue };
+            let predefined = match text(doc, prod, "category").unwrap_or("") {
+                "wall_finish" => "CLADDING",
+                "floor_finish" => "FLOORING",
+                "ceiling_finish" => "CEILING",
+                "roof_covering" => "ROOFING",
+                _ => default_predefined,
+            };
+            let pl = self.placement(Some(host_pl), [0.0; 3], [1.0, 0.0]);
+            let name = format!("{}:{slot}", entity_name(host));
+            let cov = self.add_rooted(
+                "IfcCovering",
+                derived_guid(&format!("IfcCovering/{slot}"), host.id.0),
+                &name,
+                vec![("ObjectPlacement", Param::Ref(pl)), ("PredefinedType", Param::enumeration(predefined))],
+            );
+            if let Some(st) = self.storeys.get_mut(&level) {
+                st.contained.push(cov);
+            }
+            type_occurrences.entry(prod.id).or_default().push(cov);
+            created.push(cov);
+        }
+        if !created.is_empty() {
+            self.add_rooted(
+                "IfcRelCoversBldgElements",
+                derived_guid("IfcRelCoversBldgElements", host.id.0),
+                "",
+                vec![("RelatingBuildingElement", Param::Ref(host_ifc)), ("RelatedCoverings", Param::refs(created))],
+            );
+        }
+    }
+
+    /// Exports an extension entity (`<package>:<Kind>`) as `IfcBuildingElementProxy` with
+    /// `ObjectType` = full kind, optional solid, optional storey containment and `<package>_<Kind>` pset.
+    fn extension_element(&mut self, e: &Entity, pkg: &str, short: &str, mesh: Option<&Mesh>) {
+        let doc = self.doc;
+        let level = target(doc, e, "level", "Level").map(|l| l.id);
+        let storey = level.and_then(|l| self.storeys.get(&l).map(|s| (s.placement, s.elevation)));
+        let mut attrs = vec![
+            ("ObjectType", Param::string(e.kind.clone())),
+            ("PredefinedType", Param::enumeration("USERDEFINED")),
+        ];
+        if let Some(m) = mesh {
+            let (pl, elev) = match storey {
+                Some((st_pl, elev)) => (self.placement(Some(st_pl), [0.0; 3], [1.0, 0.0]), elev),
+                None => (self.placement(None, [0.0; 3], [1.0, 0.0]), 0.0),
+            };
+            let frame = Frame { o: [0.0, 0.0, elev], u: [1.0, 0.0] };
+            attrs.push(("ObjectPlacement", Param::Ref(pl)));
+            if let Some(body) = body_of(m, &frame) {
+                let shape = self.shape(body);
+                attrs.push(("Representation", Param::Ref(shape)));
+            }
+        } else if let Some((st_pl, _)) = storey {
+            let pl = self.placement(Some(st_pl), [0.0; 3], [1.0, 0.0]);
+            attrs.push(("ObjectPlacement", Param::Ref(pl)));
+        }
+        let ifc = self.add_rooted("IfcBuildingElementProxy", entity_guid(e.id), &entity_name(e), attrs);
+        if let (Some(l), Some(_)) = (level, storey) {
+            if let Some(s) = self.storeys.get_mut(&l) {
+                s.contained.push(ifc);
+            }
+        }
+        let pset_name = format!("{pkg}_{short}");
+        if let Some(ps) = self.pset_from_props(e.id, &pset_name, &e.props, &[]) {
+            self.add_rooted(
+                "IfcRelDefinesByProperties",
+                derived_guid(&format!("IfcRelDefinesByProperties/{pset_name}"), e.id.0),
+                "",
+                vec![("RelatedObjects", Param::refs([ifc])), ("RelatingPropertyDefinition", Param::Ref(ps))],
+            );
+        }
+    }
+
+    /// Exports a `Product` as its category's IFC4 type object with
+    /// `Pset_ManufacturerTypeInformation` and `openbim_Catalogue`, linked to `occurrences` by
+    /// `IfcRelDefinesByType`.
+    fn product(&mut self, e: &Entity, occurrences: &[u64]) {
+        let doc = self.doc;
+        let pid = entity_name(e);
+        let name = text(doc, e, "name").map(str::to_string).unwrap_or_else(|| pid.clone());
+        let mut mti_ids = Vec::new();
+        if let Some(m) = text(doc, e, "manufacturer") {
+            mti_ids.push(self.add("IfcPropertySingleValue", &[("Name", Param::string("Manufacturer")), ("NominalValue", scalar_text_param(m))]));
+        }
+        if let Some(s) = text(doc, e, "sku") {
+            mti_ids.push(self.add("IfcPropertySingleValue", &[("Name", Param::string("ModelReference")), ("NominalValue", scalar_text_param(s))]));
+        }
+        mti_ids.push(self.add("IfcPropertySingleValue", &[("Name", Param::string("ModelLabel")), ("NominalValue", scalar_text_param(&name))]));
+        let mut pset_ids = Vec::new();
+        if let Some(ps) = self.make_pset(e.id, "Pset_ManufacturerTypeInformation", mti_ids) {
+            pset_ids.push(ps);
+        }
+        if let Some(ps) = self.pset_from_props(e.id, "openbim_Catalogue", &e.props, &PRODUCT_META_PROPS) {
+            pset_ids.push(ps);
+        }
+        let (class, mut attrs): (&str, Vec<(&'static str, Param)>) = match text(doc, e, "category").unwrap_or("") {
+            "door" => ("IfcDoorType", vec![("PredefinedType", Param::enumeration("DOOR")), ("OperationType", Param::enumeration("NOTDEFINED"))]),
+            "window" => ("IfcWindowType", vec![("PredefinedType", Param::enumeration("WINDOW")), ("PartitioningType", Param::enumeration("NOTDEFINED"))]),
+            "furniture" => ("IfcFurnitureType", vec![("AssemblyPlace", Param::enumeration("NOTDEFINED")), ("PredefinedType", Param::enumeration("NOTDEFINED"))]),
+            "wall_finish" => ("IfcCoveringType", vec![("PredefinedType", Param::enumeration("CLADDING"))]),
+            "floor_finish" => ("IfcCoveringType", vec![("PredefinedType", Param::enumeration("FLOORING"))]),
+            "ceiling_finish" => ("IfcCoveringType", vec![("PredefinedType", Param::enumeration("CEILING"))]),
+            "roof_covering" => ("IfcCoveringType", vec![("PredefinedType", Param::enumeration("ROOFING"))]),
+            _ => ("IfcBuildingElementProxyType", vec![("PredefinedType", Param::enumeration("NOTDEFINED"))]),
+        };
+        if !pset_ids.is_empty() {
+            attrs.push(("HasPropertySets", Param::refs(pset_ids)));
+        }
+        attrs.push(("Tag", Param::string(pid)));
+        let type_ifc = self.add_rooted(class, entity_guid(e.id), &name, attrs);
+        if !occurrences.is_empty() {
+            self.add_rooted(
+                "IfcRelDefinesByType",
+                derived_guid("IfcRelDefinesByType", e.id.0),
+                "",
+                vec![("RelatedObjects", Param::refs(occurrences.iter().copied())), ("RelatingType", Param::Ref(type_ifc))],
+            );
+        }
+    }
+}
+
+/// Returns `(package, Kind)` when `kind` is an extension kind declared in `kinds`, or `None` otherwise.
+fn extension_kind<'a, 'b>(kinds: &'a KindRegistry, kind: &'b str) -> Option<(&'a str, &'b str)> {
+    let def = kinds.kind(kind)?;
+    let pkg = def.package.as_deref()?;
+    let short = kind.strip_prefix(pkg).and_then(|s| s.strip_prefix(':')).filter(|s| !s.is_empty())?;
+    Some((pkg, short))
 }
 
 #[cfg(test)]
@@ -1097,5 +1341,87 @@ mod tests {
         let v = Model::compile(&bare).walls.iter().find(|w| w.name == "W1").unwrap().volume;
         assert!((area * 3.0 - v).abs() < 1e-9, "{area} {v}");
         assert!(model.walls.iter().find(|w| w.name == "W1").unwrap().volume < v);
+    }
+
+    #[test]
+    fn exports_products_furniture_roofs_finishes_and_extensions() {
+        let dir = std::env::temp_dir().join(format!("bim-ifc-t58-{}", std::process::id()));
+        let pkg_dir = dir.join("plugins").join("fire");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::write(
+            pkg_dir.join("trade.json"),
+            r#"{"package":"fire","version":"0.1.0","abi":"openbim:trade@0.1.0","kinds":{
+                "fire:Sprinkler":{"props":{"level":"ref","x":"num","y":"num","z":"num","head":"text","concealed":"bool","tags":"list"},
+                                  "geometry":{"box":{"centre":["x","y","z"],"size":[0.1,0.1,0.1]}}},
+                "fire:Pump":{"props":{"duty":"num","model":"text","standby":"bool"}}
+            }}"#,
+        )
+        .unwrap();
+        let kinds = KindRegistry::load(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let t = |s: &str| Value::Text(s.into());
+        let ents = vec![
+            ("L0", "Level", vec![("elevation", n(0.0))]),
+            ("WT", "WallType", vec![("layer_thickness", list(&[0.2])), ("layer_material", Value::List(vec![t("Concrete")]))]),
+            ("acme:D", "Product", vec![("catalog", t("acme")), ("catalog_version", t("1")), ("sku", t("D")), ("category", t("door")), ("name", t("Door")), ("manufacturer", t("Acme")), ("width", n(0.9)), ("height", n(2.0))]),
+            ("acme:W", "Product", vec![("catalog", t("acme")), ("catalog_version", t("1")), ("sku", t("W")), ("category", t("window")), ("name", t("Win")), ("manufacturer", t("Acme")), ("width", n(1.2)), ("height", n(1.0))]),
+            ("acme:F", "Product", vec![("catalog", t("acme")), ("catalog_version", t("1")), ("sku", t("F")), ("category", t("furniture")), ("name", t("Sofa")), ("manufacturer", t("Acme")), ("size", list(&[2.0, 0.9, 0.8]))]),
+            ("acme:WF", "Product", vec![("catalog", t("acme")), ("catalog_version", t("1")), ("sku", t("WF")), ("category", t("wall_finish")), ("name", t("Paint")), ("manufacturer", t("Acme")), ("coats", n(2.0))]),
+            ("acme:FF", "Product", vec![("catalog", t("acme")), ("catalog_version", t("1")), ("sku", t("FF")), ("category", t("floor_finish")), ("name", t("Oak")), ("manufacturer", t("Acme")), ("thickness", n(0.014))]),
+            ("acme:CF", "Product", vec![("catalog", t("acme")), ("catalog_version", t("1")), ("sku", t("CF")), ("category", t("ceiling_finish")), ("name", t("Plaster")), ("manufacturer", t("Acme")), ("fire_rated", Value::Bool(false))]),
+            ("acme:RF", "Product", vec![("catalog", t("acme")), ("catalog_version", t("1")), ("sku", t("RF")), ("category", t("roof_covering")), ("name", t("Slate")), ("manufacturer", t("Acme")), ("mass", n(25.0))]),
+            ("acme:X", "Product", vec![("catalog", t("acme")), ("catalog_version", t("1")), ("sku", t("X")), ("category", t("sanitary")), ("name", t("WC")), ("manufacturer", t("Acme")), ("flush", n(4.5))]),
+            ("W1", "Wall", vec![("level", r("L0")), ("type", r("WT")), ("x1", n(0.0)), ("y1", n(0.0)), ("x2", n(6.0)), ("y2", n(0.0)), ("height", n(3.0)), ("finish_left", r("acme:WF")), ("finish_right", r("acme:WF"))]),
+            ("O1", "Opening", vec![("host", r("W1")), ("kind", t("door")), ("offset", n(1.0)), ("sill", n(0.0)), ("product", r("acme:D"))]),
+            ("S1", "Slab", vec![("level", r("L0")), ("boundary", list(&[0.0, 0.0, 4.0, 0.0, 4.0, 4.0, 0.0, 4.0])), ("thickness", n(0.2)), ("finish_top", r("acme:FF")), ("finish_bottom", r("acme:CF"))]),
+            ("R1", "Roof", vec![("level", r("L0")), ("boundary", list(&[5.0, 0.0, 8.0, 0.0, 8.0, 3.0, 5.0, 3.0])), ("slope", n(0.3)), ("angle", n(0.0)), ("thickness", n(0.2)), ("covering", r("acme:RF"))]),
+            ("F1", "Furniture", vec![("level", r("L0")), ("x", n(2.0)), ("y", n(2.0)), ("angle", n(0.0)), ("product", r("acme:F"))]),
+            ("SP1", "fire:Sprinkler", vec![("level", r("L0")), ("x", n(1.0)), ("y", n(1.0)), ("z", n(2.5)), ("head", t("pendant")), ("concealed", Value::Bool(true)), ("tags", Value::List(vec![t("a"), t("b")]))]),
+            ("PM1", "fire:Pump", vec![("duty", n(12.5)), ("model", t("FP-200")), ("standby", Value::Bool(true))]),
+        ];
+        let mut doc = Document::new();
+        for (name, kind, props) in &ents {
+            doc.apply(Op::Create { id: EntityId::derive(name), kind: kind.to_string() }).unwrap();
+            doc.apply(Op::Set { id: EntityId::derive(name), key: "_name".into(), value: Value::Text(name.to_string()) }).unwrap();
+            for (k, v) in props {
+                doc.apply(Op::Set { id: EntityId::derive(name), key: k.to_string(), value: v.clone() }).unwrap();
+            }
+        }
+
+        let step = export_ifc4_with_kinds_string(&doc, &kinds, "t58.ifc");
+        let f = StepFile::parse_str(&step).unwrap();
+        assert_eq!(f.entities_of("IfcDoorType").count(), 1);
+        assert_eq!(f.entities_of("IfcWindowType").count(), 1);
+        assert_eq!(f.entities_of("IfcFurnitureType").count(), 1);
+        assert_eq!(f.entities_of("IfcCoveringType").count(), 4);
+        assert_eq!(f.entities_of("IfcBuildingElementProxyType").count(), 1);
+        assert_eq!(f.entities_of("IfcFurniture").count(), 1);
+        assert_eq!(f.entities_of("IfcRoof").count(), 1);
+        assert_eq!(f.entities_of("IfcCovering").count(), 5);
+        assert_eq!(f.entities_of("IfcRelCoversBldgElements").count(), 3);
+        assert_eq!(f.entities_of("IfcBuildingElementProxy").count(), 2);
+        assert_eq!(f.entities_of("IfcPropertyListValue").count(), 2); // size on Sofa + tags on Sprinkler
+        // Unreferenced products (window, sanitary) have no IfcRelDefinesByType.
+        assert_eq!(f.entities_of("IfcRelDefinesByType").count(), 6);
+        assert_eq!(by_guid(&f, "acme:F").get_str("Tag"), Some("acme:F"));
+        assert_eq!(by_guid(&f, "acme:F").get_str("Name"), Some("Sofa"));
+        assert_eq!(by_guid(&f, "SP1").get_str("ObjectType"), Some("fire:Sprinkler"));
+        assert_eq!(by_guid(&f, "PM1").get_str("ObjectType"), Some("fire:Pump"));
+        assert!(by_guid(&f, "PM1").get_ref("Representation").is_none());
+        assert!(by_guid(&f, "SP1").get_ref("Representation").is_some());
+        // No custom Pset_* names (only *Common and ManufacturerTypeInformation).
+        for ps in f.entities_of("IfcPropertySet") {
+            let name = ps.get_str("Name").unwrap_or("");
+            if name.starts_with("Pset_") {
+                assert!(name.ends_with("Common") || name == "Pset_ManufacturerTypeInformation", "{name}");
+            }
+        }
+        // Unique GlobalIds.
+        let mut gids: Vec<&str> = f.entities_of("IfcRoot").filter_map(|e| e.get_str("GlobalId")).collect();
+        let total = gids.len();
+        gids.sort();
+        gids.dedup();
+        assert_eq!(gids.len(), total);
     }
 }

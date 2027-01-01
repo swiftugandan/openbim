@@ -194,6 +194,7 @@ dependencies = [
  "bim-doc",
  "bim-geom",
  "bim-model",
+ "bim-schema",
  "bim-sketch",
  "serde_json",
 ]
