@@ -287,7 +287,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Crate `bim-mep` (TradeEngine "mep"): directed graph of Ports and Segments per MepSystem; sinks' `flow` demands, sources with fixed `pressure`; loop networks solved by Newton (global gradient / Todini) with Hardy-Cross as a reference mode; head loss Darcy-Weisbach with friction factor from Colebrook-White solved to 1e-12 (laminar 64/Re below Re 2000), plus minor losses `minor_k·ρv²/2`; length from port coordinates; continuity residual reported. Output per spec/cli.md. Judge: single pipes vs closed form (0.1%), a textbook Hardy-Cross loop with constant f (0.1%), and random networks vs EPANET (WNTR, D-W headloss; 1% because EPANET approximates Colebrook).
   - Details: Output conventions are in spec/cli.md; `--method hardy-cross` selects the reference solver and agrees with the default Newton solver to 0.1%. Elevation head (ρ·g·Δz) is not part of the contract. Above Re 2000 the friction factor is Colebrook-White (no transition interpolation). The crate at `crates/engines/mep/` is `bim-mep`; it exports `pub struct MepEngine` with `pub fn new() -> Self`, implementing `bim_plugin::TradeEngine` with `name()` = `mep`.
 
-- [ ] T4.7: duct/pipe sizing, electrical circuits, hard/soft clash detection
+- [x] T4.7: duct/pipe sizing, electrical circuits, hard/soft clash detection
   - Files: Cargo.lock, crates/engines/mep/, crates/bim-model/, crates/bim-cli/
   - Opens: T4.6, T2.3
   - Needs: .oracles/py/bin/python

@@ -182,6 +182,7 @@ pub(crate) fn element(cx: &Cx, id: EntityId) -> Option<Built> {
         "CurtainWall" => crate::arch::curtain_wall(cx, &e).map(|(geom, mesh)| Built::new(&e, Quantities::CurtainWall(geom), mesh)),
         "Stair" => crate::arch::stair(cx, &e).map(|(geom, mesh)| Built::new(&e, Quantities::Stair(geom), mesh)),
         "Ramp" => crate::arch::ramp(cx, &e).map(|m| Built::new(&e, Quantities::None, m)),
+        "Segment" => crate::segment::segment_element(cx, &e).map(|m| Built::new(&e, Quantities::None, m)),
         "Shape" | "ComponentInstance" => crate::shape::shape_element(cx, &e).map(|m| Built::new(&e, Quantities::None, m)),
         _ => None,
     }

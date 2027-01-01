@@ -182,6 +182,7 @@ dependencies = [
  "bim-geom",
  "bim-incr",
  "bim-sketch",
+ "bim-spatial",
 ]
 
 [[package]]
