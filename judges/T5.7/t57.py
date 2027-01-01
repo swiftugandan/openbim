@@ -198,6 +198,35 @@ def eurocode_doc(outside=True):
     return d, exp
 
 
+def eurocode_partition_doc():
+    """Issue #50 regression: uninsulated rectangle with internal partition WP (plus a stepped wing
+    sharing a partly-internal, partly-external wall WM). Only envelope walls are flagged."""
+    d = Doc()
+    d.add("conc", "WallType", {"layer_thickness": [T], "layer_material": ["Concrete"], "layer_conductivity": [1.7]})
+    u = u_value([(T, 1.7)])
+    walls = [
+        # Closed rectangle [0, 8] x [0, 6] + internal partition WP at x = 4.
+        ("WS", (0.0, 0.0), (8.0, 0.0)),
+        ("WE", (8.0, 0.0), (8.0, 6.0)),
+        ("WN", (8.0, 6.0), (0.0, 6.0)),
+        ("WW", (0.0, 6.0), (0.0, 0.0)),
+        ("WP", (4.0, 0.0), (4.0, 6.0)),
+        # Stepped wing: WM is internal on y=[0, 3] and external on y=[3, 6], so it remains flagged.
+        ("W2-S", (20.0, 0.0), (26.0, 0.0)),
+        ("W2-N", (26.0, 6.0), (20.0, 6.0)),
+        ("W2-W", (20.0, 6.0), (20.0, 0.0)),
+        ("WM", (26.0, 0.0), (26.0, 6.0)),
+        ("W2-BS", (26.0, 0.0), (30.0, 0.0)),
+        ("W2-BE", (30.0, 0.0), (30.0, 3.0)),
+        ("W2-BN", (30.0, 3.0), (26.0, 3.0)),
+    ]
+    for name, (x1, y1), (x2, y2) in walls:
+        d.add(name, "Wall", {"level": {"ref": "L0"}, "x1": x1, "y1": y1, "x2": x2, "y2": y2, "height": 3.0,
+                             "type": {"ref": "conc"}})
+    expected = {name: u for name, _, _ in walls if name != "WP"}
+    return d, expected
+
+
 def access_doc(outside=True):
     d = Doc()
     exp = {}
@@ -359,6 +388,13 @@ def main():
         clean, _ = build(False)
         d = bim.project(pack + "-clean", clean)
         compare(bim.validate(d, pack, 0), {}, f"--standard {pack} (all just inside)")
+
+    # Eurocode U-value skips internal partition walls (issue #50).
+    pdoc, pexp = eurocode_partition_doc()
+    prid, plim = rules["eurocode"][("Wall", "u_value_max")]
+    pd = bim.project("eurocode-partition", pdoc)
+    compare(bim.validate(pd, "eurocode", 1), {(prid, w): (u, plim) for w, u in pexp.items()},
+            "--standard eurocode (internal partition)")
 
     # Judge-authored pack at a path: the rest of the vocabulary, `where`, hot swap.
     doc, exp = custom_doc()

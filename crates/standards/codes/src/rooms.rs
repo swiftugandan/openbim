@@ -11,7 +11,7 @@
 //! area is no room. As in the arch engine, a wall's `level` and centreline are its own props and its
 //! thickness is the compiled wall's.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bim_arch::arrangement::{bounded_faces, Segment};
 use bim_arch::rooms::{area, centroid, contains, inner_polygon};
@@ -34,6 +34,23 @@ pub(crate) struct Room {
     pub walls: Vec<EntityId>,
 }
 
+/// All rooms in the document together with walls classified as internal partitions.
+#[derive(Debug, Clone)]
+pub(crate) struct RoomLayout {
+    pub rooms: Vec<Room>,
+    /// Walls that own at least one valid room boundary edge and have a valid room on the opposite
+    /// side of every such edge (either via a twin directed half-edge or, for nested island rooms,
+    /// via a probe just outside the opposite wall face). Standalone walls (0 rooms), dangling stubs,
+    /// exterior walls, and partly-internal/partly-external walls are excluded.
+    pub internal_walls: HashSet<EntityId>,
+}
+
+/// Canonical bit key for an arrangement vertex (normalizing `-0.0` to `+0.0`).
+fn pt_key(p: [f64; 2]) -> [u64; 2] {
+    let bits = |x: f64| if x == 0.0 { 0.0_f64.to_bits() } else { x.to_bits() };
+    [bits(p[0]), bits(p[1])]
+}
+
 /// A finite number prop of `e` (its own, as the arch engine reads it).
 fn own_num(e: &Entity, key: &str) -> Option<f64> {
     match e.props.get(key) {
@@ -50,8 +67,8 @@ fn level_of(doc: &Document, e: &Entity) -> Option<EntityId> {
     }
 }
 
-/// Every room of every Level, level by level (elevation, then name).
-pub(crate) fn rooms(ctx: &EngineContext<'_>, ents: &[(String, &Entity)]) -> Vec<Room> {
+/// Every room of every Level, level by level (elevation, then name), and the internal partition walls.
+pub(crate) fn layout(ctx: &EngineContext<'_>, ents: &[(String, &Entity)]) -> RoomLayout {
     let doc = ctx.document();
     let thickness: HashMap<EntityId, f64> = ctx.model().walls.iter().map(|w| (w.id, w.thickness)).collect();
 
@@ -78,7 +95,16 @@ pub(crate) fn rooms(ctx: &EngineContext<'_>, ents: &[(String, &Entity)]) -> Vec<
         ents.iter().filter(|(_, e)| e.kind == "Level").filter_map(|(_, e)| Some((e.id, own_num(e, "elevation")?))).collect();
     levels.sort_by(|a, b| a.1.total_cmp(&b.1)); // stable: equal elevations stay in name order
 
+    struct RoomEdge {
+        wall: EntityId,
+        half: f64,
+        room: usize,
+        a: [f64; 2],
+        b: [f64; 2],
+    }
+
     let mut out = Vec::new();
+    let mut internal_walls = HashSet::new();
     for (level, _) in levels {
         let segments: Vec<Segment> = walls
             .iter()
@@ -86,12 +112,24 @@ pub(crate) fn rooms(ctx: &EngineContext<'_>, ents: &[(String, &Entity)]) -> Vec<
             .filter(|(_, w)| w.level == level)
             .map(|(i, w)| Segment { owner: i, ..w.segment })
             .collect();
+        let level_start = out.len();
+        let mut edges: Vec<RoomEdge> = Vec::new();
+        let mut directed: HashSet<([u64; 2], [u64; 2])> = HashSet::new();
         for face in bounded_faces(&segments, JOIN_TOL) {
             let half: Vec<f64> = face.owners.iter().map(|&i| walls[i].half).collect();
             let Some(boundary) = inner_polygon(&face.vertices, &half) else { continue };
             let room_area = area(&boundary);
             if !(room_area > 0.0 && room_area.is_finite()) {
                 continue;
+            }
+            let room_idx = out.len();
+            let n = face.vertices.len();
+            for k in 0..n {
+                let a = face.vertices[k];
+                let b = face.vertices[(k + 1) % n];
+                let w = &walls[face.owners[k]];
+                edges.push(RoomEdge { wall: w.id, half: w.half, room: room_idx, a, b });
+                directed.insert((pt_key(a), pt_key(b)));
             }
             let mut carriers: Vec<EntityId> = Vec::new();
             for &i in &face.owners {
@@ -101,8 +139,52 @@ pub(crate) fn rooms(ctx: &EngineContext<'_>, ents: &[(String, &Entity)]) -> Vec<
             }
             out.push(Room { level, centroid: centroid(&boundary), boundary, area: room_area, walls: carriers });
         }
+
+        let level_rooms = &out[level_start..];
+        let mut wall_state: HashMap<EntityId, bool> = HashMap::new();
+        for edge in edges {
+            let dx = edge.b[0] - edge.a[0];
+            let dy = edge.b[1] - edge.a[1];
+            let len = dx.hypot(dy);
+            if !(len > 0.0) {
+                continue;
+            }
+            let entry = wall_state.entry(edge.wall).or_insert(true);
+            if !*entry {
+                continue;
+            }
+            // Opposite half-edge exists in another valid room on this level.
+            if directed.contains(&(pt_key(edge.b), pt_key(edge.a))) {
+                continue;
+            }
+            // Bounded faces are CCW, so the room lies on the left of a -> b; probe just past the
+            // opposite (right) wall face to catch nested island rooms whose CW outer cycle is dropped.
+            let offset = edge.half + JOIN_TOL;
+            let probe = [
+                (edge.a[0] + edge.b[0]) * 0.5 + (dy / len) * offset,
+                (edge.a[1] + edge.b[1]) * 0.5 - (dx / len) * offset,
+            ];
+            let other_room = level_rooms
+                .iter()
+                .enumerate()
+                .any(|(i, r)| level_start + i != edge.room && contains(&r.boundary, probe));
+            if !other_room {
+                *entry = false;
+            }
+        }
+        for (wall_id, all_shared) in wall_state {
+            if all_shared {
+                internal_walls.insert(wall_id);
+            }
+        }
     }
-    out
+    RoomLayout { rooms: out, internal_walls }
+}
+
+/// Every room of every Level, level by level (elevation, then name).
+#[cfg(test)]
+pub(crate) fn rooms(ctx: &EngineContext<'_>, ents: &[(String, &Entity)]) -> Vec<Room> {
+    layout(ctx, ents).rooms
 }
 
 /// The room on `level` that the point `p` lies in: of several nested ones (a face inside another
@@ -161,5 +243,77 @@ mod tests {
         let ctx = EngineContext::new(&doc);
         let ents = ctx.entities();
         assert!(rooms(&ctx, &ents).is_empty());
+    }
+
+    fn wall(doc: &mut Document, name: &str, level: &str, a: [f64; 2], b: [f64; 2]) {
+        crate::testdoc::create(
+            doc,
+            name,
+            "Wall",
+            vec![
+                ("level", crate::testdoc::reference(level)),
+                ("x1", Value::Num(a[0])),
+                ("y1", Value::Num(a[1])),
+                ("x2", Value::Num(b[0])),
+                ("y2", Value::Num(b[1])),
+                ("height", Value::Num(3.0)),
+                ("type", crate::testdoc::reference("T")),
+            ],
+        );
+    }
+
+    #[test]
+    fn internal_partition_detection_handles_t_joins_partial_walls_and_islands() {
+        // Rectangle with internal partition WP and a second T-joined partition WP2 splitting the east half.
+        let mut doc = base_doc();
+        wall(&mut doc, "WS", "L0", [0.0, 0.0], [8.0, 0.0]);
+        wall(&mut doc, "WE", "L0", [8.0, 0.0], [8.0, 6.0]);
+        wall(&mut doc, "WN", "L0", [8.0, 6.0], [0.0, 6.0]);
+        wall(&mut doc, "WW", "L0", [0.0, 6.0], [0.0, 0.0]);
+        wall(&mut doc, "WP", "L0", [4.0, 0.0], [4.0, 6.0]);
+        wall(&mut doc, "WP2", "L0", [4.0, 3.0], [8.0, 3.0]);
+        let ctx = EngineContext::new(&doc);
+        let found = layout(&ctx, &ctx.entities());
+        assert_eq!(found.rooms.len(), 3);
+        assert_eq!(found.internal_walls, HashSet::from([id("WP"), id("WP2")]));
+
+        // Stepped wing: shared wall WM is internal on [0, 3] and external on [3, 6], so it stays external.
+        let mut doc = base_doc();
+        wall(&mut doc, "A-S", "L0", [0.0, 0.0], [6.0, 0.0]);
+        wall(&mut doc, "A-N", "L0", [6.0, 6.0], [0.0, 6.0]);
+        wall(&mut doc, "A-W", "L0", [0.0, 6.0], [0.0, 0.0]);
+        wall(&mut doc, "WM", "L0", [6.0, 0.0], [6.0, 6.0]);
+        wall(&mut doc, "B-S", "L0", [6.0, 0.0], [10.0, 0.0]);
+        wall(&mut doc, "B-E", "L0", [10.0, 0.0], [10.0, 3.0]);
+        wall(&mut doc, "B-N", "L0", [10.0, 3.0], [6.0, 3.0]);
+        let ctx = EngineContext::new(&doc);
+        let found = layout(&ctx, &ctx.entities());
+        assert_eq!(found.rooms.len(), 2);
+        assert!(found.internal_walls.is_empty(), "{:?}", found.internal_walls);
+
+        // Nested island room inside an outer room: outer walls stay external, inner walls are internal.
+        let mut doc = base_doc();
+        crate::testdoc::create(&mut doc, "L1", "Level", vec![("elevation", Value::Num(3.0))]);
+        rect_room(&mut doc, "outer", "L0", 0.0, 0.0, 10.0, 10.0);
+        rect_room(&mut doc, "inner", "L0", 4.0, 4.0, 6.0, 6.0);
+        // Same inner coordinates on L1 only: must not affect L0 exterior walls.
+        rect_room(&mut doc, "up", "L1", 0.0, 0.0, 10.0, 10.0);
+        let ctx = EngineContext::new(&doc);
+        let found = layout(&ctx, &ctx.entities());
+        assert_eq!(found.internal_walls, HashSet::from([id("inner-w0"), id("inner-w1"), id("inner-w2"), id("inner-w3")]));
+
+        // Sliver face narrower than wall thickness produces no room, so the shared wall stays external.
+        let mut doc = base_doc();
+        wall(&mut doc, "S-S", "L0", [0.0, 0.0], [4.0, 0.0]);
+        wall(&mut doc, "S-E", "L0", [4.0, 0.0], [4.0, 4.0]);
+        wall(&mut doc, "S-N", "L0", [4.0, 4.0], [0.0, 4.0]);
+        wall(&mut doc, "S-W", "L0", [0.0, 4.0], [0.0, 0.0]);
+        wall(&mut doc, "SL-S", "L0", [4.0, 0.0], [4.05, 0.0]);
+        wall(&mut doc, "SL-E", "L0", [4.05, 0.0], [4.05, 4.0]);
+        wall(&mut doc, "SL-N", "L0", [4.05, 4.0], [4.0, 4.0]);
+        let ctx = EngineContext::new(&doc);
+        let found = layout(&ctx, &ctx.entities());
+        assert_eq!(found.rooms.len(), 1);
+        assert!(found.internal_walls.is_empty(), "{:?}", found.internal_walls);
     }
 }
