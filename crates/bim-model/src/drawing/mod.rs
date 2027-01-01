@@ -53,7 +53,7 @@ use bim_geom::{hlr, section, OrthoView, Plane3, Point3, Polygon3, Solid, Vec3};
 use bim_incr::{Db, Query};
 
 use crate::build::Cx;
-use crate::query::{DimensionsForInput, ElementIdsInput, ElementSolid, Record};
+use crate::query::{DimensionsForInput, ElementIdsInput, ElementSolid, Record, SolidIdsInput};
 use crate::{entity_name, Mesh, Model};
 
 /// Paper millimetres per model metre at the default scale 1:100.
@@ -132,6 +132,8 @@ pub struct Drawing {
     /// The view string it was drawn for.
     pub view: String,
     pub items: Vec<Item>,
+    /// Optional 2D plan symbols: `(entity_name, model_space_line_segments)`.
+    pub symbols: Vec<(String, Vec<[P2; 2]>)>,
 }
 
 /// The kind of a view, with its resolved parameters.
@@ -311,7 +313,204 @@ pub fn draw(doc: &Document, model: &Model, view: &View) -> Drawing {
         .collect();
     dims.sort();
     let items = dimension_items(view, dims.iter().map(|(_, id)| *id), |id| doc.get(id).cloned().map(Rc::new));
-    compose(view, &parts, items)
+    let mut drawing = compose(view, &parts, items);
+    if matches!(view.kind, ViewKind::Plan { .. }) {
+        let mut ents: Vec<Rc<Entity>> = doc
+            .entities()
+            .filter(|e| e.kind == "Furniture" || e.kind == "Opening")
+            .cloned()
+            .map(Rc::new)
+            .collect();
+        ents.sort_by(|a, b| entity_name(a).cmp(&entity_name(b)).then_with(|| a.id.cmp(&b.id)));
+        drawing.symbols = collect_plan_symbols_with(&ents, |id| doc.get(id).cloned().map(Rc::new));
+    }
+    drawing
+}
+
+fn collect_plan_symbols_with(
+    ents: &[Rc<Entity>],
+    get: impl Fn(EntityId) -> Option<Rc<Entity>>,
+) -> Vec<(String, Vec<[P2; 2]>)> {
+    let eff_prop = |e: &Entity, key: &str| -> Option<Value> {
+        e.props.get(key).cloned().or_else(|| match e.props.get("product") {
+            Some(Value::Ref(pid)) => get(*pid).and_then(|p| p.props.get(key).cloned()),
+            _ => None,
+        })
+    };
+    let eff_num = |e: &Entity, key: &str| -> Option<f64> {
+        match eff_prop(e, key)? {
+            Value::Num(x) if x.is_finite() => Some(x),
+            _ => None,
+        }
+    };
+    let mut out = Vec::new();
+    for e in ents {
+        let name = entity_name(e);
+        match e.kind.as_str() {
+            "Furniture" => {
+                let (Some(x), Some(y), Some(angle)) = (eff_num(e, "x"), eff_num(e, "y"), eff_num(e, "angle")) else {
+                    continue;
+                };
+                let prod = match e.props.get("product") {
+                    Some(Value::Ref(pid)) => get(*pid),
+                    _ => None,
+                };
+                let (ca, sa) = (angle.cos(), angle.sin());
+                let xform = |lx: f64, ly: f64| -> P2 { [x + lx * ca - ly * sa, y + lx * sa + ly * ca] };
+                let mut segs: Vec<[P2; 2]> = Vec::new();
+                if let Some(Value::Text(sym_json)) = prod.as_ref().and_then(|p| p.props.get("plan_symbol")) {
+                    if let Ok(syms) = bim_catalog::parse_plan_symbols_json(sym_json) {
+                        for sym in syms {
+                            rasterize_symbol(&sym, xform, &mut segs);
+                        }
+                    }
+                } else if let Some(Value::Text(tpl)) = prod.as_ref().and_then(|p| p.props.get("geometry_template")) {
+                    if tpl != "luminaire" {
+                        if let Some(Value::List(items)) = eff_prop(e, "size") {
+                            if items.len() == 3 {
+                                if let (Value::Num(w), Value::Num(d)) = (&items[0], &items[1]) {
+                                    if w.is_finite() && *w > 0.0 && d.is_finite() && *d > 0.0 {
+                                        template_symbol(tpl, *w, *d, xform, &mut segs);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !segs.is_empty() {
+                    out.push((name, segs));
+                }
+            }
+            "Opening" => {
+                let Some(Value::Ref(host_id)) = e.props.get("host") else { continue };
+                let Some(host) = get(*host_id).filter(|h| h.kind == "Wall") else { continue };
+                let (Some(x1), Some(y1), Some(x2), Some(y2)) =
+                    (eff_num(&host, "x1"), eff_num(&host, "y1"), eff_num(&host, "x2"), eff_num(&host, "y2"))
+                else {
+                    continue;
+                };
+                let len = (x2 - x1).hypot(y2 - y1);
+                if !(len > 1e-9) {
+                    continue;
+                }
+                let (ux, uy) = ((x2 - x1) / len, (y2 - y1) / len);
+                let (lx, ly) = (-uy, ux);
+                let (Some(offset), Some(width)) = (eff_num(e, "offset"), eff_num(e, "width")) else { continue };
+                if !(width > 1e-6) {
+                    continue;
+                }
+                let xform = |s: f64, l: f64| -> P2 { [x1 + ux * s + lx * l, y1 + uy * s + ly * l] };
+                let is_window = matches!(e.props.get("kind"), Some(Value::Text(k)) if k == "window");
+                let mut segs = Vec::new();
+                if is_window {
+                    // Double frame sill lines and central glazing line.
+                    segs.push([xform(offset, -0.05), xform(offset + width, -0.05)]);
+                    segs.push([xform(offset, 0.0), xform(offset + width, 0.0)]);
+                    segs.push([xform(offset, 0.05), xform(offset + width, 0.05)]);
+                    segs.push([xform(offset, -0.05), xform(offset, 0.05)]);
+                    segs.push([xform(offset + width, -0.05), xform(offset + width, 0.05)]);
+                } else {
+                    // Door leaf line + 90-degree swing arc.
+                    segs.push([xform(offset, 0.0), xform(offset, width)]);
+                    const N: usize = 12;
+                    for i in 0..N {
+                        let a0 = (i as f64) * std::f64::consts::FRAC_PI_2 / N as f64;
+                        let a1 = ((i + 1) as f64) * std::f64::consts::FRAC_PI_2 / N as f64;
+                        segs.push([
+                            xform(offset + width * a0.cos(), width * a0.sin()),
+                            xform(offset + width * a1.cos(), width * a1.sin()),
+                        ]);
+                    }
+                }
+                out.push((name, segs));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn rasterize_symbol(sym: &bim_catalog::PlanSymbol, xform: impl Fn(f64, f64) -> P2, out: &mut Vec<[P2; 2]>) {
+    match *sym {
+        bim_catalog::PlanSymbol::Line { x1, y1, x2, y2 } => {
+            out.push([xform(x1, y1), xform(x2, y2)]);
+        }
+        bim_catalog::PlanSymbol::Rect { x, y, width, height } => {
+            let (x1, y1) = (x + width, y + height);
+            let p0 = xform(x, y);
+            let p1 = xform(x1, y);
+            let p2 = xform(x1, y1);
+            let p3 = xform(x, y1);
+            out.push([p0, p1]);
+            out.push([p1, p2]);
+            out.push([p2, p3]);
+            out.push([p3, p0]);
+        }
+        bim_catalog::PlanSymbol::Circle { cx, cy, r } => {
+            const N: usize = 16;
+            for i in 0..N {
+                let a0 = (i as f64) * std::f64::consts::TAU / N as f64;
+                let a1 = ((i + 1) as f64) * std::f64::consts::TAU / N as f64;
+                out.push([xform(cx + r * a0.cos(), cy + r * a0.sin()), xform(cx + r * a1.cos(), cy + r * a1.sin())]);
+            }
+        }
+        bim_catalog::PlanSymbol::Arc { cx, cy, r, start, end } => {
+            const N: usize = 12;
+            for i in 0..N {
+                let a0 = start + (end - start) * (i as f64) / N as f64;
+                let a1 = start + (end - start) * ((i + 1) as f64) / N as f64;
+                out.push([xform(cx + r * a0.cos(), cy + r * a0.sin()), xform(cx + r * a1.cos(), cy + r * a1.sin())]);
+            }
+        }
+    }
+}
+
+fn template_symbol(tpl: &str, w: f64, d: f64, xform: impl Fn(f64, f64) -> P2, out: &mut Vec<[P2; 2]>) {
+    let (hw, hd) = (w * 0.5, d * 0.5);
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64, out: &mut Vec<[P2; 2]>| {
+        let (p0, p1, p2, p3) = (xform(x0, y0), xform(x1, y0), xform(x1, y1), xform(x0, y1));
+        out.push([p0, p1]);
+        out.push([p1, p2]);
+        out.push([p2, p3]);
+        out.push([p3, p0]);
+    };
+    rect(-hw, -hd, hw, hd, out);
+    match tpl {
+        "sofa" | "armchair" => {
+            let back_d = (d * 0.22).min(0.24);
+            let arm_w = (w * if tpl == "sofa" { 0.10 } else { 0.16 }).min(0.20);
+            out.push([xform(-hw, hd - back_d), xform(hw, hd - back_d)]);
+            out.push([xform(-hw + arm_w, -hd), xform(-hw + arm_w, hd - back_d)]);
+            out.push([xform(hw - arm_w, -hd), xform(hw - arm_w, hd - back_d)]);
+        }
+        "bed" => {
+            let pw = (w - 0.16) * 0.45;
+            let pd = (d * 0.22).min(0.45);
+            let py1 = hd - 0.08;
+            let py0 = py1 - pd;
+            rect(-pw - 0.02, py0, -0.02, py1, out);
+            rect(0.02, py0, pw + 0.02, py1, out);
+        }
+        "wardrobe" | "shower" => {
+            out.push([xform(-hw, -hd), xform(hw, hd)]);
+            out.push([xform(-hw, hd), xform(hw, -hd)]);
+        }
+        "bathtub" => {
+            let wt = (d.min(w) * 0.10).clamp(0.04, 0.09);
+            rect(-hw + wt, -hd + wt, hw - wt, hd - wt, out);
+        }
+        "wc" => {
+            let cd = (d * 0.28).min(0.22);
+            out.push([xform(-hw, hd - cd), xform(hw, hd - cd)]);
+        }
+        "basin" => {
+            rect(-hw * 0.7, -hd * 0.65, hw * 0.7, hd * 0.65, out);
+        }
+        "radiator" => {
+            out.push([xform(-hw, 0.0), xform(hw, 0.0)]);
+        }
+        _ => {}
+    }
 }
 
 /// What one element contributes to a view: in a plan or section its cut (region and hatch), the
@@ -381,7 +580,7 @@ pub fn element_cut(view: &View, entity: &str, mesh: &Mesh, solid: &Solid) -> Opt
 /// the hidden-line removal over the far parts, then the dimensions.
 pub fn compose(view: &View, parts: &[Rc<Cut>], dims: Vec<Item>) -> Drawing {
     let ortho = view.ortho();
-    let mut drawing = Drawing { view: view.text.clone(), items: Vec::new() };
+    let mut drawing = Drawing { view: view.text.clone(), items: Vec::new(), symbols: Vec::new() };
     let mut scene: Vec<(&str, &Solid)> = Vec::new();
     let mut cut_rings: Vec<&Vec<P2>> = Vec::new();
     for part in parts {
@@ -494,7 +693,18 @@ impl Query for ViewQuery {
         let cx = Cx { db };
         let dim_ids = db.input::<DimensionsForInput>(text).unwrap_or_default();
         let dims = dimension_items(&view, dim_ids.iter().copied(), |id| cx.get(id));
-        Some(Rc::new(compose(&view, &parts, dims)))
+        let mut drawing = compose(&view, &parts, dims);
+        if matches!(view.kind, ViewKind::Plan { .. }) {
+            let solid_ids = db.input::<SolidIdsInput>(&()).unwrap_or_default();
+            let mut ents: Vec<Rc<Entity>> = solid_ids
+                .iter()
+                .filter_map(|(_, id)| cx.get(*id))
+                .filter(|e| e.kind == "Furniture" || e.kind == "Opening")
+                .collect();
+            ents.sort_by(|a, b| entity_name(a).cmp(&entity_name(b)).then_with(|| a.id.cmp(&b.id)));
+            drawing.symbols = collect_plan_symbols_with(&ents, |id| cx.get(id));
+        }
+        Some(Rc::new(drawing))
     }
 }
 

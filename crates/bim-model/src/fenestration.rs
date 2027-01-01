@@ -97,7 +97,7 @@ fn part_material(cx: &Cx, e: &Entity, role: PartRole) -> MaterialDef {
         PartRole::Glazing => product_optics(cx, e, &fallback).or_else(|| product_material(cx, e, &fallback)),
         PartRole::Leaf => product_material(cx, e, &fallback)
             .or_else(|| product_optics(cx, e, &fallback).map(|m| MaterialDef { transmission: 0.0, ..m })),
-        _ => product_material(cx, e, &fallback),
+        _ => product_material(cx, e, &fallback).filter(|m| m.transmission <= 0.0),
     };
     found.unwrap_or(fallback)
 }

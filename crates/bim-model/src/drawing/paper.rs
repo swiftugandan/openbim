@@ -48,6 +48,9 @@ impl Frame {
                 }
             }
         }
+        for (_, segs) in &drawing.symbols {
+            segs.iter().flatten().for_each(|&p| grow(p));
+        }
         if !(lo[0].is_finite() && hi[0].is_finite()) {
             lo = [0.0, 0.0];
             hi = [0.0, 0.0];
@@ -134,6 +137,7 @@ mod tests {
         let d = Drawing {
             view: "v".into(),
             items: vec![Item { layer: Layer::Cut, entity: "W".into(), shape: Shape::Lines(vec![[[1.0, 2.0], [3.0, 7.0]]]) }],
+            symbols: Vec::new(),
         };
         let f = Frame::of(&d);
         assert_eq!((f.width, f.height), (40.0, 70.0));
