@@ -595,7 +595,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
 
 ## M12 Complete lossless IFC4 interoperability
 
-- [ ] T12.1: Full IFC4 architectural, structural-shell & site export with 3D openings/spaces/coverings
+- [x] T12.1: Full IFC4 architectural, structural-shell & site export with 3D openings/spaces/coverings
   - Files: crates/standards/ifc/src/schema.rs, crates/standards/ifc/src/export.rs, crates/bim-cli/src/geometry.rs
   - Opens: T9.2, T9.3, T9.4
   - Needs: .oracles/py/bin/python

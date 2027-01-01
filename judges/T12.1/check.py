@@ -372,7 +372,6 @@ def check_ifc(ifc_path, ifc2_path):
         "IfcRoof",
         "IfcStair",
         "IfcStairFlight",
-        "IfcStairLanding",
         "IfcRailing",
         "IfcRamp",
         "IfcSpace",
@@ -383,6 +382,11 @@ def check_ifc(ifc_path, ifc2_path):
         ents = model.by_type(cls)
         if not ents:
             v2.fail(f"missing required IFC4 entity class: {cls}")
+
+    # 3b. Stair landings are exported as IFC4-valid IfcSlab with PredefinedType == 'LANDING'
+    landings = [s for s in model.by_type("IfcSlab") if getattr(s, "PredefinedType", None) == "LANDING"]
+    if not landings:
+        v2.fail("missing required stair landing (IfcSlab with PredefinedType == 'LANDING')")
 
     # 4. IfcSite TrueNorth check
     ctxs = model.by_type("IfcGeometricRepresentationContext")
@@ -411,7 +415,6 @@ def check_ifc(ifc_path, ifc2_path):
         "IfcDoor",
         "IfcWindow",
         "IfcStairFlight",
-        "IfcStairLanding",
         "IfcRailing",
         "IfcRamp",
         "IfcCurtainWall",
@@ -427,6 +430,10 @@ def check_ifc(ifc_path, ifc2_path):
             v2.fail(f"{cls} has no non-empty ShapeRepresentation")
         if not any(mesh_volume(settings, e) > 1e-6 for e in ents):
             v2.fail(f"{cls} has no element with positive 3D geometry volume")
+    if not any(has_3d_representation(e) for e in landings):
+        v2.fail("IfcSlab(LANDING) has no non-empty ShapeRepresentation")
+    if not any(mesh_volume(settings, e) > 1e-6 for e in landings):
+        v2.fail("IfcSlab(LANDING) has no element with positive 3D geometry volume")
 
     # 7. Container classes must have either direct 3D rep or aggregated children with 3D reps
     for cls in ("IfcStair", "IfcRoof"):

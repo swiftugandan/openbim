@@ -234,6 +234,36 @@ fn body_of(mesh: &Mesh, frame: &Frame) -> Option<Body> {
     Some(Body::Brep { points, triangles: mesh.triangles.clone() })
 }
 
+/// Converts a compiled `Mesh` with per-triangle `material_ids` into a styled `Body::Faces`
+/// (`IfcFacetedBrep` when `closed`, else `IfcShellBasedSurfaceModel`) in `frame`, attaching
+/// per-face RGB colours from `materials` via `IfcStyledItem`.
+fn styled_brep_of(
+    mesh: &Mesh,
+    frame: &Frame,
+    materials: &[bim_model::MaterialDef],
+    closed: bool,
+) -> Option<Body> {
+    if mesh.triangles.is_empty() || mesh.positions.is_empty() {
+        return None;
+    }
+    let points: Vec<[f64; 3]> = mesh.positions.iter().map(|p| frame.local([p.x, p.y, p.z])).collect();
+    let faces: Vec<Vec<Vec<usize>>> = mesh
+        .triangles
+        .iter()
+        .map(|t| vec![vec![t[0] as usize, t[1] as usize, t[2] as usize]])
+        .collect();
+    let colours: Vec<Option<[u8; 3]>> = (0..mesh.triangles.len())
+        .map(|ti| {
+            let mid = mesh.material_ids.get(ti).copied().unwrap_or(0) as usize;
+            let mat = materials.get(mid)?;
+            let c = mat.base_color;
+            let to_u8 = |v: f32| (v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round() as u8;
+            Some([to_u8(c[0]), to_u8(c[1]), to_u8(c[2])])
+        })
+        .collect();
+    Some(Body::Faces { points, faces, closed, colours })
+}
+
 /// A slab whose solid is its whole `boundary` polygon extruded (no SlabOpenings cut, any simple
 /// polygon, convex or not) as that extrusion in `frame`, so the IFC keeps the slab parametric.
 fn slab_prism(doc: &Document, e: &Entity, mesh: &Mesh, frame: &Frame) -> Option<Body> {
@@ -272,6 +302,7 @@ fn slab_prism(doc: &Document, e: &Entity, mesh: &Mesh, frame: &Frame) -> Option<
 struct WallOut {
     ifc: u64,
     placement: u64,
+    frame: Frame,
     thickness: f64,
     /// Plan extent of the unopened solid along the centreline, and its height.
     s_range: [f64; 2],
@@ -380,6 +411,9 @@ impl<'a> Exporter<'a> {
 
     fn run(&mut self) {
         let doc = self.doc;
+        let model = Model::compile_with_kinds(doc, self.kinds);
+        let site_ent = doc.entities().find(|e| e.kind == "Site");
+
         // Shared geometry and the project context.
         self.origin3 = self.point3([0.0; 3]);
         self.dir_z = self.direction(&[0.0, 0.0, 1.0]);
@@ -388,15 +422,18 @@ impl<'a> Exporter<'a> {
             "IfcAxis2Placement3D",
             &[("Location", Param::Ref(self.origin3)), ("Axis", Param::Ref(self.dir_z)), ("RefDirection", Param::Ref(self.dir_x))],
         );
-        let ctx = self.add(
-            "IfcGeometricRepresentationContext",
-            &[
-                ("ContextType", Param::string("Model")),
-                ("CoordinateSpaceDimension", Param::Integer(3)),
-                ("Precision", Param::Real(1e-5)),
-                ("WorldCoordinateSystem", Param::Ref(wcs)),
-            ],
-        );
+        let mut ctx_attrs = vec![
+            ("ContextType", Param::string("Model")),
+            ("CoordinateSpaceDimension", Param::Integer(3)),
+            ("Precision", Param::Real(1e-5)),
+            ("WorldCoordinateSystem", Param::Ref(wcs)),
+        ];
+        if let Some(se) = site_ent {
+            let angle = num(doc, se, "true_north_angle").unwrap_or(0.0);
+            let tn = self.direction(&[-angle.sin(), angle.cos()]);
+            ctx_attrs.push(("TrueNorth", Param::Ref(tn)));
+        }
+        let ctx = self.add("IfcGeometricRepresentationContext", &ctx_attrs);
         self.body_ctx = self.add(
             "IfcGeometricRepresentationSubContext",
             &[
@@ -441,12 +478,25 @@ impl<'a> Exporter<'a> {
             vec![("RepresentationContexts", Param::refs([ctx])), ("UnitsInContext", Param::Ref(ua))],
         );
         let site_pl = self.placement(None, [0.0; 3], [1.0, 0.0]);
-        let site = self.add_rooted(
-            "IfcSite",
-            derived_guid("IfcSite", key),
-            "Site",
-            vec![("ObjectPlacement", Param::Ref(site_pl)), ("CompositionType", Param::enumeration("ELEMENT"))],
-        );
+        let site_gid = site_ent.map(|e| entity_guid(e.id)).unwrap_or_else(|| derived_guid("IfcSite", key));
+        let site_name = site_ent.and_then(|e| text(doc, e, "name")).unwrap_or("Site");
+        let mut site_attrs = vec![
+            ("ObjectPlacement", Param::Ref(site_pl)),
+            ("CompositionType", Param::enumeration("ELEMENT")),
+        ];
+        if let Some(se) = site_ent {
+            if let Some(elev) = num(doc, se, "ground_elevation") {
+                site_attrs.push(("RefElevation", Param::Real(elev)));
+            }
+            if let Some(site_el) = model.element(se.id) {
+                let world_frame = Frame { o: [0.0; 3], u: [1.0, 0.0] };
+                if let Some(body) = styled_brep_of(&site_el.mesh, &world_frame, &model.materials, false) {
+                    let rep = self.shape(body);
+                    site_attrs.push(("Representation", Param::Ref(rep)));
+                }
+            }
+        }
+        let site = self.add_rooted("IfcSite", site_gid, site_name, site_attrs);
         let bld_pl = self.placement(Some(site_pl), [0.0; 3], [1.0, 0.0]);
         let building = self.add_rooted(
             "IfcBuilding",
@@ -456,6 +506,12 @@ impl<'a> Exporter<'a> {
         );
         self.aggregate(derived_guid("IfcRelAggregates/project", key), project, vec![site]);
         self.aggregate(derived_guid("IfcRelAggregates/site", key), site, vec![building]);
+
+        // Structural grids (IfcGrid + IfcGridAxis).
+        let grids: Vec<&Entity> = doc.entities().filter(|e| e.kind == "Grid").collect();
+        if !grids.is_empty() {
+            self.export_grid(&grids, bld_pl, building);
+        }
 
         // Storeys, one per Level, aggregated by ascending elevation.
         for e in doc.entities().filter(|e| e.kind == "Level") {
@@ -479,9 +535,9 @@ impl<'a> Exporter<'a> {
         if !order.is_empty() {
             self.aggregate(derived_guid("IfcRelAggregates/building", key), building, order.iter().map(|o| o.2).collect());
         }
+        let default_level = order.first().map(|o| o.1);
 
         // Elements.
-        let model = Model::compile_with_kinds(doc, self.kinds);
         let mut unopened = doc.clone();
         let openings: Vec<EntityId> = doc.entities().filter(|e| e.kind == "Opening").map(|e| e.id).collect();
         for id in &openings {
@@ -495,6 +551,26 @@ impl<'a> Exporter<'a> {
         for e in doc.entities().filter(|e| e.kind == "ComponentDefinition") {
             if let Some(out) = self.component_definition(e) {
                 comp_defs.insert(e.id, out);
+            }
+        }
+
+        // Pre-group RoofPlanes by Roof, and StairFlights/StairLandings by Stair.
+        let mut roof_planes: BTreeMap<EntityId, Vec<&Entity>> = BTreeMap::new();
+        for e in doc.entities().filter(|e| e.kind == "RoofPlane") {
+            if let Some(r) = target(doc, e, "roof", "Roof") {
+                roof_planes.entry(r.id).or_default().push(e);
+            }
+        }
+        let mut stair_flights: BTreeMap<EntityId, Vec<&Entity>> = BTreeMap::new();
+        for e in doc.entities().filter(|e| e.kind == "StairFlight") {
+            if let Some(s) = target(doc, e, "stair", "Stair") {
+                stair_flights.entry(s.id).or_default().push(e);
+            }
+        }
+        let mut stair_landings: BTreeMap<EntityId, Vec<&Entity>> = BTreeMap::new();
+        for e in doc.entities().filter(|e| e.kind == "StairLanding") {
+            if let Some(s) = target(doc, e, "stair", "Stair") {
+                stair_landings.entry(s.id).or_default().push(e);
             }
         }
 
@@ -513,16 +589,15 @@ impl<'a> Exporter<'a> {
                         if let Some(wt) = target(doc, e, "type", "WallType") {
                             walls_by_type.entry(wt.id).or_default().push(w.ifc);
                         }
-                        self.coverings(e, w.ifc, w.placement, w.level, &[("finish_left", "CLADDING"), ("finish_right", "CLADDING")], &mut type_occurrences);
+                        self.coverings(e, w.ifc, w.placement, w.level, &[("finish_left", "CLADDING"), ("finish_right", "CLADDING")], Some(&w), None, &mut type_occurrences);
                         walls.insert(e.id, w);
                     }
                 }
-                "Slab" | "Column" | "Beam" | "Roof" | "Furniture" => {
+                "Slab" | "Column" | "Beam" | "Furniture" => {
                     let (class, level_key, pset) = match el.kind.as_str() {
                         "Slab" => ("IfcSlab", "level", Some("Pset_SlabCommon")),
                         "Column" => ("IfcColumn", "base", Some("Pset_ColumnCommon")),
                         "Beam" => ("IfcBeam", "level", Some("Pset_BeamCommon")),
-                        "Roof" => ("IfcRoof", "level", None),
                         _ => ("IfcFurniture", "level", None),
                     };
                     let Some(level) = target(doc, e, level_key, "Level").map(|l| l.id) else { continue };
@@ -538,8 +613,7 @@ impl<'a> Exporter<'a> {
                         self.pset(e.id, ifc, pset, props);
                     }
                     match el.kind.as_str() {
-                        "Slab" => self.coverings(e, ifc, pl, level, &[("finish_top", "FLOORING"), ("finish_bottom", "CEILING")], &mut type_occurrences),
-                        "Roof" => self.coverings(e, ifc, pl, level, &[("covering", "ROOFING")], &mut type_occurrences),
+                        "Slab" => self.coverings(e, ifc, pl, level, &[("finish_top", "FLOORING"), ("finish_bottom", "CEILING")], None, Some(&el.mesh), &mut type_occurrences),
                         "Furniture" => {
                             if let Some(p) = target(doc, e, "product", "Product") {
                                 type_occurrences.entry(p.id).or_default().push(ifc);
@@ -548,9 +622,187 @@ impl<'a> Exporter<'a> {
                         _ => {}
                     }
                 }
+                "Roof" => {
+                    // v1 standalone Roof without RoofPlane children.
+                    if !roof_planes.contains_key(&e.id) {
+                        let Some(level) = target(doc, e, "level", "Level").map(|l| l.id) else { continue };
+                        let Some((ifc, pl)) = self.simple_element(e, "IfcRoof", level, &el.mesh) else { continue };
+                        self.coverings(e, ifc, pl, level, &[("covering", "ROOFING")], None, Some(&el.mesh), &mut type_occurrences);
+                    }
+                }
+                "Stair" => {
+                    // v1 standalone Stair without StairFlight/StairLanding children.
+                    if !stair_flights.contains_key(&e.id) && !stair_landings.contains_key(&e.id) {
+                        let Some(level) = target(doc, e, "base", "Level").map(|l| l.id) else { continue };
+                        let _ = self.simple_element(e, "IfcStair", level, &el.mesh);
+                    }
+                }
+                "Ramp" => {
+                    let Some(level) = target(doc, e, "base", "Level").map(|l| l.id) else { continue };
+                    let _ = self.simple_element_typed(e, "IfcRamp", "STRAIGHT_RUN_RAMP", level, &el.mesh, None);
+                }
+                "CurtainWall" => {
+                    let Some(level) = target(doc, e, "level", "Level").map(|l| l.id) else { continue };
+                    let _ = self.simple_element_typed(e, "IfcCurtainWall", "NOTDEFINED", level, &el.mesh, Some(&model.materials));
+                }
+                "Foundation" => {
+                    let level = e.props.get("host").and_then(|v| match v {
+                        Value::Ref(hid) => doc.get(*hid).and_then(|h| {
+                            target(doc, h, "level", "Level").or_else(|| target(doc, h, "base", "Level")).map(|l| l.id)
+                        }),
+                        _ => None,
+                    }).or(default_level);
+                    let Some(level) = level else { continue };
+                    let predef = match text(doc, e, "kind").unwrap_or("") {
+                        "strip" => "STRIP_FOOTING",
+                        "pad" => "PAD_FOOTING",
+                        _ => "NOTDEFINED",
+                    };
+                    if let Some((ifc, _)) = self.simple_element_typed(e, "IfcFooting", predef, level, &el.mesh, None) {
+                        if let Some(m) = target(doc, e, "material", "Material") {
+                            by_material.entry(m.id).or_default().push(ifc);
+                        }
+                    }
+                }
+                "Railing" => {
+                    let level = target(doc, e, "level", "Level")
+                        .map(|l| l.id)
+                        .or_else(|| {
+                            target(doc, e, "stair", "Stair")
+                                .and_then(|s| target(doc, s, "base", "Level"))
+                                .map(|l| l.id)
+                        })
+                        .or(default_level);
+                    let Some(level) = level else { continue };
+                    let _ = self.simple_element_typed(e, "IfcRailing", "HANDRAIL", level, &el.mesh, None);
+                }
                 "Shape" => self.shape_element(e),
                 "ComponentInstance" => self.component_instance(e, &comp_defs, &mut comp_occurrences),
                 _ => {}
+            }
+        }
+
+        // v2 Roof + RoofPlane (aggregated as IfcSlab with PredefinedType = .ROOF.).
+        for (roof_id, planes) in &roof_planes {
+            let Some(roof_ent) = doc.get(*roof_id) else { continue };
+            let Some(level) = target(doc, roof_ent, "level", "Level").map(|l| l.id).or(default_level) else { continue };
+            let Some((st_pl, elev)) = self.storeys.get(&level).map(|s| (s.placement, s.elevation)) else { continue };
+            let roof_pl = self.placement(Some(st_pl), [0.0; 3], [1.0, 0.0]);
+            let roof_ifc = self.add_rooted(
+                "IfcRoof",
+                entity_guid(roof_ent.id),
+                &entity_name(roof_ent),
+                vec![
+                    ("ObjectType", Param::string("Roof")),
+                    ("ObjectPlacement", Param::Ref(roof_pl)),
+                    ("PredefinedType", Param::enumeration("NOTDEFINED")),
+                ],
+            );
+            if let Some(st) = self.storeys.get_mut(&level) {
+                st.contained.push(roof_ifc);
+            }
+            let frame = Frame { o: [0.0, 0.0, elev], u: [1.0, 0.0] };
+            let mut children = Vec::new();
+            for rp in planes {
+                let Some(rp_el) = model.element(rp.id) else { continue };
+                let Some(body) = body_of(&rp_el.mesh, &frame) else { continue };
+                let pl = self.placement(Some(roof_pl), [0.0; 3], [1.0, 0.0]);
+                let shape = self.shape(body);
+                let rp_ifc = self.add_rooted(
+                    "IfcSlab",
+                    entity_guid(rp.id),
+                    &entity_name(rp),
+                    vec![
+                        ("ObjectType", Param::string("RoofPlane")),
+                        ("ObjectPlacement", Param::Ref(pl)),
+                        ("Representation", Param::Ref(shape)),
+                        ("PredefinedType", Param::enumeration("ROOF")),
+                    ],
+                );
+                children.push(rp_ifc);
+            }
+            if !children.is_empty() {
+                self.aggregate(derived_guid("IfcRelAggregates/roof", roof_ent.id.0), roof_ifc, children);
+            }
+            let first_mesh = planes.first().and_then(|rp| model.element(rp.id)).map(|el| &el.mesh);
+            self.coverings(roof_ent, roof_ifc, roof_pl, level, &[("covering", "ROOFING")], None, first_mesh, &mut type_occurrences);
+        }
+
+        // v2 Stair + StairFlight + StairLanding (IfcSlab with PredefinedType = .LANDING.).
+        let mut v2_stairs: Vec<EntityId> = stair_flights.keys().chain(stair_landings.keys()).copied().collect();
+        v2_stairs.sort();
+        v2_stairs.dedup();
+        for stair_id in v2_stairs {
+            let Some(stair_ent) = doc.get(stair_id) else { continue };
+            let Some(level) = target(doc, stair_ent, "base", "Level").map(|l| l.id).or(default_level) else { continue };
+            let Some((st_pl, elev)) = self.storeys.get(&level).map(|s| (s.placement, s.elevation)) else { continue };
+            let stair_pl = self.placement(Some(st_pl), [0.0; 3], [1.0, 0.0]);
+            let stair_ifc = self.add_rooted(
+                "IfcStair",
+                entity_guid(stair_ent.id),
+                &entity_name(stair_ent),
+                vec![
+                    ("ObjectType", Param::string("Stair")),
+                    ("ObjectPlacement", Param::Ref(stair_pl)),
+                    ("PredefinedType", Param::enumeration("STRAIGHT_RUN_STAIR")),
+                ],
+            );
+            if let Some(st) = self.storeys.get_mut(&level) {
+                st.contained.push(stair_ifc);
+            }
+            let frame = Frame { o: [0.0, 0.0, elev], u: [1.0, 0.0] };
+            let mut children = Vec::new();
+            if let Some(flights) = stair_flights.get(&stair_id) {
+                for fl in flights {
+                    let Some(fl_el) = model.element(fl.id) else { continue };
+                    let Some(body) = body_of(&fl_el.mesh, &frame) else { continue };
+                    let pl = self.placement(Some(stair_pl), [0.0; 3], [1.0, 0.0]);
+                    let shape = self.shape(body);
+                    let mut attrs = vec![
+                        ("ObjectType", Param::string("StairFlight")),
+                        ("ObjectPlacement", Param::Ref(pl)),
+                        ("Representation", Param::Ref(shape)),
+                        ("PredefinedType", Param::enumeration("STRAIGHT")),
+                    ];
+                    if let Some(r) = num(doc, fl, "riser_count") {
+                        let ri = r.round() as i64;
+                        if ri > 0 {
+                            attrs.push(("NumberOfRisers", Param::Integer(ri)));
+                            attrs.push(("NumberOfTreads", Param::Integer((ri - 1).max(0))));
+                        }
+                    }
+                    if let Some(rh) = num(doc, fl, "riser_height") {
+                        attrs.push(("RiserHeight", Param::Real(rh)));
+                    }
+                    if let Some(tr) = num(doc, fl, "tread") {
+                        attrs.push(("TreadLength", Param::Real(tr)));
+                    }
+                    let fl_ifc = self.add_rooted("IfcStairFlight", entity_guid(fl.id), &entity_name(fl), attrs);
+                    children.push(fl_ifc);
+                }
+            }
+            if let Some(landings) = stair_landings.get(&stair_id) {
+                for ln in landings {
+                    let Some(ln_el) = model.element(ln.id) else { continue };
+                    let Some(body) = body_of(&ln_el.mesh, &frame) else { continue };
+                    let pl = self.placement(Some(stair_pl), [0.0; 3], [1.0, 0.0]);
+                    let shape = self.shape(body);
+                    let ln_ifc = self.add_rooted(
+                        "IfcSlab",
+                        entity_guid(ln.id),
+                        &entity_name(ln),
+                        vec![
+                            ("ObjectType", Param::string("StairLanding")),
+                            ("ObjectPlacement", Param::Ref(pl)),
+                            ("Representation", Param::Ref(shape)),
+                            ("PredefinedType", Param::enumeration("LANDING")),
+                        ],
+                    );
+                    children.push(ln_ifc);
+                }
+            }
+            if !children.is_empty() {
+                self.aggregate(derived_guid("IfcRelAggregates/stair", stair_ent.id.0), stair_ifc, children);
             }
         }
 
@@ -569,7 +821,7 @@ impl<'a> Exporter<'a> {
         for e in doc.entities().filter(|e| e.kind == "Opening") {
             let Some(host) = target(doc, e, "host", "Wall") else { continue };
             let Some(w) = walls.get(&host.id) else { continue };
-            self.opening(e, w, &mut type_occurrences);
+            self.opening(e, w, &model, &mut type_occurrences);
         }
 
         // Wall materials: one layer set (and usage) per WallType.
@@ -589,10 +841,8 @@ impl<'a> Exporter<'a> {
             );
         }
 
-        // Spaces.
-        for e in doc.entities().filter(|e| e.kind == "Space") {
-            self.space(e);
-        }
+        // Spaces (3D IfcExtrudedAreaSolid + Qto_SpaceBaseQuantities subtracting SlabOpenings).
+        self.export_spaces();
 
         // Extension entities (with or without geometry templates).
         for e in doc.entities() {
@@ -842,6 +1092,97 @@ impl<'a> Exporter<'a> {
         Some((ifc, pl))
     }
 
+    /// Like [`simple_element`] with an explicit `PredefinedType` and optional `materials` for
+    /// styled per-face `IfcFacetedBrep` output (e.g., `IfcCurtainWall` mullions + glass).
+    fn simple_element_typed(
+        &mut self,
+        e: &Entity,
+        class: &str,
+        predefined: &str,
+        level: EntityId,
+        mesh: &Mesh,
+        materials: Option<&[bim_model::MaterialDef]>,
+    ) -> Option<(u64, u64)> {
+        let (st_pl, elev) = self.storeys.get(&level).map(|s| (s.placement, s.elevation))?;
+        let frame = Frame { o: [0.0, 0.0, elev], u: [1.0, 0.0] };
+        let body = match materials {
+            Some(mats) => styled_brep_of(mesh, &frame, mats, true)?,
+            None => body_of(mesh, &frame)?,
+        };
+        let pl = self.placement(Some(st_pl), [0.0; 3], [1.0, 0.0]);
+        let shape = self.shape(body);
+        let ifc = self.add_rooted(
+            class,
+            entity_guid(e.id),
+            &entity_name(e),
+            vec![
+                ("ObjectType", Param::string(e.kind.clone())),
+                ("ObjectPlacement", Param::Ref(pl)),
+                ("Representation", Param::Ref(shape)),
+                ("PredefinedType", Param::enumeration(predefined)),
+            ],
+        );
+        self.storeys.get_mut(&level)?.contained.push(ifc);
+        Some((ifc, pl))
+    }
+
+    /// Exports `Grid` entities as a single `IfcGrid` with `IfcGridAxis` UAxes/VAxes,
+    /// contained in `building`.
+    fn export_grid(&mut self, grids: &[&Entity], bld_pl: u64, building: u64) {
+        let doc = self.doc;
+        let mut u_axes = Vec::new();
+        let mut v_axes = Vec::new();
+        for g in grids {
+            let (Some(x1), Some(y1), Some(x2), Some(y2)) =
+                (num(doc, g, "x1"), num(doc, g, "y1"), num(doc, g, "x2"), num(doc, g, "y2"))
+            else {
+                continue;
+            };
+            let tag = text(doc, g, "label").map(str::to_string).unwrap_or_else(|| entity_name(g));
+            let p0 = self.point2([x1, y1]);
+            let p1 = self.point2([x2, y2]);
+            let curve = self.add("IfcPolyline", &[("Points", Param::refs([p0, p1]))]);
+            let axis = self.add(
+                "IfcGridAxis",
+                &[("AxisTag", Param::string(tag)), ("AxisCurve", Param::Ref(curve)), ("SameSense", Param::boolean(true))],
+            );
+            if (x2 - x1).abs() >= (y2 - y1).abs() {
+                v_axes.push(axis);
+            } else {
+                u_axes.push(axis);
+            }
+        }
+        if u_axes.is_empty() && v_axes.is_empty() {
+            return;
+        }
+        if u_axes.is_empty() {
+            let a = if v_axes.len() >= 2 { v_axes.pop().unwrap() } else { v_axes[0] };
+            u_axes.push(a);
+        } else if v_axes.is_empty() {
+            let a = if u_axes.len() >= 2 { u_axes.pop().unwrap() } else { u_axes[0] };
+            v_axes.push(a);
+        }
+        let pl = self.placement(Some(bld_pl), [0.0; 3], [1.0, 0.0]);
+        let key = self.doc_key;
+        let grid = self.add_rooted(
+            "IfcGrid",
+            derived_guid("IfcGrid", key),
+            "Grid",
+            vec![
+                ("ObjectPlacement", Param::Ref(pl)),
+                ("UAxes", Param::refs(u_axes)),
+                ("VAxes", Param::refs(v_axes)),
+                ("PredefinedType", Param::enumeration("RECTANGULAR")),
+            ],
+        );
+        self.add_rooted(
+            "IfcRelContainedInSpatialStructure",
+            derived_guid("IfcRelContainedInSpatialStructure/grid", key),
+            "",
+            vec![("RelatedElements", Param::refs([grid])), ("RelatingStructure", Param::Ref(building))],
+        );
+    }
+
     /// A placed `Shape` (spec/sketch.md): when closed, an occurrence of its `classification` class
     /// (`IfcBuildingElementProxy` when absent or not an IFC4 element class) with an
     /// `IfcFacetedBrep`; when open, an `IfcBuildingElementProxy` with an
@@ -1040,11 +1381,11 @@ impl<'a> Exporter<'a> {
         );
         self.storeys.get_mut(&level)?.contained.push(ifc);
         self.pset(e.id, ifc, "Pset_WallCommon", vec![("Reference", Param::typed("IfcIdentifier", Param::string(entity_name(wt))))]);
-        Some(WallOut { ifc, placement: pl, thickness, s_range, height, level })
+        Some(WallOut { ifc, placement: pl, frame, thickness, s_range, height, level })
     }
 
-    /// An opening of a wall: the void box, the voids relationship and its door or window.
-    fn opening(&mut self, e: &Entity, w: &WallOut, type_occurrences: &mut BTreeMap<EntityId, Vec<u64>>) {
+    /// An opening of a wall: the void box, the voids relationship and its 3D door or window.
+    fn opening(&mut self, e: &Entity, w: &WallOut, model: &Model, type_occurrences: &mut BTreeMap<EntityId, Vec<u64>>) {
         let doc = self.doc;
         let (Some(offset), Some(width), Some(sill), Some(height)) =
             (num(doc, e, "offset"), num(doc, e, "width"), num(doc, e, "sill"), num(doc, e, "height"))
@@ -1099,6 +1440,16 @@ impl<'a> Exporter<'a> {
             ("OverallHeight", Param::Real(height)),
             ("OverallWidth", Param::Real(width)),
         ];
+        let fill_frame = Frame {
+            o: [w.frame.o[0] + offset * w.frame.u[0], w.frame.o[1] + offset * w.frame.u[1], w.frame.o[2] + sill],
+            u: w.frame.u,
+        };
+        if let Some(op_el) = model.element(e.id) {
+            if let Some(fill_body) = styled_brep_of(&op_el.mesh, &fill_frame, &model.materials, true) {
+                let fill_rep = self.shape(fill_body);
+                attrs.push(("Representation", Param::Ref(fill_rep)));
+            }
+        }
         attrs.push(("PredefinedType", Param::enumeration(if class == "IfcDoor" { "DOOR" } else { "WINDOW" })));
         let fill = self.add_rooted(class, derived_guid(class, e.id.0), &name, attrs);
         self.add_rooted(
@@ -1170,35 +1521,117 @@ impl<'a> Exporter<'a> {
         );
     }
 
-    fn space(&mut self, e: &Entity) {
+    /// Exports all `Space` entities with derived 3D `IfcExtrudedAreaSolid` room geometry and
+    /// `Qto_SpaceBaseQuantities` (subtracting overlapping `SlabOpening`s on the same level).
+    fn export_spaces(&mut self) {
         let doc = self.doc;
-        let Some(level) = target(doc, e, "level", "Level").map(|l| l.id) else { return };
-        let Some(st_pl) = self.storeys.get(&level).map(|s| s.placement) else { return };
-        let (x, y) = (num(doc, e, "x").unwrap_or(0.0), num(doc, e, "y").unwrap_or(0.0));
-        let pl = self.placement(Some(st_pl), [x, y, 0.0], [1.0, 0.0]);
-        let long = text(doc, e, "name").map(str::to_string);
-        let usage = text(doc, e, "use").map(str::to_string);
-        let sp = self.add_rooted(
-            "IfcSpace",
-            entity_guid(e.id),
-            &entity_name(e),
-            vec![
-                ("ObjectType", usage.map_or(Param::Unset, Param::string)),
-                ("ObjectPlacement", Param::Ref(pl)),
-                ("LongName", long.map_or(Param::Unset, Param::string)),
-                ("CompositionType", Param::enumeration("ELEMENT")),
-                ("PredefinedType", Param::enumeration("SPACE")),
-            ],
-        );
-        if let Some(s) = self.storeys.get_mut(&level) {
-            s.spaces.push(sp);
+        let mut by_level: BTreeMap<EntityId, Vec<&Entity>> = BTreeMap::new();
+        for e in doc.entities().filter(|e| e.kind == "Space") {
+            if let Some(level) = target(doc, e, "level", "Level").map(|l| l.id) {
+                by_level.entry(level).or_default().push(e);
+            }
         }
-        let props = vec![("Reference", Param::typed("IfcIdentifier", Param::string(entity_name(e))))];
-        self.pset(e.id, sp, "Pset_SpaceCommon", props);
+        for (level, spaces) in by_level {
+            let Some(st_pl) = self.storeys.get(&level).map(|s| s.placement) else { continue };
+            let mut level_walls: Vec<([f64; 2], [f64; 2], f64)> = Vec::new();
+            let mut min_wall_h = f64::INFINITY;
+            for w in doc.entities().filter(|e| e.kind == "Wall") {
+                if target(doc, w, "level", "Level").map(|l| l.id) != Some(level) {
+                    continue;
+                }
+                let (Some(x1), Some(y1), Some(x2), Some(y2)) =
+                    (num(doc, w, "x1"), num(doc, w, "y1"), num(doc, w, "x2"), num(doc, w, "y2"))
+                else {
+                    continue;
+                };
+                let thick: f64 = target(doc, w, "type", "WallType")
+                    .and_then(|wt| match wt.props.get("layer_thickness") {
+                        Some(Value::List(l)) => Some(l.iter().map(|v| if let Value::Num(x) = v { *x } else { 0.0 }).sum()),
+                        _ => None,
+                    })
+                    .unwrap_or(0.0);
+                level_walls.push(([x1, y1], [x2, y2], thick / 2.0));
+                if let Some(h) = num(doc, w, "height").filter(|&h| h > 0.0) {
+                    min_wall_h = min_wall_h.min(h);
+                }
+            }
+            let space_h = if min_wall_h.is_finite() && min_wall_h > 0.0 { min_wall_h } else { 3.0 };
+
+            let mut slab_openings: Vec<Vec<[f64; 2]>> = Vec::new();
+            for so in doc.entities().filter(|e| e.kind == "SlabOpening") {
+                let Some(slab) = target(doc, so, "host", "Slab") else { continue };
+                if target(doc, slab, "level", "Level").map(|l| l.id) != Some(level) {
+                    continue;
+                }
+                if let Some(Value::List(l)) = so.props.get("boundary") {
+                    let flat: Vec<f64> = l.iter().filter_map(|v| if let Value::Num(x) = v { Some(*x) } else { None }).collect();
+                    if flat.len() >= 6 && flat.len() % 2 == 0 {
+                        slab_openings.push(flat.chunks(2).map(|c| [c[0], c[1]]).collect());
+                    }
+                }
+            }
+
+            let pts: Vec<[f64; 2]> = spaces
+                .iter()
+                .map(|e| [num(doc, e, "x").unwrap_or(0.0), num(doc, e, "y").unwrap_or(0.0)])
+                .collect();
+            let rooms = bim_model::drawing::space_rooms(&level_walls, &slab_openings, &pts);
+
+            for (idx, e) in spaces.iter().enumerate() {
+                let [x, y] = pts[idx];
+                let pl = self.placement(Some(st_pl), [x, y, 0.0], [1.0, 0.0]);
+                let long = text(doc, e, "name").map(str::to_string);
+                let usage = text(doc, e, "use").map(str::to_string);
+                let mut attrs = vec![
+                    ("ObjectType", usage.map_or(Param::Unset, Param::string)),
+                    ("ObjectPlacement", Param::Ref(pl)),
+                    ("LongName", long.map_or(Param::Unset, Param::string)),
+                    ("CompositionType", Param::enumeration("ELEMENT")),
+                    ("PredefinedType", Param::enumeration("SPACE")),
+                ];
+                let room_info = rooms.get(idx).and_then(|r| r.as_ref());
+                if let Some((poly, _, _)) = room_info {
+                    let mut local_poly: Vec<[f64; 2]> = poly.iter().map(|p| [p[0] - x, p[1] - y]).collect();
+                    if ring_area(&local_poly) < 0.0 {
+                        local_poly.reverse();
+                    }
+                    if local_poly.len() >= 3 {
+                        let rep = self.shape(Body::Prism { poly: local_poly, z0: 0.0, depth: space_h });
+                        attrs.push(("Representation", Param::Ref(rep)));
+                    }
+                }
+                let sp = self.add_rooted("IfcSpace", entity_guid(e.id), &entity_name(e), attrs);
+                if let Some(s) = self.storeys.get_mut(&level) {
+                    s.spaces.push(sp);
+                }
+                let props = vec![("Reference", Param::typed("IfcIdentifier", Param::string(entity_name(e))))];
+                self.pset(e.id, sp, "Pset_SpaceCommon", props);
+                if let Some((_, gross_area, net_area)) = room_info {
+                    let q_h = self.add("IfcQuantityLength", &[("Name", Param::string("Height")), ("LengthValue", Param::Real(space_h))]);
+                    let q_ga = self.add("IfcQuantityArea", &[("Name", Param::string("GrossFloorArea")), ("AreaValue", Param::Real(*gross_area))]);
+                    let q_na = self.add("IfcQuantityArea", &[("Name", Param::string("NetFloorArea")), ("AreaValue", Param::Real(*net_area))]);
+                    let q_gv = self.add("IfcQuantityVolume", &[("Name", Param::string("GrossVolume")), ("VolumeValue", Param::Real(gross_area * space_h))]);
+                    let q_nv = self.add("IfcQuantityVolume", &[("Name", Param::string("NetVolume")), ("VolumeValue", Param::Real(net_area * space_h))]);
+                    let qto = self.add_rooted(
+                        "IfcElementQuantity",
+                        derived_guid("Qto_SpaceBaseQuantities", e.id.0),
+                        "Qto_SpaceBaseQuantities",
+                        vec![("Quantities", Param::refs([q_h, q_ga, q_na, q_gv, q_nv]))],
+                    );
+                    self.add_rooted(
+                        "IfcRelDefinesByProperties",
+                        derived_guid("IfcRelDefinesByProperties/Qto_SpaceBaseQuantities", e.id.0),
+                        "",
+                        vec![("RelatedObjects", Param::refs([sp])), ("RelatingPropertyDefinition", Param::Ref(qto))],
+                    );
+                }
+            }
+        }
     }
 
     /// Creates one `IfcCovering` per finish reference on `host`, contained in `level`, linked to
     /// `host_ifc` by `IfcRelCoversBldgElements` and recorded against each referenced `Product`.
+    #[allow(clippy::too_many_arguments)]
     fn coverings(
         &mut self,
         host: &Entity,
@@ -1206,9 +1639,12 @@ impl<'a> Exporter<'a> {
         host_pl: u64,
         level: EntityId,
         slots: &[(&str, &str)],
+        wall: Option<&WallOut>,
+        host_mesh: Option<&Mesh>,
         type_occurrences: &mut BTreeMap<EntityId, Vec<u64>>,
     ) {
         let doc = self.doc;
+        let elev = self.storeys.get(&level).map(|s| s.elevation).unwrap_or(0.0);
         let mut created = Vec::new();
         for &(slot, default_predefined) in slots {
             let Some(prod) = target(doc, host, slot, "Product") else { continue };
@@ -1219,13 +1655,72 @@ impl<'a> Exporter<'a> {
                 "roof_covering" => "ROOFING",
                 _ => default_predefined,
             };
+            let cov_t = num(doc, prod, "thickness").filter(|&t| t > 0.0).unwrap_or(0.015);
+            let cov_body = if let Some(w) = wall {
+                let (y0, y1) = if slot == "finish_left" {
+                    (w.thickness / 2.0, w.thickness / 2.0 + cov_t)
+                } else {
+                    (-w.thickness / 2.0 - cov_t, -w.thickness / 2.0)
+                };
+                if w.s_range[1] > w.s_range[0] && w.height > 0.0 {
+                    Some(Body::Prism {
+                        poly: vec![[w.s_range[0], y0], [w.s_range[1], y0], [w.s_range[1], y1], [w.s_range[0], y1]],
+                        z0: 0.0,
+                        depth: w.height,
+                    })
+                } else {
+                    None
+                }
+            } else if let Some(Value::List(l)) = host.props.get("boundary") {
+                let flat: Vec<f64> = l.iter().filter_map(|v| if let Value::Num(x) = v { Some(*x) } else { None }).collect();
+                if flat.len() >= 6 && flat.len() % 2 == 0 {
+                    let mut poly: Vec<[f64; 2]> = flat.chunks(2).map(|c| [c[0], c[1]]).collect();
+                    if ring_area(&poly) < 0.0 {
+                        poly.reverse();
+                    }
+                    let z0 = if slot == "finish_bottom" {
+                        -num(doc, host, "thickness").unwrap_or(0.2) - cov_t
+                    } else {
+                        0.0
+                    };
+                    Some(Body::Prism { poly, z0, depth: cov_t })
+                } else {
+                    None
+                }
+            } else if let Some(m) = host_mesh {
+                let (mut xlo, mut ylo, mut zhi) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+                let (mut xhi, mut yhi) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+                for p in &m.positions {
+                    xlo = xlo.min(p.x);
+                    ylo = ylo.min(p.y);
+                    xhi = xhi.max(p.x);
+                    yhi = yhi.max(p.y);
+                    zhi = zhi.max(p.z - elev);
+                }
+                if xhi > xlo && yhi > ylo && zhi.is_finite() {
+                    Some(Body::Prism {
+                        poly: vec![[xlo, ylo], [xhi, ylo], [xhi, yhi], [xlo, yhi]],
+                        z0: zhi,
+                        depth: cov_t,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let pl = self.placement(Some(host_pl), [0.0; 3], [1.0, 0.0]);
             let name = format!("{}:{slot}", entity_name(host));
+            let mut attrs = vec![("ObjectPlacement", Param::Ref(pl)), ("PredefinedType", Param::enumeration(predefined))];
+            if let Some(body) = cov_body {
+                let rep = self.shape(body);
+                attrs.push(("Representation", Param::Ref(rep)));
+            }
             let cov = self.add_rooted(
                 "IfcCovering",
                 derived_guid(&format!("IfcCovering/{slot}"), host.id.0),
                 &name,
-                vec![("ObjectPlacement", Param::Ref(pl)), ("PredefinedType", Param::enumeration(predefined))],
+                attrs,
             );
             if let Some(st) = self.storeys.get_mut(&level) {
                 st.contained.push(cov);
@@ -1561,7 +2056,7 @@ mod tests {
         let set = f.entities_of("IfcMaterialLayerSet").next().unwrap();
         let t: Vec<f64> = set.get_entities("MaterialLayers").iter().map(|l| l.get_f64("LayerThickness").unwrap()).collect();
         assert_eq!(t, vec![0.1, 0.2]);
-        assert_eq!(f.entities_of("IfcFacetedBrep").count(), 1);
+        assert_eq!(f.entities_of("IfcFacetedBrep").count(), 3);
         assert_eq!(f.entities_of("IfcExtrudedAreaSolid").count(), 2 + 1 + 1 + 2);
     }
 
