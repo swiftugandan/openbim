@@ -241,7 +241,13 @@ mod tests {
         let doc = json::parse(&out).unwrap();
         assert!(out.contains("\"id\":\"W\",\"volume\":2.4"), "{out}");
         assert!(out.contains("{\"material\":\"a\",\"volume\":1.2"), "{out}");
-        assert!(out.ends_with("\"curtain_walls\":[]}\n") && out.matches('\n').count() == 1, "{out}");
+        assert!(
+            out.contains("\"curtain_walls\":[]")
+                && out.contains("\"openings\":[]")
+                && out.contains("\"boq\":[")
+                && out.matches('\n').count() == 1,
+            "{out}"
+        );
         assert!(matches!(doc, json::Json::Object(_)));
         let gl = tmp.path().join("m.gltf");
         let (code, out, err) = run(&["export", d, "--format", "gltf", "--out", gl.to_str().unwrap()]);

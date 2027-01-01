@@ -119,10 +119,26 @@ def u_value(layers):
 
 # ------------------------------------------------------------------------------------------ shipped packs
 SPEC_PACKS = {
-    "ibc": {("Space", "min_width"): 1.118, ("Opening", "min_width"): 0.813, ("Stair", "riser_max"): 0.1778,
-            ("Stair", "tread_min"): 0.2794},
-    "eurocode": {("Stair", "blondel"): [0.60, 0.65], ("Wall", "u_value_max"): 0.35},
-    "accessibility": {("Opening", "min_width"): 0.85, ("Space", "min_width"): 1.5, ("Ramp", "slope_max"): 1.0 / 12.0},
+    "ibc": {
+        ("Space", "min_width"): 1.118, ("Opening", "min_width"): 0.813,
+        ("Stair", "stair_width_min"): 0.914, ("Stair", "riser_max"): 0.1778,
+        ("Stair", "tread_min"): 0.2794, ("Stair", "headroom_min"): 2.032,
+        ("Railing", "guard_height_min"): 0.914,
+        ("Space", "egress_clear_area_min"): 0.53, ("Space", "egress_sill_max"): 1.118,
+        ("Space", "min_clear_height"): 2.134,
+        ("Column", "utilization_max"): 1.0, ("Beam", "utilization_max"): 1.0,
+        ("Opening", "utilization_max"): 1.0,
+    },
+    "eurocode": {
+        ("Stair", "blondel"): [0.60, 0.65], ("Wall", "u_value_max"): 0.35,
+        ("RoofPlane", "roof_u_value_max"): 0.20, ("Opening", "opening_u_value_max"): 1.4,
+        ("Column", "utilization_max"): 1.0, ("Beam", "utilization_max"): 1.0,
+        ("Opening", "utilization_max"): 1.0,
+    },
+    "accessibility": {
+        ("Opening", "min_width"): 0.85, ("Space", "min_width"): 1.5,
+        ("Ramp", "slope_max"): 1.0 / 12.0, ("Stair", "stair_width_min"): 1.0,
+    },
 }
 
 

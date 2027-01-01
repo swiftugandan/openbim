@@ -562,44 +562,50 @@ function strictValueEqual(a: Value | undefined, b: Value | undefined): boolean {
   return false;
 }
 
-/**
- * Generates atomic `DocOp`s matching `bim catalog use <dir> <catalog>:<sku>` exactly
- * (idempotent updates; deletes and recreates in one batch when a prop was removed).
- */
-export function buildUseProductOps(
-  entities: ReadonlyMap<string, Entity>,
-  catalog: Catalog,
-  product: CatalogProduct,
-): { id: string; ops: DocOp[] } {
-  const id = productEntityId(catalog.catalog, product.sku);
-  const desired = productEntityProps(catalog, product);
-  const existing = entities.get(id);
+const MATERIAL_PROP_KEYS = ["roughness", "metallic", "transmission", "hatch_pattern", "conductivity", "density"] as const;
 
-  if (!existing) {
-    return {
-      id,
-      ops: [{ op: "create", id, kind: "Product", props: desired }],
-    };
+function buildMaterialProps(product: CatalogProduct): Record<string, Value> | null {
+  const out: Record<string, Value> = {};
+  let hasAny = false;
+  if (Object.prototype.hasOwnProperty.call(product.props, "colour")) {
+    out.base_color = cloneValue(product.props.colour!);
+    hasAny = true;
   }
-  if (existing.kind !== "Product") {
+  for (const key of MATERIAL_PROP_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(product.props, key)) {
+      out[key] = cloneValue(product.props[key]!);
+      hasAny = true;
+    }
+  }
+  if (!hasAny) return null;
+  out.name = product.name;
+  return out;
+}
+
+function upsertEntityOps(
+  entities: ReadonlyMap<string, Entity>,
+  id: string,
+  kind: string,
+  desired: Record<string, Value>,
+): DocOp[] {
+  const existing = entities.get(id);
+  if (!existing) {
+    return [{ op: "create", id, kind, props: desired }];
+  }
+  if (existing.kind !== kind) {
     throw new Error(`entity \`${id}\` already exists as a ${existing.kind}`);
   }
-
   const hasRemoved = Object.keys(existing.props).some(
     (k) => !k.startsWith("_") && !Object.prototype.hasOwnProperty.call(desired, k),
   );
   if (hasRemoved) {
     // bim-doc has no unset op; delete and recreate atomically in one transaction so
     // props removed from the catalogue disappear while Refs to `id` stay valid.
-    return {
-      id,
-      ops: [
-        { op: "delete", id },
-        { op: "create", id, kind: "Product", props: desired },
-      ],
-    };
+    return [
+      { op: "delete", id },
+      { op: "create", id, kind, props: desired },
+    ];
   }
-
   const ops: DocOp[] = [];
   for (const key of Object.keys(desired).sort(asciiCmp)) {
     const value = desired[key]!;
@@ -610,6 +616,28 @@ export function buildUseProductOps(
       ops.push({ op: "set", id, key, value: cloneValue(value) });
     }
   }
+  return ops;
+}
+
+/**
+ * Generates atomic `DocOp`s matching `bim catalog use <dir> <catalog>:<sku>` exactly
+ * (including linked `Material` entity creation/update and idempotent updates).
+ */
+export function buildUseProductOps(
+  entities: ReadonlyMap<string, Entity>,
+  catalog: Catalog,
+  product: CatalogProduct,
+): { id: string; ops: DocOp[] } {
+  const id = productEntityId(catalog.catalog, product.sku);
+  const desired = productEntityProps(catalog, product);
+  const ops: DocOp[] = [];
+  const matProps = buildMaterialProps(product);
+  if (matProps) {
+    const matId = `${id}:mat`;
+    ops.push(...upsertEntityOps(entities, matId, "Material", matProps));
+    desired.material = { ref: matId };
+  }
+  ops.push(...upsertEntityOps(entities, id, "Product", desired));
   return { id, ops };
 }
 

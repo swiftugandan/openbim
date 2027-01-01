@@ -69,9 +69,13 @@ const HAB = { catalog: "habitat-b", version: "7", manufacturer: "Habitat Brand C
   { sku: "LAMP-1", category: "lighting", name: "Arc floor lamp", props: { height: 1.9 } },
 ] };
 const CATS = [ACME, HAB];
-const PRODUCTS = CATS.flatMap((c) => c.products.map((p) => ({ ...p, catalog: c.catalog, id: `${c.catalog}:${p.sku}`,
-  manufacturer: p.manufacturer ?? c.manufacturer, expected: { catalog: c.catalog, catalog_version: c.version, sku: p.sku,
-    category: p.category, name: p.name, manufacturer: p.manufacturer ?? c.manufacturer, ...p.props } })));
+const MATERIAL_KEYS = ["colour", "roughness", "metallic", "transmission", "hatch_pattern", "conductivity", "density"];
+const PRODUCTS = CATS.flatMap((c) => c.products.map((p) => {
+  const matRef = MATERIAL_KEYS.some((k) => k in p.props) ? { material: { ref: `${c.catalog}:${p.sku}:mat` } } : {};
+  return { ...p, catalog: c.catalog, id: `${c.catalog}:${p.sku}`,
+    manufacturer: p.manufacturer ?? c.manufacturer, expected: { catalog: c.catalog, catalog_version: c.version, sku: p.sku,
+      category: p.category, name: p.name, manufacturer: p.manufacturer ?? c.manufacturer, ...p.props, ...matRef } };
+}));
 const P = Object.fromEntries(PRODUCTS.map((p) => [p.id, p]));
 
 /** Deep equality of JSON-encoded Values (numbers within 1e-12 relative). */
