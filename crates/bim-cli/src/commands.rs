@@ -307,11 +307,42 @@ pub(crate) fn show(args: &[OsString], out: &mut dyn Write) -> Outcome {
         }
         json::write_str(&mut text, key);
         text.push(':');
-        project.value_json(value, &mut text);
+        if entity.kind == "Shape" && key == "faces" {
+            write_shape_indices(&project, value, &mut text);
+        } else {
+            project.value_json(value, &mut text);
+        }
     }
     text.push_str("}}");
     emit(out, &text)?;
     Ok(0)
+}
+
+/// Writes `Shape.faces` vertex indices as plain JSON integers (keeping non-integers and `-0.0`
+/// exact via [`Project::value_json`]).
+fn write_shape_indices(project: &Project, value: &bim_doc::Value, out: &mut String) {
+    match value {
+        bim_doc::Value::Num(x)
+            if x.is_finite()
+                && x.fract() == 0.0
+                && *x >= 0.0
+                && *x <= 9_007_199_254_740_992.0
+                && !(*x == 0.0 && x.is_sign_negative()) =>
+        {
+            let _ = std::fmt::Write::write_fmt(out, format_args!("{}", *x as u64));
+        }
+        bim_doc::Value::List(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_shape_indices(project, item, out);
+            }
+            out.push(']');
+        }
+        other => project.value_json(other, out),
+    }
 }
 
 /// `bim hash <dir>`: prints the document's content hash as 16 lowercase hex digits.

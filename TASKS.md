@@ -378,7 +378,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: `bim export --format ifc` also writes: each Product as a type object by category (`door` IfcDoorType, `window` IfcWindowType, `furniture` IfcFurnitureType; `wall_finish`, `floor_finish`, `ceiling_finish`, `roof_covering` IfcCoveringType with PredefinedType CLADDING, FLOORING, CEILING, ROOFING; other categories IfcBuildingElementProxyType) linked to its occurrences by IfcRelDefinesByType, with Pset_ManufacturerTypeInformation (Manufacturer, ModelReference = sku, ModelLabel = name) and a property set `openbim_Catalogue` holding the product's own props; Furniture as IfcFurniture and Roof as IfcRoof with their solids; each finish reference as an IfcCovering related to its element by IfcRelCoversBldgElements; each extension entity as IfcBuildingElementProxy with ObjectType = its kind and a property set `<package>_<Kind>` holding its Num/Text/Bool props. All readable by ifcopenshell; T5.2 behaviour unchanged.
   - Details: Custom property sets never use the reserved `Pset_` prefix. Occurrence `Name` = the entity's `_name`; type `Name` = the Product's `name` and `Tag` = the Product id. Elements with a `level` Ref are contained in that storey. List-valued props export as IfcPropertyListValue.
 
-- [ ] T5.9: IFC4 export of direct-modelling shapes and components
+- [x] T5.9: IFC4 export of direct-modelling shapes and components
   - Files: Cargo.lock, crates/standards/ifc/, crates/bim-cli/
   - Opens: T5.8, T2.11
   - Builder: sonnet
