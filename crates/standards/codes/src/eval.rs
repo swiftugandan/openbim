@@ -24,10 +24,11 @@
 //! per run, only if a rule needs it.
 
 use std::cell::OnceCell;
+use std::collections::HashMap;
 
-use bim_arch::rooms::contains;
+use bim_arch::rooms::{area as poly_area, centroid as poly_centroid, contains};
 use bim_doc::{Document, Entity, EntityId, Value};
-use bim_plugin::{EngineContext, Violation};
+use bim_plugin::{EngineContext, TradeEngine, Violation};
 use serde_json::Value as Json;
 
 use crate::geom;
@@ -37,7 +38,14 @@ use crate::rooms::{self, Room, RoomLayout};
 /// Every violation of `pack` in the document of `ctx`: by rule in pack order, within a rule by
 /// entity name (byte-wise).
 pub(crate) fn run(pack: &Pack, ctx: &EngineContext<'_>) -> Vec<Violation> {
-    let mut run = Run { ctx, doc: ctx.document(), ents: ctx.entities(), levels: Vec::new(), layout: OnceCell::new() };
+    let mut run = Run {
+        ctx,
+        doc: ctx.document(),
+        ents: ctx.entities(),
+        levels: Vec::new(),
+        layout: OnceCell::new(),
+        struct_utils: OnceCell::new(),
+    };
     let levels: Vec<(EntityId, f64)> =
         run.ents.iter().filter(|(_, e)| e.kind == "Level").filter_map(|(_, e)| Some((e.id, run.num(e, "elevation")?))).collect();
     run.levels = levels;
@@ -48,7 +56,9 @@ pub(crate) fn run(pack: &Pack, ctx: &EngineContext<'_>) -> Vec<Violation> {
             if entity.kind != rule.applies_to || !run.matches(entity, &rule.where_) {
                 continue;
             }
-            let Some(measured) = run.measure(rule.check, entity).filter(|m| m.is_finite()) else { continue };
+            let Some(measured) = run.measure(rule.check, rule.limit, name, entity).filter(|m| m.is_finite()) else {
+                continue;
+            };
             if let Some((bound, below)) = breach(rule.check, rule.limit, measured) {
                 out.push(violation(rule, name, measured, bound, below));
             }
@@ -69,12 +79,30 @@ fn breach(check: Check, limit: Limit, measured: f64) -> Option<(f64, bool)> {
                 None
             }
         }
-        (Check::MinWidth | Check::MinArea | Check::MinClearHeight | Check::RiserMin | Check::TreadMin, Limit::Value(x)) => {
-            (measured < x).then_some((x, true))
-        }
-        (Check::RiserMax | Check::UValueMax | Check::SlopeMax | Check::EgressDistanceMax, Limit::Value(x)) => {
-            (measured > x).then_some((x, false))
-        }
+        (
+            Check::MinWidth
+            | Check::MinArea
+            | Check::MinClearHeight
+            | Check::RiserMin
+            | Check::TreadMin
+            | Check::StairWidthMin
+            | Check::HeadroomMin
+            | Check::GuardHeightMin
+            | Check::EgressClearAreaMin
+            | Check::DaylightRatioMin,
+            Limit::Value(x),
+        ) => (measured < x).then_some((x, true)),
+        (
+            Check::RiserMax
+            | Check::EgressSillMax
+            | Check::UValueMax
+            | Check::OpeningUValueMax
+            | Check::RoofUValueMax
+            | Check::SlopeMax
+            | Check::EgressDistanceMax
+            | Check::UtilizationMax,
+            Limit::Value(x),
+        ) => (measured > x).then_some((x, false)),
         _ => None, // a limit of the wrong shape for its check: Pack::parse never makes one
     }
 }
@@ -113,6 +141,7 @@ struct Run<'c, 'a> {
     /// Every Level with a finite elevation.
     levels: Vec<(EntityId, f64)>,
     layout: OnceCell<RoomLayout>,
+    struct_utils: OnceCell<HashMap<String, f64>>,
 }
 
 impl<'a> Run<'_, 'a> {
@@ -209,7 +238,7 @@ impl<'a> Run<'_, 'a> {
 
     // ---------------------------------------------------------------- checks
 
-    fn measure(&self, check: Check, e: &'a Entity) -> Option<f64> {
+    fn measure(&self, check: Check, limit: Limit, name: &str, e: &'a Entity) -> Option<f64> {
         match check {
             // Opening: its `width`. Space: the shorter side of the minimum-area bounding rectangle
             // of its room polygon (the rectangle of a hull edge direction of least area).
@@ -218,29 +247,440 @@ impl<'a> Run<'_, 'a> {
                 "Space" => geom::min_rect_short_side(&self.room_of(e)?.boundary),
                 _ => None,
             },
-            // The area of the room polygon (inside the walls' inner faces).
-            Check::MinArea => Some(self.room_of(e)?.area),
+            // The net floor area of the room polygon (after SlabOpening subtraction).
+            Check::MinArea => Some(self.room_net_area(self.room_of(e)?)),
             Check::MinClearHeight => self.clear_height(e),
-            Check::RiserMax | Check::RiserMin => self.riser(e),
-            Check::TreadMin => self.num(e, "tread"),
+            Check::RiserMax => self.riser_for(e, true),
+            Check::RiserMin => self.riser_for(e, false),
+            Check::TreadMin => self.tread_min(e),
+            Check::StairWidthMin => self.stair_width_min(e),
+            Check::HeadroomMin => self.headroom_min(e),
+            Check::GuardHeightMin => self.guard_height(e),
             // 2 · riser + tread, in that order of operations.
-            Check::Blondel => Some(2.0 * self.riser(e)? + self.num(e, "tread")?),
+            Check::Blondel => self.blondel(e, limit),
+            Check::EgressClearAreaMin => self.egress_clear_area(e),
+            Check::EgressSillMax => self.egress_sill(e),
+            Check::DaylightRatioMin => self.daylight_ratio(e),
             // Internal partition walls (rooms on both sides) are excluded from envelope U-value
             // checks; standalone walls with no adjacent rooms and exterior walls are still checked.
             Check::UValueMax => {
                 let u = self.u_value(e)?;
                 (!self.is_internal_partition(e)).then_some(u)
             }
+            Check::OpeningUValueMax => self.num(e, "u_value"),
+            Check::RoofUValueMax => self.roof_u_value(e),
             Check::SlopeMax => self.slope(e),
             Check::EgressDistanceMax => self.egress(e),
+            Check::UtilizationMax => self.utilization(name),
         }
     }
 
-    /// Stair: (top − base elevation) / `riser_count`, the count being positive.
-    fn riser(&self, stair: &'a Entity) -> Option<f64> {
+    /// Net room floor area after subtracting any `SlabOpening` polygons on the room's own level
+    /// whose centroid lies inside the room.
+    fn room_net_area(&self, room: &Room) -> f64 {
+        let mut void_area = 0.0;
+        for &(_, e) in &self.ents {
+            if e.kind != "SlabOpening" {
+                continue;
+            }
+            let Some(host_slab) = self.target(e, "host", "Slab") else { continue };
+            let Some(slab_level) = self.target(host_slab, "level", "Level") else { continue };
+            if slab_level.id != room.level {
+                continue;
+            }
+            let Some(poly) = self.polygon(e, "boundary") else { continue };
+            let a = poly_area(&poly).abs();
+            if a > 0.0 && a.is_finite() && contains(&room.boundary, poly_centroid(&poly)) {
+                void_area += a;
+            }
+        }
+        (room.area - void_area).max(0.0)
+    }
+
+    /// All `StairFlight` entities referencing `stair`.
+    fn flights_of(&self, stair: &'a Entity) -> Vec<&'a Entity> {
+        self.ents
+            .iter()
+            .filter(|(_, e)| e.kind == "StairFlight")
+            .filter(|(_, e)| self.target(e, "stair", "Stair").is_some_and(|s| s.id == stair.id))
+            .map(|&(_, e)| e)
+            .collect()
+    }
+
+    /// Riser height of a single `StairFlight`.
+    fn flight_riser(&self, flight: &'a Entity) -> Option<f64> {
+        if let Some(rh) = self.num(flight, "riser_height").filter(|n| *n > 0.0) {
+            return Some(rh);
+        }
+        let stair = self.target(flight, "stair", "Stair")?;
         let (top, base) = (self.level_elevation(stair, "top")?, self.level_elevation(stair, "base")?);
-        let count = self.num(stair, "riser_count").filter(|n| *n > 0.0)?;
-        Some((top - base) / count)
+        let total: f64 = self
+            .flights_of(stair)
+            .iter()
+            .filter_map(|f| self.num(f, "riser_count").filter(|n| *n > 0.0))
+            .sum();
+        if !(total > 0.0) {
+            return None;
+        }
+        Some((top - base) / total)
+    }
+
+    /// Stair or StairFlight riser height. For a `Stair` with flights, returns max (when `want_max`)
+    /// or min (when `!want_max`) across its flights.
+    fn riser_for(&self, e: &'a Entity, want_max: bool) -> Option<f64> {
+        if e.kind == "StairFlight" {
+            return self.flight_riser(e);
+        }
+        if let Some(count) = self.num(e, "riser_count").filter(|n| *n > 0.0) {
+            let (top, base) = (self.level_elevation(e, "top")?, self.level_elevation(e, "base")?);
+            return Some((top - base) / count);
+        }
+        let iter = self.flights_of(e).into_iter().filter_map(|f| self.flight_riser(f));
+        if want_max {
+            iter.max_by(f64::total_cmp)
+        } else {
+            iter.min_by(f64::total_cmp)
+        }
+    }
+
+    /// Stair or StairFlight minimum tread depth.
+    fn tread_min(&self, e: &'a Entity) -> Option<f64> {
+        if let Some(t) = self.num(e, "tread") {
+            return Some(t);
+        }
+        if e.kind == "Stair" {
+            return self.flights_of(e).into_iter().filter_map(|f| self.num(f, "tread")).min_by(f64::total_cmp);
+        }
+        None
+    }
+
+    /// Stair or StairFlight minimum clear width.
+    fn stair_width_min(&self, e: &'a Entity) -> Option<f64> {
+        if let Some(w) = self.num(e, "width") {
+            return Some(w);
+        }
+        if e.kind == "Stair" {
+            return self.flights_of(e).into_iter().filter_map(|f| self.num(f, "width")).min_by(f64::total_cmp);
+        }
+        None
+    }
+
+    /// Stair or StairFlight Blondel value `2·riser + tread`. For a `Stair` with multiple flights,
+    /// picks the flight value furthest outside `[lo, hi]` (or the first flight if all are inside).
+    fn blondel(&self, e: &'a Entity, limit: Limit) -> Option<f64> {
+        if e.kind == "StairFlight" {
+            return Some(2.0 * self.flight_riser(e)? + self.num(e, "tread")?);
+        }
+        if let (Some(r), Some(t)) = (
+            self.num(e, "riser_count")
+                .filter(|n| *n > 0.0)
+                .and_then(|c| Some((self.level_elevation(e, "top")? - self.level_elevation(e, "base")?) / c)),
+            self.num(e, "tread"),
+        ) {
+            return Some(2.0 * r + t);
+        }
+        let (lo, hi) = match limit {
+            Limit::Range(lo, hi) => (lo, hi),
+            Limit::Value(v) => (v, v),
+        };
+        let excess = |v: f64| if v < lo { lo - v } else if v > hi { v - hi } else { 0.0 };
+        self.flights_of(e)
+            .into_iter()
+            .filter_map(|f| Some(2.0 * self.flight_riser(f)? + self.num(f, "tread")?))
+            .max_by(|a, b| excess(*a).total_cmp(&excess(*b)))
+    }
+
+    /// Minimum vertical headroom above the pitch line of every tread nosing of a `StairFlight` (or
+    /// across all flights of a `Stair`) to any overlying `Slab` (minus `SlabOpening`s), `Beam`, or
+    /// `RoofPlane`. Returns `None` if no overlying obstruction exists above the stair.
+    fn headroom_min(&self, e: &'a Entity) -> Option<f64> {
+        if e.kind == "StairFlight" {
+            return self.flight_headroom(e);
+        }
+        let flights = self.flights_of(e);
+        if !flights.is_empty() {
+            return flights.into_iter().filter_map(|f| self.flight_headroom(f)).min_by(f64::total_cmp);
+        }
+        self.flight_headroom(e)
+    }
+
+    fn flight_headroom(&self, flight: &'a Entity) -> Option<f64> {
+        let riser = self.flight_riser(flight).or_else(|| {
+            let count = self.num(flight, "riser_count").filter(|n| *n > 0.0)?;
+            Some((self.level_elevation(flight, "top")? - self.level_elevation(flight, "base")?) / count)
+        })?;
+        let riser_count = self.num(flight, "riser_count").filter(|n| (1.0..=10_000.0).contains(n))?.round() as usize;
+        let tread = self.num(flight, "tread").filter(|t| *t > 0.0)?;
+        let width = self.num(flight, "width").filter(|w| *w > 0.0).unwrap_or(0.0);
+        let x0 = self.num(flight, "x")?;
+        let y0 = self.num(flight, "y")?;
+        let angle = self.num(flight, "angle").unwrap_or(0.0);
+        let z0 = self.num(flight, "z").or_else(|| {
+            if flight.kind == "StairFlight" {
+                let stair = self.target(flight, "stair", "Stair")?;
+                self.level_elevation(stair, "base")
+            } else {
+                self.level_elevation(flight, "base")
+            }
+        })?;
+
+        let (ca, sa) = (angle.cos(), angle.sin());
+        let (px_dir, py_dir) = (-sa, ca);
+        let half_w = (width * 0.5 - 1e-3).max(0.0);
+        let lat_offsets: &[f64] = if half_w > 0.0 { &[-half_w, 0.0, half_w] } else { &[0.0] };
+
+        let mut min_clear: Option<f64> = None;
+        let mut consider = |c: f64| {
+            if c.is_finite() {
+                min_clear = Some(match min_clear {
+                    Some(prev) => prev.min(c),
+                    None => c,
+                });
+            }
+        };
+
+        for step in 0..=riser_count {
+            let s = step as f64 * tread;
+            let z_pitch = z0 + step as f64 * riser;
+            for &lat in lat_offsets {
+                let pt = [x0 + s * ca + lat * px_dir, y0 + s * sa + lat * py_dir];
+                if let Some(ceiling_z) = self.lowest_obstruction_above(pt, z0) {
+                    consider(ceiling_z - z_pitch);
+                }
+            }
+        }
+        min_clear
+    }
+
+    /// Lowest underside elevation of any `Slab` (minus `SlabOpening`), `Beam`, or `RoofPlane`
+    /// covering plan point `pt` whose top is strictly above `z_floor`.
+    fn lowest_obstruction_above(&self, pt: [f64; 2], z_floor: f64) -> Option<f64> {
+        let mut lowest: Option<f64> = None;
+        let mut consider = |z: f64| {
+            if z.is_finite() {
+                lowest = Some(match lowest {
+                    Some(prev) => prev.min(z),
+                    None => z,
+                });
+            }
+        };
+
+        // 1. Slabs minus SlabOpenings
+        for &(_, slab) in &self.ents {
+            if slab.kind != "Slab" {
+                continue;
+            }
+            let Some(z_top) = self.level_elevation(slab, "level") else { continue };
+            if z_top <= z_floor + 1e-6 {
+                continue;
+            }
+            let Some(thickness) = self.num(slab, "thickness") else { continue };
+            let Some(boundary) = self.polygon(slab, "boundary") else { continue };
+            if !contains(&boundary, pt) {
+                continue;
+            }
+            let in_opening = self.ents.iter().any(|&(_, op)| {
+                op.kind == "SlabOpening"
+                    && self.target(op, "host", "Slab").is_some_and(|h| h.id == slab.id)
+                    && self.polygon(op, "boundary").is_some_and(|b| contains(&b, pt))
+            });
+            if !in_opening {
+                consider(z_top - thickness);
+            }
+        }
+
+        // 2. RoofPlanes
+        for &(_, rp) in &self.ents {
+            if rp.kind != "RoofPlane" {
+                continue;
+            }
+            let Some(z_under) = self.roof_plane_underside_at(rp, pt) else { continue };
+            let thickness = self.num(rp, "thickness").unwrap_or(0.0);
+            if z_under + thickness <= z_floor + 1e-6 {
+                continue;
+            }
+            consider(z_under);
+        }
+
+        // 3. Beams
+        for &(_, beam) in &self.ents {
+            if beam.kind != "Beam" {
+                continue;
+            }
+            let Some(z_top) = self.level_elevation(beam, "level").or_else(|| self.num(beam, "z")) else { continue };
+            if z_top <= z_floor + 1e-6 {
+                continue;
+            }
+            let (Some(x1), Some(y1), Some(x2), Some(y2)) =
+                (self.num(beam, "x1"), self.num(beam, "y1"), self.num(beam, "x2"), self.num(beam, "y2"))
+            else {
+                continue;
+            };
+            let width = self.num(beam, "width").or_else(|| self.num(beam, "b")).unwrap_or(0.2);
+            let depth = self.num(beam, "depth").or_else(|| self.num(beam, "h")).unwrap_or(0.3);
+            let (dx, dy) = (x2 - x1, y2 - y1);
+            let l2 = dx * dx + dy * dy;
+            if !(l2 > 0.0) {
+                continue;
+            }
+            let t = ((pt[0] - x1) * dx + (pt[1] - y1) * dy) / l2;
+            if !(-1e-6..=1.0 + 1e-6).contains(&t) {
+                continue;
+            }
+            let proj = [x1 + t.clamp(0.0, 1.0) * dx, y1 + t.clamp(0.0, 1.0) * dy];
+            let dist = (pt[0] - proj[0]).hypot(pt[1] - proj[1]);
+            if dist <= width * 0.5 + 1e-6 {
+                consider(z_top - depth);
+            }
+        }
+
+        lowest
+    }
+
+    /// Underside elevation of a `RoofPlane` at plan point `pt`, if `pt` lies inside its boundary.
+    fn roof_plane_underside_at(&self, rp: &'a Entity, pt: [f64; 2]) -> Option<f64> {
+        let roof = self.target(rp, "roof", "Roof")?;
+        let level_z = self.level_elevation(roof, "level")?;
+        let boundary = self.polygon(rp, "boundary")?;
+        if !contains(&boundary, pt) {
+            return None;
+        }
+        let base = self.num(rp, "base").unwrap_or(0.0);
+        let slope = self.num(rp, "slope").unwrap_or(0.0);
+        let angle = self.num(rp, "angle").unwrap_or(0.0);
+        let origin = boundary[0];
+        let run = (pt[0] - origin[0]) * angle.cos() + (pt[1] - origin[1]) * angle.sin();
+        Some(level_z + base + slope * run)
+    }
+
+    /// Railing: effective `height` prop (defaults to 1.0 per spec/schema.md when omitted).
+    fn guard_height(&self, railing: &'a Entity) -> Option<f64> {
+        match self.prop(railing, "height") {
+            None => Some(1.0),
+            Some(Value::Num(x)) if x.is_finite() => Some(*x),
+            Some(_) => None,
+        }
+    }
+
+    /// Exterior windows bounding `room`: `(opening, area, sill)`.
+    fn exterior_windows(&self, room: &Room) -> Vec<(&'a Entity, f64, Option<f64>)> {
+        let mut out = Vec::new();
+        for &(_, opening) in &self.ents {
+            if opening.kind != "Opening" || !matches!(self.prop(opening, "kind"), Some(Value::Text(k)) if k == "window") {
+                continue;
+            }
+            let Some(host) = self.target(opening, "host", "Wall").filter(|h| room.walls.contains(&h.id)) else { continue };
+            if self.is_internal_partition(host) {
+                continue;
+            }
+            let (Some(w), Some(h)) = (self.num(opening, "width"), self.num(opening, "height")) else { continue };
+            if !(w >= 0.0 && h >= 0.0) {
+                continue;
+            }
+            out.push((opening, w * h, self.num(opening, "sill")));
+        }
+        out
+    }
+
+    /// Space: max clear opening area (`width × height`) of an exterior window bounding the room.
+    fn egress_clear_area(&self, space: &'a Entity) -> Option<f64> {
+        let room = self.room_of(space)?;
+        let max_area = self
+            .exterior_windows(room)
+            .into_iter()
+            .map(|(_, a, _)| a)
+            .max_by(f64::total_cmp)
+            .unwrap_or(0.0);
+        Some(max_area)
+    }
+
+    /// Space: sill height of the qualifying (largest clear area) exterior egress window above room floor.
+    fn egress_sill(&self, space: &'a Entity) -> Option<f64> {
+        let room = self.room_of(space)?;
+        self.exterior_windows(room)
+            .into_iter()
+            .filter_map(|(_, a, sill)| Some((a, sill?)))
+            .max_by(|x, y| x.0.total_cmp(&y.0))
+            .map(|(_, sill)| sill)
+    }
+
+    /// Space: total exterior window glazing area bounding the room / net room floor area.
+    fn daylight_ratio(&self, space: &'a Entity) -> Option<f64> {
+        let room = self.room_of(space)?;
+        let net_area = self.room_net_area(room);
+        if !(net_area > 0.0) {
+            return None;
+        }
+        let glazing: f64 = self.exterior_windows(room).into_iter().map(|(_, a, _)| a).sum();
+        Some(glazing / net_area)
+    }
+
+    /// RoofPlane or Roof: effective U-value `1 / (0.10 + thickness / conductivity + 0.04)` W/m²K.
+    fn roof_u_value(&self, e: &'a Entity) -> Option<f64> {
+        if e.kind == "RoofPlane" {
+            return self.roof_plane_u_value(e);
+        }
+        let planes: Vec<&'a Entity> = self
+            .ents
+            .iter()
+            .filter(|(_, rp)| rp.kind == "RoofPlane")
+            .filter(|(_, rp)| self.target(rp, "roof", "Roof").is_some_and(|r| r.id == e.id))
+            .map(|&(_, rp)| rp)
+            .collect();
+        if !planes.is_empty() {
+            return planes.into_iter().filter_map(|rp| self.roof_plane_u_value(rp)).max_by(f64::total_cmp);
+        }
+        let thickness = self.num(e, "thickness").filter(|t| *t >= 0.0)?;
+        let mat = self.target(e, "material", "Material")?;
+        let lambda = self.num(mat, "conductivity").filter(|l| *l > 0.0)?;
+        Some(1.0 / (0.10 + thickness / lambda + 0.04))
+    }
+
+    fn roof_plane_u_value(&self, rp: &'a Entity) -> Option<f64> {
+        let thickness = self.num(rp, "thickness").filter(|t| *t >= 0.0)?;
+        let mat = self
+            .target(rp, "material", "Material")
+            .or_else(|| self.target(rp, "roof", "Roof").and_then(|r| self.target(r, "material", "Material")))?;
+        let lambda = self.num(mat, "conductivity").filter(|l| *l > 0.0)?;
+        Some(1.0 / (0.10 + thickness / lambda + 0.04))
+    }
+
+    /// Column, Beam, or Opening (lintel): structural envelope utilization from `bim-struct`.
+    fn utilization(&self, name: &str) -> Option<f64> {
+        let map = self.struct_utils.get_or_init(|| {
+            let mut out = HashMap::new();
+            let has_structural = self.ents.iter().any(|(_, e)| {
+                matches!(e.kind.as_str(), "Column" | "Beam")
+                    || (e.kind == "Opening" && self.num(e, "height").is_some_and(|h| h > 0.0))
+            });
+            if !has_structural {
+                return out;
+            }
+            let engine = bim_struct::StructEngine;
+            let Ok(res) = engine.solve(self.ctx) else { return out };
+            if let Some(members) = res.get("members").and_then(Json::as_array) {
+                for m in members {
+                    if let (Some(id), Some(u)) = (
+                        m.get("id").and_then(Json::as_str),
+                        m.get("utilization").and_then(Json::as_f64).filter(|x| x.is_finite()),
+                    ) {
+                        out.insert(id.to_string(), u);
+                    }
+                }
+            }
+            if let Some(lintels) = res.get("lintels").and_then(Json::as_array) {
+                for l in lintels {
+                    if let (Some(id), Some(u)) = (
+                        l.get("opening").and_then(Json::as_str),
+                        l.get("utilization").and_then(Json::as_f64).filter(|x| x.is_finite()),
+                    ) {
+                        out.insert(id.to_string(), u);
+                    }
+                }
+            }
+            out
+        });
+        map.get(name).copied()
     }
 
     /// Ramp: (top − base elevation) / `length`, the length being positive.
@@ -271,28 +711,47 @@ impl<'a> Run<'_, 'a> {
         Some(1.0 / (0.13 + resistance + 0.04))
     }
 
-    /// Space: floor-to-underside of the slab above, (next − floor) − t. `floor` is the elevation of
-    /// the Space's Level, `next` the smallest Level elevation above it, and `t` the greatest
-    /// `thickness` of the Slabs on a Level at `next` whose `boundary` contains the centroid of the
-    /// room. With no Level above or no such slab there is nothing to measure (the room volume of
-    /// the arch trade treats a missing slab as 0 thick; a code check does not invent a ceiling).
+    /// Space: floor-to-underside of the slab or roof plane above.
     fn clear_height(&self, space: &'a Entity) -> Option<f64> {
         let room = self.room_of(space)?;
         let floor = self.level_elevation(space, "level")?;
-        let next = self.levels.iter().map(|l| l.1).filter(|&z| z > floor).min_by(f64::total_cmp)?;
-        let thickest = self
-            .ents
-            .iter()
-            .filter(|(_, e)| e.kind == "Slab")
-            .filter_map(|&(_, slab)| {
-                if self.level_elevation(slab, "level")? != next {
-                    return None;
+        let mut ceiling_z: Option<f64> = None;
+        let mut consider = |z: f64| {
+            if z.is_finite() {
+                ceiling_z = Some(match ceiling_z {
+                    Some(prev) => prev.min(z),
+                    None => z,
+                });
+            }
+        };
+        if let Some(next) = self.levels.iter().map(|l| l.1).filter(|&z| z > floor).min_by(f64::total_cmp) {
+            if let Some(thickest) = self
+                .ents
+                .iter()
+                .filter(|(_, e)| e.kind == "Slab")
+                .filter_map(|&(_, slab)| {
+                    if self.level_elevation(slab, "level")? != next {
+                        return None;
+                    }
+                    let thickness = self.num(slab, "thickness")?;
+                    contains(&self.polygon(slab, "boundary")?, room.centroid).then_some(thickness)
+                })
+                .max_by(f64::total_cmp)
+            {
+                consider(next - thickest);
+            }
+        }
+        for &(_, rp) in &self.ents {
+            if rp.kind != "RoofPlane" {
+                continue;
+            }
+            if let Some(z_under) = self.roof_plane_underside_at(rp, room.centroid) {
+                if z_under > floor {
+                    consider(z_under);
                 }
-                let thickness = self.num(slab, "thickness")?;
-                contains(&self.polygon(slab, "boundary")?, room.centroid).then_some(thickness)
-            })
-            .max_by(f64::total_cmp)?;
-        Some(next - floor - thickest)
+            }
+        }
+        ceiling_z.map(|z| z - floor)
     }
 
     /// Space: the longest, over the vertices of its room polygon, of the shortest path inside the

@@ -52,13 +52,14 @@ use bim_plugin::{EngineContext, EngineError, StandardRuleSet, Violation};
 pub use pack::{Check, Limit, Pack, Rule};
 
 /// The ids of the shipped packs, in this order.
-pub const SHIPPED: [&str; 3] = ["ibc", "eurocode", "accessibility"];
+pub const SHIPPED: [&str; 4] = ["ibc", "eurocode", "uk-regs", "accessibility"];
 
 /// Per shipped pack: its id, the path of its file in this crate's source tree (re-read on every
 /// run) and a copy embedded at build time (used when that file cannot be read).
-pub(crate) const SHIPPED_PACKS: [(&str, &str, &str); 3] = [
+pub(crate) const SHIPPED_PACKS: [(&str, &str, &str); 4] = [
     ("ibc", concat!(env!("CARGO_MANIFEST_DIR"), "/packs/ibc.json"), include_str!("../packs/ibc.json")),
     ("eurocode", concat!(env!("CARGO_MANIFEST_DIR"), "/packs/eurocode.json"), include_str!("../packs/eurocode.json")),
+    ("uk-regs", concat!(env!("CARGO_MANIFEST_DIR"), "/packs/uk-regs.json"), include_str!("../packs/uk-regs.json")),
     (
         "accessibility",
         concat!(env!("CARGO_MANIFEST_DIR"), "/packs/accessibility.json"),

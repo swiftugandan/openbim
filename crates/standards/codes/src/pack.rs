@@ -34,25 +34,43 @@ pub enum Check {
     RiserMax,
     RiserMin,
     TreadMin,
+    StairWidthMin,
+    HeadroomMin,
+    GuardHeightMin,
     Blondel,
+    EgressClearAreaMin,
+    EgressSillMax,
+    DaylightRatioMin,
     UValueMax,
+    OpeningUValueMax,
+    RoofUValueMax,
     SlopeMax,
     EgressDistanceMax,
+    UtilizationMax,
 }
 
 impl Check {
     /// Every check, in the order of the table in spec/plugins.md.
-    pub const ALL: [Check; 10] = [
+    pub const ALL: [Check; 19] = [
         Check::MinWidth,
         Check::MinArea,
         Check::MinClearHeight,
         Check::RiserMax,
         Check::RiserMin,
         Check::TreadMin,
+        Check::StairWidthMin,
+        Check::HeadroomMin,
+        Check::GuardHeightMin,
         Check::Blondel,
+        Check::EgressClearAreaMin,
+        Check::EgressSillMax,
+        Check::DaylightRatioMin,
         Check::UValueMax,
+        Check::OpeningUValueMax,
+        Check::RoofUValueMax,
         Check::SlopeMax,
         Check::EgressDistanceMax,
+        Check::UtilizationMax,
     ];
 
     /// The check named `name` in a pack file (`"min_width"`, …), if it is one of the vocabulary.
@@ -69,24 +87,44 @@ impl Check {
             Check::RiserMax => "riser_max",
             Check::RiserMin => "riser_min",
             Check::TreadMin => "tread_min",
+            Check::StairWidthMin => "stair_width_min",
+            Check::HeadroomMin => "headroom_min",
+            Check::GuardHeightMin => "guard_height_min",
             Check::Blondel => "blondel",
+            Check::EgressClearAreaMin => "egress_clear_area_min",
+            Check::EgressSillMax => "egress_sill_max",
+            Check::DaylightRatioMin => "daylight_ratio_min",
             Check::UValueMax => "u_value_max",
+            Check::OpeningUValueMax => "opening_u_value_max",
+            Check::RoofUValueMax => "roof_u_value_max",
             Check::SlopeMax => "slope_max",
             Check::EgressDistanceMax => "egress_distance_max",
+            Check::UtilizationMax => "utilization_max",
         }
     }
 
-    /// The entity kinds the check measures (a rule's `applies_to` must be one of them): `Space` and
-    /// `Opening` for `min_width`; `Space` for `min_area`, `min_clear_height` and
-    /// `egress_distance_max`; `Stair` for `riser_max`, `riser_min`, `tread_min` and `blondel`;
-    /// `Wall` for `u_value_max`; `Ramp` for `slope_max`.
+    /// The entity kinds the check measures (a rule's `applies_to` must be one of them).
     pub fn applies_to(self) -> &'static [&'static str] {
         match self {
             Check::MinWidth => &["Space", "Opening"],
-            Check::MinArea | Check::MinClearHeight | Check::EgressDistanceMax => &["Space"],
-            Check::RiserMax | Check::RiserMin | Check::TreadMin | Check::Blondel => &["Stair"],
+            Check::MinArea
+            | Check::MinClearHeight
+            | Check::EgressClearAreaMin
+            | Check::EgressSillMax
+            | Check::DaylightRatioMin
+            | Check::EgressDistanceMax => &["Space"],
+            Check::RiserMax
+            | Check::RiserMin
+            | Check::TreadMin
+            | Check::StairWidthMin
+            | Check::HeadroomMin
+            | Check::Blondel => &["Stair", "StairFlight"],
+            Check::GuardHeightMin => &["Railing"],
             Check::UValueMax => &["Wall"],
+            Check::OpeningUValueMax => &["Opening"],
+            Check::RoofUValueMax => &["Roof", "RoofPlane"],
             Check::SlopeMax => &["Ramp"],
+            Check::UtilizationMax => &["Column", "Beam", "Opening"],
         }
     }
 }
@@ -218,16 +256,48 @@ mod tests {
             "ibc" => vec![
                 ("Space", Check::MinWidth, Limit::Value(1.118)),
                 ("Opening", Check::MinWidth, Limit::Value(0.813)),
+                ("Stair", Check::StairWidthMin, Limit::Value(0.914)),
                 ("Stair", Check::RiserMax, Limit::Value(0.1778)),
                 ("Stair", Check::TreadMin, Limit::Value(0.2794)),
+                ("Stair", Check::HeadroomMin, Limit::Value(2.032)),
+                ("Railing", Check::GuardHeightMin, Limit::Value(0.914)),
+                ("Space", Check::EgressClearAreaMin, Limit::Value(0.53)),
+                ("Space", Check::EgressSillMax, Limit::Value(1.118)),
+                ("Space", Check::MinClearHeight, Limit::Value(2.134)),
+                ("Column", Check::UtilizationMax, Limit::Value(1.0)),
+                ("Beam", Check::UtilizationMax, Limit::Value(1.0)),
+                ("Opening", Check::UtilizationMax, Limit::Value(1.0)),
             ],
-            "eurocode" => {
-                vec![("Stair", Check::Blondel, Limit::Range(0.60, 0.65)), ("Wall", Check::UValueMax, Limit::Value(0.35))]
-            }
+            "eurocode" => vec![
+                ("Stair", Check::Blondel, Limit::Range(0.60, 0.65)),
+                ("Wall", Check::UValueMax, Limit::Value(0.35)),
+                ("RoofPlane", Check::RoofUValueMax, Limit::Value(0.20)),
+                ("Opening", Check::OpeningUValueMax, Limit::Value(1.4)),
+                ("Column", Check::UtilizationMax, Limit::Value(1.0)),
+                ("Beam", Check::UtilizationMax, Limit::Value(1.0)),
+                ("Opening", Check::UtilizationMax, Limit::Value(1.0)),
+            ],
+            "uk-regs" => vec![
+                ("Stair", Check::StairWidthMin, Limit::Value(0.85)),
+                ("Stair", Check::RiserMax, Limit::Value(0.22)),
+                ("Stair", Check::TreadMin, Limit::Value(0.22)),
+                ("Stair", Check::HeadroomMin, Limit::Value(2.0)),
+                ("Railing", Check::GuardHeightMin, Limit::Value(0.90)),
+                ("Space", Check::EgressClearAreaMin, Limit::Value(0.33)),
+                ("Space", Check::EgressSillMax, Limit::Value(1.10)),
+                ("Space", Check::DaylightRatioMin, Limit::Value(0.05)),
+                ("Wall", Check::UValueMax, Limit::Value(0.26)),
+                ("RoofPlane", Check::RoofUValueMax, Limit::Value(0.16)),
+                ("Opening", Check::OpeningUValueMax, Limit::Value(1.4)),
+                ("Opening", Check::MinWidth, Limit::Value(0.85)),
+                ("Space", Check::MinWidth, Limit::Value(1.20)),
+                ("Ramp", Check::SlopeMax, Limit::Value(1.0 / 12.0)),
+            ],
             "accessibility" => vec![
                 ("Opening", Check::MinWidth, Limit::Value(0.85)),
                 ("Space", Check::MinWidth, Limit::Value(1.5)),
                 ("Ramp", Check::SlopeMax, Limit::Value(1.0 / 12.0)),
+                ("Stair", Check::StairWidthMin, Limit::Value(1.0)),
             ],
             other => panic!("no spec rules for {other}"),
         }
@@ -245,7 +315,7 @@ mod tests {
             assert_eq!(Pack::parse(&on_disk).unwrap(), pack, "{id}");
         }
         // The ramp limit is exactly 1:12 and the door/corridor rules are filtered.
-        let acc = Pack::parse(crate::SHIPPED_PACKS[2].2).unwrap();
+        let acc = Pack::parse(crate::SHIPPED_PACKS[3].2).unwrap();
         assert_eq!(acc.rules[2].limit, Limit::Value(1.0 / 12.0));
         assert_eq!(acc.rules[0].where_, vec![("kind".to_string(), Json::from("door"))]);
         assert_eq!(acc.rules[1].where_, vec![("use".to_string(), Json::from("corridor"))]);
@@ -254,9 +324,28 @@ mod tests {
     #[test]
     fn the_vocabulary_is_closed_and_every_check_has_a_kind() {
         let names: Vec<&str> = Check::ALL.iter().map(|c| c.name()).collect();
-        let spec = ["min_width", "min_area", "min_clear_height", "riser_max", "riser_min", "tread_min"];
-        assert_eq!(names[..6], spec);
-        assert_eq!(names[6..], ["blondel", "u_value_max", "slope_max", "egress_distance_max"]);
+        let expected = [
+            "min_width",
+            "min_area",
+            "min_clear_height",
+            "riser_max",
+            "riser_min",
+            "tread_min",
+            "stair_width_min",
+            "headroom_min",
+            "guard_height_min",
+            "blondel",
+            "egress_clear_area_min",
+            "egress_sill_max",
+            "daylight_ratio_min",
+            "u_value_max",
+            "opening_u_value_max",
+            "roof_u_value_max",
+            "slope_max",
+            "egress_distance_max",
+            "utilization_max",
+        ];
+        assert_eq!(names, expected);
         for check in Check::ALL {
             assert_eq!(Check::from_name(check.name()), Some(check));
             assert!(!check.applies_to().is_empty());

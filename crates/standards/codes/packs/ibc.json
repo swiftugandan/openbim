@@ -1,6 +1,15 @@
 {"pack": "ibc", "version": "2021", "rules": [
   {"id": "IBC-1020.2", "applies_to": "Space", "where": {"use": "corridor"}, "check": "min_width", "limit": 1.118},
   {"id": "IBC-1010.1.1", "applies_to": "Opening", "where": {"kind": "door"}, "check": "min_width", "limit": 0.813},
+  {"id": "IBC-1011.2-width", "applies_to": "Stair", "check": "stair_width_min", "limit": 0.914},
   {"id": "IBC-1011.5.2-riser", "applies_to": "Stair", "check": "riser_max", "limit": 0.1778},
-  {"id": "IBC-1011.5.2-tread", "applies_to": "Stair", "check": "tread_min", "limit": 0.2794}
+  {"id": "IBC-1011.5.2-tread", "applies_to": "Stair", "check": "tread_min", "limit": 0.2794},
+  {"id": "IBC-1011.3-headroom", "applies_to": "Stair", "check": "headroom_min", "limit": 2.032},
+  {"id": "IBC-1015.3-guard", "applies_to": "Railing", "check": "guard_height_min", "limit": 0.914},
+  {"id": "IBC-1031.2.1-egress-area", "applies_to": "Space", "where": {"use": "bedroom"}, "check": "egress_clear_area_min", "limit": 0.53},
+  {"id": "IBC-1031.2.2-egress-sill", "applies_to": "Space", "where": {"use": "bedroom"}, "check": "egress_sill_max", "limit": 1.118},
+  {"id": "IBC-1208.2-ceiling", "applies_to": "Space", "check": "min_clear_height", "limit": 2.134},
+  {"id": "IBC-1604-column-util", "applies_to": "Column", "check": "utilization_max", "limit": 1.0},
+  {"id": "IBC-1604-beam-util", "applies_to": "Beam", "check": "utilization_max", "limit": 1.0},
+  {"id": "IBC-1604-lintel-util", "applies_to": "Opening", "check": "utilization_max", "limit": 1.0}
 ]}
