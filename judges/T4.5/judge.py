@@ -9,9 +9,13 @@ Checks
   B. 8 x 4 slab over two square bays: the edge beams are split where the middle beam frames in
      (`<id>#1`, `<id>#2`), every tributary is 4 m^2 except the middle beam (8 m^2).
   C. two-storey 2 x 1 bay space frame with a secondary beam (splitting both primaries), a pinned
-     Support, near-node PointLoads in three cases and three LoadCombinations, nodes authored 4e-7 apart:
-     reactions, member envelopes and utilization against PyNite (0.1 %), PyNite first checked against a
-     closed-form cantilever.
+     Support, near-node PointLoads (within 1e-6) in three cases and three LoadCombinations, nodes
+     authored 4e-7 apart: reactions, member envelopes and utilization against PyNite (0.1 %), PyNite
+     first checked against a closed-form cantilever.
+  D. simply supported 6 m single unsplit Beam with a 10 kN mid-span PointLoad: beam splits into
+     B#1 and B#2, peak bending moment is 15.000 kN*m (PL/4) within 0.1 % (issue #49).
+  E. off-axis / off-node PointLoad (more than 1e-6 from every node and member axis): rejected with
+     exit code 2 (issue #49).
 
 Model conventions (TASKS.md T4.5 Details, spec/cli.md `solve --trade struct`): member local x from the start
 ((x1,y1) for a Beam, base for a Column); reference vector +z for Beams, +y for Columns (local z = unit
@@ -338,11 +342,11 @@ def build_c():
     ents.append(("SUP", "Support", {"x": 10.0, "y": 0.0, "z": 0.0, "ux": True, "uy": True, "uz": True,
                                      "rx": False, "ry": False, "rz": False}))
     loads = [  # (id, point, [fx fy fz mx my mz], case)
-        ("PD1", (2.6, 0.1, 3.5), [0, 0, -40e3, 0, 0, 0], "D"),
+        ("PD1", (2.5 + 3e-7, 0.0, 3.5), [0, 0, -40e3, 0, 0, 0], "D"),
         ("PD2", (5.0, 4.0, 7.0), [0, 0, -60e3, 2e3, 0, 0], "D"),
-        ("PD3", (10.0, 0.05, 3.48), [0, 0, -30e3, 0, 0, 0], "D"),
+        ("PD3", (10.0, 3e-7, 3.5 - 2e-7), [0, 0, -30e3, 0, 0, 0], "D"),
         ("PL1", (2.5, 4.0, 3.5), [0, 0, -25e3, 0, 0, 0], "L"),
-        ("PL2", (0.0, 3.9, 7.0), [0, 0, -20e3, 0, -3e3, 0], "L"),
+        ("PL2", (0.0, 4.0 - 3e-7, 7.0), [0, 0, -20e3, 0, -3e3, 0], "L"),
         ("PW1", (0.0, 0.0, 3.5), [15e3, 4e3, 0, 0, 0, 0], "W"),
         ("PW2", (0.0, 4.0, 7.0), [20e3, -6e3, 0, 0, 0, 1e3], "W"),
     ]
@@ -403,6 +407,7 @@ def build_c():
             m.def_support(f"N{k}", *supports[k])
     for lid, p, f, case in loads:
         k = min(range(len(pts)), key=lambda n: math.dist(p, pts[n]))
+        assert math.dist(p, pts[k]) <= 1e-6, (lid, p, pts[k])
         for d, v in zip(["FX", "FY", "FZ", "MX", "MY", "MZ"], f):
             if v:
                 m.add_node_load(f"N{k}", d, v, case)
@@ -488,8 +493,81 @@ def scenario_c():
             fail(f"C {mid}: deflection must be a finite non-negative number, got {d!r}")
 
 
+def solve_expect_exit(entities, code, what):
+    with tempfile.TemporaryDirectory() as d:
+        proj = os.path.join(d, "p")
+        r = run("init", proj)
+        if r.returncode != 0:
+            raise SystemExit(f"JUDGE FAIL: bim init exited {r.returncode}: {r.stderr.strip()}")
+        ops = {"schema": 1, "ops": [{"op": "create", "id": i, "kind": k, "props": p} for i, k, p in entities]}
+        f = os.path.join(d, "ops.json")
+        with open(f, "w") as fh:
+            json.dump(ops, fh)
+        r = run("apply", proj, f)
+        if r.returncode != 0:
+            raise SystemExit(f"JUDGE FAIL: bim apply exited {r.returncode}: {r.stderr.strip()}")
+        r = run("solve", proj, "--trade", "struct", "--json")
+        if r.returncode != code:
+            fail(f"{what}: expected exit {code}, got {r.returncode} (stdout={r.stdout[:200]!r}, stderr={r.stderr.strip()!r})")
+        elif not r.stderr.strip():
+            fail(f"{what}: expected error message on stderr for exit {code}")
+
+
+def simply_supported_beam_ents():
+    return [
+        ("S200", "Material", {"name": "S200", "E": 200e9, "G": 80e9, "density": 7850.0, "fy": FY}),
+        level("L1", 3.0),
+        ("B", "Beam", {"level": ref("L1"), "x1": 0.0, "y1": 0.0, "x2": 6.0, "y2": 0.0,
+                       "section_b": 0.3, "section_h": 0.5, "material": ref("S200")}),
+        ("SA", "Support", {"x": 0.0, "y": 0.0, "z": 2.75,
+                           "ux": True, "uy": True, "uz": True, "rx": True, "ry": False, "rz": False}),
+        ("SB", "Support", {"x": 6.0, "y": 0.0, "z": 2.75,
+                           "ux": False, "uy": True, "uz": True, "rx": False, "ry": False, "rz": False}),
+        combo("ULS", ["D"], [1.0]),
+    ]
+
+
+def scenario_d():
+    ents = simply_supported_beam_ents() + [
+        ("P1", "PointLoad", {"x": 3.0, "y": 0.0, "z": 2.75,
+                             "fx": 0.0, "fy": 0.0, "fz": -10e3, "mx": 0.0, "my": 0.0, "mz": 0.0, "case": "D"}),
+    ]
+    out = solve(ents)
+    check_shape(out)
+    nodes = node_coords(out)
+    if len(nodes) != 3:
+        fail(f"D: expected 3 analytical nodes (ends + mid-span PointLoad), got {len(nodes)}")
+    find_node(nodes, (3.0, 0.0, 2.75), "D: mid-span PointLoad node")
+    outm = by_id(out["members"], "id", "D members[]")
+    if set(outm) != {"B#1", "B#2"}:
+        fail(f"D: expected beam split into ['B#1', 'B#2'], got {sorted(outm)}")
+    else:
+        peak_my = max(abs(float(v)) for mid in ("B#1", "B#2") for v in outm[mid]["My"])
+        close(peak_my, 15e3, 0.0, "D: peak bending moment |My| (PL/4)", rel=1e-3)
+    reac = reactions_by(out, nodes)
+    for x in (0.0, 6.0):
+        r = reac.get(("ULS", (x, 0.0, 2.75)))
+        if r is None:
+            fail(f"D: missing ULS reaction at ({x}, 0.0, 2.75)")
+        else:
+            close(r["fz"], 5e3, 0.0, f"D: support ({x}, 0.0, 2.75) fz", rel=1e-3)
+
+
+def scenario_e():
+    base = simply_supported_beam_ents()
+    for lid, p, desc in (
+        ("P_far", (3.0, 0.5, 2.75), "E: far off-axis PointLoad"),
+        ("P_tol", (3.0, 2e-6, 2.75), "E: PointLoad 2e-6 off beam axis"),
+        ("P_end", (6.0 + 2e-6, 0.0, 2.75), "E: PointLoad 2e-6 beyond beam end"),
+    ):
+        ents = base + [(lid, "PointLoad", {"x": p[0], "y": p[1], "z": p[2],
+                                           "fx": 0.0, "fy": 0.0, "fz": -10e3,
+                                           "mx": 0.0, "my": 0.0, "mz": 0.0, "case": "D"})]
+        solve_expect_exit(ents, 2, desc)
+
+
 def main():
-    for sc in (scenario_a, scenario_b, scenario_c):
+    for sc in (scenario_a, scenario_b, scenario_c, scenario_d, scenario_e):
         try:
             sc()
         except SystemExit:
