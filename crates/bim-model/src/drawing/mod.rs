@@ -43,18 +43,26 @@
 //! 1:100.
 
 mod clip;
+pub mod ir;
 pub mod paper;
+mod rooms;
 pub mod svg;
+mod symbology;
 
 use std::rc::Rc;
 
 use bim_doc::{Document, Entity, EntityId, Value};
 use bim_geom::{hlr, section, OrthoView, Plane3, Point3, Polygon3, Solid, Vec3};
 use bim_incr::{Db, Query};
-use bim_schema::{kind_discipline, Discipline};
+use bim_schema::{kind_discipline, Discipline, PlanRepr};
+
+pub use ir::{
+    format_area, format_elevation, format_length, LayerDef, LineStyle, PathSegment, SymbolText,
+    VectorDimensionSegment, VectorDrawing, VectorPrimitive,
+};
 
 use crate::build::Cx;
-use crate::query::{DimensionsForInput, ElementIdsInput, ElementSolid, Record, SolidIdsInput, WallLayers};
+use crate::query::{DimensionsForInput, ElementIdsInput, ElementSolid, KindList, Record, WallLayers};
 use crate::{entity_name, Mesh, Model, Session};
 
 /// Paper millimetres per model metre at the default scale 1:100.
@@ -69,11 +77,22 @@ pub enum Layer {
     Hatch,
     Dimension,
     Annotation,
+    Grid,
+    Symbol,
 }
 
 impl Layer {
     /// Every layer, in drawing order.
-    pub const ALL: [Layer; 6] = [Layer::Hatch, Layer::Hidden, Layer::Projection, Layer::Cut, Layer::Dimension, Layer::Annotation];
+    pub const ALL: [Layer; 8] = [
+        Layer::Hatch,
+        Layer::Grid,
+        Layer::Hidden,
+        Layer::Projection,
+        Layer::Symbol,
+        Layer::Cut,
+        Layer::Dimension,
+        Layer::Annotation,
+    ];
 
     /// The layer name (SVG `<g id>`, DXF layer, PDF OCG).
     pub fn name(self) -> &'static str {
@@ -84,6 +103,8 @@ impl Layer {
             Layer::Hatch => "HATCH",
             Layer::Dimension => "DIMENSION",
             Layer::Annotation => "ANNOTATION",
+            Layer::Grid => "GRID",
+            Layer::Symbol => "SYMBOL",
         }
     }
 
@@ -92,9 +113,8 @@ impl Layer {
         match self {
             Layer::Cut => 0.50,
             Layer::Projection => 0.25,
-            Layer::Hidden => 0.18,
-            Layer::Hatch => 0.13,
-            Layer::Dimension | Layer::Annotation => 0.18,
+            Layer::Hidden | Layer::Dimension | Layer::Annotation | Layer::Symbol => 0.18,
+            Layer::Hatch | Layer::Grid => 0.13,
         }
     }
 
@@ -102,10 +122,62 @@ impl Layer {
     pub fn dashed(self) -> bool {
         self == Layer::Hidden
     }
+
+    /// Whether strokes on this layer are dash-dot (ISO 128 dash-dot grid line).
+    pub fn dash_dot(self) -> bool {
+        self == Layer::Grid
+    }
 }
 
 /// A point of the drawing: `(u, v)` in model metres.
 pub type P2 = [f64; 2];
+
+/// Horizontal text alignment anchor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TextAnchor {
+    Left,
+    Center,
+    Right,
+}
+
+impl TextAnchor {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TextAnchor::Left => "left",
+            TextAnchor::Center => "center",
+            TextAnchor::Right => "right",
+        }
+    }
+}
+
+/// One primitive inside a [`Shape::Symbol`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum SymbolPrim {
+    Line([P2; 2]),
+    Arc {
+        center: P2,
+        radius: f64,
+        start_angle: f64,
+        end_angle: f64,
+        dashed: bool,
+    },
+    Circle {
+        center: P2,
+        radius: f64,
+        fill: Option<String>,
+    },
+    Polygon {
+        pts: Vec<P2>,
+        filled: bool,
+    },
+    Text {
+        at: P2,
+        text: String,
+        height_mm: f64,
+        anchor: TextAnchor,
+        rotation: f64,
+    },
+}
 
 /// The geometry of one drawing item.
 #[derive(Debug, Clone, PartialEq)]
@@ -114,8 +186,45 @@ pub enum Shape {
     Region(Vec<Vec<P2>>),
     /// Separate straight segments.
     Lines(Vec<[P2; 2]>),
-    /// A dimension between two points, labelled `text`.
+    /// A circular arc in model `(u, v)` metres (CCW angles in radians).
+    Arc {
+        center: P2,
+        radius: f64,
+        start_angle: f64,
+        end_angle: f64,
+        dashed: bool,
+    },
+    /// A circle in model `(u, v)` metres with optional fill colour.
+    Circle {
+        center: P2,
+        radius: f64,
+        fill: Option<String>,
+    },
+    /// A closed filled or patterned region.
+    Fill {
+        rings: Vec<Vec<P2>>,
+        pattern: String,
+        color: Option<String>,
+    },
+    /// A Unicode text annotation positioned at `at` (model metres), sized in paper mm.
+    Text {
+        at: P2,
+        text: String,
+        height_mm: f64,
+        anchor: TextAnchor,
+        rotation: f64,
+    },
+    /// A dimension directly between two points, labelled `text`.
     Dimension { a: P2, b: P2, text: String },
+    /// A dimension with witness lines shifted perpendicular to `a -> b` by `offset` metres.
+    OffsetDimension { a: P2, b: P2, offset: f64, text: String },
+    /// A grouped architectural symbol (door, window, stair, catalogue fixture, datum, callout).
+    Symbol {
+        symbol_type: String,
+        origin: P2,
+        rotation: f64,
+        primitives: Vec<SymbolPrim>,
+    },
 }
 
 /// One item: geometry on a layer, showing one entity.
@@ -144,12 +253,14 @@ pub struct Drawing {
     /// The view string it was drawn for.
     pub view: String,
     pub items: Vec<Item>,
-    /// Optional 2D plan symbols: `(entity_name, model_space_line_segments)`.
+    /// Legacy optional 2D plan symbols: `(entity_name, model_space_line_segments)`.
     pub symbols: Vec<(String, Vec<[P2; 2]>)>,
     /// Per-region / per-layer hatch fills carrying material hatch pattern names.
     pub hatch_regions: Vec<HatchRegion>,
     /// Paper millimetres per model metre (default [`SCALE`] = 10.0 for 1:100).
     pub scale: f64,
+    /// Active project display units (`"mm"`, `"m"`, `"ft-in"`).
+    pub display_units: String,
 }
 
 impl Default for Drawing {
@@ -160,6 +271,7 @@ impl Default for Drawing {
             symbols: Vec::new(),
             hatch_regions: Vec::new(),
             scale: SCALE,
+            display_units: "mm".into(),
         }
     }
 }
@@ -601,6 +713,12 @@ fn element_default_hatch(e: Option<&Entity>, get: impl Fn(EntityId) -> Option<Rc
 
 /// Builds the drawing of `view` from `doc` and its compiled `model` (see the module docs).
 pub fn draw(doc: &Document, model: &Model, view: &View) -> Drawing {
+    let get = |id: EntityId| doc.get(id).cloned().map(Rc::new);
+    let mut all_ents: Vec<Rc<Entity>> = doc.entities().cloned().map(Rc::new).collect();
+    all_ents.sort_by(|a, b| entity_name(a).cmp(&entity_name(b)).then_with(|| a.id.cmp(&b.id)));
+    let display_units = symbology::display_units_from(&all_ents);
+    let is_plan = matches!(view.kind, ViewKind::Plan { .. });
+
     let [f, _, _] = frame(&view.ortho());
     // Compute front-most model depth along `f` when an elevation has explicit `depth`.
     let model_min_depth = if matches!(view.kind, ViewKind::Elevation { .. }) && view.depth.is_some() {
@@ -625,9 +743,17 @@ pub fn draw(doc: &Document, model: &Model, view: &View) -> Drawing {
     let parts: Vec<Rc<Cut>> = model
         .elements
         .iter()
-        .filter(|e| e.kind != "Opening" && e.kind != "Site" && view.allows_kind(&e.kind))
+        .filter(|e| {
+            if e.kind == "Opening" || e.kind == "Site" || !view.allows_kind(&e.kind) {
+                return false;
+            }
+            if is_plan && symbology::effective_plan_repr(&e.kind, doc.get(e.id), &get) == PlanRepr::Symbolic2D {
+                return false;
+            }
+            true
+        })
         .filter_map(|e| {
-            let default_pat = element_default_hatch(doc.get(e.id), |id| doc.get(id).cloned().map(Rc::new));
+            let default_pat = element_default_hatch(doc.get(e.id), get);
             let wall_layers_data = if view.cut_depth().is_some() && e.kind == "Wall" {
                 let sess = layer_session.get_or_insert_with(|| Session::from_document(doc));
                 sess.wall_layers_by_id(e.id)
@@ -666,10 +792,11 @@ pub fn draw(doc: &Document, model: &Model, view: &View) -> Drawing {
         .map(|e| (entity_name(e), e.id))
         .collect();
     dims.sort();
-    let items = dimension_items(view, dims.iter().map(|(_, id)| *id), |id| doc.get(id).cloned().map(Rc::new));
+    let items = symbology::dimension_items_with_units(view, dims.iter().map(|(_, id)| *id), &display_units, get);
     let mut drawing = compose(view, &parts, items);
+    drawing.display_units = display_units.clone();
 
-    // Plan extras: overhead dashed outlines, underlay dashed outlines, and level-scoped plan symbols.
+    // Plan extras: overhead/underlay dashed outlines + 2D symbology & annotations.
     if let ViewKind::Plan { z, level_z, .. } = view.kind {
         if view.overhead {
             add_plan_dashed_band(
@@ -689,16 +816,41 @@ pub fn draw(doc: &Document, model: &Model, view: &View) -> Drawing {
                 level_z - 1e-4,
             );
         }
-        let mut ents: Vec<Rc<Entity>> = doc
-            .entities()
-            .filter(|e| (e.kind == "Furniture" || e.kind == "Opening") && view.allows_kind(&e.kind))
-            .cloned()
-            .map(Rc::new)
-            .collect();
-        ents.sort_by(|a, b| entity_name(a).cmp(&entity_name(b)).then_with(|| a.id.cmp(&b.id)));
-        drawing.symbols = collect_plan_symbols_with(view, &ents, |id| doc.get(id).cloned().map(Rc::new));
+        drawing.items.extend(symbology::collect_plan_items(view, &all_ents, &display_units, &get));
+    } else if let Some((u_bounds, z_bounds)) = drawing_geom_uv_bounds(&drawing) {
+        drawing.items.extend(symbology::collect_vertical_annotations(
+            view,
+            &all_ents,
+            Some(u_bounds),
+            Some(z_bounds),
+            &display_units,
+        ));
     }
     drawing
+}
+
+fn drawing_geom_uv_bounds(drawing: &Drawing) -> Option<((f64, f64), (f64, f64))> {
+    let (mut umin, mut umax) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut vmin, mut vmax) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut grow = |p: P2| {
+        if p[0].is_finite() && p[1].is_finite() {
+            umin = umin.min(p[0]);
+            umax = umax.max(p[0]);
+            vmin = vmin.min(p[1]);
+            vmax = vmax.max(p[1]);
+        }
+    };
+    for it in &drawing.items {
+        if matches!(it.layer, Layer::Cut | Layer::Projection | Layer::Hidden) {
+            match &it.shape {
+                Shape::Region(rings) => rings.iter().flatten().for_each(|&p| grow(p)),
+                Shape::Lines(segs) => segs.iter().flatten().for_each(|&p| grow(p)),
+                _ => {}
+            }
+        }
+    }
+    (umin.is_finite() && umax.is_finite() && vmin.is_finite() && vmax.is_finite())
+        .then_some(((umin, umax), (vmin, vmax)))
 }
 
 fn add_plan_dashed_band<'a>(
@@ -755,177 +907,7 @@ fn add_plan_dashed_band<'a>(
     }
 }
 
-fn collect_plan_symbols_with(
-    view: &ViewSpec,
-    ents: &[Rc<Entity>],
-    get: impl Fn(EntityId) -> Option<Rc<Entity>>,
-) -> Vec<(String, Vec<[P2; 2]>)> {
-    let eff_prop = |e: &Entity, key: &str| -> Option<Value> {
-        e.props.get(key).cloned().or_else(|| match e.props.get("product") {
-            Some(Value::Ref(pid)) => get(*pid).and_then(|p| p.props.get(key).cloned()),
-            _ => None,
-        })
-    };
-    let eff_num = |e: &Entity, key: &str| -> Option<f64> {
-        match eff_prop(e, key)? {
-            Value::Num(x) if x.is_finite() => Some(x),
-            _ => None,
-        }
-    };
-    let level_elev = |e: &Entity| -> Option<f64> {
-        let Some(Value::Ref(lid)) = e.props.get("level") else { return None };
-        let l = get(*lid)?;
-        if l.kind != "Level" {
-            return None;
-        }
-        match l.props.get("elevation") {
-            Some(Value::Num(z)) if z.is_finite() => Some(*z),
-            _ => None,
-        }
-    };
-    let mut out = Vec::new();
-    for e in ents {
-        let name = entity_name(e);
-        match e.kind.as_str() {
-            "Furniture" => {
-                if let Some(le) = level_elev(e) {
-                    let z0 = le + eff_num(e, "z_offset").unwrap_or(0.0);
-                    let h = match eff_prop(e, "size") {
-                        Some(Value::List(items)) if items.len() == 3 => match &items[2] {
-                            Value::Num(v) if v.is_finite() && *v > 0.0 => *v,
-                            _ => 0.8,
-                        },
-                        _ => 0.8,
-                    };
-                    if !view.in_plan_range("Furniture", z0, z0 + h) {
-                        continue;
-                    }
-                }
-                let (Some(x), Some(y), Some(angle)) = (eff_num(e, "x"), eff_num(e, "y"), eff_num(e, "angle")) else {
-                    continue;
-                };
-                let prod = match e.props.get("product") {
-                    Some(Value::Ref(pid)) => get(*pid),
-                    _ => None,
-                };
-                let (ca, sa) = (angle.cos(), angle.sin());
-                let xform = |lx: f64, ly: f64| -> P2 { [x + lx * ca - ly * sa, y + lx * sa + ly * ca] };
-                let mut segs: Vec<[P2; 2]> = Vec::new();
-                if let Some(Value::Text(sym_json)) = prod.as_ref().and_then(|p| p.props.get("plan_symbol")) {
-                    if let Ok(syms) = bim_catalog::parse_plan_symbols_json(sym_json) {
-                        for sym in syms {
-                            rasterize_symbol(&sym, xform, &mut segs);
-                        }
-                    }
-                } else if let Some(Value::Text(tpl)) = prod.as_ref().and_then(|p| p.props.get("geometry_template")) {
-                    if tpl != "luminaire" {
-                        if let Some(Value::List(items)) = eff_prop(e, "size") {
-                            if items.len() == 3 {
-                                if let (Value::Num(w), Value::Num(d)) = (&items[0], &items[1]) {
-                                    if w.is_finite() && *w > 0.0 && d.is_finite() && *d > 0.0 {
-                                        template_symbol(tpl, *w, *d, xform, &mut segs);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if !segs.is_empty() {
-                    out.push((name, segs));
-                }
-            }
-            "Opening" => {
-                let Some(Value::Ref(host_id)) = e.props.get("host") else { continue };
-                let Some(host) = get(*host_id).filter(|h| h.kind == "Wall") else { continue };
-                if let Some(le) = level_elev(&host) {
-                    let z0 = le + eff_num(&host, "base_offset").unwrap_or(0.0);
-                    let wh = eff_num(&host, "height").unwrap_or(3.0);
-                    if !view.in_plan_range("Wall", z0, z0 + wh) {
-                        continue;
-                    }
-                }
-                let (Some(x1), Some(y1), Some(x2), Some(y2)) =
-                    (eff_num(&host, "x1"), eff_num(&host, "y1"), eff_num(&host, "x2"), eff_num(&host, "y2"))
-                else {
-                    continue;
-                };
-                let len = (x2 - x1).hypot(y2 - y1);
-                if !(len > 1e-9) {
-                    continue;
-                }
-                let (ux, uy) = ((x2 - x1) / len, (y2 - y1) / len);
-                let (lx, ly) = (-uy, ux);
-                let (Some(offset), Some(width)) = (eff_num(e, "offset"), eff_num(e, "width")) else { continue };
-                if !(width > 1e-6) {
-                    continue;
-                }
-                let xform = |s: f64, l: f64| -> P2 { [x1 + ux * s + lx * l, y1 + uy * s + ly * l] };
-                let is_window = matches!(e.props.get("kind"), Some(Value::Text(k)) if k == "window");
-                let mut segs = Vec::new();
-                if is_window {
-                    // Double frame sill lines and central glazing line.
-                    segs.push([xform(offset, -0.05), xform(offset + width, -0.05)]);
-                    segs.push([xform(offset, 0.0), xform(offset + width, 0.0)]);
-                    segs.push([xform(offset, 0.05), xform(offset + width, 0.05)]);
-                    segs.push([xform(offset, -0.05), xform(offset, 0.05)]);
-                    segs.push([xform(offset + width, -0.05), xform(offset + width, 0.05)]);
-                } else {
-                    // Door leaf line + 90-degree swing arc.
-                    segs.push([xform(offset, 0.0), xform(offset, width)]);
-                    const N: usize = 12;
-                    for i in 0..N {
-                        let a0 = (i as f64) * std::f64::consts::FRAC_PI_2 / N as f64;
-                        let a1 = ((i + 1) as f64) * std::f64::consts::FRAC_PI_2 / N as f64;
-                        segs.push([
-                            xform(offset + width * a0.cos(), width * a0.sin()),
-                            xform(offset + width * a1.cos(), width * a1.sin()),
-                        ]);
-                    }
-                }
-                out.push((name, segs));
-            }
-            _ => {}
-        }
-    }
-    out
-}
-
-fn rasterize_symbol(sym: &bim_catalog::PlanSymbol, xform: impl Fn(f64, f64) -> P2, out: &mut Vec<[P2; 2]>) {
-    match *sym {
-        bim_catalog::PlanSymbol::Line { x1, y1, x2, y2 } => {
-            out.push([xform(x1, y1), xform(x2, y2)]);
-        }
-        bim_catalog::PlanSymbol::Rect { x, y, width, height } => {
-            let (x1, y1) = (x + width, y + height);
-            let p0 = xform(x, y);
-            let p1 = xform(x1, y);
-            let p2 = xform(x1, y1);
-            let p3 = xform(x, y1);
-            out.push([p0, p1]);
-            out.push([p1, p2]);
-            out.push([p2, p3]);
-            out.push([p3, p0]);
-        }
-        bim_catalog::PlanSymbol::Circle { cx, cy, r } => {
-            const N: usize = 16;
-            for i in 0..N {
-                let a0 = (i as f64) * std::f64::consts::TAU / N as f64;
-                let a1 = ((i + 1) as f64) * std::f64::consts::TAU / N as f64;
-                out.push([xform(cx + r * a0.cos(), cy + r * a0.sin()), xform(cx + r * a1.cos(), cy + r * a1.sin())]);
-            }
-        }
-        bim_catalog::PlanSymbol::Arc { cx, cy, r, start, end } => {
-            const N: usize = 12;
-            for i in 0..N {
-                let a0 = start + (end - start) * (i as f64) / N as f64;
-                let a1 = start + (end - start) * ((i + 1) as f64) / N as f64;
-                out.push([xform(cx + r * a0.cos(), cy + r * a0.sin()), xform(cx + r * a1.cos(), cy + r * a1.sin())]);
-            }
-        }
-    }
-}
-
-fn template_symbol(tpl: &str, w: f64, d: f64, xform: impl Fn(f64, f64) -> P2, out: &mut Vec<[P2; 2]>) {
+pub(super) fn template_symbol(tpl: &str, w: f64, d: f64, xform: impl Fn(f64, f64) -> P2, out: &mut Vec<[P2; 2]>) {
     let (hw, hd) = (w * 0.5, d * 0.5);
     let rect = |x0: f64, y0: f64, x1: f64, y1: f64, out: &mut Vec<[P2; 2]>| {
         let (p0, p1, p2, p3) = (xform(x0, y0), xform(x1, y0), xform(x1, y1), xform(x0, y1));
@@ -1144,6 +1126,7 @@ pub fn compose(view: &View, parts: &[Rc<Cut>], dims: Vec<Item>) -> Drawing {
         symbols: Vec::new(),
         hatch_regions: Vec::new(),
         scale: view.paper_scale(),
+        display_units: "mm".into(),
     };
     let mut scene: Vec<(&str, &Solid)> = Vec::new();
     let mut cut_rings: Vec<&Vec<P2>> = Vec::new();
@@ -1210,28 +1193,7 @@ pub fn compose(view: &View, parts: &[Rc<Cut>], dims: Vec<Item>) -> Drawing {
 /// the entities they reference. A Dimension whose references do not name entities with numeric
 /// `x` and `y` is not drawn; the text is the 3D distance in millimetres, rounded half up.
 pub fn dimension_items(view: &View, dims: impl Iterator<Item = EntityId>, get: impl Fn(EntityId) -> Option<Rc<Entity>>) -> Vec<Item> {
-    let mut out = Vec::new();
-    for id in dims {
-        let Some(e) = get(id) else { continue };
-        if e.kind != "Dimension" || !matches!(e.props.get("view"), Some(Value::Text(t)) if *t == view.text) {
-            continue;
-        }
-        let point = |key: &str| -> Option<Point3> {
-            let Some(Value::Ref(id)) = e.props.get(key) else { return None };
-            let t = get(*id)?;
-            let n = |k: &str, default: Option<f64>| match t.props.get(k) {
-                Some(Value::Num(x)) if x.is_finite() => Some(*x),
-                None => default,
-                _ => None,
-            };
-            Some(Point3::new(n("x", None)?, n("y", None)?, n("z", Some(0.0))?))
-        };
-        let (Some(a), Some(b)) = (point("a"), point("b")) else { continue };
-        let d = (b - a).norm();
-        let text = format!("{}", (d * 1000.0 + 0.5).floor() as i64);
-        out.push(Item { layer: Layer::Dimension, entity: entity_name(&e), shape: Shape::Dimension { a: view.project(a), b: view.project(b), text } });
-    }
-    out
+    symbology::dimension_items_with_units(view, dims, "mm", get)
 }
 
 // ------------------------------------------------------------------ incremental queries
@@ -1261,6 +1223,11 @@ impl Query for ElementCut {
         let cx = Cx { db };
         let rec = cx.get(*id);
         let kind = rec.as_ref().map(|e| e.kind.as_str()).unwrap_or(&built.kind);
+        if matches!(view.kind, ViewKind::Plan { .. })
+            && symbology::effective_plan_repr(kind, rec.as_deref(), &|rid| cx.get(rid)) == PlanRepr::Symbolic2D
+        {
+            return None;
+        }
         let default_pat = element_default_hatch(rec.as_deref(), |rid| cx.get(rid));
         let wall_layers_data = if view.cut_depth().is_some() && kind == "Wall" {
             db.get::<WallLayers>(id).as_ref().clone()
@@ -1295,7 +1262,7 @@ impl Query for ElementCut {
 
 /// The drawing of a view string over the session's current solids (`None` when the view is
 /// invalid): [`compose`] over the [`ElementCut`] of every element, in element order, plus the
-/// Dimensions of the view.
+/// Dimensions, symbology, and annotations of the view.
 pub struct ViewQuery;
 impl Query for ViewQuery {
     type Key = String;
@@ -1307,17 +1274,47 @@ impl Query for ViewQuery {
             elem_ids.iter().filter_map(|(_, id)| db.get::<ElementCut>(&(text.clone(), *id)).as_ref().clone()).collect();
         let cx = Cx { db };
         let dim_ids = db.input::<DimensionsForInput>(&view.text).unwrap_or_default();
-        let dims = dimension_items(&view, dim_ids.iter().copied(), |id| cx.get(id));
+        let site_ids = db.get::<KindList>(&"Site".to_string());
+        let sites: Vec<Rc<Entity>> = site_ids.iter().filter_map(|(_, id)| cx.get(*id)).collect();
+        let display_units = symbology::display_units_from(&sites);
+        let dims = symbology::dimension_items_with_units(&view, dim_ids.iter().copied(), &display_units, |id| cx.get(id));
         let mut drawing = compose(&view, &parts, dims);
+        drawing.display_units = display_units.clone();
+
         if matches!(view.kind, ViewKind::Plan { .. }) {
-            let solid_ids = db.input::<SolidIdsInput>(&()).unwrap_or_default();
-            let mut ents: Vec<Rc<Entity>> = solid_ids
-                .iter()
-                .filter_map(|(_, id)| cx.get(*id))
-                .filter(|e| (e.kind == "Furniture" || e.kind == "Opening") && view.allows_kind(&e.kind))
-                .collect();
+            let mut kinds_to_load: Vec<&str> =
+                vec!["Opening", "Furniture", "Stair", "StairFlight", "Space", "Grid", "Scene"];
+            let space_ids = db.get::<KindList>(&"Space".to_string());
+            if !space_ids.is_empty() {
+                kinds_to_load.extend(["Wall", "Slab", "SlabOpening"]);
+            }
+            let mut ents: Vec<Rc<Entity>> = Vec::new();
+            for k in kinds_to_load {
+                for (_, id) in db.get::<KindList>(&k.to_string()).iter() {
+                    if let Some(e) = cx.get(*id) {
+                        ents.push(e);
+                    }
+                }
+            }
             ents.sort_by(|a, b| entity_name(a).cmp(&entity_name(b)).then_with(|| a.id.cmp(&b.id)));
-            drawing.symbols = collect_plan_symbols_with(&view, &ents, |id| cx.get(id));
+            drawing.items.extend(symbology::collect_plan_items(&view, &ents, &display_units, &|id| cx.get(id)));
+        } else if let Some((u_bounds, z_bounds)) = drawing_geom_uv_bounds(&drawing) {
+            let mut ents: Vec<Rc<Entity>> = Vec::new();
+            for k in ["Level", "Grid"] {
+                for (_, id) in db.get::<KindList>(&k.to_string()).iter() {
+                    if let Some(e) = cx.get(*id) {
+                        ents.push(e);
+                    }
+                }
+            }
+            ents.sort_by(|a, b| entity_name(a).cmp(&entity_name(b)).then_with(|| a.id.cmp(&b.id)));
+            drawing.items.extend(symbology::collect_vertical_annotations(
+                &view,
+                &ents,
+                Some(u_bounds),
+                Some(z_bounds),
+                &display_units,
+            ));
         }
         Some(Rc::new(drawing))
     }

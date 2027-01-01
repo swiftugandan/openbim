@@ -357,3 +357,139 @@ fn viewspec_bounded_depth_discipline_overhead_and_per_layer_hatches() {
     assert!(d_sec.items.iter().any(|i| i.entity == "W0"));
 }
 
+#[test]
+fn t112_vector_ir_symbology_plan_repr_slab_opening_room_area_and_chain_dims() {
+    let mut b = B(Document::new());
+    let list = |xs: &[f64]| Value::List(xs.iter().map(|&x| n(x)).collect());
+    b.add("S0", "Site", &[("name", Value::Text("Plot".into())), ("display_units", Value::Text("mm".into()))]);
+    b.add("L0", "Level", &[("elevation", n(0.0))]);
+    b.add("L1", "Level", &[("elevation", n(3.0))]);
+    b.add("MC", "Material", &[("name", Value::Text("concrete".into())), ("hatch_pattern", Value::Text("concrete".into()))]);
+    b.add("WT", "WallType", &[("layer_thickness", list(&[0.2])), ("layer_material", Value::List(vec![r("MC")]))]);
+    b.add("W_S", "Wall", &[("level", r("L0")), ("type", r("WT")), ("x1", n(0.0)), ("y1", n(0.0)), ("x2", n(6.0)), ("y2", n(0.0)), ("height", n(3.0))]);
+    b.add("W_E", "Wall", &[("level", r("L0")), ("type", r("WT")), ("x1", n(6.0)), ("y1", n(0.0)), ("x2", n(6.0)), ("y2", n(5.0)), ("height", n(3.0))]);
+    b.add("W_N", "Wall", &[("level", r("L0")), ("type", r("WT")), ("x1", n(6.0)), ("y1", n(5.0)), ("x2", n(0.0)), ("y2", n(5.0)), ("height", n(3.0))]);
+    b.add("W_W", "Wall", &[("level", r("L0")), ("type", r("WT")), ("x1", n(0.0)), ("y1", n(5.0)), ("x2", n(0.0)), ("y2", n(0.0)), ("height", n(3.0))]);
+    // Slab with a 2 m × 1 m opening inside the room (gross inner area 5.8×4.8 = 27.84 m²; net = 25.84 m²).
+    b.add("SL0", "Slab", &[("level", r("L0")), ("boundary", list(&[0.0, 0.0, 6.0, 0.0, 6.0, 5.0, 0.0, 5.0])), ("thickness", n(0.2))]);
+    b.add("SO0", "SlabOpening", &[("host", r("SL0")), ("boundary", list(&[1.0, 1.0, 3.0, 1.0, 3.0, 2.0, 1.0, 2.0]))]);
+    b.add("D1", "Opening", &[
+        ("host", r("W_S")), ("kind", Value::Text("door".into())),
+        ("offset", n(1.0)), ("sill", n(0.0)), ("width", n(0.9)), ("height", n(2.1)),
+        ("swing", Value::Text("left_in".into())),
+    ]);
+    b.add("WIN1", "Opening", &[
+        ("host", r("W_S")), ("kind", Value::Text("window".into())),
+        ("offset", n(3.0)), ("sill", n(0.9)), ("width", n(1.8)), ("height", n(1.2)),
+        ("mullions_x", n(2.0)),
+    ]);
+    b.add("ST", "Stair", &[("base", r("L0")), ("top", r("L1"))]);
+    b.add("SF1", "StairFlight", &[
+        ("stair", r("ST")), ("x", n(4.5)), ("y", n(1.0)), ("z", n(0.0)),
+        ("angle", n(std::f64::consts::FRAC_PI_2)), ("width", n(1.0)), ("riser_count", n(8.0)), ("tread", n(0.28)),
+    ]);
+    // Catalogue fixture with plan_symbol (PlanRepr::Symbolic2D suppresses 3D projection in plan).
+    b.add("PROD_BASIN", "Product", &[
+        ("catalog", Value::Text("cat".into())),
+        ("sku", Value::Text("B1".into())),
+        ("category", Value::Text("sanitary".into())),
+        ("name", Value::Text("Basin".into())),
+        ("size", list(&[0.6, 0.5, 0.8])),
+        ("plan_symbol", Value::Text(r#"[{"kind":"rect","x":-0.3,"y":-0.25,"width":0.6,"height":0.5},{"kind":"circle","cx":0,"cy":0,"r":0.06}]"#.into())),
+    ]);
+    b.add("F1", "Furniture", &[
+        ("level", r("L0")), ("x", n(1.0)), ("y", n(3.5)), ("angle", n(0.0)), ("product", r("PROD_BASIN")),
+    ]);
+    b.add("SP1", "Space", &[("level", r("L0")), ("x", n(2.0)), ("y", n(3.0)), ("name", Value::Text("Living Room".into()))]);
+    b.add("G_A", "Grid", &[("label", Value::Text("A".into())), ("x1", n(0.0)), ("y1", n(-1.5)), ("x2", n(0.0)), ("y2", n(6.5))]);
+    b.add("SC1", "Scene", &[("name", Value::Text("A-A".into())), ("view", Value::Text("section:-1,2.5,7,2.5".into()))]);
+    b.add("P1", "Point", &[("x", n(0.0)), ("y", n(0.0))]);
+    b.add("P2", "Point", &[("x", n(2.0)), ("y", n(0.0))]);
+    b.add("P3", "Point", &[("x", n(6.0)), ("y", n(0.0))]);
+    b.add("DIM_CH", "Dimension", &[
+        ("view", Value::Text("plan:L0@1.2".into())),
+        ("offset", n(-0.8)),
+        ("chain", Value::List(vec![r("P1"), r("P2"), r("P3")])),
+    ]);
+
+    let model = Model::compile(&b.0);
+    let vp = ViewSpec::parse(&b.0, "plan:L0@1.2").unwrap();
+    let d = draw(&b.0, &model, &vp);
+
+    // 1. PlanRepr::Symbolic2D: F1 has a crisp 2D symbol on SYMBOL and NO 3D CUT/PROJECTION lines.
+    assert!(d.items.iter().any(|i| i.entity == "F1" && i.layer == Layer::Symbol));
+    assert!(d.items.iter().all(|i| !(i.entity == "F1" && matches!(i.layer, Layer::Cut | Layer::Projection))));
+
+    // 2. Door swing arc on SYMBOL (3D door leaf suppressed).
+    let door_has_arc = d.items.iter().any(|i| {
+        i.entity == "D1"
+            && i.layer == Layer::Symbol
+            && matches!(&i.shape, Shape::Symbol { primitives, .. } if primitives.iter().any(|p| matches!(p, SymbolPrim::Arc { .. })))
+    });
+    assert!(door_has_arc, "door D1 should emit a 90° swing arc on SYMBOL");
+    assert!(d.items.iter().all(|i| !(i.entity == "D1" && matches!(i.layer, Layer::Cut | Layer::Projection))));
+
+    // 3. Window mullions + glazing on SYMBOL.
+    assert!(d.items.iter().any(|i| i.entity == "WIN1" && i.layer == Layer::Symbol));
+
+    // 4. Stair symbol + UP label + dashed overhead treads on HIDDEN.
+    assert!(d.items.iter().any(|i| i.entity == "SF1" && i.layer == Layer::Symbol));
+    assert!(d.items.iter().any(|i| i.entity == "SF1" && i.layer == Layer::Hidden));
+    assert!(d.items.iter().any(|i| {
+        i.entity == "SF1" && i.layer == Layer::Annotation && matches!(&i.shape, Shape::Text { text, .. } if text == "UP")
+    }));
+
+    // 5. Space room tag subtracts SlabOpening (27.84 - 2.0 = 25.84 -> "25.8 m²").
+    let space_texts: Vec<&str> = d
+        .items
+        .iter()
+        .filter(|i| i.entity == "SP1" && i.layer == Layer::Annotation)
+        .filter_map(|i| match &i.shape {
+            Shape::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(space_texts.contains(&"Living Room"), "{space_texts:?}");
+    assert!(space_texts.contains(&"25.8 m\u{00b2}"), "expected SlabOpening-subtracted 25.8 m², got {space_texts:?}");
+
+    // 6. Grid on GRID layer + section callout on ANNOTATION.
+    assert!(d.items.iter().any(|i| i.entity == "G_A" && i.layer == Layer::Grid));
+    assert!(d.items.iter().any(|i| i.entity == "SC1" && i.layer == Layer::Annotation));
+
+    // 7. Chain offset dimension emits two offset segments (2000 and 4000) shifted to y = -0.8 (clear of wall at y = 0).
+    let chain_dims: Vec<(f64, &str)> = d
+        .items
+        .iter()
+        .filter(|i| i.entity == "DIM_CH" && i.layer == Layer::Dimension)
+        .filter_map(|i| match &i.shape {
+            Shape::OffsetDimension { offset, text, .. } => Some((*offset, text.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(chain_dims, [(-0.8, "2000"), (-0.8, "4000")]);
+
+    // 8. Vector IR JSON serialization contains layers, arcs, fills, Unicode m², dimensions, symbols.
+    let ir_json = d.to_ir_json();
+    assert!(ir_json.contains("\"layers\":[") && ir_json.contains("\"GRID\"") && ir_json.contains("\"SYMBOL\""));
+    assert!(ir_json.contains("\"type\":\"arc\"") && ir_json.contains("\"kind\":\"fill\"") && ir_json.contains("\"kind\":\"dimension\""));
+    assert!(ir_json.contains("Living Room") && ir_json.contains("25.8 m\u{00b2}"));
+
+    // 9. Elevation emits Level datum markers (+0.00, +3.00) and perpendicular Grid G_A.
+    let ve = ViewSpec::parse(&b.0, "elevation:s").unwrap();
+    let de = draw(&b.0, &model, &ve);
+    let esvg = svg::to_svg(&de);
+    assert!(esvg.contains("L0 +0.00") && esvg.contains("L1 +3.00"), "{esvg}");
+    assert!(de.items.iter().any(|i| i.entity == "G_A" && i.layer == Layer::Grid));
+
+    // 10. Display unit formatters (mm, m, ft-in).
+    assert_eq!(format_length(2.5, "mm"), "2500");
+    assert_eq!(format_length(2.5, "m"), "2.50 m");
+    assert_eq!(format_length(3.048, "ft-in"), "10'-0\"");
+    assert_eq!(format_area(10.0, "mm"), "10.0 m\u{00b2}");
+    assert_eq!(format_area(10.0, "ft-in"), "108 ft\u{00b2}");
+    assert_eq!(format_elevation(0.0, "mm"), "+0.00");
+    assert_eq!(format_elevation(3.0, "mm"), "+3.00");
+    assert_eq!(format_elevation(-1.5, "mm"), "-1.50");
+}
+
+
