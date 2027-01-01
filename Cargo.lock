@@ -120,11 +120,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "bim-catalog"
+version = "0.1.0"
+dependencies = [
+ "bim-doc",
+]
+
+[[package]]
 name = "bim-cli"
 version = "0.1.0"
 dependencies = [
  "bim-arch",
  "bim-bcf",
+ "bim-catalog",
  "bim-codes",
  "bim-doc",
  "bim-draw",

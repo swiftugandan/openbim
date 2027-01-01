@@ -51,6 +51,7 @@
 #![forbid(unsafe_code)]
 
 mod bcf;
+mod catalog;
 mod clash;
 mod commands;
 mod engines;
@@ -92,6 +93,8 @@ pub const USAGE: &str = "usage:
   bim bcf <dir> export <file.bcfzip>
   bim bcf <dir> import <file.bcfzip>
   bim sketch <dir> <file.json>
+  bim catalog list <dir> --json
+  bim catalog use <dir> <catalog>:<sku>
   bim import <dir> <file.ifc|file.json>
   bim query <dir> <program-file> <atom> [--json] [--naive]
   bim render <dir> --eye x,y,z --target x,y,z --size WxH --out f.png [--section-box x0,y0,z0,x1,y1,z1] [--ids ids.png] [--no-ssao] [--pick px,py]";
@@ -179,6 +182,7 @@ fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliError> {
         Some("sheet") => sheet::sheet(operands, out),
         Some("bcf") => bcf::bcf(operands, out),
         Some("sketch") => commands::sketch(operands, out),
+        Some("catalog") => catalog::catalog(operands, out),
         Some("import") => commands::import(operands, out),
         Some("query") => query::query(operands, out),
         Some("render") => render::render(operands, out),

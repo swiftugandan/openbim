@@ -12,7 +12,7 @@ use bim_incr::Db;
 
 use crate::mesh::{self, cut_prism, Mesh, Slot};
 use crate::query::{Elevation, OpeningParams, OpeningsOf, Record, SlabOpeningsOf};
-use crate::{entity_name, CurtainWallGeom, Join, LayerGeom, SlabGeom, StairGeom, WallGeom, JOIN_TOL};
+use crate::{entity_name, CurtainWallGeom, Join, LayerGeom, RoofGeom, SlabGeom, StairGeom, WallGeom, JOIN_TOL};
 
 /// Read access to the document from inside a query: every entity read is a recorded dependency.
 #[derive(Clone, Copy)]
@@ -99,7 +99,7 @@ pub(crate) fn num_list(v: Option<&Value>) -> Option<Vec<f64>> {
 
 /// A flat `[x0, y0, x1, y1, …]` list as a ring: closing duplicate and repeated points dropped,
 /// collinear points removed, counter-clockwise. `None` if fewer than 3 points or no area.
-fn ring(v: Option<&Value>) -> Option<Vec<[f64; 2]>> {
+pub(crate) fn ring(v: Option<&Value>) -> Option<Vec<[f64; 2]>> {
     let flat = num_list(v)?;
     if flat.len() % 2 != 0 {
         return None;
@@ -146,7 +146,8 @@ pub enum Quantities {
     Slab(SlabGeom),
     CurtainWall(CurtainWallGeom),
     Stair(StairGeom),
-    /// Columns, beams, ramps, Shapes, ComponentInstances and Openings report no quantities.
+    Roof(RoofGeom),
+    /// Columns, beams, ramps, furniture, Shapes, ComponentInstances and Openings report no quantities.
     None,
 }
 
@@ -187,6 +188,8 @@ pub(crate) fn element(cx: &Cx, id: EntityId) -> Option<Built> {
         "CurtainWall" => crate::arch::curtain_wall(cx, &e).map(|(geom, mesh)| Built::new(&e, Quantities::CurtainWall(geom), mesh)),
         "Stair" => crate::arch::stair(cx, &e).map(|(geom, mesh)| Built::new(&e, Quantities::Stair(geom), mesh)),
         "Ramp" => crate::arch::ramp(cx, &e).map(|m| Built::new(&e, Quantities::None, m)),
+        "Roof" => crate::catalog_geom::roof(cx, &e).map(|(geom, mesh)| Built::new(&e, Quantities::Roof(geom), mesh)),
+        "Furniture" => crate::catalog_geom::furniture(cx, &e).map(|m| Built::new(&e, Quantities::None, m)),
         "Segment" => crate::segment::segment_element(cx, &e).map(|m| Built::new(&e, Quantities::None, m)),
         "Shape" | "ComponentInstance" => crate::shape::shape_element(cx, &e).map(|m| Built::new(&e, Quantities::None, m)),
         other => {
