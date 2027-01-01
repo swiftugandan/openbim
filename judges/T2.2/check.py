@@ -162,19 +162,32 @@ fixed = [
     ("disjoint", box([0, 0, 0], [1, 1, 1]), box([3, 3, 3], [4, 4, 4])),
     ("holed prism vs bar", {"kind": "extrude", "outer": [(0, 0), (4, 0), (4, 4), (0, 4)], "holes": [[(1, 1), (1, 3), (3, 3), (3, 1)]], "z0": 0.0, "h": 1.0},
      box([-1, 1.5, 0.25], [5, 2.5, 0.75])),
+    ("sweeps sharing leg: 3D bend Y vs tilted X",
+     sweep([(0.0, 0.5, 0.5), (2.5, 0.5, 0.5), (2.5, 3.0, 1.0)]),
+     sweep([(0.0, 0.5, 0.5), (2.5, 0.5, 0.5), (3.0, 3.0, 1.0)])),
+    ("sweeps sharing leg: overlapping collinear leg",
+     sweep([(0.0, 0.5, 0.5), (2.0, 0.5, 0.5), (3.0, 3.0, 1.0)]),
+     sweep([(0.0, 0.5, 0.5), (2.5, 0.5, 0.5), (2.5, 3.0, 1.0)])),
+    ("sweeps sharing leg: planar vs 3D bend",
+     sweep([(0.0, 0.5, 0.5), (2.5, 0.5, 0.5), (2.5, 3.0, 0.5)]),
+     sweep([(0.0, 0.5, 0.5), (2.5, 0.5, 0.5), (2.5, 3.0, 1.0)])),
+    ("sweeps sharing leg: negative bend",
+     sweep([(0.0, 0.5, 0.0), (1.5, 0.5, 0.0), (2.5, -1.5, -1.0)]),
+     sweep([(0.0, 0.5, 0.0), (1.5, 0.5, 0.0), (1.0, -1.5, -1.0)])),
 ]
-cases = [(name, a, b) for name, a, b in fixed]
+CHAIN_BOX = box([1.0, 0.0, 0.0], [2.8, 1.5, 1.5])
+cases = [(name, a, b, CHAIN_BOX if name.startswith("sweeps sharing leg:") else None) for name, a, b in fixed]
 for k in range(60):
-    cases.append((f"grid boxes 0.5 #{k}", grid_box(0.5, 2.0), grid_box(0.5, 2.0)))
+    cases.append((f"grid boxes 0.5 #{k}", grid_box(0.5, 2.0), grid_box(0.5, 2.0), None))
 for k in range(30):
-    cases.append((f"grid boxes 0.25 #{k}", grid_box(0.25, 2.0), grid_box(0.25, 2.0)))
+    cases.append((f"grid boxes 0.25 #{k}", grid_box(0.25, 2.0), grid_box(0.25, 2.0), None))
 for k in range(25):
-    cases.append((f"prism vs box #{k}", prism(), grid_box(0.5, 2.0)))
+    cases.append((f"prism vs box #{k}", prism(), grid_box(0.5, 2.0), None))
 for k in range(15):
-    cases.append((f"prism vs prism #{k}", prism(), prism()))
+    cases.append((f"prism vs prism #{k}", prism(), prism(), None))
 for k in range(12):
     path = [(0.0, 0.5, 0.5), (rng.choice([2.0, 2.5, 3.0]), 0.5, 0.5), (2.0 + rng.choice([0.0, 0.5, 1.0]), 3.0, rng.choice([0.5, 1.0]))]
-    cases.append((f"sweep vs box #{k}", sweep(path), grid_box(0.5, 3.0)))
+    cases.append((f"sweep vs box #{k}", sweep(path), grid_box(0.5, 3.0), None))
 if SELF_TEST:
     cases = [c for c in cases if c[1]["kind"] != "sweep"]
 
@@ -195,7 +208,7 @@ OPS = ("union", "difference", "difference_ba", "intersection")
 def run_oracle_as_driver():
     """Self-test: produce driver-shaped results from the oracle itself."""
     out = []
-    for k, (_, a, b) in enumerate(cases):
+    for k, (_, a, b, _) in enumerate(cases):
         Ma, Mb = oracle_solid(a, None), oracle_solid(b, None)
         ops = []
         for name, R in zip(OPS, (Ma + Mb, Ma - Mb, Mb - Ma, Ma ^ Mb)):
@@ -211,10 +224,54 @@ def run_oracle_as_driver():
     return out
 
 
+def check_result(label, got, R, ref_scale):
+    global checked
+    if not got["ok"]:
+        fail(f"{label}: returned Err({got['error']})")
+        return
+    # manifold3d may return zero-volume slivers for touching inputs; those results are empty.
+    empty = R.is_empty() or abs(R.volume()) <= 1e-12 * ref_scale
+    want_v = 0.0 if empty else R.volume()
+    vol = unbits(got["volume"])
+    if abs(vol - want_v) > max(1e-9 * want_v, 1e-12):
+        fail(f"{label}: volume {vol}, manifold3d {want_v}")
+    if not empty and not got["closed"]:
+        fail(f"{label}: is_closed_manifold() is false")
+    if empty:
+        if got["faces"] != 0:
+            fail(f"{label}: empty result should have no faces, has {got['faces']}")
+        path = tmp / got["stl"]
+        if not path.exists() or b"facet" in path.read_bytes():
+            fail(f"{label}: to_stl of an empty result must write a file with no facets")
+        checked += 1
+        return
+    oracle_mesh = mesh_of(R)
+    want_f = regions(oracle_mesh)
+    if got["faces"] != want_f:
+        fail(f"{label}: face_count {got['faces']}, want {want_f} maximal coplanar regions (coplanar faces must be merged)")
+    path = tmp / got["stl"]
+    t = trimesh.load(path, file_type="stl", force="mesh") if path.exists() else None
+    if t is None or len(t.faces) == 0:
+        fail(f"{label}: missing or empty STL for a non-empty result")
+        return
+    merged_oracle = trimesh.Trimesh(oracle_mesh.vertices, oracle_mesh.faces, process=True)
+    if merged_oracle.is_watertight and not (t.is_watertight and t.is_winding_consistent):
+        fail(f"{label}: result STL is not watertight / consistently wound")
+    if abs(t.volume - want_v) > 1e-9 * want_v:
+        fail(f"{label}: STL volume {t.volume} (trimesh) vs manifold3d {want_v} (negative: inward normals)")
+    checked += 1
+
+
 if SELF_TEST:
     results = run_oracle_as_driver()
 else:
-    (tmp / "cases.json").write_text(json.dumps([{"a": enc(a), "b": enc(b)} for _, a, b in cases]))
+    payload = []
+    for _, a, b, ch in cases:
+        item = {"a": enc(a), "b": enc(b)}
+        if ch is not None:
+            item["chain"] = enc(ch)
+        payload.append(item)
+    (tmp / "cases.json").write_text(json.dumps(payload))
     try:
         p = subprocess.run([sys.argv[1], tmp / "cases.json", tmp / "results.json", tmp], capture_output=True, text=True, timeout=150)
     except subprocess.TimeoutExpired as e:
@@ -228,52 +285,30 @@ else:
     results = json.loads((tmp / "results.json").read_text())
 
 checked = 0
-for k, ((name, a, b), r) in enumerate(zip(cases, results)):
+for k, ((name, a, b, ch), r) in enumerate(zip(cases, results)):
     Ma = oracle_solid(a, tmp / f"c{k}_a.stl")
     Mb = oracle_solid(b, tmp / f"c{k}_b.stl")
     if Ma is None or Mb is None:
         fail(f"{name}: exported input sweep is not watertight, cannot be used as boolean input")
         continue
+    Mc = oracle_solid(ch, tmp / f"c{k}_chain.stl") if ch is not None else None
     for M, key in ((Ma, "a_volume"), (Mb, "b_volume")):
         if abs(unbits(r[key]) - M.volume()) > 1e-9 * M.volume():
             fail(f"{name}: input volume {unbits(r[key])} vs oracle {M.volume()} (inputs must be exact)")
+    ref_scale = max(1.0, Ma.volume(), Mb.volume())
     for op, R in zip(OPS, (Ma + Mb, Ma - Mb, Mb - Ma, Ma ^ Mb)):
         got = next(o for o in r["ops"] if o["op"] == op)
         label = f"{name}: {op}"
-        if not got["ok"]:
-            fail(f"{label}: returned Err({got['error']})")
-            continue
-        # manifold3d may return zero-volume slivers for touching inputs; those results are empty.
-        empty = R.is_empty() or abs(R.volume()) <= 1e-12 * max(1.0, Ma.volume(), Mb.volume())
-        want_v = 0.0 if empty else R.volume()
-        vol = unbits(got["volume"])
-        if abs(vol - want_v) > max(1e-9 * want_v, 1e-12):
-            fail(f"{label}: volume {vol}, manifold3d {want_v}")
-        if not empty and not got["closed"]:
-            fail(f"{label}: is_closed_manifold() is false")
-        if empty:
-            if got["faces"] != 0:
-                fail(f"{label}: empty result should have no faces, has {got['faces']}")
-            path = tmp / got["stl"]
-            if not path.exists() or b"facet" in path.read_bytes():
-                fail(f"{label}: to_stl of an empty result must write a file with no facets")
-            checked += 1
-            continue
-        oracle_mesh = mesh_of(R)
-        want_f = regions(oracle_mesh)
-        if got["faces"] != want_f:
-            fail(f"{label}: face_count {got['faces']}, want {want_f} maximal coplanar regions (coplanar faces must be merged)")
-        path = tmp / got["stl"]
-        t = trimesh.load(path, file_type="stl", force="mesh") if path.exists() else None
-        if t is None or len(t.faces) == 0:
-            fail(f"{label}: missing or empty STL for a non-empty result")
-            continue
-        merged_oracle = trimesh.Trimesh(oracle_mesh.vertices, oracle_mesh.faces, process=True)
-        if merged_oracle.is_watertight and not (t.is_watertight and t.is_winding_consistent):
-            fail(f"{label}: result STL is not watertight / consistently wound")
-        if abs(t.volume - want_v) > 1e-9 * want_v:
-            fail(f"{label}: STL volume {t.volume} (trimesh) vs manifold3d {want_v} (negative: inward normals)")
-        checked += 1
+        check_result(label, got, R, ref_scale)
+        if Mc is not None and op != "intersection" and got.get("ok") and not (R.is_empty() or abs(R.volume()) <= 1e-12 * ref_scale):
+            chained = got.get("chain", [])
+            if len(chained) != 2:
+                fail(f"{label}: expected 2 chained boolean results, got {len(chained)}")
+            else:
+                c_scale = max(ref_scale, Mc.volume())
+                for cname, cR in (("union", R + Mc), ("difference", R - Mc)):
+                    cgot = next(o for o in chained if o["op"] == cname)
+                    check_result(f"{label} -> chain {cname}", cgot, cR, c_scale)
 
 if failures:
     for f in failures[:25]:

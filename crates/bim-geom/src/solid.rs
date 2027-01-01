@@ -139,14 +139,10 @@ impl Solid {
         n
     }
 
-    /// Edge-to-edge triangulation of a face: the loops are projected onto the face plane (an
-    /// isometry) and triangulated as a polygon with holes; no points are added.
-    pub(crate) fn triangulate_face(&self, face: usize) -> Vec<[usize; 3]> {
-        let n = match self.face_normal(face).normalized() {
-            Some(n) => n,
-            None => return Vec::new(), // degenerate face
-        };
-        // In-plane basis (e1, e2) with e1 x e2 = n, so a CCW projected loop faces outward.
+    /// In-plane orthonormal basis `(origin, e1, e2)` of a face with `e1 × e2` equal to the unit
+    /// outward normal, so a counter-clockwise projected loop faces outward.
+    pub(crate) fn face_basis(&self, face: usize) -> Option<(Point3, Vec3, Vec3)> {
+        let n = self.face_normal(face).normalized()?;
         let axis = if n.x.abs() <= n.y.abs() && n.x.abs() <= n.z.abs() {
             Vec3::X
         } else if n.y.abs() <= n.z.abs() {
@@ -156,9 +152,18 @@ impl Solid {
         };
         let e1 = axis.cross(n).normalized().unwrap_or(Vec3::X);
         let e2 = n.cross(e1);
+        let origin = self.vertices[self.half_edges[self.faces[face].loops[0]].origin].point;
+        Some((origin, e1, e2))
+    }
 
+    /// Edge-to-edge triangulation of a face: the loops are projected onto the face plane (an
+    /// isometry) and triangulated as a polygon with holes; no points are added.
+    pub(crate) fn triangulate_face(&self, face: usize) -> Vec<[usize; 3]> {
+        let (origin, e1, e2) = match self.face_basis(face) {
+            Some(b) => b,
+            None => return Vec::new(), // degenerate face
+        };
         let loops: Vec<Vec<usize>> = self.faces[face].loops.iter().map(|&h| self.loop_vertices(h)).collect();
-        let origin = self.vertices[loops[0][0]].point;
         let project = |v: usize| {
             let d = self.vertices[v].point - origin;
             Point2::new(d.dot(e1), d.dot(e2))
