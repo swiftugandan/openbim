@@ -83,8 +83,8 @@ impl PlanarGraph {
         for (i, nb) in adj.iter_mut().enumerate() {
             let o = pos[i];
             nb.sort_by(|&x, &y| {
-                let ax = (pos[x].y - o.y).atan2(pos[x].x - o.x);
-                let ay = (pos[y].y - o.y).atan2(pos[y].x - o.x);
+                let ax = libm::atan2(pos[x].y - o.y, pos[x].x - o.x);
+                let ay = libm::atan2(pos[y].y - o.y, pos[y].x - o.x);
                 ax.total_cmp(&ay).then(x.cmp(&y))
             });
         }
@@ -327,10 +327,10 @@ impl PlanarGraph {
     /// arriving from `from`: the first found going clockwise from the direction back to `from`.
     fn pick_left(&self, from: usize, at: usize, candidates: &[usize]) -> usize {
         let o = self.pos[at];
-        let back = (self.pos[from].y - o.y).atan2(self.pos[from].x - o.x);
+        let back = libm::atan2(self.pos[from].y - o.y, self.pos[from].x - o.x);
         let mut best: Option<(f64, usize)> = None;
         for &c in candidates {
-            let ang = (self.pos[c].y - o.y).atan2(self.pos[c].x - o.x);
+            let ang = libm::atan2(self.pos[c].y - o.y, self.pos[c].x - o.x);
             let mut cw = back - ang;
             while cw <= 0.0 {
                 cw += std::f64::consts::TAU;

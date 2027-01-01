@@ -613,7 +613,7 @@ impl Map {
                     return Err("rotate: coordinates must be finite".into());
                 }
                 let k = unit(axis).ok_or("rotate: `axis` must not be zero")?;
-                let (s, c) = angle.sin_cos();
+                let (s, c) = libm::sincos(angle);
                 let kx = [[0.0, -k[2], k[1]], [k[2], 0.0, -k[0]], [-k[1], k[0], 0.0]];
                 for i in 0..3 {
                     for j in 0..3 {
