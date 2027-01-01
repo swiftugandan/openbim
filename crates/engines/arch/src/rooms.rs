@@ -177,6 +177,67 @@ pub fn contains(pts: &[[f64; 2]], p: [f64; 2]) -> bool {
     inside
 }
 
+/// Ensures a polygon's vertices are wound counter-clockwise.
+pub fn ensure_ccw(pts: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    if signed_area2(pts) < 0.0 {
+        let mut out = pts.to_vec();
+        out.reverse();
+        out
+    } else {
+        pts.to_vec()
+    }
+}
+
+/// Area of the intersection of `subject` clipped against a convex CCW polygon `clip`
+/// (Sutherland-Hodgman). Returns 0.0 if either polygon is degenerate or they do not overlap.
+pub fn intersection_area(subject: &[[f64; 2]], clip: &[[f64; 2]]) -> f64 {
+    if subject.len() < 3 || clip.len() < 3 {
+        return 0.0;
+    }
+    let clip_ccw = ensure_ccw(clip);
+    let mut out = ensure_ccw(subject);
+    for i in 0..clip_ccw.len() {
+        let a = clip_ccw[i];
+        let b = clip_ccw[(i + 1) % clip_ccw.len()];
+        let input = std::mem::take(&mut out);
+        if input.is_empty() {
+            return 0.0;
+        }
+        let ab = sub(b, a);
+        let inside = |p: [f64; 2]| cross(ab, sub(p, a)) >= -1e-12;
+        let intersect = |p: [f64; 2], q: [f64; 2]| -> [f64; 2] {
+            let pq = sub(q, p);
+            let den = cross(pq, ab);
+            if den.abs() < 1e-15 {
+                q
+            } else {
+                let t = cross(sub(a, p), ab) / den;
+                [p[0] + t * pq[0], p[1] + t * pq[1]]
+            }
+        };
+        let mut prev = *input.last().unwrap();
+        let mut prev_in = inside(prev);
+        for &curr in &input {
+            let curr_in = inside(curr);
+            if curr_in {
+                if !prev_in {
+                    out.push(intersect(prev, curr));
+                }
+                out.push(curr);
+            } else if prev_in {
+                out.push(intersect(prev, curr));
+            }
+            prev = curr;
+            prev_in = curr_in;
+        }
+    }
+    if out.len() < 3 {
+        0.0
+    } else {
+        area(&out).max(0.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

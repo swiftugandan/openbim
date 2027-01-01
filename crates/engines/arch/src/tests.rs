@@ -68,7 +68,7 @@ fn f(v: &Json) -> f64 {
 fn the_engine_is_arch() {
     assert_eq!(ArchEngine::new().name(), "arch");
     let empty = B(Document::new()).solve();
-    assert_eq!(empty.to_string(), r#"{"rooms":[],"walls":[],"slabs":[],"stairs":[],"curtain_walls":[]}"#);
+    assert_eq!(empty.to_string(), r#"{"rooms":[],"walls":[],"slabs":[],"stairs":[],"curtain_walls":[],"openings":[],"boq":[]}"#);
 }
 
 #[test]
@@ -131,7 +131,7 @@ fn an_isolated_wall_and_walls_on_other_levels_give_no_rooms() {
 
 #[test]
 fn ordering_groups_near_equal_x() {
-    let room = |x: f64, y: f64| Room { boundary: Vec::new(), area: 1.0, centroid: [x, y] };
+    let room = |x: f64, y: f64| Room { boundary: Vec::new(), area: 1.0, centroid: [x, y], host_walls: Vec::new() };
     let mut rs = vec![room(1.0 + 5e-7, 0.0), room(1.0, 2.0), room(0.5, 9.0), room(1.0 + 9e-7, 1.0)];
     order(&mut rs);
     let got: Vec<[f64; 2]> = rs.iter().map(|r| r.centroid).collect();
@@ -166,7 +166,7 @@ fn stairs_and_curtain_walls_are_listed_with_their_quantities() {
     ]);
     let out = b.solve();
     let keys: Vec<&String> = out.as_object().unwrap().keys().collect();
-    assert_eq!(keys, ["rooms", "walls", "slabs", "stairs", "curtain_walls"]);
+    assert_eq!(keys, ["rooms", "walls", "slabs", "stairs", "curtain_walls", "openings", "boq"]);
 
     let stairs = out["stairs"].as_array().unwrap();
     assert_eq!(stairs.iter().map(|s| s["id"].as_str().unwrap()).collect::<Vec<_>>(), ["st-a", "st-b"]);

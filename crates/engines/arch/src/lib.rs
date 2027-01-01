@@ -93,6 +93,8 @@ impl TradeEngine for ArchEngine {
         out.insert("curtain_walls".into(), Json::Array(model.curtain_walls.iter().map(|c| {
             json!({"id": c.name, "panels": c.panels, "mullion_length": num(c.mullion_length)})
         }).collect()));
+        out.insert("openings".into(), Json::Array(openings_json(ctx)));
+        out.insert("boq".into(), Json::Array(boq_json(ctx, model)));
         let has_products = ctx.entities().iter().any(|(_, e)| e.kind == "Product");
         if has_products || !model.roofs.is_empty() {
             out.insert("products".into(), Json::Array(products_json(ctx, model)));
@@ -139,6 +141,7 @@ struct Level {
 }
 
 struct SlabIn {
+    id: EntityId,
     level: EntityId,
     boundary: Vec<[f64; 2]>,
     thickness: f64,
@@ -148,10 +151,30 @@ struct Room {
     boundary: Vec<[f64; 2]>,
     area: f64,
     centroid: [f64; 2],
+    host_walls: Vec<EntityId>,
+}
+
+fn parse_boundary(e: &Entity) -> Option<Vec<[f64; 2]>> {
+    let flat: Vec<f64> = match e.props.get("boundary") {
+        Some(Value::List(items)) => items
+            .iter()
+            .map(|v| match v {
+                Value::Num(x) if x.is_finite() => Some(*x),
+                _ => None,
+            })
+            .collect::<Option<_>>()?,
+        _ => return None,
+    };
+    if flat.len() < 6 || flat.len() % 2 != 0 {
+        return None;
+    }
+    Some(flat.chunks(2).map(|c| [c[0], c[1]]).collect())
 }
 
 /// Every room of the document, as spec/cli.md `rooms[]` entries.
 fn room_json(ctx: &EngineContext<'_>, model: &Model) -> Vec<Json> {
+    use std::collections::{BTreeMap, BTreeSet};
+
     let doc = ctx.document();
     let ents = ctx.entities(); // sorted by name: every choice below is deterministic
     let mut levels: Vec<Level> = ents
@@ -161,8 +184,8 @@ fn room_json(ctx: &EngineContext<'_>, model: &Model) -> Vec<Json> {
         .collect();
     levels.sort_by(|a, b| a.elevation.total_cmp(&b.elevation).then(a.name.cmp(&b.name)));
 
-    // Wall centrelines with the half thickness of the compiled wall.
-    let walls: Vec<(EntityId, Segment, f64)> = ents
+    // Wall centrelines with the half thickness of the compiled wall and entity id.
+    let walls: Vec<(EntityId, EntityId, Segment, f64)> = ents
         .iter()
         .filter(|(_, e)| e.kind == "Wall")
         .filter_map(|(_, e)| {
@@ -170,53 +193,93 @@ fn room_json(ctx: &EngineContext<'_>, model: &Model) -> Vec<Json> {
             let level = level_of(doc, e)?;
             let a = [get_num(e, "x1")?, get_num(e, "y1")?];
             let b = [get_num(e, "x2")?, get_num(e, "y2")?];
-            Some((level, Segment { a, b, owner: 0 }, t / 2.0))
+            Some((level, e.id, Segment { a, b, owner: 0 }, t / 2.0))
         })
-        .filter(|(_, s, _)| (s.b[0] - s.a[0]).hypot(s.b[1] - s.a[1]) > JOIN_TOL)
+        .filter(|(_, _, s, _)| (s.b[0] - s.a[0]).hypot(s.b[1] - s.a[1]) > JOIN_TOL)
         .collect();
-    let spaces: Vec<(String, EntityId, [f64; 2])> = ents
+    let spaces: Vec<(String, Option<String>, EntityId, [f64; 2])> = ents
         .iter()
         .filter(|(_, e)| e.kind == "Space")
-        .filter_map(|(name, e)| Some((name.clone(), level_of(doc, e)?, [get_num(e, "x")?, get_num(e, "y")?])))
+        .filter_map(|(name, e)| {
+            let space_name = match e.props.get("name") {
+                Some(Value::Text(s)) => Some(s.clone()),
+                _ => None,
+            };
+            Some((name.clone(), space_name, level_of(doc, e)?, [get_num(e, "x")?, get_num(e, "y")?]))
+        })
         .collect();
     let slabs: Vec<SlabIn> = ents
         .iter()
         .filter(|(_, e)| e.kind == "Slab")
         .filter_map(|(_, e)| {
-            let flat: Vec<f64> = match e.props.get("boundary") {
-                Some(Value::List(items)) => items
-                    .iter()
-                    .map(|v| match v {
-                        Value::Num(x) if x.is_finite() => Some(*x),
-                        _ => None,
-                    })
-                    .collect::<Option<_>>()?,
-                _ => return None,
-            };
-            if flat.len() < 6 || flat.len() % 2 != 0 {
-                return None;
-            }
-            let boundary = flat.chunks(2).map(|c| [c[0], c[1]]).collect();
-            Some(SlabIn { level: level_of(doc, e)?, boundary, thickness: get_num(e, "thickness")? })
+            Some(SlabIn {
+                id: e.id,
+                level: level_of(doc, e)?,
+                boundary: parse_boundary(e)?,
+                thickness: get_num(e, "thickness")?,
+            })
         })
         .collect();
+    let slab_level: BTreeMap<EntityId, EntityId> = slabs.iter().map(|s| (s.id, s.level)).collect();
+    let slab_openings: Vec<(EntityId, Vec<[f64; 2]>)> = ents
+        .iter()
+        .filter(|(_, e)| e.kind == "SlabOpening")
+        .filter_map(|(_, e)| {
+            let host = match e.props.get("host") {
+                Some(Value::Ref(id)) => *id,
+                _ => return None,
+            };
+            let level = *slab_level.get(&host)?;
+            Some((level, parse_boundary(e)?))
+        })
+        .collect();
+
+    // Window opening area grouped by host wall id.
+    let mut win_area_by_wall: BTreeMap<EntityId, f64> = BTreeMap::new();
+    for (_, e) in &ents {
+        if e.kind != "Opening" {
+            continue;
+        }
+        let is_window = matches!(e.props.get("kind"), Some(Value::Text(k)) if k == "window");
+        if !is_window {
+            continue;
+        }
+        if let (Some(Value::Ref(host)), Some(w), Some(h)) =
+            (e.props.get("host"), get_num(e, "width"), get_num(e, "height"))
+        {
+            if w > 0.0 && h > 0.0 {
+                *win_area_by_wall.entry(*host).or_insert(0.0) += w * h;
+            }
+        }
+    }
 
     let mut out = Vec::new();
     for level in &levels {
         let segs: Vec<Segment> = walls
             .iter()
             .enumerate()
-            .filter(|(_, (l, _, _))| *l == level.id)
-            .map(|(i, (_, s, _))| Segment { owner: i, ..*s })
+            .filter(|(_, (l, _, _, _))| *l == level.id)
+            .map(|(i, (_, _, s, _))| Segment { owner: i, ..*s })
             .collect();
         let mut found: Vec<Room> = bounded_faces(&segs, JOIN_TOL)
             .into_iter()
             .filter_map(|face| {
-                let half: Vec<f64> = face.owners.iter().map(|&i| walls[i].2).collect();
+                let half: Vec<f64> = face.owners.iter().map(|&i| walls[i].3).collect();
                 let boundary = rooms::inner_polygon(&face.vertices, &half)?;
                 let area = rooms::area(&boundary);
-                (area > 0.0 && area.is_finite())
-                    .then(|| Room { centroid: rooms::centroid(&boundary), boundary, area })
+                if !(area > 0.0 && area.is_finite()) {
+                    return None;
+                }
+                let host_walls: Vec<EntityId> =
+                    face.owners.iter().map(|&i| walls[i].1).collect::<BTreeSet<_>>().into_iter().collect();
+                let centroid = rooms::centroid(&boundary);
+                let void_area: f64 = slab_openings
+                    .iter()
+                    .filter(|(l, _)| *l == level.id)
+                    .map(|(_, ob)| rooms::intersection_area(&boundary, ob))
+                    .sum();
+                let net_area = (area - void_area).max(0.0);
+                Some(Room { centroid, boundary, area: net_area, host_walls })
             })
             .collect();
         order(&mut found);
@@ -234,10 +297,14 @@ fn room_json(ctx: &EngineContext<'_>, model: &Model) -> Vec<Json> {
                     .unwrap_or(0.0);
                 room.area * (top - level.elevation - slab)
             });
-            let space = spaces
+            let (space, space_name) = spaces
                 .iter()
-                .find(|(_, l, p)| *l == level.id && rooms::contains(&room.boundary, *p))
-                .map_or(Json::Null, |(name, _, _)| Json::String(name.clone()));
+                .find(|(_, _, l, p)| *l == level.id && rooms::contains(&room.boundary, *p))
+                .map_or((Json::Null, Json::Null), |(id, name, _, _)| {
+                    (Json::String(id.clone()), name.clone().map_or(Json::Null, Json::String))
+                });
+            let win_area: f64 = room.host_walls.iter().filter_map(|wid| win_area_by_wall.get(wid)).sum();
+            let glazing_ratio = if room.area > 0.0 { win_area / room.area } else { 0.0 };
             let boundary: Vec<Json> = room.boundary.iter().map(|p| json!([num(p[0]), num(p[1])])).collect();
             out.push(json!({
                 "id": format!("{}/{}", level.name, n + 1),
@@ -246,10 +313,109 @@ fn room_json(ctx: &EngineContext<'_>, model: &Model) -> Vec<Json> {
                 "volume": volume.map_or(Json::Null, num),
                 "boundary": boundary,
                 "space": space,
+                "space_name": space_name,
+                "glazing_ratio": num(glazing_ratio),
             }));
         }
     }
     out
+}
+
+/// Glazing/door opening schedule (spec/cli.md `openings[]`).
+fn openings_json(ctx: &EngineContext<'_>) -> Vec<Json> {
+    use std::collections::BTreeMap;
+
+    let ents = ctx.entities();
+    let names: BTreeMap<EntityId, &str> = ents.iter().map(|(n, e)| (e.id, n.as_str())).collect();
+    ents.iter()
+        .filter(|(_, e)| e.kind == "Opening")
+        .filter_map(|(id, e)| {
+            let host = match e.props.get("host") {
+                Some(Value::Ref(h)) => names.get(h).copied().map(str::to_owned),
+                _ => None,
+            }?;
+            let kind = match e.props.get("kind") {
+                Some(Value::Text(k)) => k.clone(),
+                _ => return None,
+            };
+            let width = get_num(e, "width")?;
+            let height = get_num(e, "height")?;
+            let area = width * height;
+            let sill = get_num(e, "sill").unwrap_or(0.0);
+            let product = match e.props.get("product") {
+                Some(Value::Ref(p)) => names.get(p).copied().map(|s| Json::String(s.to_owned())).unwrap_or(Json::Null),
+                _ => Json::Null,
+            };
+            let u_value = get_num(e, "u_value").map_or(Json::Null, num);
+            Some(json!({
+                "id": id,
+                "host": host,
+                "kind": kind,
+                "width": num(width),
+                "height": num(height),
+                "area": num(area),
+                "sill": num(sill),
+                "product": product,
+                "u_value": u_value,
+            }))
+        })
+        .collect()
+}
+
+/// Per-material BOQ take-offs (spec/cli.md `boq[]`): volumes in `m3` from wall layers and slabs.
+fn boq_json(ctx: &EngineContext<'_>, model: &Model) -> Vec<Json> {
+    use std::collections::BTreeMap;
+
+    let ents = ctx.entities();
+    let names: BTreeMap<EntityId, &str> = ents.iter().map(|(n, e)| (e.id, n.as_str())).collect();
+    let slab_mat: BTreeMap<EntityId, &str> = ents
+        .iter()
+        .filter(|(_, e)| e.kind == "Slab")
+        .filter_map(|(_, e)| {
+            let mid = match e.props.get("material") {
+                Some(Value::Ref(id)) => *id,
+                _ => return None,
+            };
+            Some((e.id, *names.get(&mid)?))
+        })
+        .collect();
+
+    let mut name_to_id: BTreeMap<&str, &str> = BTreeMap::new();
+    for (id, e) in &ents {
+        if e.kind == "Material" {
+            if let Some(Value::Text(mname)) = e.props.get("name") {
+                name_to_id.insert(mname.as_str(), id.as_str());
+            }
+        }
+    }
+
+    let mut volumes: BTreeMap<&str, f64> = BTreeMap::new();
+    for w in &model.walls {
+        for layer in &w.layers {
+            if layer.volume > 0.0 && layer.volume.is_finite() {
+                let key = name_to_id.get(layer.material.as_str()).copied().unwrap_or(layer.material.as_str());
+                *volumes.entry(key).or_insert(0.0) += layer.volume;
+            }
+        }
+    }
+    for s in &model.slabs {
+        if let Some(&mat) = slab_mat.get(&s.id) {
+            if s.volume > 0.0 && s.volume.is_finite() {
+                *volumes.entry(mat).or_insert(0.0) += s.volume;
+            }
+        }
+    }
+
+    volumes
+        .into_iter()
+        .map(|(mat, qty)| {
+            json!({
+                "material": mat,
+                "unit": "m3",
+                "quantity": num(qty),
+            })
+        })
+        .collect()
 }
 
 /// Referenced products take-off (spec/catalogs.md): one entry per referenced `Product` entity,
