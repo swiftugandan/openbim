@@ -1,3 +1,4 @@
+import { getEffectiveEntityProps, resolveFurnitureSize } from "../state/catalog";
 import { wallThickness } from "../state/ops";
 import { type Entity, type Point2, asNum, asNumList, asRef } from "../state/types";
 
@@ -93,8 +94,9 @@ export function hitTestOpenings(
     if (length < 1e-6) continue;
     const ux = (b.x - a.x) / length;
     const uy = (b.y - a.y) / length;
-    const offset = asNum(opening.props.offset);
-    const width = asNum(opening.props.width);
+    const eff = getEffectiveEntityProps(entities, opening).props;
+    const offset = asNum(eff.offset);
+    const width = asNum(eff.width, 0.9);
     const oA = { x: a.x + ux * offset, y: a.y + uy * offset };
     const oB = { x: a.x + ux * (offset + width), y: a.y + uy * (offset + width) };
     const proj = projectPointToSegment(point, oA, oB);
@@ -129,6 +131,42 @@ export function hitTestSlabs(slabs: readonly Entity[], point: Point2): Entity | 
     const boundary = asNumList(slab.props.boundary);
     if (pointInFlatPolygon(point, boundary)) {
       return slab;
+    }
+  }
+  return null;
+}
+
+export function hitTestRoofs(roofs: readonly Entity[], point: Point2): Entity | null {
+  for (let i = roofs.length - 1; i >= 0; i--) {
+    const roof = roofs[i]!;
+    const boundary = asNumList(roof.props.boundary);
+    if (pointInFlatPolygon(point, boundary)) {
+      return roof;
+    }
+  }
+  return null;
+}
+
+export function hitTestFurniture(
+  entities: ReadonlyMap<string, Entity>,
+  furniture: readonly Entity[],
+  point: Point2,
+  extraTolWorld: number,
+): Entity | null {
+  for (let i = furniture.length - 1; i >= 0; i--) {
+    const item = furniture[i]!;
+    const x = asNum(item.props.x);
+    const y = asNum(item.props.y);
+    const angle = asNum(item.props.angle, 0);
+    const [w, d] = resolveFurnitureSize(entities, item);
+    const dx = point.x - x;
+    const dy = point.y - y;
+    const cos = Math.cos(angle);
+    const sin = Math.sin(angle);
+    const u = dx * cos + dy * sin;
+    const v = -dx * sin + dy * cos;
+    if (Math.abs(u) <= w * 0.5 + extraTolWorld && Math.abs(v) <= d * 0.5 + extraTolWorld) {
+      return item;
     }
   }
   return null;

@@ -1,3 +1,4 @@
+import { resolveFurnitureSize } from "./catalog";
 import {
   type DocOp,
   type Entity,
@@ -304,6 +305,29 @@ export function buildLevelOps(id: string, elevation: number): DocOp[] {
   ];
 }
 
+export function buildFurnitureOps(
+  id: string,
+  levelId: string,
+  productId: string,
+  point: Point2,
+  angle = 0,
+): DocOp[] {
+  return [
+    {
+      op: "create",
+      id,
+      kind: "Furniture",
+      props: {
+        level: { ref: levelId },
+        x: roundCoord(point.x),
+        y: roundCoord(point.y),
+        angle,
+        product: { ref: productId },
+      },
+    },
+  ];
+}
+
 export function computeBounds(entities: ReadonlyMap<string, Entity>): ModelBounds | null {
   let minX = Infinity;
   let minY = Infinity;
@@ -342,6 +366,47 @@ export function computeBounds(entities: ReadonlyMap<string, Entity>): ModelBound
       for (let i = 0; i + 1 < boundary.length; i += 2) {
         include(boundary[i]!, boundary[i + 1]!, base);
         include(boundary[i]!, boundary[i + 1]!, top);
+      }
+    } else if (entity.kind === "Roof") {
+      const level = asRef(entity.props.level);
+      const levelElev = level ? asNum(entities.get(level)?.props.elevation, 0) : 0;
+      const baseElev = levelElev + asNum(entity.props.base, 0);
+      const slope = asNum(entity.props.slope, 0);
+      const angle = asNum(entity.props.angle, 0);
+      const thickness = asNum(entity.props.thickness, 0.2);
+      const cos = Math.cos(angle);
+      const sin = Math.sin(angle);
+      const boundary = asNumList(entity.props.boundary);
+      if (boundary.length >= 2) {
+        const x0 = boundary[0]!;
+        const y0 = boundary[1]!;
+        for (let i = 0; i + 1 < boundary.length; i += 2) {
+          const bx = boundary[i]!;
+          const by = boundary[i + 1]!;
+          const z0 = baseElev + slope * ((bx - x0) * cos + (by - y0) * sin);
+          include(bx, by, z0);
+          include(bx, by, z0 + thickness);
+        }
+      }
+    } else if (entity.kind === "Furniture") {
+      const level = asRef(entity.props.level);
+      const levelElev = level ? asNum(entities.get(level)?.props.elevation, 0) : 0;
+      const z0 = levelElev + asNum(entity.props.z_offset, 0);
+      const [w, d, h] = resolveFurnitureSize(entities, entity);
+      const x = asNum(entity.props.x);
+      const y = asNum(entity.props.y);
+      const angle = asNum(entity.props.angle, 0);
+      const ux = Math.cos(angle) * w * 0.5;
+      const uy = Math.sin(angle) * w * 0.5;
+      const vx = -Math.sin(angle) * d * 0.5;
+      const vy = Math.cos(angle) * d * 0.5;
+      for (const sx of [-1, 1]) {
+        for (const sy of [-1, 1]) {
+          const cx = x + sx * ux + sy * vx;
+          const cy = y + sx * uy + sy * vy;
+          include(cx, cy, z0);
+          include(cx, cy, z0 + h);
+        }
       }
     } else if (entity.kind === "Column") {
       const x = asNum(entity.props.x);

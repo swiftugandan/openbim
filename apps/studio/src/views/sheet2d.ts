@@ -1,9 +1,18 @@
 import { type SheetView, createSheetView } from "web-viewport";
+import { getEffectiveEntityProps, resolveFurnitureSize, resolvePlanColour } from "../state/catalog";
 import { wallThickness } from "../state/ops";
 import type { StudioStore } from "../state/store";
 import { type Entity, type Point2, asNum, asNumList, asRef, asText } from "../state/types";
 import { placeDoorOnPlan } from "../tools/door";
-import { findSnapEndpoint, hitTestOpenings, hitTestSlabs, hitTestWalls, wallEndpoints } from "../tools/geometry";
+import {
+  findSnapEndpoint,
+  hitTestFurniture,
+  hitTestOpenings,
+  hitTestRoofs,
+  hitTestSlabs,
+  hitTestWalls,
+  wallEndpoints,
+} from "../tools/geometry";
 import { SlabToolState } from "../tools/slab";
 import { WallToolState } from "../tools/wall";
 
@@ -20,6 +29,10 @@ interface Palette {
   wallProjStroke: string;
   slabFill: string;
   slabStroke: string;
+  roofFill: string;
+  roofStroke: string;
+  furnFill: string;
+  furnStroke: string;
   openingSwing: string;
   accent: string;
   accentFill: string;
@@ -40,6 +53,10 @@ const LIGHT_PALETTE: Palette = {
   wallProjStroke: "#6b7d93",
   slabFill: "rgba(214, 224, 236, 0.42)",
   slabStroke: "#7a8da3",
+  roofFill: "rgba(186, 134, 96, 0.22)",
+  roofStroke: "#8a5230",
+  furnFill: "rgba(96, 128, 164, 0.28)",
+  furnStroke: "#2c3e50",
   openingSwing: "#3b526b",
   accent: "#1d5bbf",
   accentFill: "rgba(29, 91, 191, 0.16)",
@@ -60,6 +77,10 @@ const DARK_PALETTE: Palette = {
   wallProjStroke: "#7d93ad",
   slabFill: "rgba(65, 86, 112, 0.25)",
   slabStroke: "#586d87",
+  roofFill: "rgba(196, 140, 96, 0.2)",
+  roofStroke: "#d89c70",
+  furnFill: "rgba(120, 152, 188, 0.26)",
+  furnStroke: "#cbd5e1",
   openingSwing: "#a5b8d0",
   accent: "#5b9bff",
   accentFill: "rgba(91, 155, 255, 0.18)",
@@ -273,6 +294,11 @@ export class Sheet2DController {
       this.drawSlab(ctx, pal, slab, slab.id === selection);
     }
 
+    const roofs = this.store.getRoofsOnLevel(levelId);
+    for (const roof of roofs) {
+      this.drawRoof(ctx, pal, roof, roof.id === selection);
+    }
+
     const walls = this.store.getWallsOnLevel(levelId);
     const visibleWalls: Entity[] = [];
     for (const wall of walls) {
@@ -314,6 +340,11 @@ export class Sheet2DController {
     }
     for (const opening of openings) {
       this.drawOpening(ctx, pal, entities, opening, opening.id === selection);
+    }
+
+    const furniture = this.store.getFurnitureOnLevel(levelId);
+    for (const item of furniture) {
+      this.drawFurniture(ctx, pal, entities, item, item.id === selection);
     }
 
     this.drawPreviews(ctx, pal);
@@ -393,6 +424,123 @@ export class Sheet2DController {
     ctx.fill();
     ctx.strokeStyle = selected ? pal.accent : pal.slabStroke;
     ctx.lineWidth = selected ? 2.2 : 1.1;
+    ctx.stroke();
+  }
+
+  private drawRoof(
+    ctx: CanvasRenderingContext2D,
+    pal: Palette,
+    roof: Entity,
+    selected: boolean,
+  ): void {
+    const boundary = asNumList(roof.props.boundary);
+    if (boundary.length < 6) return;
+    let cx = 0;
+    let cy = 0;
+    const count = Math.floor(boundary.length / 2);
+    ctx.beginPath();
+    for (let i = 0; i < count; i++) {
+      const bx = boundary[i * 2]!;
+      const by = boundary[i * 2 + 1]!;
+      cx += bx;
+      cy += by;
+      const [sx, sy] = this.worldToCss({ x: bx, y: by });
+      if (i === 0) ctx.moveTo(sx, sy);
+      else ctx.lineTo(sx, sy);
+    }
+    ctx.closePath();
+    ctx.fillStyle = selected ? pal.accentFill : pal.roofFill;
+    ctx.fill();
+    ctx.strokeStyle = selected ? pal.accent : pal.roofStroke;
+    ctx.lineWidth = selected ? 2.4 : 1.8;
+    ctx.stroke();
+
+    const slope = asNum(roof.props.slope, 0);
+    if (slope > 0 && count >= 3) {
+      cx /= count;
+      cy /= count;
+      const angle = asNum(roof.props.angle, 0);
+      const dx = Math.cos(angle);
+      const dy = Math.sin(angle);
+      const arrowLen = 0.65;
+      const [x0, y0] = this.worldToCss({ x: cx - dx * arrowLen * 0.5, y: cy - dy * arrowLen * 0.5 });
+      const [x1, y1] = this.worldToCss({ x: cx + dx * arrowLen * 0.5, y: cy + dy * arrowLen * 0.5 });
+      const headAng = Math.atan2(y1 - y0, x1 - x0);
+      ctx.beginPath();
+      ctx.strokeStyle = selected ? pal.accent : pal.roofStroke;
+      ctx.lineWidth = 1.4;
+      ctx.moveTo(x0, y0);
+      ctx.lineTo(x1, y1);
+      ctx.lineTo(x1 - 7 * Math.cos(headAng - 0.5), y1 - 7 * Math.sin(headAng - 0.5));
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x1 - 7 * Math.cos(headAng + 0.5), y1 - 7 * Math.sin(headAng + 0.5));
+      ctx.stroke();
+    }
+  }
+
+  private drawFurniture(
+    ctx: CanvasRenderingContext2D,
+    pal: Palette,
+    entities: ReadonlyMap<string, Entity>,
+    item: Entity,
+    selected: boolean,
+  ): void {
+    const x = asNum(item.props.x);
+    const y = asNum(item.props.y);
+    const angle = asNum(item.props.angle, 0);
+    const [w, d] = resolveFurnitureSize(entities, item);
+    const hw = w * 0.5;
+    const hd = d * 0.5;
+    const ux = Math.cos(angle);
+    const uy = Math.sin(angle);
+    const vx = -uy;
+    const vy = ux;
+    const c0 = this.worldToCss({ x: x - ux * hw - vx * hd, y: y - uy * hw - vy * hd });
+    const c1 = this.worldToCss({ x: x + ux * hw - vx * hd, y: y + uy * hw - vy * hd });
+    const c2 = this.worldToCss({ x: x + ux * hw + vx * hd, y: y + uy * hw + vy * hd });
+    const c3 = this.worldToCss({ x: x - ux * hw + vx * hd, y: y - uy * hw + vy * hd });
+
+    ctx.beginPath();
+    ctx.moveTo(c0[0], c0[1]);
+    ctx.lineTo(c1[0], c1[1]);
+    ctx.lineTo(c2[0], c2[1]);
+    ctx.lineTo(c3[0], c3[1]);
+    ctx.closePath();
+
+    const eff = getEffectiveEntityProps(entities, item).props;
+    const colour = resolvePlanColour(eff.colour);
+    if (selected) {
+      ctx.fillStyle = pal.accentFill;
+      ctx.fill();
+    } else if (colour) {
+      ctx.save();
+      ctx.globalAlpha = 0.45;
+      ctx.fillStyle = pal.furnFill;
+      ctx.fillStyle = colour;
+      ctx.fill();
+      ctx.restore();
+    } else {
+      ctx.fillStyle = pal.furnFill;
+      ctx.fill();
+    }
+    ctx.strokeStyle = selected ? pal.accent : pal.furnStroke;
+    ctx.lineWidth = selected ? 2.4 : 1.6;
+    ctx.stroke();
+
+    // Small orientation mark along the +y (back) edge of the furniture footprint.
+    const m0 = this.worldToCss({
+      x: x - ux * hw * 0.7 + vx * hd * 0.65,
+      y: y - uy * hw * 0.7 + vy * hd * 0.65,
+    });
+    const m1 = this.worldToCss({
+      x: x + ux * hw * 0.7 + vx * hd * 0.65,
+      y: y + uy * hw * 0.7 + vy * hd * 0.65,
+    });
+    ctx.beginPath();
+    ctx.moveTo(m0[0], m0[1]);
+    ctx.lineTo(m1[0], m1[1]);
+    ctx.strokeStyle = selected ? pal.accent : pal.furnStroke;
+    ctx.lineWidth = 1.1;
     ctx.stroke();
   }
 
@@ -500,14 +648,15 @@ export class Sheet2DController {
     const { a, b, length } = wallEndpoints(wall);
     if (length < 1e-6) return;
 
+    const eff = getEffectiveEntityProps(entities, opening).props;
     const ux = (b.x - a.x) / length;
     const uy = (b.y - a.y) / length;
     const nx = -uy;
     const ny = ux;
-    const offset = asNum(opening.props.offset);
-    const width = asNum(opening.props.width, 0.9);
+    const offset = asNum(eff.offset);
+    const width = asNum(eff.width, 0.9);
     const halfT = wallThickness(entities, wall) * 0.5;
-    const kind = asText(opening.props.kind, "door");
+    const kind = asText(eff.kind, "door");
 
     const p0 = { x: a.x + ux * offset, y: a.y + uy * offset };
     const p1 = { x: a.x + ux * (offset + width), y: a.y + uy * (offset + width) };
@@ -618,6 +767,27 @@ export class Sheet2DController {
         const [vx, vy] = this.worldToCss(v);
         ctx.fillStyle = pal.accent;
         ctx.fillRect(vx - 3.5, vy - 3.5, 7, 7);
+      }
+    }
+
+    if (tool === "furniture" && this.cursorWorld) {
+      const sel = this.store.getSelectedProduct();
+      if (sel && sel.product.category === "furniture") {
+        const sz = asNumList(sel.product.props.size);
+        const w = sz.length >= 2 && sz[0]! > 0 ? sz[0]! : 1.0;
+        const d = sz.length >= 2 && sz[1]! > 0 ? sz[1]! : 1.0;
+        const hw = w * 0.5;
+        const hd = d * 0.5;
+        const c0 = this.worldToCss({ x: this.cursorWorld.x - hw, y: this.cursorWorld.y - hd });
+        const c1 = this.worldToCss({ x: this.cursorWorld.x + hw, y: this.cursorWorld.y + hd });
+        ctx.save();
+        ctx.setLineDash([5, 4]);
+        ctx.strokeStyle = pal.accent;
+        ctx.fillStyle = pal.accentFill;
+        ctx.lineWidth = 1.6;
+        ctx.fillRect(c0[0], c1[1], c1[0] - c0[0], c0[1] - c1[1]);
+        ctx.strokeRect(c0[0], c1[1], c1[0] - c0[0], c0[1] - c1[1]);
+        ctx.restore();
       }
     }
 
@@ -803,12 +973,19 @@ export class Sheet2DController {
       this.scheduleRender();
       return;
     }
+    if (tool === "furniture") {
+      this.store.placeFurniture(pt);
+      this.scheduleRender();
+      return;
+    }
     if (tool === "select") {
       const entities = this.store.getEntitiesMap();
       const levelId = this.store.getActiveLevelId();
       const walls = this.store.getWallsOnLevel(levelId);
       const wallIds = new Set(walls.map((w) => w.id));
       const openings = this.store.getOpeningsForWallIds(wallIds);
+      const furniture = this.store.getFurnitureOnLevel(levelId);
+      const roofs = this.store.getRoofsOnLevel(levelId);
       const slabs = this.store.getSlabsOnLevel(levelId);
       const tolWorld = HIT_EXTRA_PX / this.scale;
 
@@ -817,9 +994,19 @@ export class Sheet2DController {
         this.store.setSelection(hitOpening.id);
         return;
       }
+      const hitFurn = hitTestFurniture(entities, furniture, pt, tolWorld);
+      if (hitFurn) {
+        this.store.setSelection(hitFurn.id);
+        return;
+      }
       const hitWall = hitTestWalls(entities, walls, pt, tolWorld);
       if (hitWall) {
         this.store.setSelection(hitWall.wall.id);
+        return;
+      }
+      const hitRoof = hitTestRoofs(roofs, pt);
+      if (hitRoof) {
+        this.store.setSelection(hitRoof.id);
         return;
       }
       const hitSlab = hitTestSlabs(slabs, pt);

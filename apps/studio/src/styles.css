@@ -410,7 +410,8 @@ canvas:focus-visible {
 
 .viewport-canvas[data-tool="wall"],
 .viewport-canvas[data-tool="slab"],
-.viewport-canvas[data-tool="door"] {
+.viewport-canvas[data-tool="door"],
+.viewport-canvas[data-tool="furniture"] {
   cursor: crosshair;
 }
 
@@ -887,6 +888,202 @@ canvas:focus-visible {
 
 .violation-detail {
   margin-top: 2px;
+}
+
+.prop-row.prop-inherited .prop-label {
+  font-style: italic;
+}
+
+.prop-row.prop-inherited .prop-input {
+  border-style: dashed;
+}
+
+/* ---------------------------------------------------------------- Product Catalogues */
+
+.catalog-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 12px 0;
+  min-width: 0;
+}
+
+.catalog-import-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.catalog-import-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.catalog-file-input {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.catalog-file-input::file-selector-button {
+  margin-right: 8px;
+  padding: 3px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.catalog-file-input::file-selector-button:hover {
+  background: var(--bg-hover);
+}
+
+.catalog-assign-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.catalog-selected-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.catalog-assign-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.catalog-error {
+  margin: 0;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.catalog-products {
+  max-height: 28vh;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.catalog-category-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.catalog-category-heading {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-secondary);
+}
+
+.catalog-product-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.catalog-product-item {
+  min-width: 0;
+}
+
+.catalog-product-btn {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+}
+
+.catalog-product-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.catalog-product-btn.is-selected {
+  background: var(--accent-soft);
+  border-color: var(--accent-text);
+  color: var(--accent-text);
+}
+
+.catalog-product-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.catalog-colour-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  border: 1px solid var(--border-strong);
+  flex-shrink: 0;
+}
+
+.catalog-product-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: inherit;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.catalog-product-meta {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.catalog-product-mfr {
+  font-size: 11px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.catalog-product-id {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.catalog-product-btn.is-selected .catalog-product-mfr,
+.catalog-product-btn.is-selected .catalog-product-id {
+  color: var(--accent-text);
 }
 
 /* ---------------------------------------------------------------- Responsive (390 px & narrow) */
