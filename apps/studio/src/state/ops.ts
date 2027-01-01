@@ -1,4 +1,5 @@
 import { resolveFurnitureSize } from "./catalog";
+import { collectPlacedShapeVertices } from "../tools/sketchMath";
 import {
   type DocOp,
   type Entity,
@@ -445,6 +446,10 @@ export function computeBounds(entities: ReadonlyMap<string, Entity>): ModelBound
       include(Math.min(x, x + dx) - w, Math.min(y, y + dy) - w, z0);
       include(Math.max(x, x + dx) + w, Math.max(y, y + dy) + w, z1);
     }
+  }
+
+  for (const pt of collectPlacedShapeVertices(entities)) {
+    include(pt[0], pt[1], pt[2]);
   }
 
   if (!Number.isFinite(minX)) return null;
