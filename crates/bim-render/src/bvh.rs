@@ -378,4 +378,90 @@ impl InstanceBvh {
         out.sort_unstable();
         out
     }
+
+    /// Root world bounding box of all non-empty instances, or `None` if empty.
+    pub(crate) fn bounds(&self) -> Option<Aabb> {
+        self.nodes.first().map(|n| n.bounds)
+    }
+
+    /// Invokes `visit(id)` for every instance whose AABB is not completely outside any plane in
+    /// `planes` (`a*x + b*y + c*z + d >= 0` inside; supports up to 16 planes).
+    pub(crate) fn cull_planes_visit(&self, planes: &[[f64; 4]], mut visit: impl FnMut(u32)) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        debug_assert!(planes.len() <= 16);
+        let init_mask = if planes.len() >= 16 {
+            u16::MAX
+        } else {
+            (1u16 << planes.len()) - 1
+        };
+        let mut stack: Vec<(u32, u16)> = Vec::with_capacity(64);
+        stack.push((0, init_mask));
+        while let Some((ni, mask)) = stack.pop() {
+            let node = &self.nodes[ni as usize];
+            let next_mask = if mask == 0 {
+                0
+            } else {
+                let (vis, m) = test_aabb_planes(&node.bounds, planes, mask);
+                if !vis {
+                    continue;
+                }
+                m
+            };
+            if node.count > 0 {
+                let start = node.offset as usize;
+                let end = start + node.count as usize;
+                if next_mask == 0 {
+                    for it in &self.items[start..end] {
+                        visit(it.id);
+                    }
+                } else {
+                    for it in &self.items[start..end] {
+                        if test_aabb_planes(&it.bounds, planes, next_mask).0 {
+                            visit(it.id);
+                        }
+                    }
+                }
+            } else {
+                stack.push((node.offset, next_mask));
+                stack.push((ni + 1, next_mask));
+            }
+        }
+    }
+}
+
+#[inline]
+fn test_aabb_planes(b: &Aabb, planes: &[[f64; 4]], mask: u16) -> (bool, u16) {
+    let mut out_mask = mask;
+    let mut bit = 1u16;
+    for pl in planes {
+        if (mask & bit) != 0 {
+            let (px, nx) = if pl[0] >= 0.0 {
+                (b.max[0], b.min[0])
+            } else {
+                (b.min[0], b.max[0])
+            };
+            let (py, ny) = if pl[1] >= 0.0 {
+                (b.max[1], b.min[1])
+            } else {
+                (b.min[1], b.max[1])
+            };
+            let (pz, nz) = if pl[2] >= 0.0 {
+                (b.max[2], b.min[2])
+            } else {
+                (b.min[2], b.max[2])
+            };
+            let pmax = pl[0] * px + pl[1] * py + pl[2] * pz + pl[3];
+            if pmax < 0.0 {
+                return (false, 0);
+            }
+            let nmin = pl[0] * nx + pl[1] * ny + pl[2] * nz + pl[3];
+            if nmin >= 0.0 {
+                out_mask &= !bit;
+            }
+        }
+        bit <<= 1;
+    }
+    (true, out_mask)
 }

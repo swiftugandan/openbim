@@ -218,17 +218,7 @@ pub fn entity_name(e: &Entity) -> String {
 /// reports only the primary join per end; at a cross junction there are more.) Walls are taken as
 /// [`Model::compile`] takes them, so a wall without a solid description is not in any pair.
 pub(crate) fn joined_wall_pairs(doc: &Document) -> HashSet<(EntityId, EntityId)> {
-    let session = Session::from_document(doc);
-    let joins = session.db().get::<query::Joins>(&());
-    let mut pairs = HashSet::new();
-    for (&wall_id, wj) in joins.iter() {
-        for &(t, ref l) in &wj.ends {
-            for other in l.iter().map(|&(oi, _)| oi).chain(t) {
-                pairs.insert((wall_id.min(other), wall_id.max(other)));
-            }
-        }
-    }
-    pairs
+    Session::from_document(doc).joined_wall_pairs()
 }
 
 // ------------------------------------------------------------------ compile

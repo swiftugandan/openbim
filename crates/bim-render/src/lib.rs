@@ -17,12 +17,12 @@ pub mod gpu;
 use std::collections::{BTreeMap, HashMap};
 
 use bim_doc::EntityId;
-use bim_geom::Solid;
+use bim_geom::{Point3, Solid, Vec3};
 use bim_spatial::Aabb;
 
 pub use bvh::Frustum;
 use bvh::InstanceBvh;
-use congruence::{mul_mat3_vec, pack_transform_f32, FamilyRegistry, PreparedSolid};
+use congruence::{mul_mat3_vec, pack_transform_f32, FamilyRegistry, Mat3, PreparedSolid};
 
 /// Identifies which render buffer slice a [`DirtyRange`] indexes into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -150,13 +150,19 @@ impl DirtyCollector {
     }
 }
 
+#[derive(Debug, Clone)]
+enum PendingGeom {
+    Prepared(PreparedSolid),
+    Mesh { positions: Vec<Point3>, triangles: Vec<[u32; 3]> },
+}
+
 /// CPU scene holding tessellated world buffers, proper-rigid family instancing buffers, and a
 /// BVH over per-instance world AABBs.
 #[derive(Debug, Clone, Default)]
 pub struct RenderScene {
     id_to_index: HashMap<EntityId, u32>,
     entities: Vec<EntitySlot>,
-    pending: BTreeMap<u32, PreparedSolid>,
+    pending: BTreeMap<u32, PendingGeom>,
     families: FamilyRegistry,
 
     positions: Vec<f32>,
@@ -178,6 +184,20 @@ impl RenderScene {
         Self::default()
     }
 
+    /// Pre-allocates buffer capacity for bulk scene ingestion.
+    pub fn reserve(&mut self, entities: usize, verts: usize, tris: usize) {
+        self.id_to_index.reserve(entities);
+        self.entities.reserve(entities);
+        self.positions.reserve(verts * 3);
+        self.normals.reserve(verts * 3);
+        self.indices.reserve(tris * 3);
+        self.triangle_entity.reserve(tris);
+        self.instances.reserve(entities * 16);
+        self.instance_mesh.reserve(entities);
+        self.instance_entity.reserve(entities);
+        self.instance_bounds.reserve(entities);
+    }
+
     /// Inserts a new entity (appending the next stable entity index) or stages a replacement for
     /// an existing entity. Call [`RenderScene::flush`] to apply staged updates to the buffers.
     pub fn set_entity(&mut self, id: EntityId, solid: &Solid) {
@@ -191,7 +211,28 @@ impl RenderScene {
             }
         };
         let prepared = PreparedSolid::from_solid(solid);
-        self.pending.insert(idx, prepared);
+        self.pending.insert(idx, PendingGeom::Prepared(prepared));
+    }
+
+    /// Fast path inserting or replacing an entity directly from an indexed triangle mesh without
+    /// constructing an intermediate half-edge [`Solid`].
+    pub fn set_mesh(&mut self, id: EntityId, positions: &[Point3], triangles: &[[u32; 3]]) {
+        let idx = match self.id_to_index.get(&id) {
+            Some(&i) => i,
+            None => {
+                let i = self.entities.len() as u32;
+                self.id_to_index.insert(id, i);
+                self.entities.push(EntitySlot::new(id, i as usize));
+                i
+            }
+        };
+        self.pending.insert(
+            idx,
+            PendingGeom::Mesh {
+                positions: positions.to_vec(),
+                triangles: triangles.to_vec(),
+            },
+        );
     }
 
     /// Applies all staged entity changes, updates the BVH, and returns minimal dirty ranges
@@ -206,8 +247,29 @@ impl RenderScene {
         let mut vert_map: Vec<u32> = Vec::new();
         let mut tri_slots: Vec<usize> = Vec::new();
 
-        for (ent_idx, prepared) in pending {
-            let (fam_id, rot, trans) = self.families.find_or_insert(prepared);
+        for (ent_idx, geom) in pending {
+            let inst_existing = self.entities[ent_idx as usize].instance;
+            let (fam_id, rot, trans): (u32, Mat3, Vec3) = match geom {
+                PendingGeom::Prepared(prepared) => self.families.find_or_insert(prepared),
+                PendingGeom::Mesh { positions, triangles } => {
+                    let fast = if inst_existing < self.instance_mesh.len() {
+                        let old_fam = self.instance_mesh[inst_existing];
+                        let mb = inst_existing * 16;
+                        let m = &self.instances[mb..mb + 16];
+                        let rot = [
+                            [m[0] as f64, m[4] as f64, m[8] as f64],
+                            [m[1] as f64, m[5] as f64, m[9] as f64],
+                            [m[2] as f64, m[6] as f64, m[10] as f64],
+                        ];
+                        self.families
+                            .try_match_translation(old_fam, rot, &positions, &triangles)
+                            .map(|t| (old_fam, rot, t))
+                    } else {
+                        None
+                    };
+                    fast.unwrap_or_else(|| self.families.find_or_insert_mesh(&positions, &triangles))
+                }
+            };
             let mesh = self.families.get_mesh(fam_id);
             let nv = mesh.positions_f64.len();
             let nt = mesh.indices.len() / 3;
@@ -432,6 +494,21 @@ impl RenderScene {
     /// Triangle indices into `mesh_positions(mesh)` for family `mesh`.
     pub fn mesh_indices(&self, mesh: u32) -> &[u32] {
         &self.families.get_mesh(mesh).indices
+    }
+
+    /// Number of unique proper-rigid family meshes currently stored.
+    pub fn family_count(&self) -> usize {
+        self.instance_mesh.iter().copied().max().map_or(0, |m| (m as usize) + 1)
+    }
+
+    /// Root world bounding box across all non-empty instances, or `None` if empty.
+    pub fn bounds(&self) -> Option<Aabb> {
+        self.bvh.bounds()
+    }
+
+    /// World bounding box of each instance (aligned with `instance_mesh()` / `instance_entity()`).
+    pub fn instance_bounds(&self) -> &[Aabb] {
+        &self.instance_bounds
     }
 
     /// Returns sorted instance indices whose world AABB is not completely outside any plane of

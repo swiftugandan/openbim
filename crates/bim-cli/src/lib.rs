@@ -51,6 +51,7 @@
 #![forbid(unsafe_code)]
 
 mod bcf;
+mod bench;
 mod catalog;
 mod clash;
 mod commands;
@@ -97,7 +98,8 @@ pub const USAGE: &str = "usage:
   bim catalog use <dir> <catalog>:<sku>
   bim import <dir> <file.ifc|file.json>
   bim query <dir> <program-file> <atom> [--json] [--naive]
-  bim render <dir> --eye x,y,z --target x,y,z --size WxH --out f.png [--section-box x0,y0,z0,x1,y1,z1] [--ids ids.png] [--no-ssao] [--pick px,py]";
+  bim render <dir> --eye x,y,z --target x,y,z --size WxH --out f.png [--section-box x0,y0,z0,x1,y1,z1] [--ids ids.png] [--no-ssao] [--pick px,py]
+  bim bench --elements <n> [--json]";
 
 /// Why a command did not run to completion.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,6 +188,7 @@ fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliError> {
         Some("import") => commands::import(operands, out),
         Some("query") => query::query(operands, out),
         Some("render") => render::render(operands, out),
+        Some("bench") => bench::bench(operands, out),
         _ => Err(CliError::Usage(format!("unknown command `{}`", command.to_string_lossy()))),
     }
 }

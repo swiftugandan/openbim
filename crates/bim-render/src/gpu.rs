@@ -13,10 +13,12 @@ use std::fmt;
 use std::sync::mpsc;
 
 use bim_doc::EntityId;
+use bim_spatial::Aabb;
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
-use crate::RenderScene;
+use crate::bvh::InstanceBvh;
+use crate::{BufferKind, DirtyRange, RenderScene};
 
 /// Background color (light cool slate, clearly separated from shaded walls and cap color).
 const BG_COLOR: [f32; 4] = [224.0 / 255.0, 232.0 / 255.0, 240.0 / 255.0, 0.0];
@@ -215,14 +217,38 @@ struct VsOut {
 fn vs_main(in: VsIn) -> VsOut {
     let model = mat4x4<f32>(in.c0, in.c1, in.c2, in.c3);
     let wp = model * vec4<f32>(in.pos, 1.0);
-    let wn = normalize((model * vec4<f32>(in.norm, 0.0)).xyz);
-    let vn = normalize((u.view * vec4<f32>(wn, 0.0)).xyz);
+    // Model and view rotations are orthonormal (det = +1), so normals remain unit length.
+    let wn = (model * vec4<f32>(in.norm, 0.0)).xyz;
+    let vn = (u.view * vec4<f32>(wn, 0.0)).xyz;
     var out: VsOut;
     out.clip_pos = u.view_proj * wp;
     out.world_pos = wp.xyz;
     out.world_n = wn;
     out.view_n = vn;
     out.id_val = in.id_val;
+    return out;
+}
+
+struct StencilVsIn {
+    @location(0) pos: vec3<f32>,
+    @location(2) c0: vec4<f32>,
+    @location(3) c1: vec4<f32>,
+    @location(4) c2: vec4<f32>,
+    @location(5) c3: vec4<f32>,
+};
+
+struct StencilVsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+};
+
+@vertex
+fn vs_stencil(in: StencilVsIn) -> StencilVsOut {
+    let model = mat4x4<f32>(in.c0, in.c1, in.c2, in.c3);
+    let wp = model * vec4<f32>(in.pos, 1.0);
+    var out: StencilVsOut;
+    out.clip_pos = u.view_proj * wp;
+    out.world_pos = wp.xyz;
     return out;
 }
 
@@ -243,9 +269,9 @@ fn fs_geom(in: VsOut) -> FsOut {
         }
     }
 
-    let n = normalize(in.world_n);
-    let key_dir = normalize(vec3<f32>(0.45, 0.65, 0.75));
-    let fill_dir = normalize(vec3<f32>(-0.6, -0.5, 0.4));
+    let n = in.world_n;
+    let key_dir = vec3<f32>(0.40905, 0.59085, 0.68175);
+    let fill_dir = vec3<f32>(-0.68376, -0.56980, 0.45584);
     let ndl_key = max(dot(n, key_dir), 0.0);
     let ndl_fill = max(dot(n, fill_dir), 0.0);
     let hemi = 0.08 * (0.5 * n.z + 0.5);
@@ -253,17 +279,16 @@ fn fs_geom(in: VsOut) -> FsOut {
     let albedo = vec3<f32>(162.0 / 255.0, 154.0 / 255.0, 142.0 / 255.0);
     let rgb = albedo * light;
 
-    let vn = normalize(in.view_n);
     let id = in.id_val;
     var out: FsOut;
     out.color = vec4<f32>(rgb, 1.0);
-    out.normal = vec4<f32>(vn * 0.5 + 0.5, 1.0);
+    out.normal = vec4<f32>(in.view_n * 0.5 + 0.5, 1.0);
     out.id = vec4<u32>(id & 255u, (id >> 8u) & 255u, (id >> 16u) & 255u, 255u);
     return out;
 }
 
 @fragment
-fn fs_stencil(in: VsOut) {
+fn fs_stencil(in: StencilVsOut) {
     let dist = dot(in.world_pos, u.clip_plane.xyz) - u.clip_plane.w;
     if (dist > 1e-5) {
         discard;
@@ -310,10 +335,16 @@ fn vs_full(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
     return vec4<f32>(x, y, 0.0, 1.0);
 }
 
+// Analytical inverse of our right-handed perspective matrix (only 5 nonzero entries).
 fn view_pos_from_depth(uv: vec2<f32>, depth: f32) -> vec3<f32> {
-    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0, depth, 1.0);
-    let p = u.inv_proj * ndc;
-    return p.xyz / p.w;
+    let ndc_x = uv.x * 2.0 - 1.0;
+    let ndc_y = 1.0 - uv.y * 2.0;
+    let inv_w = 1.0 / (u.inv_proj[2][3] * depth + u.inv_proj[3][3]);
+    return vec3<f32>(
+        u.inv_proj[0][0] * ndc_x * inv_w,
+        u.inv_proj[1][1] * ndc_y * inv_w,
+        -inv_w,
+    );
 }
 
 const SAMPLE_COUNT: u32 = 24u;
@@ -339,8 +370,7 @@ fn fs_ssao(@builtin(position) frag_coord: vec4<f32>) -> @location(0) vec4<f32> {
 
     let uv = (vec2<f32>(px) + 0.5) / dims_f;
     let pos_v = view_pos_from_depth(uv, depth);
-    let n_raw = textureLoad(normal_tex, px, 0).xyz * 2.0 - 1.0;
-    let n_v = normalize(n_raw);
+    let n_v = normalize(textureLoad(normal_tex, px, 0).xyz * 2.0 - 1.0);
 
     let ref_vec = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(n_v.z) > 0.9);
     let t0 = normalize(cross(ref_vec, n_v));
@@ -356,6 +386,11 @@ fn fs_ssao(@builtin(position) frag_coord: vec4<f32>) -> @location(0) vec4<f32> {
     let radius = u.params.x;
     let bias = u.params.y;
     let strength = u.params.z;
+    let max_dist = radius * 1.25;
+    let p00 = u.proj[0][0];
+    let p11 = u.proj[1][1];
+    let pos_clip_x = p00 * pos_v.x;
+    let pos_clip_y = p11 * pos_v.y;
 
     var occlusion = 0.0;
     for (var i: u32 = 0u; i < SAMPLE_COUNT; i = i + 1u) {
@@ -366,16 +401,19 @@ fn fs_ssao(@builtin(position) frag_coord: vec4<f32>) -> @location(0) vec4<f32> {
         let dir_t = vec3<f32>(cos(phi) * r_xy, sin(phi) * r_xy, z_t);
 
         let r_idx = f32((i * 7u + 3u) % SAMPLE_COUNT) / f32(SAMPLE_COUNT - 1u);
-        let scale = 0.12 + 0.88 * (r_idx * r_idx);
+        let dist_r = radius * (0.12 + 0.88 * (r_idx * r_idx));
         let sample_dir = tangent * dir_t.x + bitangent * dir_t.y + n_v * dir_t.z;
-        let sample_pos = pos_v + sample_dir * (radius * scale);
+        let sample_pos = pos_v + sample_dir * dist_r;
 
-        let s_clip = u.proj * vec4<f32>(sample_pos, 1.0);
-        if (s_clip.w <= 1e-5) {
+        let s_w = -sample_pos.z;
+        if (s_w <= 1e-5) {
             continue;
         }
-        let s_ndc = s_clip.xyz / s_clip.w;
-        let s_uv = vec2<f32>(s_ndc.x * 0.5 + 0.5, 0.5 - s_ndc.y * 0.5);
+        let inv_sw = 1.0 / s_w;
+        let s_uv = vec2<f32>(
+            (pos_clip_x + p00 * sample_dir.x * dist_r) * inv_sw * 0.5 + 0.5,
+            0.5 - (pos_clip_y + p11 * sample_dir.y * dist_r) * inv_sw * 0.5,
+        );
         if (s_uv.x < 0.0 || s_uv.x >= 1.0 || s_uv.y < 0.0 || s_uv.y >= 1.0) {
             continue;
         }
@@ -385,10 +423,13 @@ fn fs_ssao(@builtin(position) frag_coord: vec4<f32>) -> @location(0) vec4<f32> {
             continue;
         }
         let occ_pos = view_pos_from_depth((vec2<f32>(s_px) + 0.5) / dims_f, s_depth);
-        let dist = length(occ_pos - pos_v);
-        if (occ_pos.z >= sample_pos.z + bias && dist <= radius * 1.25) {
-            let weight = 1.0 - smoothstep(0.0, radius * 1.25, dist);
-            occlusion = occlusion + (0.35 + 0.65 * weight);
+        if (occ_pos.z >= sample_pos.z + bias) {
+            let dvec = occ_pos - pos_v;
+            let dist2 = dot(dvec, dvec);
+            if (dist2 <= max_dist * max_dist) {
+                let weight = 1.0 - smoothstep(0.0, max_dist, sqrt(dist2));
+                occlusion = occlusion + (0.35 + 0.65 * weight);
+            }
         }
     }
 
@@ -602,7 +643,7 @@ impl GpuRenderer {
             layout: Some(&geom_layout),
             vertex: wgpu::VertexState {
                 module: &geom_module,
-                entry_point: Some("vs_main"),
+                entry_point: Some("vs_stencil"),
                 buffers: &[Some(mesh_vbl), Some(inst_vbl)],
                 compilation_options: Default::default(),
             },
@@ -1300,6 +1341,1134 @@ impl GpuRenderer {
             adapter_info: self.adapter_info.clone(),
         })
     }
+
+    /// Uploads `scene` into persistent, spatially clustered GPU buffers with a cluster BVH for
+    /// fast frustum, section-box, and cap-plane culling across repeated frames.
+    pub fn upload_scene(&self, scene: &RenderScene) -> GpuScene {
+        let mut gpu = GpuScene::empty();
+        gpu.rebuild_from_scene(&self.device, scene);
+        gpu
+    }
+
+    /// Applies incremental `dirty` ranges from `scene` to `gpu`, updating only modified GPU
+    /// instance slots and refitting touched clusters. Mesh-family changes migrate only the moved
+    /// instances instead of rebuilding the whole scene.
+    pub fn update_scene(&self, gpu: &mut GpuScene, scene: &RenderScene, dirty: &[DirtyRange]) {
+        if dirty.is_empty() {
+            return;
+        }
+        let inst_count = scene.instance_mesh().len();
+        if inst_count != gpu.inst_loc.len() {
+            gpu.rebuild_from_scene(&self.device, scene);
+            return;
+        }
+        let mut changed: Vec<usize> = Vec::new();
+        for r in dirty {
+            match r.kind {
+                BufferKind::Instances => {
+                    let s = r.start / 16;
+                    let e = (r.end + 15) / 16;
+                    changed.extend(s..e.min(inst_count));
+                }
+                BufferKind::InstanceMesh | BufferKind::InstanceEntity => {
+                    changed.extend(r.start..r.end.min(inst_count));
+                }
+                _ => {}
+            }
+        }
+        if changed.is_empty() {
+            return;
+        }
+        changed.sort_unstable();
+        changed.dedup();
+        if changed.len() > inst_count / 16 + 64 {
+            gpu.rebuild_from_scene(&self.device, scene);
+            return;
+        }
+
+        let inst_meshes = scene.instance_mesh();
+        let inst_entities = scene.instance_entity();
+        let inst_mats = scene.instances();
+        let inst_bounds = scene.instance_bounds();
+        let inst_stride = std::mem::size_of::<InstanceData>() as u64;
+        let zero_inst = InstanceData::zeroed();
+        let mut touched_clusters: Vec<usize> = Vec::new();
+        let mut added_cluster = false;
+        let mut grown_meshes: Vec<usize> = Vec::new();
+
+        for &inst in &changed {
+            let (old_mesh, old_slot, old_ci) = gpu.inst_loc[inst];
+            let new_mesh = inst_meshes[inst];
+            gpu.entity_ids[inst] = scene.entity_id(inst_entities[inst]);
+            let m = &inst_mats[inst * 16..inst * 16 + 16];
+            let data = InstanceData {
+                col0: [m[0], m[1], m[2], m[3]],
+                col1: [m[4], m[5], m[6], m[7]],
+                col2: [m[8], m[9], m[10], m[11]],
+                col3: [m[12], m[13], m[14], m[15]],
+                id_val: (inst as u32) + 1,
+                _pad: [0; 3],
+            };
+            if new_mesh == old_mesh {
+                let gm = &mut gpu.meshes[old_mesh as usize];
+                gm.shadow[old_slot as usize] = data;
+                if !grown_meshes.contains(&(old_mesh as usize)) {
+                    let off = (old_slot as u64) * inst_stride;
+                    self.queue.write_buffer(&gm.inst_buf, off, bytemuck::bytes_of(&data));
+                }
+                touched_clusters.push(old_ci as usize);
+                continue;
+            }
+
+            // Retire old slot with a zeroed transform (degenerate at origin, id_val = 0).
+            {
+                let gm = &mut gpu.meshes[old_mesh as usize];
+                gm.shadow[old_slot as usize] = zero_inst;
+                if !grown_meshes.contains(&(old_mesh as usize)) {
+                    let off = (old_slot as u64) * inst_stride;
+                    self.queue.write_buffer(&gm.inst_buf, off, bytemuck::bytes_of(&zero_inst));
+                }
+                let members = &mut gpu.cluster_members[old_ci as usize];
+                if let Some(pos) = members.iter().position(|&id| id == inst as u32) {
+                    members.swap_remove(pos);
+                }
+                touched_clusters.push(old_ci as usize);
+            }
+
+            // Ensure target family mesh buffers exist.
+            while gpu.meshes.len() <= new_mesh as usize {
+                let mid = gpu.meshes.len() as u32;
+                gpu.meshes.push(create_mesh_buffer(&self.device, scene, mid, CLUSTER_SIZE));
+            }
+
+            // Append instance to target family's instance buffer.
+            let gm = &mut gpu.meshes[new_mesh as usize];
+            let new_slot = gm.shadow.len() as u32;
+            gm.shadow.push(data);
+            if gm.shadow.len() > gm.inst_cap as usize {
+                let new_cap = (gm.shadow.len() * 2).max(CLUSTER_SIZE);
+                gm.inst_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("mesh-inst"),
+                    size: (new_cap as u64) * inst_stride,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                gm.inst_cap = new_cap as u32;
+                if !grown_meshes.contains(&(new_mesh as usize)) {
+                    grown_meshes.push(new_mesh as usize);
+                }
+            } else if !grown_meshes.contains(&(new_mesh as usize)) {
+                let off = (new_slot as u64) * inst_stride;
+                self.queue.write_buffer(&gm.inst_buf, off, bytemuck::bytes_of(&data));
+            }
+
+            let target_ci = match gm.tail_cluster {
+                Some(tci)
+                    if gpu.clusters[tci as usize].end == new_slot
+                        && gpu.cluster_members[tci as usize].len() < CLUSTER_SIZE =>
+                {
+                    gpu.clusters[tci as usize].end = new_slot + 1;
+                    gpu.cluster_members[tci as usize].push(inst as u32);
+                    touched_clusters.push(tci as usize);
+                    tci
+                }
+                _ => {
+                    let tci = gpu.clusters.len() as u32;
+                    gpu.clusters.push(GpuCluster {
+                        mesh_id: new_mesh,
+                        start: new_slot,
+                        end: new_slot + 1,
+                    });
+                    gpu.cluster_bounds.push(inst_bounds[inst]);
+                    gpu.cluster_members.push(vec![inst as u32]);
+                    gm.tail_cluster = Some(tci);
+                    added_cluster = true;
+                    tci
+                }
+            };
+            gpu.inst_loc[inst] = (new_mesh, new_slot, target_ci);
+        }
+
+        // Flush any mesh buffers that grew during migration once.
+        for mid in grown_meshes {
+            let gm = &gpu.meshes[mid];
+            self.queue.write_buffer(&gm.inst_buf, 0, bytemuck::cast_slice(&gm.shadow));
+        }
+
+        touched_clusters.sort_unstable();
+        touched_clusters.dedup();
+        for &ci in &touched_clusters {
+            if ci >= gpu.cluster_members.len() {
+                continue;
+            }
+            let mut b = Aabb::EMPTY;
+            for &inst in &gpu.cluster_members[ci] {
+                b = b.union(&inst_bounds[inst as usize]);
+            }
+            gpu.cluster_bounds[ci] = b;
+        }
+        if added_cluster {
+            gpu.cluster_bvh.rebuild(&gpu.cluster_bounds);
+        } else {
+            gpu.cluster_bvh.sync(&gpu.cluster_bounds, &touched_clusters);
+        }
+    }
+
+    /// Renders `gpu` using cached offscreen targets, frustum/section-box/cap-plane BVH culling,
+    /// and zero per-frame buffer allocations. When `readback` is `false`, waits for GPU completion
+    /// via `device.poll(Wait)` and returns `Ok(None)`.
+    pub fn render_cached(
+        &self,
+        gpu: &mut GpuScene,
+        scene: &RenderScene,
+        opts: &RenderOptions,
+        readback: bool,
+    ) -> Result<Option<RenderOutput>, RenderError> {
+        let w = opts.width;
+        let h = opts.height;
+        if w == 0 || h == 0 || w > 8192 || h > 8192 {
+            return Err(RenderError(format!("invalid render size {w}x{h}")));
+        }
+
+        let (view_m, proj_m, view_proj_m, inv_proj_m, vp_f64) =
+            build_camera_matrices_f64(&opts.camera, w, h, scene)?;
+
+        gpu.ensure_targets(&self.device, &self.geom_bgl, &self.ssao_bgl, w, h, readback);
+        let t = gpu.targets.as_ref().expect("targets initialized");
+
+        let (box_min, box_max) = match opts.section_box {
+            Some(b) => (
+                [b[0] as f32, b[1] as f32, b[2] as f32, 1.0],
+                [b[3] as f32, b[4] as f32, b[5] as f32, 1.0],
+            ),
+            None => ([0.0; 4], [0.0; 4]),
+        };
+
+        // Update frame uniforms in-place.
+        let geom_uniform = FrameUniforms {
+            view_proj: view_proj_m,
+            view: view_m,
+            box_min,
+            box_max,
+            clip_plane: [0.0; 4],
+            cap_color: CAP_COLOR,
+            bg_color: BG_COLOR,
+        };
+        self.queue
+            .write_buffer(&t.geom_buf, 0, bytemuck::bytes_of(&geom_uniform));
+
+        let ssao_uniform = SsaoUniforms {
+            proj: proj_m,
+            inv_proj: inv_proj_m,
+            params: [
+                SSAO_RADIUS,
+                SSAO_BIAS,
+                SSAO_STRENGTH,
+                if opts.ssao { 1.0 } else { 0.0 },
+            ],
+        };
+        self.queue
+            .write_buffer(&t.ssao_buf, 0, bytemuck::bytes_of(&ssao_uniform));
+
+        // Build geometry cull planes: 6 frustum planes + optional 6 section-box planes.
+        let mut geom_planes = Vec::with_capacity(12);
+        geom_planes.extend_from_slice(&frustum_planes_wgpu(&vp_f64));
+        if let Some(b) = opts.section_box {
+            let eps = 1e-2;
+            geom_planes.push([1.0, 0.0, 0.0, -b[0] + eps]);
+            geom_planes.push([-1.0, 0.0, 0.0, b[3] + eps]);
+            geom_planes.push([0.0, 1.0, 0.0, -b[1] + eps]);
+            geom_planes.push([0.0, -1.0, 0.0, b[4] + eps]);
+            geom_planes.push([0.0, 0.0, 1.0, -b[2] + eps]);
+            geom_planes.push([0.0, 0.0, -1.0, b[5] + eps]);
+        }
+
+        gpu.visible_ranges.clear();
+        let mut vis_clusters = std::mem::take(&mut gpu.vis_scratch);
+        vis_clusters.clear();
+        gpu.cluster_bvh.cull_planes_visit(&geom_planes, |ci| {
+            vis_clusters.push(ci);
+        });
+        coalesce_cluster_ranges(&gpu.clusters, &mut vis_clusters, &mut gpu.visible_ranges);
+
+        // Prepare at most 3 front-facing section-box cap planes and cull straddling clusters.
+        let mut active_caps = 0usize;
+        if let Some(b) = opts.section_box {
+            let eye = opts.camera.eye;
+            let [x0, y0, z0, x1, y1, z1] = b;
+            let faces: [([f64; 3], [f64; 3], [[f64; 3]; 4]); 6] = [
+                ([-1.0, 0.0, 0.0], [x0, y0, z0], [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]]),
+                ([1.0, 0.0, 0.0], [x1, y0, z0], [[x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]]),
+                ([0.0, -1.0, 0.0], [x0, y0, z0], [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]]),
+                ([0.0, 1.0, 0.0], [x0, y1, z0], [[x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0]]),
+                ([0.0, 0.0, -1.0], [x0, y0, z0], [[x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [x1, y0, z0]]),
+                ([0.0, 0.0, 1.0], [x0, y0, z1], [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]]),
+            ];
+            for (n, p0, verts_f64) in faces {
+                let side = (eye[0] - p0[0]) * n[0] + (eye[1] - p0[1]) * n[1] + (eye[2] - p0[2]) * n[2];
+                if side <= 0.0 || active_caps >= 3 {
+                    continue;
+                }
+                let d = dot3(n, p0);
+                let clip_plane = [n[0] as f32, n[1] as f32, n[2] as f32, d as f32];
+                let cap_uniform = FrameUniforms {
+                    view_proj: view_proj_m,
+                    view: view_m,
+                    box_min,
+                    box_max,
+                    clip_plane,
+                    cap_color: CAP_COLOR,
+                    bg_color: BG_COLOR,
+                };
+                self.queue
+                    .write_buffer(&t.cap_bufs[active_caps], 0, bytemuck::bytes_of(&cap_uniform));
+                let verts_f32: [[f32; 3]; 4] = [
+                    [verts_f64[0][0] as f32, verts_f64[0][1] as f32, verts_f64[0][2] as f32],
+                    [verts_f64[1][0] as f32, verts_f64[1][1] as f32, verts_f64[1][2] as f32],
+                    [verts_f64[2][0] as f32, verts_f64[2][1] as f32, verts_f64[2][2] as f32],
+                    [verts_f64[3][0] as f32, verts_f64[3][1] as f32, verts_f64[3][2] as f32],
+                ];
+                self.queue
+                    .write_buffer(&t.cap_vbs[active_caps], 0, bytemuck::cast_slice(&verts_f32));
+
+                let cap_planes = cap_pyramid_and_slab_planes(eye, n, d, &verts_f64);
+                vis_clusters.clear();
+                gpu.cluster_bvh.cull_planes_visit(&cap_planes, |ci| {
+                    vis_clusters.push(ci);
+                });
+                gpu.cap_ranges[active_caps].clear();
+                coalesce_cluster_ranges(&gpu.clusters, &mut vis_clusters, &mut gpu.cap_ranges[active_caps]);
+                active_caps += 1;
+            }
+        }
+        gpu.vis_scratch = vis_clusters;
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("cached-render-encoder"),
+            });
+
+        // 1. Geometry pass.
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("geom-pass"),
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &t.color_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: BG_COLOR[0] as f64,
+                                g: BG_COLOR[1] as f64,
+                                b: BG_COLOR[2] as f64,
+                                a: 0.0,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &t.normal_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 0.5,
+                                g: 0.5,
+                                b: 1.0,
+                                a: 0.0,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &t.id_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                ],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &t.depth_stencil_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.geom_pipeline);
+            pass.set_bind_group(0, &t.geom_bg, &[]);
+            draw_ranges(&mut pass, &gpu.meshes, &gpu.visible_ranges);
+        }
+
+        // 2. Section-box stencil-capped cut faces (only clusters straddling the cut plane).
+        for ci in 0..active_caps {
+            if gpu.cap_ranges[ci].is_empty() {
+                continue;
+            }
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("stencil-count-pass"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &t.depth_stencil_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.stencil_pipeline);
+                pass.set_bind_group(0, &t.cap_bgs[ci], &[]);
+                draw_ranges(&mut pass, &gpu.meshes, &gpu.cap_ranges[ci]);
+            }
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("cap-fill-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &t.color_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &t.depth_stencil_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        }),
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.cap_pipeline);
+                pass.set_bind_group(0, &t.cap_bgs[ci], &[]);
+                pass.set_stencil_reference(0);
+                pass.set_vertex_buffer(0, t.cap_vbs[ci].slice(..));
+                pass.set_index_buffer(t.cap_ib.slice(..), wgpu::IndexFormat::Uint16);
+                pass.draw_indexed(0..6, 0, 0..1);
+            }
+        }
+
+        // 3. Fullscreen SSAO composite pass.
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ssao-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &t.final_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.ssao_pipeline);
+            pass.set_bind_group(0, &t.ssao_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
+        if readback {
+            let tex_size = wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            };
+            let color_read = t.color_read.as_ref().expect("color readback allocated");
+            let id_read = t.id_read.as_ref().expect("id readback allocated");
+            let copy_layout = wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(t.padded_bpr),
+                rows_per_image: Some(h),
+            };
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &t.final_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: color_read,
+                    layout: copy_layout,
+                },
+                tex_size,
+            );
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &t.id_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: id_read,
+                    layout: copy_layout,
+                },
+                tex_size,
+            );
+            self.queue.submit(Some(encoder.finish()));
+            let color_rgb = readback_rgb(&self.device, color_read, w, h, t.padded_bpr)?;
+            let id_rgb = readback_rgb(&self.device, id_read, w, h, t.padded_bpr)?;
+            return Ok(Some(RenderOutput {
+                width: w,
+                height: h,
+                color_rgb,
+                id_rgb,
+                entity_ids: gpu.entity_ids.clone(),
+                adapter_info: self.adapter_info.clone(),
+            }));
+        }
+
+        let sub = self.queue.submit(Some(encoder.finish()));
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: sub,
+                timeout: None,
+            })
+            .map_err(|e| RenderError(format!("wgpu poll failed: {e}")))?;
+        Ok(None)
+    }
+}
+
+const CLUSTER_SIZE: usize = 128;
+
+struct GpuMeshBuffer {
+    vbuf: wgpu::Buffer,
+    ibuf: wgpu::Buffer,
+    inst_buf: wgpu::Buffer,
+    inst_cap: u32,
+    index_count: u32,
+    shadow: Vec<InstanceData>,
+    tail_cluster: Option<u32>,
+}
+
+fn create_mesh_buffer(
+    device: &wgpu::Device,
+    scene: &RenderScene,
+    mesh_id: u32,
+    init_cap: usize,
+) -> GpuMeshBuffer {
+    let pos = scene.mesh_positions(mesh_id);
+    let idx = scene.mesh_indices(mesh_id);
+    let inst_stride = std::mem::size_of::<InstanceData>() as u64;
+    let cap = init_cap.max(1);
+    if pos.is_empty() || idx.is_empty() {
+        let dummy_vert = [MeshVertex::zeroed()];
+        let dummy_idx = [0u32; 3];
+        let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("empty-mesh-vb"),
+            contents: bytemuck::cast_slice(&dummy_vert),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("empty-mesh-ib"),
+            contents: bytemuck::cast_slice(&dummy_idx),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let inst_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("empty-mesh-inst"),
+            size: (cap as u64) * inst_stride,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        return GpuMeshBuffer {
+            vbuf,
+            ibuf,
+            inst_buf,
+            inst_cap: cap as u32,
+            index_count: 0,
+            shadow: Vec::new(),
+            tail_cluster: None,
+        };
+    }
+
+    let nv = pos.len() / 3;
+    let mut accum_n = vec![[0.0f32; 3]; nv];
+    for tri in idx.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        let p0 = [pos[3 * i0], pos[3 * i0 + 1], pos[3 * i0 + 2]];
+        let p1 = [pos[3 * i1], pos[3 * i1 + 1], pos[3 * i1 + 2]];
+        let p2 = [pos[3 * i2], pos[3 * i2 + 1], pos[3 * i2 + 2]];
+        let fnrm = cross3_f32(
+            [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]],
+            [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]],
+        );
+        for &vi in &[i0, i1, i2] {
+            accum_n[vi][0] += fnrm[0];
+            accum_n[vi][1] += fnrm[1];
+            accum_n[vi][2] += fnrm[2];
+        }
+    }
+    let mut verts = Vec::with_capacity(nv);
+    for i in 0..nv {
+        verts.push(MeshVertex {
+            pos: [pos[3 * i], pos[3 * i + 1], pos[3 * i + 2]],
+            normal: normalize3_f32(accum_n[i]),
+        });
+    }
+    let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("mesh-vb"),
+        contents: bytemuck::cast_slice(&verts),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("mesh-ib"),
+        contents: bytemuck::cast_slice(idx),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+    let inst_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("mesh-inst"),
+        size: (cap as u64) * inst_stride,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    GpuMeshBuffer {
+        vbuf,
+        ibuf,
+        inst_buf,
+        inst_cap: cap as u32,
+        index_count: idx.len() as u32,
+        shadow: Vec::new(),
+        tail_cluster: None,
+    }
+}
+
+struct GpuCluster {
+    mesh_id: u32,
+    start: u32,
+    end: u32,
+}
+
+struct FrameTargets {
+    width: u32,
+    height: u32,
+    padded_bpr: u32,
+    color_view: wgpu::TextureView,
+    normal_view: wgpu::TextureView,
+    id_view: wgpu::TextureView,
+    depth_stencil_view: wgpu::TextureView,
+    final_tex: wgpu::Texture,
+    id_tex: wgpu::Texture,
+    final_view: wgpu::TextureView,
+    geom_buf: wgpu::Buffer,
+    geom_bg: wgpu::BindGroup,
+    cap_bufs: [wgpu::Buffer; 3],
+    cap_bgs: [wgpu::BindGroup; 3],
+    cap_vbs: [wgpu::Buffer; 3],
+    cap_ib: wgpu::Buffer,
+    ssao_buf: wgpu::Buffer,
+    ssao_bg: wgpu::BindGroup,
+    color_read: Option<wgpu::Buffer>,
+    id_read: Option<wgpu::Buffer>,
+}
+
+/// Persistent GPU representation of a [`RenderScene`] with spatially clustered instance buffers
+/// and reusable offscreen render targets.
+pub struct GpuScene {
+    meshes: Vec<GpuMeshBuffer>,
+    clusters: Vec<GpuCluster>,
+    cluster_bounds: Vec<Aabb>,
+    cluster_members: Vec<Vec<u32>>,
+    cluster_bvh: InstanceBvh,
+    /// Per global instance: `(mesh_id, slot_in_mesh_inst_buf, cluster_idx)`.
+    inst_loc: Vec<(u32, u32, u32)>,
+    entity_ids: Vec<EntityId>,
+    targets: Option<FrameTargets>,
+    vis_scratch: Vec<u32>,
+    visible_ranges: Vec<(u32, u32, u32)>,
+    cap_ranges: [Vec<(u32, u32, u32)>; 3],
+}
+
+impl GpuScene {
+    fn empty() -> Self {
+        Self {
+            meshes: Vec::new(),
+            clusters: Vec::new(),
+            cluster_bounds: Vec::new(),
+            cluster_members: Vec::new(),
+            cluster_bvh: InstanceBvh::default(),
+            inst_loc: Vec::new(),
+            entity_ids: Vec::new(),
+            targets: None,
+            vis_scratch: Vec::new(),
+            visible_ranges: Vec::new(),
+            cap_ranges: [Vec::new(), Vec::new(), Vec::new()],
+        }
+    }
+
+    fn rebuild_from_scene(&mut self, device: &wgpu::Device, scene: &RenderScene) {
+        self.meshes.clear();
+        self.clusters.clear();
+        self.cluster_bounds.clear();
+        self.cluster_members.clear();
+
+        let inst_mats = scene.instances();
+        let inst_meshes = scene.instance_mesh();
+        let inst_entities = scene.instance_entity();
+        let inst_bounds = scene.instance_bounds();
+        let inst_count = inst_meshes.len();
+        let fam_count = scene.family_count();
+        let scene_bounds = scene.bounds().unwrap_or(Aabb {
+            min: [0.0; 3],
+            max: [1.0; 3],
+        });
+
+        self.entity_ids.clear();
+        self.entity_ids.reserve(inst_count);
+        self.inst_loc.clear();
+        self.inst_loc.resize(inst_count, (0, 0, 0));
+
+        let mut per_mesh: Vec<Vec<(u64, u32)>> = vec![Vec::new(); fam_count];
+        for inst in 0..inst_count {
+            self.entity_ids.push(scene.entity_id(inst_entities[inst]));
+            let b = inst_bounds[inst];
+            let mcode = if b.is_empty() {
+                0
+            } else {
+                morton_3d(b.center(), &scene_bounds)
+            };
+            per_mesh[inst_meshes[inst] as usize].push((mcode, inst as u32));
+        }
+
+        let dummy_inst = [InstanceData::zeroed()];
+        let dummy_vert = [MeshVertex::zeroed()];
+        let dummy_idx = [0u32; 3];
+
+        for (mesh_id, mut list) in per_mesh.into_iter().enumerate() {
+            let pos = scene.mesh_positions(mesh_id as u32);
+            let idx = scene.mesh_indices(mesh_id as u32);
+            if pos.is_empty() || idx.is_empty() || list.is_empty() {
+                let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("empty-mesh-vb"),
+                    contents: bytemuck::cast_slice(&dummy_vert),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+                let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("empty-mesh-ib"),
+                    contents: bytemuck::cast_slice(&dummy_idx),
+                    usage: wgpu::BufferUsages::INDEX,
+                });
+                let inst_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("empty-mesh-inst"),
+                    contents: bytemuck::cast_slice(&dummy_inst),
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                });
+                self.meshes.push(GpuMeshBuffer {
+                    vbuf,
+                    ibuf,
+                    inst_buf,
+                    inst_cap: 1,
+                    index_count: 0,
+                    shadow: Vec::new(),
+                    tail_cluster: None,
+                });
+                continue;
+            }
+
+            list.sort_unstable_by_key(|&(m, i)| (m, i));
+            let nv = pos.len() / 3;
+            let mut accum_n = vec![[0.0f32; 3]; nv];
+            for tri in idx.chunks_exact(3) {
+                let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                let p0 = [pos[3 * i0], pos[3 * i0 + 1], pos[3 * i0 + 2]];
+                let p1 = [pos[3 * i1], pos[3 * i1 + 1], pos[3 * i1 + 2]];
+                let p2 = [pos[3 * i2], pos[3 * i2 + 1], pos[3 * i2 + 2]];
+                let fnrm = cross3_f32(
+                    [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]],
+                    [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]],
+                );
+                for &vi in &[i0, i1, i2] {
+                    accum_n[vi][0] += fnrm[0];
+                    accum_n[vi][1] += fnrm[1];
+                    accum_n[vi][2] += fnrm[2];
+                }
+            }
+            let mut verts = Vec::with_capacity(nv);
+            for i in 0..nv {
+                verts.push(MeshVertex {
+                    pos: [pos[3 * i], pos[3 * i + 1], pos[3 * i + 2]],
+                    normal: normalize3_f32(accum_n[i]),
+                });
+            }
+
+            let mut inst_data = Vec::with_capacity(list.len());
+            let mut last_ci = None;
+            for chunk in list.chunks(CLUSTER_SIZE) {
+                let ci = self.clusters.len() as u32;
+                let start = inst_data.len() as u32;
+                let mut cb = Aabb::EMPTY;
+                let mut members = Vec::with_capacity(chunk.len());
+                for &(_, inst_u32) in chunk {
+                    let inst = inst_u32 as usize;
+                    let slot = inst_data.len() as u32;
+                    let m = &inst_mats[inst * 16..inst * 16 + 16];
+                    inst_data.push(InstanceData {
+                        col0: [m[0], m[1], m[2], m[3]],
+                        col1: [m[4], m[5], m[6], m[7]],
+                        col2: [m[8], m[9], m[10], m[11]],
+                        col3: [m[12], m[13], m[14], m[15]],
+                        id_val: inst_u32 + 1,
+                        _pad: [0; 3],
+                    });
+                    cb = cb.union(&inst_bounds[inst]);
+                    self.inst_loc[inst] = (mesh_id as u32, slot, ci);
+                    members.push(inst_u32);
+                }
+                let end = inst_data.len() as u32;
+                self.clusters.push(GpuCluster {
+                    mesh_id: mesh_id as u32,
+                    start,
+                    end,
+                });
+                self.cluster_bounds.push(cb);
+                self.cluster_members.push(members);
+                last_ci = Some(ci);
+            }
+
+            let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("mesh-vb"),
+                contents: bytemuck::cast_slice(&verts),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("mesh-ib"),
+                contents: bytemuck::cast_slice(idx),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+            let inst_cap = inst_data.len() as u32;
+            let inst_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("mesh-inst"),
+                contents: bytemuck::cast_slice(&inst_data),
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            });
+            self.meshes.push(GpuMeshBuffer {
+                vbuf,
+                ibuf,
+                inst_buf,
+                inst_cap,
+                index_count: idx.len() as u32,
+                shadow: inst_data,
+                tail_cluster: last_ci,
+            });
+        }
+
+        self.cluster_bvh.rebuild(&self.cluster_bounds);
+    }
+
+    fn ensure_targets(
+        &mut self,
+        device: &wgpu::Device,
+        geom_bgl: &wgpu::BindGroupLayout,
+        ssao_bgl: &wgpu::BindGroupLayout,
+        w: u32,
+        h: u32,
+        need_readback: bool,
+    ) {
+        let recreate = self
+            .targets
+            .as_ref()
+            .map_or(true, |t| t.width != w || t.height != h);
+        if recreate {
+            let tex_size = wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            };
+            let mk_tex = |label, format, usage| {
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: tex_size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                })
+            };
+            let color_tex = mk_tex(
+                "color-tex",
+                COLOR_FORMAT,
+                wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+            );
+            let normal_tex = mk_tex(
+                "normal-tex",
+                NORMAL_FORMAT,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            );
+            let id_tex = mk_tex(
+                "id-tex",
+                ID_FORMAT,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            );
+            let depth_tex = mk_tex(
+                "depth-stencil-tex",
+                DEPTH_FORMAT,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            );
+            let final_tex = mk_tex(
+                "final-tex",
+                COLOR_FORMAT,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            );
+
+            let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let normal_view = normal_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let id_view = id_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let depth_stencil_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let depth_only_view = depth_tex.create_view(&wgpu::TextureViewDescriptor {
+                aspect: wgpu::TextureAspect::DepthOnly,
+                ..Default::default()
+            });
+            let final_view = final_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+            let mk_frame_ub = |label| {
+                let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size: std::mem::size_of::<FrameUniforms>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(label),
+                    layout: geom_bgl,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: buf.as_entire_binding(),
+                    }],
+                });
+                (buf, bg)
+            };
+            let (geom_buf, geom_bg) = mk_frame_ub("cached-geom-ub");
+            let (cb0, cbg0) = mk_frame_ub("cached-cap-ub-0");
+            let (cb1, cbg1) = mk_frame_ub("cached-cap-ub-1");
+            let (cb2, cbg2) = mk_frame_ub("cached-cap-ub-2");
+            let mk_cap_vb = |label| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size: (4 * std::mem::size_of::<[f32; 3]>()) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            };
+            let quad_indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+            let cap_ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("cached-cap-ib"),
+                contents: bytemuck::cast_slice(&quad_indices),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+            let ssao_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("cached-ssao-ub"),
+                size: std::mem::size_of::<SsaoUniforms>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let ssao_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("cached-ssao-bg"),
+                layout: ssao_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: ssao_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&color_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&normal_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&depth_only_view),
+                    },
+                ],
+            });
+            let unpadded_bpr = w * 4;
+            let padded_bpr =
+                (unpadded_bpr + (UNIFORM_ALIGN as u32) - 1) & !((UNIFORM_ALIGN as u32) - 1);
+
+            self.targets = Some(FrameTargets {
+                width: w,
+                height: h,
+                padded_bpr,
+                color_view,
+                normal_view,
+                id_view,
+                depth_stencil_view,
+                final_tex,
+                id_tex,
+                final_view,
+                geom_buf,
+                geom_bg,
+                cap_bufs: [cb0, cb1, cb2],
+                cap_bgs: [cbg0, cbg1, cbg2],
+                cap_vbs: [
+                    mk_cap_vb("cached-cap-vb-0"),
+                    mk_cap_vb("cached-cap-vb-1"),
+                    mk_cap_vb("cached-cap-vb-2"),
+                ],
+                cap_ib,
+                ssao_buf,
+                ssao_bg,
+                color_read: None,
+                id_read: None,
+            });
+        }
+        if need_readback {
+            let t = self.targets.as_mut().unwrap();
+            if t.color_read.is_none() {
+                let buf_size = (t.padded_bpr as u64) * (h as u64);
+                t.color_read = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("cached-color-readback"),
+                    size: buf_size,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                }));
+                t.id_read = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("cached-id-readback"),
+                    size: buf_size,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                }));
+            }
+        }
+    }
+}
+
+fn draw_ranges<'a>(
+    pass: &mut wgpu::RenderPass<'a>,
+    meshes: &'a [GpuMeshBuffer],
+    ranges: &[(u32, u32, u32)],
+) {
+    let mut bound_mesh: Option<u32> = None;
+    for &(mesh_id, start, end) in ranges {
+        let m = &meshes[mesh_id as usize];
+        if m.index_count == 0 || start >= end {
+            continue;
+        }
+        if bound_mesh != Some(mesh_id) {
+            pass.set_vertex_buffer(0, m.vbuf.slice(..));
+            pass.set_vertex_buffer(1, m.inst_buf.slice(..));
+            pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+            bound_mesh = Some(mesh_id);
+        }
+        pass.draw_indexed(0..m.index_count, 0, start..end);
+    }
+}
+
+fn coalesce_cluster_ranges(
+    clusters: &[GpuCluster],
+    vis: &mut [u32],
+    out: &mut Vec<(u32, u32, u32)>,
+) {
+    vis.sort_unstable();
+    for &ci in vis.iter() {
+        let c = &clusters[ci as usize];
+        if let Some(last) = out.last_mut() {
+            if last.0 == c.mesh_id && last.2 == c.start {
+                last.2 = c.end;
+                continue;
+            }
+        }
+        out.push((c.mesh_id, c.start, c.end));
+    }
+}
+
+#[inline]
+fn spread_bits_10(mut v: u32) -> u64 {
+    v &= 0x3ff;
+    let mut x = v as u64;
+    x = (x | (x << 32)) & 0x001f_0000_0000_ffff;
+    x = (x | (x << 16)) & 0x001f_0000_ff00_00ff;
+    x = (x | (x << 8)) & 0x100f_00f0_0f00_f00f;
+    x = (x | (x << 4)) & 0x10c3_0c30_c30c_30c3;
+    x = (x | (x << 2)) & 0x1249_2492_4924_9249;
+    x
+}
+
+fn morton_3d(p: [f64; 3], bounds: &Aabb) -> u64 {
+    let q = |axis: usize| {
+        let ext = (bounds.max[axis] - bounds.min[axis]).max(1e-9);
+        let t = ((p[axis] - bounds.min[axis]) / ext).clamp(0.0, 1.0);
+        (t * 1023.0) as u32
+    };
+    spread_bits_10(q(0)) | (spread_bits_10(q(1)) << 1) | (spread_bits_10(q(2)) << 2)
+}
+
+fn frustum_planes_wgpu(vp: &[[f64; 4]; 4]) -> [[f64; 4]; 6] {
+    let row = |r: usize| [vp[0][r], vp[1][r], vp[2][r], vp[3][r]];
+    let (r0, r1, r2, r3) = (row(0), row(1), row(2), row(3));
+    let add = |a: [f64; 4], b: [f64; 4]| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]];
+    let sub = |a: [f64; 4], b: [f64; 4]| [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]];
+    [add(r3, r0), sub(r3, r0), add(r3, r1), sub(r3, r1), r2, sub(r3, r2)]
+}
+
+fn cap_pyramid_and_slab_planes(
+    eye: [f64; 3],
+    n: [f64; 3],
+    d: f64,
+    verts: &[[f64; 3]; 4],
+) -> [[f64; 4]; 6] {
+    let center = [
+        0.25 * (verts[0][0] + verts[1][0] + verts[2][0] + verts[3][0]),
+        0.25 * (verts[0][1] + verts[1][1] + verts[2][1] + verts[3][1]),
+        0.25 * (verts[0][2] + verts[1][2] + verts[2][2] + verts[3][2]),
+    ];
+    let side_plane = |a: [f64; 3], b: [f64; 3]| -> [f64; 4] {
+        let mut pn = cross3(sub3(a, eye), sub3(b, eye));
+        let mut pd = -dot3(pn, eye);
+        if dot3(pn, center) + pd < 0.0 {
+            pn = [-pn[0], -pn[1], -pn[2]];
+            pd = -pd;
+        }
+        [pn[0], pn[1], pn[2], pd]
+    };
+    let slab_eps = 1e-2;
+    [
+        side_plane(verts[0], verts[1]),
+        side_plane(verts[1], verts[2]),
+        side_plane(verts[2], verts[3]),
+        side_plane(verts[3], verts[0]),
+        [n[0], n[1], n[2], -d + slab_eps],
+        [-n[0], -n[1], -n[2], d + slab_eps],
+    ]
 }
 
 /// Convenience entry point creating a [`GpuRenderer`] and rendering one frame of `scene`.
@@ -1385,6 +2554,16 @@ fn build_camera_matrices(
     height: u32,
     scene: &RenderScene,
 ) -> Result<([[f32; 4]; 4], [[f32; 4]; 4], [[f32; 4]; 4], [[f32; 4]; 4]), RenderError> {
+    let (v, p, vp, ip, _) = build_camera_matrices_f64(cam, width, height, scene)?;
+    Ok((v, p, vp, ip))
+}
+
+fn build_camera_matrices_f64(
+    cam: &Camera,
+    width: u32,
+    height: u32,
+    scene: &RenderScene,
+) -> Result<([[f32; 4]; 4], [[f32; 4]; 4], [[f32; 4]; 4], [[f32; 4]; 4], [[f64; 4]; 4]), RenderError> {
     let fwd_raw = sub3(cam.target, cam.eye);
     let dist = norm3(fwd_raw);
     if !dist.is_finite() || dist < 1e-9 {
@@ -1409,16 +2588,21 @@ fn build_camera_matrices(
         [tx, ty, tz, 1.0],
     ];
 
-    // Estimate generous far clip from scene vertex extents + target distance.
+    // Estimate generous far clip in O(1) from the BVH root AABB corners + target distance.
     let mut max_d = dist;
-    let pos = scene.positions();
-    for v in pos.chunks_exact(3) {
-        let dx = v[0] as f64 - cam.eye[0];
-        let dy = v[1] as f64 - cam.eye[1];
-        let dz = v[2] as f64 - cam.eye[2];
-        let d = (dx * dx + dy * dy + dz * dz).sqrt();
-        if d > max_d {
-            max_d = d;
+    if let Some(b) = scene.bounds() {
+        for &x in &[b.min[0], b.max[0]] {
+            for &y in &[b.min[1], b.max[1]] {
+                for &z in &[b.min[2], b.max[2]] {
+                    let dx = x - cam.eye[0];
+                    let dy = y - cam.eye[1];
+                    let dz = z - cam.eye[2];
+                    let d = (dx * dx + dy * dy + dz * dz).sqrt();
+                    if d > max_d {
+                        max_d = d;
+                    }
+                }
+            }
         }
     }
     let near = (dist * 0.01).clamp(0.05, 0.5);
@@ -1442,7 +2626,13 @@ fn build_camera_matrices(
     ];
 
     let view_proj = mul_mat4(proj, view);
-    Ok((to_f32_mat4(view), to_f32_mat4(proj), to_f32_mat4(view_proj), to_f32_mat4(inv_proj)))
+    Ok((
+        to_f32_mat4(view),
+        to_f32_mat4(proj),
+        to_f32_mat4(view_proj),
+        to_f32_mat4(inv_proj),
+        view_proj,
+    ))
 }
 
 #[inline]
@@ -1523,4 +2713,53 @@ fn to_f32_mat4(m: [[f64; 4]; 4]) -> [[f32; 4]; 4] {
         [m[2][0] as f32, m[2][1] as f32, m[2][2] as f32, m[2][3] as f32],
         [m[3][0] as f32, m[3][1] as f32, m[3][2] as f32, m[3][3] as f32],
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bim_geom::{Point2, Polygon, Solid};
+
+    fn box_solid(x0: f64, y0: f64, z0: f64, w: f64, d: f64, h: f64) -> Solid {
+        let poly = Polygon::new(vec![
+            Point2::new(x0, y0),
+            Point2::new(x0 + w, y0),
+            Point2::new(x0 + w, y0 + d),
+            Point2::new(x0, y0 + d),
+        ]);
+        Solid::extrude(&poly, z0, h)
+    }
+
+    #[test]
+    fn render_cached_matches_render_with_section_box_and_update() {
+        let mut scene = RenderScene::new();
+        let id0 = EntityId::derive("box0");
+        let id1 = EntityId::derive("box1");
+        scene.set_entity(id0, &box_solid(0.0, 0.0, 0.0, 2.0, 2.0, 2.0));
+        scene.set_entity(id1, &box_solid(4.0, 0.0, 0.0, 2.0, 2.0, 2.0));
+        scene.flush();
+
+        let renderer = GpuRenderer::new().expect("headless wgpu adapter");
+        let mut gpu = renderer.upload_scene(&scene);
+        let opts = RenderOptions {
+            width: 128,
+            height: 96,
+            camera: Camera::new([8.0, -7.0, 6.0], [2.5, 1.0, 1.0]),
+            section_box: Some([-1.0, -1.0, -1.0, 5.0, 3.0, 1.5]),
+            ssao: true,
+        };
+        let ref_out = renderer.render(&scene, &opts).unwrap();
+        let cached_out = renderer.render_cached(&mut gpu, &scene, &opts, true).unwrap().unwrap();
+        assert_eq!(ref_out.id_rgb, cached_out.id_rgb, "ID buffer mismatch");
+        assert_eq!(ref_out.color_rgb, cached_out.color_rgb, "color buffer mismatch");
+
+        // Move box0 up via incremental update_scene and verify equality with fresh render.
+        scene.set_entity(id0, &box_solid(0.0, 0.0, 0.5, 2.0, 2.0, 2.0));
+        let dirty = scene.flush();
+        renderer.update_scene(&mut gpu, &scene, &dirty);
+        let ref_out2 = renderer.render(&scene, &opts).unwrap();
+        let cached_out2 = renderer.render_cached(&mut gpu, &scene, &opts, true).unwrap().unwrap();
+        assert_eq!(ref_out2.id_rgb, cached_out2.id_rgb, "ID buffer mismatch after update");
+        assert_eq!(ref_out2.color_rgb, cached_out2.color_rgb, "color buffer mismatch after update");
+    }
 }

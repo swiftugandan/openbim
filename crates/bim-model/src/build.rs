@@ -4,14 +4,16 @@
 //! executing `bim-incr` query, so the same code serves [`crate::Model::compile`] and the
 //! incremental [`crate::Session`].
 
+use std::cell::OnceCell;
 use std::rc::Rc;
 
 use bim_doc::{Entity, EntityId, Value};
 use bim_geom::{boolean, BoolOp, Point2, Point3, Polygon, Solid};
 use bim_incr::Db;
+use bim_spatial::{Aabb as SpatialAabb, RStarTree};
 
 use crate::mesh::{self, cut_prism, Mesh, Slot};
-use crate::query::{Elevation, OpeningParams, OpeningsOf, Record, SlabOpeningsOf};
+use crate::query::{Elevation, OpeningParams, OpeningsOfInput, Record, SlabOpeningsOfInput, WallJoinsOfInput};
 use crate::{entity_name, CurtainWallGeom, Join, LayerGeom, RoofGeom, SlabGeom, StairGeom, WallGeom, JOIN_TOL};
 
 /// Read access to the document from inside a query: every entity read is a recorded dependency.
@@ -152,8 +154,8 @@ pub enum Quantities {
 }
 
 /// The result of one entity's solid query: its mesh (possibly empty, e.g. a wall its openings
-/// consume entirely), the same as a half-edge [`Solid`], its name and kind, and its quantities.
-#[derive(Debug, Clone, PartialEq)]
+/// consume entirely), a lazily constructed half-edge [`Solid`], its name and kind, and its quantities.
+#[derive(Debug)]
 pub struct Built {
     pub id: EntityId,
     /// The entity's `_name` (else its id string).
@@ -162,13 +164,44 @@ pub struct Built {
     pub kind: String,
     pub quantities: Quantities,
     pub mesh: Mesh,
-    pub solid: Solid,
+    solid_cache: OnceCell<Solid>,
+}
+
+impl Clone for Built {
+    fn clone(&self) -> Self {
+        let solid_cache = OnceCell::new();
+        if let Some(s) = self.solid_cache.get() {
+            let _ = solid_cache.set(s.clone());
+        }
+        Self {
+            id: self.id,
+            name: self.name.clone(),
+            kind: self.kind.clone(),
+            quantities: self.quantities.clone(),
+            mesh: self.mesh.clone(),
+            solid_cache,
+        }
+    }
+}
+
+impl PartialEq for Built {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.name == other.name
+            && self.kind == other.kind
+            && self.quantities == other.quantities
+            && self.mesh == other.mesh
+    }
 }
 
 impl Built {
     fn new(e: &Entity, quantities: Quantities, mesh: Mesh) -> Built {
-        let solid = mesh.to_solid();
-        Built { id: e.id, name: entity_name(e), kind: e.kind.clone(), quantities, mesh, solid }
+        Built { id: e.id, name: entity_name(e), kind: e.kind.clone(), quantities, mesh, solid_cache: OnceCell::new() }
+    }
+
+    /// The mesh as a lazily constructed half-edge [`Solid`].
+    pub fn solid(&self) -> &Solid {
+        self.solid_cache.get_or_init(|| self.mesh.to_solid())
     }
 }
 
@@ -180,7 +213,11 @@ pub(crate) fn element(cx: &Cx, id: EntityId) -> Option<Built> {
         "Wall" => wall(cx, &e),
         "Opening" => opening(cx, &e),
         "Slab" => {
-            let openings: Vec<Rc<Entity>> = cx.db.get::<SlabOpeningsOf>(&id).iter().filter_map(|o| cx.get(*o)).collect();
+            let openings: Vec<Rc<Entity>> = cx
+                .db
+                .input::<SlabOpeningsOfInput>(&id)
+                .map(|v| v.iter().filter_map(|o| cx.get(*o)).collect())
+                .unwrap_or_default();
             slab(cx, &e, &openings).map(|(geom, mesh)| Built::new(&e, Quantities::Slab(geom), mesh))
         }
         "Column" => column(cx, &e).map(|m| Built::new(&e, Quantities::None, m)),
@@ -317,22 +354,172 @@ impl EndJoins {
     }
 }
 
-/// Whether two walls overlap vertically (touching only at a shared horizontal plane does not overlap).
-fn z_overlaps(a: &WallIn, b: &WallIn) -> bool {
-    a.z0.max(b.z0) < (a.z0 + a.h).min(b.z0 + b.h) - JOIN_TOL
+/// Plan line and vertical extent of a valid wall (excludes thickness/layers so thickness edits
+/// never invalidate wall joins).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct WallPlan {
+    pub id: EntityId,
+    pub name: String,
+    pub a: [f64; 2],
+    pub b: [f64; 2],
+    pub len: f64,
+    pub u: [f64; 2],
+    pub left: [f64; 2],
+    pub z0: f64,
+    pub h: f64,
 }
 
-/// The joins of every wall of `walls` (in that order, normally by name) at both ends.
+impl WallPlan {
+    #[inline]
+    pub fn end(&self, k: usize) -> [f64; 2] {
+        if k == 0 {
+            self.a
+        } else {
+            self.b
+        }
+    }
+
+    #[inline]
+    pub fn on_interior(&self, pt: [f64; 2]) -> bool {
+        let v = sub(pt, self.a);
+        let s = dot(v, self.u);
+        dot(v, self.left).abs() <= JOIN_TOL && s > JOIN_TOL && s < self.len - JOIN_TOL
+    }
+
+    #[inline]
+    pub fn aabb(&self) -> SpatialAabb {
+        wall_plan_aabb(self.a, self.b, self.z0, self.h)
+    }
+
+    #[inline]
+    pub fn query_aabb(&self) -> SpatialAabb {
+        let pad = join_pad(self.a[0].abs().max(self.a[1].abs()).max(self.b[0].abs()).max(self.b[1].abs()));
+        SpatialAabb {
+            min: [self.a[0].min(self.b[0]) - pad, self.a[1].min(self.b[1]) - pad, self.z0],
+            max: [self.a[0].max(self.b[0]) + pad, self.a[1].max(self.b[1]) + pad, self.z0 + self.h],
+        }
+    }
+
+    #[inline]
+    pub fn end_query_aabb(&self, k: usize) -> SpatialAabb {
+        let p = self.end(k);
+        wall_end_query_aabb(p, self.z0, self.h)
+    }
+}
+
+#[inline]
+fn join_pad(coord_mag: f64) -> f64 {
+    JOIN_TOL + (coord_mag * 1e-12).max(1e-9)
+}
+
+#[inline]
+pub(crate) fn wall_plan_aabb(a: [f64; 2], b: [f64; 2], z0: f64, h: f64) -> SpatialAabb {
+    SpatialAabb {
+        min: [a[0].min(b[0]), a[1].min(b[1]), z0],
+        max: [a[0].max(b[0]), a[1].max(b[1]), z0 + h],
+    }
+}
+
+#[inline]
+pub(crate) fn wall_end_query_aabb(p: [f64; 2], z0: f64, h: f64) -> SpatialAabb {
+    let pad = join_pad(p[0].abs().max(p[1].abs()));
+    SpatialAabb {
+        min: [p[0] - pad, p[1] - pad, z0],
+        max: [p[0] + pad, p[1] + pad, z0 + h],
+    }
+}
+
+#[inline]
+pub(crate) fn z_overlaps_range(az0: f64, ah: f64, bz0: f64, bh: f64) -> bool {
+    az0.max(bz0) < (az0 + ah).min(bz0 + bh) - JOIN_TOL
+}
+
+/// Computes `WallPlan` directly from `doc` without recording query deps (used by `Session`'s
+/// incremental spatial join index). Matches [`wall_in`]'s exact validity rules.
+pub(crate) fn wall_plan_from_doc(doc: &bim_doc::Document, id: EntityId) -> Option<WallPlan> {
+    let e = doc.get(id).filter(|e| e.kind == "Wall")?;
+    fn prop_doc<'a>(doc: &'a bim_doc::Document, ent: &'a Entity, key: &str) -> Option<&'a Value> {
+        ent.props.get(key).or_else(|| match ent.props.get("product") {
+            Some(Value::Ref(p)) if *p != ent.id => doc.get(*p).and_then(|pr| pr.props.get(key)),
+            _ => None,
+        })
+    }
+    let num_doc = |ent: &Entity, key: &str| -> Option<f64> {
+        match prop_doc(doc, ent, key) {
+            Some(Value::Num(x)) if x.is_finite() => Some(*x),
+            _ => None,
+        }
+    };
+    let num_or_doc = |ent: &Entity, key: &str, default: f64| -> Option<f64> {
+        match prop_doc(doc, ent, key) {
+            None => Some(default),
+            Some(Value::Num(x)) if x.is_finite() => Some(*x),
+            _ => None,
+        }
+    };
+    let (x1, y1, x2, y2) = (num_doc(e, "x1")?, num_doc(e, "y1")?, num_doc(e, "x2")?, num_doc(e, "y2")?);
+    let h = num_doc(e, "height")?;
+    let level_id = match e.props.get("level") {
+        Some(Value::Ref(lid)) => *lid,
+        _ => return None,
+    };
+    let lvl = doc.get(level_id).filter(|l| l.kind == "Level")?;
+    let z0 = num_doc(lvl, "elevation")? + num_or_doc(e, "base_offset", 0.0)?;
+    let wt_id = match e.props.get("type") {
+        Some(Value::Ref(tid)) => *tid,
+        _ => return None,
+    };
+    let wt = doc.get(wt_id).filter(|t| t.kind == "WallType")?;
+    let thick = num_list(wt.props.get("layer_thickness"))?;
+    if thick.iter().any(|&t| t < 0.0) {
+        return None;
+    }
+    let t: f64 = thick.iter().sum();
+    let (a, b) = ([x1, y1], [x2, y2]);
+    let len = dot(sub(b, a), sub(b, a)).sqrt();
+    if !(len > 1e-9) || !(t > 0.0) || !(h > 0.0) || !z0.is_finite() || !t.is_finite() {
+        return None;
+    }
+    let u = scale(sub(b, a), 1.0 / len);
+    Some(WallPlan { id: e.id, name: entity_name(e), a, b, len, u, left: perp(u), z0, h })
+}
+
+/// Whether two walls overlap vertically (touching only at a shared horizontal plane does not overlap).
+fn z_overlaps(a: &WallIn, b: &WallIn) -> bool {
+    z_overlaps_range(a.z0, a.h, b.z0, b.h)
+}
+
+/// The joins of every wall of `walls` (in that order, normally by name) at both ends,
+/// accelerated by an R*-tree bulk load with exact deterministic tie-breaking by wall index.
 pub(crate) fn find_joins(walls: &[Rc<WallIn>]) -> Vec<[EndJoins; 2]> {
+    if walls.is_empty() {
+        return Vec::new();
+    }
+    let entries: Vec<(SpatialAabb, usize)> = walls
+        .iter()
+        .enumerate()
+        .map(|(i, w)| (wall_plan_aabb(w.a, w.b, w.z0, w.h), i))
+        .collect();
+    let tree = RStarTree::bulk_load(entries);
+    let mut cands: Vec<usize> = Vec::new();
     walls
         .iter()
         .enumerate()
         .map(|(wi, w)| {
             [0, 1].map(|k| {
                 let p = w.end(k);
+                let q = wall_end_query_aabb(p, w.z0, w.h);
+                cands.clear();
+                for &oi in tree.query_intersects(&q) {
+                    if oi != wi {
+                        cands.push(oi);
+                    }
+                }
+                cands.sort_unstable();
                 let mut j = EndJoins::default();
-                for (oi, o) in walls.iter().enumerate() {
-                    if oi == wi || !z_overlaps(w, o) {
+                for &oi in &cands {
+                    let o = &walls[oi];
+                    if !z_overlaps(w, o) {
                         continue;
                     }
                     for ko in 0..2 {
@@ -499,8 +686,7 @@ fn place_wall_mesh(w: &WallIn, mut mesh: Mesh) -> Mesh {
 fn wall(cx: &Cx, e: &Entity) -> Option<Built> {
     let db = cx.db;
     let w = db.get::<crate::query::WallInput>(&e.id).as_ref().clone()?;
-    let joins = db.get::<crate::query::WallJoinsOf>(&e.id).as_ref().clone().unwrap_or_default();
-    let tmax = *db.get::<crate::query::MaxThickness>(&());
+    let joins = db.input::<WallJoinsOfInput>(&e.id).map(|j| (**j).clone()).unwrap_or_default();
 
     // The joined walls, each read once (a dependency whether or not its geometry is used).
     let mut partners: Vec<Rc<WallIn>> = Vec::new();
@@ -521,6 +707,7 @@ fn wall(cx: &Cx, e: &Entity) -> Option<Built> {
     for a in &joins.abutters {
         index_of(*a, &mut partners);
     }
+    let tmax = partners.iter().map(|p| p.t).fold(w.t, f64::max);
 
     let mut cuts = Vec::new();
     let mut ext = [0.0, 0.0];
@@ -534,11 +721,14 @@ fn wall(cx: &Cx, e: &Entity) -> Option<Built> {
         }
     }
     let slots: Vec<Slot> = db
-        .get::<OpeningsOf>(&e.id)
-        .iter()
-        .filter_map(|op| db.get::<OpeningParams>(op).as_ref().clone())
-        .map(|p| p.slot(&w))
-        .collect();
+        .input::<OpeningsOfInput>(&e.id)
+        .map(|ops| {
+            ops.iter()
+                .filter_map(|op| db.get::<OpeningParams>(op).as_ref().clone())
+                .map(|p| p.slot(&w))
+                .collect()
+        })
+        .unwrap_or_default();
     let plan = wall_plan(&w, -w.t / 2.0, w.t / 2.0, ext, &cuts);
     let (volume, local) = cut_prism(&plan, w.z0, w.h, &slots, true);
     let mut layers = Vec::new();
