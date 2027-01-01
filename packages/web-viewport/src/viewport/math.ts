@@ -1,7 +1,10 @@
-import type { CameraState, FrameStats, SectionBox, Vec3 } from "../types";
+import type { CameraState, FrameStats, RenderStyle, SceneBounds, SectionBox, SunState, Vec3 } from "../types";
 
 export const BG_COLOR: readonly [number, number, number, number] = [0.92, 0.94, 0.97, 1.0];
 export const CAP_COLOR: readonly [number, number, number, number] = [0.82, 0.36, 0.24, 1.0];
+
+/** Fallback 8-float packed PBR material: [r, g, b, a, roughness, metallic, transmission, hatch]. */
+export const DEFAULT_MATERIAL_DATA = new Float32Array([0.65, 0.68, 0.72, 1.0, 0.78, 0.05, 0.0, 0.0]);
 
 export function defaultCamera(): CameraState {
   return {
@@ -9,6 +12,130 @@ export function defaultCamera(): CameraState {
     target: [0, 0, 1.5],
     fovY: 0.8,
   };
+}
+
+export function defaultSun(): SunState {
+  return { azimuthDeg: 35, elevationDeg: 45 };
+}
+
+export function styleToCode(style: RenderStyle): number {
+  if (style === "clay") return 1;
+  if (style === "technical") return 2;
+  return 0;
+}
+
+/** Converts (azimuthDeg clockwise from +Y North, elevationDeg above XY horizon) to a unit vector toward the sun. */
+export function sunDirection(azimuthDeg: number, elevationDeg: number): [number, number, number] {
+  const az = (azimuthDeg * Math.PI) / 180;
+  const el = (Math.max(5, Math.min(89, elevationDeg)) * Math.PI) / 180;
+  const cosEl = Math.cos(el);
+  return [cosEl * Math.sin(az), cosEl * Math.cos(az), Math.sin(el)];
+}
+
+export function computeSceneBounds(positions: Float32Array): SceneBounds {
+  if (positions.length < 3) {
+    return { minX: -5, minY: -5, minZ: 0, maxX: 5, maxY: 5, maxZ: 5, cx: 0, cy: 0, cz: 2.5, radius: 10 };
+  }
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  for (let i = 0; i + 2 < positions.length; i += 3) {
+    const x = positions[i]!;
+    const y = positions[i + 1]!;
+    const z = positions[i + 2]!;
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (z < minZ) minZ = z;
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+    if (z > maxZ) maxZ = z;
+  }
+  const cx = (minX + maxX) * 0.5;
+  const cy = (minY + maxY) * 0.5;
+  const cz = (minZ + maxZ) * 0.5;
+  const radius = Math.max(2.0, Math.hypot(maxX - minX, maxY - minY, maxZ - minZ) * 0.55);
+  return { minX, minY, minZ, maxX, maxY, maxZ, cx, cy, cz, radius };
+}
+
+/**
+ * Orthographic directional-light view-projection matrix covering the scene bounding sphere.
+ * `zeroToOne` selects WebGPU NDC depth [0, 1] instead of WebGL2 [-1, 1].
+ */
+export function computeLightViewProj(
+  bounds: SceneBounds,
+  sunDir: readonly [number, number, number],
+  zeroToOne: boolean,
+  out: Float32Array,
+): Float32Array {
+  const r = bounds.radius;
+  const ex = bounds.cx + sunDir[0] * r * 2.2;
+  const ey = bounds.cy + sunDir[1] * r * 2.2;
+  const ez = bounds.cz + sunDir[2] * r * 2.2;
+
+  // Forward points from light eye toward scene center (-sunDir).
+  const fx = -sunDir[0];
+  const fy = -sunDir[1];
+  const fz = -sunDir[2];
+
+  const useYUp = Math.abs(fz) > 0.99;
+  const upx = 0;
+  const upy = useYUp ? 1 : 0;
+  const upz = useYUp ? 0 : 1;
+
+  let rx = fy * upz - fz * upy;
+  let ry = fz * upx - fx * upz;
+  let rz = fx * upy - fy * upx;
+  const rLen = Math.hypot(rx, ry, rz) || 1;
+  rx /= rLen;
+  ry /= rLen;
+  rz /= rLen;
+
+  const ux = ry * fz - rz * fy;
+  const uy = rz * fx - rx * fz;
+  const uz = rx * fy - ry * fx;
+
+  const near = 0.1;
+  const far = r * 4.6;
+  const invR = 1 / r;
+
+  const tx = -(rx * ex + ry * ey + rz * ez);
+  const ty = -(ux * ex + uy * ey + uz * ez);
+  const tz = fx * ex + fy * ey + fz * ez;
+
+  const sz = zeroToOne ? -1 / (far - near) : -2 / (far - near);
+  const oz = zeroToOne ? -near / (far - near) : -(far + near) / (far - near);
+
+  // Column-major P_ortho * V
+  out[0] = rx * invR;
+  out[1] = ux * invR;
+  out[2] = -fx * sz;
+  out[3] = 0;
+
+  out[4] = ry * invR;
+  out[5] = uy * invR;
+  out[6] = -fy * sz;
+  out[7] = 0;
+
+  out[8] = rz * invR;
+  out[9] = uz * invR;
+  out[10] = -fz * sz;
+  out[11] = 0;
+
+  out[12] = tx * invR;
+  out[13] = ty * invR;
+  out[14] = tz * sz + oz;
+  out[15] = 1;
+
+  return out;
+}
+
+/** Returns true if any material in the packed 8-float PBR table has transmission > 0.05 or alpha < 0.98. */
+export function hasTransmissiveMaterial(materials: Float32Array): boolean {
+  for (let i = 0; i + 7 < materials.length; i += 8) {
+    if ((materials[i + 6] ?? 0) > 0.05 || (materials[i + 3] ?? 1) < 0.98) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function normalizeSectionBox(min: Vec3, max: Vec3 | null): SectionBox | null {

@@ -1,7 +1,21 @@
-import type { CameraState, FrameStats, SectionBox, Vec3 } from "../types";
+import type { CameraState, FrameStats, RenderStyle, SceneBounds, SectionBox, SunState, Vec3 } from "../types";
 export declare const BG_COLOR: readonly [number, number, number, number];
 export declare const CAP_COLOR: readonly [number, number, number, number];
+/** Fallback 8-float packed PBR material: [r, g, b, a, roughness, metallic, transmission, hatch]. */
+export declare const DEFAULT_MATERIAL_DATA: Float32Array<ArrayBuffer>;
 export declare function defaultCamera(): CameraState;
+export declare function defaultSun(): SunState;
+export declare function styleToCode(style: RenderStyle): number;
+/** Converts (azimuthDeg clockwise from +Y North, elevationDeg above XY horizon) to a unit vector toward the sun. */
+export declare function sunDirection(azimuthDeg: number, elevationDeg: number): [number, number, number];
+export declare function computeSceneBounds(positions: Float32Array): SceneBounds;
+/**
+ * Orthographic directional-light view-projection matrix covering the scene bounding sphere.
+ * `zeroToOne` selects WebGPU NDC depth [0, 1] instead of WebGL2 [-1, 1].
+ */
+export declare function computeLightViewProj(bounds: SceneBounds, sunDir: readonly [number, number, number], zeroToOne: boolean, out: Float32Array): Float32Array;
+/** Returns true if any material in the packed 8-float PBR table has transmission > 0.05 or alpha < 0.98. */
+export declare function hasTransmissiveMaterial(materials: Float32Array): boolean;
 export declare function normalizeSectionBox(min: Vec3, max: Vec3 | null): SectionBox | null;
 export declare function isPointInsideBox(p: Vec3, box: SectionBox, eps?: number): boolean;
 /**
