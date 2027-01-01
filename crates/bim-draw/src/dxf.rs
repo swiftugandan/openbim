@@ -33,25 +33,28 @@ pub const APP: &str = "OPENBIM";
 pub const DASHED: &str = "DASHED";
 
 /// Group-code/value writer with a sequential handle allocator.
-struct Out {
-    s: String,
-    next: u32,
+pub(crate) struct Out {
+    pub(crate) s: String,
+    pub(crate) next: u32,
 }
 
 impl Out {
-    fn handle(&mut self) -> u32 {
+    pub(crate) fn new(next: u32) -> Out {
+        Out { s: String::new(), next }
+    }
+    pub(crate) fn handle(&mut self) -> u32 {
         let h = self.next;
         self.next += 1;
         h
     }
     /// One group: code and value, each on its own line.
-    fn g(&mut self, code: u16, value: impl std::fmt::Display) {
+    pub(crate) fn g(&mut self, code: u16, value: impl std::fmt::Display) {
         let _ = write!(self.s, "{code:>3}\n{value}\n");
     }
-    fn h(&mut self, code: u16, handle: u32) {
+    pub(crate) fn h(&mut self, code: u16, handle: u32) {
         self.g(code, format_args!("{handle:X}"));
     }
-    fn f(&mut self, code: u16, x: f64) {
+    pub(crate) fn f(&mut self, code: u16, x: f64) {
         let t = num(x);
         // Floats keep a decimal point so readers never take them for integers.
         if t.contains('.') {
@@ -60,19 +63,19 @@ impl Out {
             self.g(code, format_args!("{t}.0"));
         }
     }
-    fn point(&mut self, code: u16, p: P2) {
+    pub(crate) fn point(&mut self, code: u16, p: P2) {
         self.f(code, p[0]);
         self.f(code + 10, p[1]);
         self.f(code + 20, 0.0);
     }
-    fn xy(&mut self, code: u16, p: P2) {
+    pub(crate) fn xy(&mut self, code: u16, p: P2) {
         self.f(code, p[0]);
         self.f(code + 10, p[1]);
     }
 }
 
 /// Handles of the fixed structure.
-struct Fixed {
+pub(crate) struct Fixed {
     t_vport: u32,
     t_ltype: u32,
     t_layer: u32,
@@ -91,11 +94,8 @@ struct Fixed {
     l_paper: u32,
 }
 
-/// The drawing as an AutoCAD 2013 DXF document.
-pub fn to_dxf(drawing: &Drawing) -> String {
-    let frame = Frame::of(drawing);
-    let mut o = Out { s: String::new(), next: 1 };
-    let fx = Fixed {
+pub(crate) fn allocate_fixed(o: &mut Out) -> Fixed {
+    Fixed {
         t_vport: o.handle(),
         t_ltype: o.handle(),
         t_layer: o.handle(),
@@ -112,16 +112,22 @@ pub fn to_dxf(drawing: &Drawing) -> String {
         d_layout: o.handle(),
         l_model: o.handle(),
         l_paper: o.handle(),
-    };
+    }
+}
+
+/// Writes a complete AC1027 document using `emit_entities` to populate model space.
+pub(crate) fn build_dxf(width: f64, height: f64, paper_name: &str, emit_entities: impl FnOnce(&mut Out, &Fixed)) -> String {
+    let mut o = Out::new(1);
+    let fx = allocate_fixed(&mut o);
     // Tables, blocks and objects go to `body` first so that `$HANDSEED` is known for the header.
-    let mut body = Out { s: String::new(), next: o.next };
-    tables(&mut body, &fx, &frame);
+    let mut body = Out::new(o.next);
+    tables(&mut body, &fx, width, height);
     blocks(&mut body, &fx);
     body.g(0, "SECTION");
     body.g(2, "ENTITIES");
-    entities(&mut body, &fx, &frame, drawing);
+    emit_entities(&mut body, &fx);
     body.g(0, "ENDSEC");
-    objects(&mut body, &fx);
+    objects(&mut body, &fx, width, height, paper_name);
     body.g(0, "EOF");
 
     o.g(0, "SECTION");
@@ -135,11 +141,11 @@ pub fn to_dxf(drawing: &Drawing) -> String {
     o.g(9, "$EXTMIN");
     o.point(10, [0.0, 0.0]);
     o.g(9, "$EXTMAX");
-    o.point(10, [frame.width, frame.height]);
+    o.point(10, [width, height]);
     o.g(9, "$LIMMIN");
     o.xy(10, [0.0, 0.0]);
     o.g(9, "$LIMMAX");
-    o.xy(10, [frame.width, frame.height]);
+    o.xy(10, [width, height]);
     o.g(9, "$LTSCALE");
     o.f(40, 1.0);
     o.g(9, "$CLAYER");
@@ -158,6 +164,14 @@ pub fn to_dxf(drawing: &Drawing) -> String {
     o.g(0, "ENDSEC");
     o.s.push_str(&body.s);
     o.s
+}
+
+/// The drawing as an AutoCAD 2013 DXF document.
+pub fn to_dxf(drawing: &Drawing) -> String {
+    let frame = Frame::of(drawing);
+    build_dxf(frame.width, frame.height, "A3", |body, fx| {
+        entities(body, fx, &frame, drawing);
+    })
 }
 
 fn table_head(o: &mut Out, name: &str, handle: u32, count: usize) {
@@ -181,7 +195,7 @@ fn record_head(o: &mut Out, kind: &str, subclass: &str, owner: u32, name: &str) 
     h
 }
 
-fn tables(o: &mut Out, fx: &Fixed, frame: &Frame) {
+fn tables(o: &mut Out, fx: &Fixed, width: f64, height: f64) {
     o.g(0, "SECTION");
     o.g(2, "TABLES");
 
@@ -189,7 +203,7 @@ fn tables(o: &mut Out, fx: &Fixed, frame: &Frame) {
     record_head(o, "VPORT", "AcDbViewportTableRecord", fx.t_vport, "*Active");
     o.xy(10, [0.0, 0.0]);
     o.xy(11, [1.0, 1.0]);
-    o.xy(12, [frame.width / 2.0, frame.height / 2.0]);
+    o.xy(12, [width / 2.0, height / 2.0]);
     o.xy(13, [0.0, 0.0]);
     o.xy(14, [0.5, 0.5]);
     o.xy(15, [0.5, 0.5]);
@@ -197,8 +211,8 @@ fn tables(o: &mut Out, fx: &Fixed, frame: &Frame) {
     o.f(26, 0.0);
     o.f(36, 1.0);
     o.point(17, [0.0, 0.0]);
-    o.f(40, frame.height);
-    o.f(41, if frame.height > 0.0 { frame.width / frame.height } else { 1.0 });
+    o.f(40, height);
+    o.f(41, if height > 0.0 { width / height } else { 1.0 });
     o.f(42, 50.0);
     o.f(43, 0.0);
     o.f(44, 0.0);
@@ -316,7 +330,7 @@ fn blocks(o: &mut Out, fx: &Fixed) {
 }
 
 /// The common head of a model space entity.
-fn entity_head(o: &mut Out, fx: &Fixed, kind: &str, layer: Layer, subclass: &str) {
+pub(crate) fn entity_head(o: &mut Out, fx: &Fixed, kind: &str, layer: Layer, subclass: &str) {
     let h = o.handle();
     o.g(0, kind);
     o.h(5, h);
@@ -327,19 +341,25 @@ fn entity_head(o: &mut Out, fx: &Fixed, kind: &str, layer: Layer, subclass: &str
 }
 
 /// The XDATA naming the entity shown (always the last groups of an entity).
-fn xdata(o: &mut Out, entity: &str) {
+pub(crate) fn xdata(o: &mut Out, entity: &str) {
     o.g(1001, APP);
     o.g(1000, string(entity));
 }
 
-fn line(o: &mut Out, fx: &Fixed, layer: Layer, entity: &str, a: P2, b: P2) {
+pub(crate) fn line(o: &mut Out, fx: &Fixed, layer: Layer, entity: &str, a: P2, b: P2) {
     entity_head(o, fx, "LINE", layer, "AcDbLine");
     o.point(10, a);
     o.point(11, b);
     xdata(o, entity);
 }
 
-fn closed_polyline(o: &mut Out, fx: &Fixed, layer: Layer, entity: &str, ring: &[P2]) {
+pub(crate) fn line_plain(o: &mut Out, fx: &Fixed, layer: Layer, a: P2, b: P2) {
+    entity_head(o, fx, "LINE", layer, "AcDbLine");
+    o.point(10, a);
+    o.point(11, b);
+}
+
+pub(crate) fn closed_polyline(o: &mut Out, fx: &Fixed, layer: Layer, entity: &str, ring: &[P2]) {
     entity_head(o, fx, "LWPOLYLINE", layer, "AcDbPolyline");
     o.g(90, ring.len());
     o.g(70, 1);
@@ -450,7 +470,7 @@ fn hatch(o: &mut Out, fx: &Fixed, frame: &Frame, entity: &str, rings: &[Vec<P2>]
     xdata(o, entity);
 }
 
-fn objects(o: &mut Out, fx: &Fixed) {
+fn objects(o: &mut Out, fx: &Fixed, width: f64, height: f64, paper_name: &str) {
     o.g(0, "SECTION");
     o.g(2, "OBJECTS");
     o.g(0, "DICTIONARY");
@@ -482,9 +502,9 @@ fn objects(o: &mut Out, fx: &Fixed) {
         o.h(330, fx.d_layout);
         o.g(100, "AcDbPlotSettings");
         o.g(1, "");
-        o.g(4, "A3");
+        o.g(4, paper_name);
         o.g(6, "");
-        for (code, v) in [(40, 7.5), (41, 20.0), (42, 7.5), (43, 20.0), (44, 420.0), (45, 297.0), (46, 0.0), (47, 0.0), (48, 0.0), (49, 0.0), (140, 0.0), (141, 0.0), (142, 1.0), (143, 1.0)] {
+        for (code, v) in [(40, 7.5), (41, 20.0), (42, 7.5), (43, 20.0), (44, width), (45, height), (46, 0.0), (47, 0.0), (48, 0.0), (49, 0.0), (140, 0.0), (141, 0.0), (142, 1.0), (143, 1.0)] {
             o.f(code, v);
         }
         o.g(70, if model { 1024 } else { 0 });
@@ -504,7 +524,7 @@ fn objects(o: &mut Out, fx: &Fixed) {
         o.g(70, 1);
         o.g(71, if model { 0 } else { 1 });
         o.xy(10, [0.0, 0.0]);
-        o.xy(11, [420.0, 297.0]);
+        o.xy(11, [width, height]);
         o.point(12, [0.0, 0.0]);
         // Empty extents.
         o.g(14, "1e+20");
@@ -534,7 +554,7 @@ fn string(s: &str) -> String {
 }
 
 /// MTEXT content: `\`, `{` and `}` escaped, one line.
-fn mtext(s: &str) -> String {
+pub(crate) fn mtext(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in string(s).chars() {
         match c {

@@ -59,6 +59,7 @@ pub mod json;
 pub mod ops;
 pub mod project;
 mod query;
+mod sheet;
 pub mod store;
 mod sync;
 
@@ -85,6 +86,7 @@ pub const USAGE: &str = "usage:
   bim clash <dir> [--clearance <m>] --json
   bim export <dir> --format gltf|ifc|ifcjson --out <file>
   bim export <dir> --format svg|dxf|pdf --view <view> --out <file>
+  bim sheet <dir> <sheet.json> --format svg|pdf|dxf --out <file>
   bim bcf <dir> create --title <t> --entity <id> [<id>…]
   bim bcf <dir> export <file.bcfzip>
   bim bcf <dir> import <file.bcfzip>
@@ -172,6 +174,7 @@ fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliError> {
         Some("solve") => engines::solve(operands, out),
         Some("clash") => clash::clash_command(operands, out),
         Some("export") => geometry::export(operands, out),
+        Some("sheet") => sheet::sheet(operands, out),
         Some("bcf") => bcf::bcf(operands, out),
         Some("sketch") => commands::sketch(operands, out),
         Some("import") => commands::import(operands, out),

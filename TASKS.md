@@ -437,7 +437,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: wgpu (Metal/Vulkan/DX12; WebGPU/WebGL2 in the browser via T8.1) offscreen renderer: instanced draws from T7.2, depth, ID buffer, 6-plane section box with stencil-capped cut faces in a cap colour, SSAO. CLI `bim render <dir> --eye x,y,z --target x,y,z --size WxH --out f.png [--section-box x0,y0,z0,x1,y1,z1] [--ids ids.png] [--no-ssao]` writing PNGs, and `bim render … --pick px,py` printing the entity id. Judge: pick returns the expected wall, section box exposes cap colour where the cut crosses a solid and background elsewhere, SSAO darkens an inside corner relative to an open face.
   - Details: `bim render` uses a perspective camera with up = +z; image x grows to the right of the view direction and PNG row 0 is the top; `--pick px,py` uses the same pixel coordinates, may be combined with `--out`, and prints only the entity id. `--ids` writes one uniform value for background and a distinct value per entity (instance). Section-box cut faces are filled with one flat, unlit cap colour (no lighting or SSAO), distinct from background and material shading.
 
-- [ ] T7.4: sheet composition, ISO linetypes, hatch library
+- [x] T7.4: sheet composition, ISO linetypes, hatch library
   - Files: Cargo.lock, crates/bim-draw/, crates/bim-cli/
   - Opens: T2.9
   - Needs: .oracles/py/bin/python
