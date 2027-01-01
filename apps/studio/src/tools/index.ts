@@ -39,6 +39,13 @@ export const TOOL_DEFS: readonly ToolDef[] = [
     hint: "Click along a wall on the plan to place a door opening · Esc to cancel",
   },
   {
+    id: "furniture",
+    testId: "tool-furniture",
+    label: "Furniture",
+    shortcut: "",
+    hint: "Select a furniture product and click on the plan to place it · Esc to cancel",
+  },
+  {
     id: "section-box",
     testId: "tool-section-box",
     label: "Section Box",

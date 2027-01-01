@@ -489,7 +489,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: `?sync=` collaboration through `bim sync serve` with presence avatars; Issues panel (BCF topics linked to selected entities); Validate panel listing code violations; section-box tool; responsive at 390 px and 1440 px with no horizontal overflow; zero serious/critical axe-core violations; in-browser frame-time harness on a 10,000-element model reports p95 < 16.6 ms in the status bar. Judge: two browser contexts converge after concurrent edits, axe and overflow checks, frame-time read from the status bar.
   - Details: Adds `validate(standard)` and `issues()` to the bim-wasm `Model` (spec/web.md) for the Validate and Issues panels. Studio behaviour conventions are in spec/web.md.
 
-- [ ] T8.5: Studio product catalogues: import, browse, place furniture, assign products and finishes
+- [x] T8.5: Studio product catalogues: import, browse, place furniture, assign products and finishes
   - Files: package-lock.json, apps/studio/
   - Opens: T8.4, T4.9
   - Verification: bash judges/T8.5.sh

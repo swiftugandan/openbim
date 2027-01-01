@@ -18,7 +18,7 @@ export interface Entity {
   readonly props: Record<string, Value>;
 }
 
-export type ToolId = "select" | "wall" | "slab" | "door" | "section-box";
+export type ToolId = "select" | "wall" | "slab" | "door" | "furniture" | "section-box";
 
 export type ViewMode2D = "plan" | "sheet";
 

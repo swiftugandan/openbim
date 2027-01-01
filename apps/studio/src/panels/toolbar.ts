@@ -13,6 +13,8 @@ function toolIconSvg(id: string): string {
       return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 10l7-4 7 4-7 4-7-4zm0 0v3l7 4 7-4v-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>';
     case "door":
       return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 16V4h9v12M4 16h12M10 10.5h.01" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    case "furniture":
+      return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 10V7.5A2 2 0 016 5.5h8a2 2 0 012 2V10M2.5 10h15v4.5h-15V10zM4.5 14.5v2M15.5 14.5v2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
     case "section-box":
       return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5L16.5 6v8L10 17.5 3.5 14V6L10 2.5zM3.5 6L10 9.5 16.5 6M10 9.5v8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M2.5 10h15" stroke="currentColor" stroke-width="1.4" stroke-dasharray="2 2"/></svg>';
     default:

@@ -1,11 +1,21 @@
 import type { Model as WasmModel } from "bim-wasm";
 import { loadPersistedState, savePersistedState } from "./idb";
 import {
+  type Catalog,
+  type CatalogProduct,
+  asciiCmp,
+  buildUseProductOps,
+  parseCatalogJson,
+  productEntityId,
+  resolveProductAssignmentOps,
+} from "./catalog";
+import {
   DEFAULT_CUT_HEIGHT,
   DEFAULT_LEVEL_ID,
   DEFAULT_WALL_TYPE_ID,
   applyOpsToMap,
   buildDoorOps,
+  buildFurnitureOps,
   buildLevelOps,
   buildSlabOps,
   buildWallOps,
@@ -74,6 +84,9 @@ export class StudioStore {
   private deferSeed = false;
   private idTag: string | null = null;
   private idCounter = 0;
+  private catalogs = new Map<string, Catalog>();
+  private selectedProductId: string | null = null;
+  private catalogError: string | null = null;
 
   constructor(modelCtor: WasmModelCtor, opts?: { persist?: boolean; deferSeed?: boolean }) {
     this.modelCtor = modelCtor;
@@ -273,6 +286,26 @@ export class StudioStore {
     const out: Entity[] = [];
     for (const entity of this.entities.values()) {
       if (entity.kind === "Slab" && asRef(entity.props.level) === levelId) {
+        out.push(entity);
+      }
+    }
+    return out;
+  }
+
+  getRoofsOnLevel(levelId: string): Entity[] {
+    const out: Entity[] = [];
+    for (const entity of this.entities.values()) {
+      if (entity.kind === "Roof" && asRef(entity.props.level) === levelId) {
+        out.push(entity);
+      }
+    }
+    return out;
+  }
+
+  getFurnitureOnLevel(levelId: string): Entity[] {
+    const out: Entity[] = [];
+    for (const entity of this.entities.values()) {
+      if (entity.kind === "Furniture" && asRef(entity.props.level) === levelId) {
         out.push(entity);
       }
     }
@@ -520,6 +553,145 @@ export class StudioStore {
       return this.entities.get(id) ?? null;
     }
     return null;
+  }
+
+  getCatalogs(): Catalog[] {
+    return Array.from(this.catalogs.values()).sort((a, b) => asciiCmp(a.catalog, b.catalog));
+  }
+
+  getSelectedProductId(): string | null {
+    return this.selectedProductId;
+  }
+
+  getSelectedProduct(): { catalog: Catalog; product: CatalogProduct; id: string } | null {
+    if (!this.selectedProductId) return null;
+    const sep = this.selectedProductId.indexOf(":");
+    if (sep <= 0) return null;
+    const catName = this.selectedProductId.slice(0, sep);
+    const sku = this.selectedProductId.slice(sep + 1);
+    const catalog = this.catalogs.get(catName);
+    if (!catalog) return null;
+    const product = catalog.products.find((p) => p.sku === sku);
+    if (!product) return null;
+    return { catalog, product, id: this.selectedProductId };
+  }
+
+  getCatalogError(): string | null {
+    return this.catalogError;
+  }
+
+  setCatalogError(message: string | null): void {
+    this.catalogError = message;
+    this.lastError = message;
+    this.emit();
+  }
+
+  importCatalogJson(text: string, sourceName?: string): boolean {
+    try {
+      const parsed = parseCatalogJson(text);
+      this.catalogs.set(parsed.catalog, parsed);
+      if (this.selectedProductId && this.selectedProductId.startsWith(`${parsed.catalog}:`)) {
+        const sku = this.selectedProductId.slice(parsed.catalog.length + 1);
+        if (!parsed.products.some((p) => p.sku === sku)) {
+          this.selectedProductId = null;
+        }
+      }
+      this.catalogError = null;
+      this.lastError = null;
+      this.emit();
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const formatted = sourceName ? `${sourceName}: ${msg}` : msg;
+      this.catalogError = formatted;
+      this.lastError = formatted;
+      this.emit();
+      return false;
+    }
+  }
+
+  setSelectedProduct(id: string | null): void {
+    if (id === null) {
+      if (this.selectedProductId === null) return;
+      this.selectedProductId = null;
+      this.catalogError = null;
+      this.emit();
+      return;
+    }
+    const sep = id.indexOf(":");
+    if (sep <= 0) return;
+    const cat = this.catalogs.get(id.slice(0, sep));
+    if (!cat) return;
+    const sku = id.slice(sep + 1);
+    if (!cat.products.some((p) => p.sku === sku)) return;
+    if (this.selectedProductId === id && this.catalogError === null) return;
+    this.selectedProductId = id;
+    this.catalogError = null;
+    this.emit();
+  }
+
+  placeFurniture(point: Point2): Entity | null {
+    const selected = this.getSelectedProduct();
+    if (!selected) {
+      this.setCatalogError("Select a furniture product before placing");
+      return null;
+    }
+    if (selected.product.category !== "furniture") {
+      this.setCatalogError(`Product ${selected.id} is category '${selected.product.category}', not 'furniture'`);
+      return null;
+    }
+    let prodOps: DocOp[];
+    try {
+      prodOps = buildUseProductOps(this.entities, selected.catalog, selected.product).ops;
+    } catch (err) {
+      this.setCatalogError(err instanceof Error ? err.message : String(err));
+      return null;
+    }
+    const id = this.allocateId("F");
+    const furnOps = buildFurnitureOps(
+      id,
+      this.activeLevelId,
+      productEntityId(selected.catalog.catalog, selected.product.sku),
+      point,
+      0,
+    );
+    this.catalogError = null;
+    if (this.commit(`Place ${selected.id} as ${id}`, [...prodOps, ...furnOps])) {
+      return this.entities.get(id) ?? null;
+    }
+    return null;
+  }
+
+  assignSelectedProduct(): boolean {
+    const selected = this.getSelectedProduct();
+    if (!selected) {
+      this.setCatalogError("Select a product to assign");
+      return false;
+    }
+    const entity = this.getSelectedEntity();
+    if (!entity) {
+      this.setCatalogError("Select an element to assign the product to");
+      return false;
+    }
+    const assignment = resolveProductAssignmentOps(entity, selected.id, selected.product.category);
+    if ("error" in assignment) {
+      this.setCatalogError(assignment.error);
+      return false;
+    }
+    let prodOps: DocOp[];
+    try {
+      prodOps = buildUseProductOps(this.entities, selected.catalog, selected.product).ops;
+    } catch (err) {
+      this.setCatalogError(err instanceof Error ? err.message : String(err));
+      return false;
+    }
+    this.catalogError = null;
+    const ops = [...prodOps, ...assignment.ops];
+    if (ops.length === 0) {
+      this.emit();
+      return true;
+    }
+    return this.commit(`Assign ${selected.id} to ${entity.id}`, ops);
   }
 
   setEntityProp(id: string, key: string, value: Value): boolean {

@@ -1,3 +1,4 @@
+import { getEffectiveEntityProps } from "../state/catalog";
 import type { StudioStore } from "../state/store";
 import { type Entity, type Value, asNum, isRefValue } from "../state/types";
 
@@ -6,6 +7,7 @@ interface PropRowSpec {
   readonly label: string;
   readonly kind: "num" | "text" | "bool" | "ref" | "list";
   readonly unit?: string;
+  readonly inherited: boolean;
 }
 
 const LENGTH_KEYS = new Set([
@@ -26,16 +28,21 @@ const LENGTH_KEYS = new Set([
   "x",
   "y",
   "z",
+  "base",
 ]);
 
-function orderedPropSpecs(entity: Entity): PropRowSpec[] {
+function orderedPropSpecs(
+  entity: Entity,
+  props: Record<string, Value>,
+  inherited: ReadonlySet<string>,
+): PropRowSpec[] {
   const specs: PropRowSpec[] = [];
   const seen = new Set<string>();
 
   const pushSpec = (key: string, label: string, kind: PropRowSpec["kind"], unit?: string) => {
     if (seen.has(key)) return;
     seen.add(key);
-    specs.push({ key, label, kind, unit });
+    specs.push({ key, label, kind, unit, inherited: inherited.has(key) });
   };
 
   if (entity.kind === "Wall") {
@@ -47,10 +54,14 @@ function orderedPropSpecs(entity: Entity): PropRowSpec[] {
     pushSpec("base_offset", "Base Offset", "num", "m");
     pushSpec("level", "Level", "ref");
     pushSpec("type", "Wall Type", "ref");
+    if (props.finish_left !== undefined) pushSpec("finish_left", "Finish Left", "ref");
+    if (props.finish_right !== undefined) pushSpec("finish_right", "Finish Right", "ref");
   } else if (entity.kind === "Slab") {
     pushSpec("thickness", "Thickness", "num", "m");
     pushSpec("boundary", "Boundary", "list", "m");
     pushSpec("level", "Level", "ref");
+    if (props.finish_top !== undefined) pushSpec("finish_top", "Finish Top", "ref");
+    if (props.finish_bottom !== undefined) pushSpec("finish_bottom", "Finish Bottom", "ref");
   } else if (entity.kind === "Opening") {
     pushSpec("kind", "Kind", "text");
     pushSpec("offset", "Offset", "num", "m");
@@ -58,11 +69,28 @@ function orderedPropSpecs(entity: Entity): PropRowSpec[] {
     pushSpec("width", "Width", "num", "m");
     pushSpec("height", "Height", "num", "m");
     pushSpec("host", "Host Wall", "ref");
+    if (props.product !== undefined) pushSpec("product", "Product", "ref");
+  } else if (entity.kind === "Roof") {
+    pushSpec("slope", "Slope", "num");
+    pushSpec("angle", "Angle", "num");
+    pushSpec("thickness", "Thickness", "num", "m");
+    pushSpec("base", "Base", "num", "m");
+    pushSpec("boundary", "Boundary", "list", "m");
+    pushSpec("level", "Level", "ref");
+    if (props.covering !== undefined) pushSpec("covering", "Covering", "ref");
+  } else if (entity.kind === "Furniture") {
+    pushSpec("x", "X", "num", "m");
+    pushSpec("y", "Y", "num", "m");
+    pushSpec("angle", "Angle", "num");
+    if (props.z_offset !== undefined) pushSpec("z_offset", "Z Offset", "num", "m");
+    pushSpec("level", "Level", "ref");
+    pushSpec("product", "Product", "ref");
+    if (props.size !== undefined) pushSpec("size", "Size", "list", "m");
   } else if (entity.kind === "Level") {
     pushSpec("elevation", "Elevation", "num", "m");
   }
 
-  for (const [key, value] of Object.entries(entity.props).sort(([a], [b]) => a.localeCompare(b))) {
+  for (const [key, value] of Object.entries(props).sort(([a], [b]) => a.localeCompare(b))) {
     if (key.startsWith("_") || seen.has(key)) continue;
     if (typeof value === "number") {
       pushSpec(key, key, "num", LENGTH_KEYS.has(key) ? "m" : undefined);
@@ -96,8 +124,8 @@ function formatList(value: Value | undefined): string {
     .join(", ");
 }
 
-function displayValueForSpec(entity: Entity, spec: PropRowSpec): string {
-  const raw = entity.props[spec.key];
+function displayValueForSpec(props: Record<string, Value>, spec: PropRowSpec): string {
+  const raw = props[spec.key];
   if (spec.kind === "num") {
     return formatNum(asNum(raw, 0));
   }
@@ -155,8 +183,10 @@ export class PropsPanel {
       return;
     }
 
-    const specs = orderedPropSpecs(entity);
-    const specKey = `${entity.id}|${specs.map((s) => `${s.key}:${s.kind}`).join(",")}`;
+    const entities = this.store.getEntitiesMap();
+    const effective = getEffectiveEntityProps(entities, entity);
+    const specs = orderedPropSpecs(entity, effective.props, effective.inherited);
+    const specKey = `${entity.id}|${specs.map((s) => `${s.key}:${s.kind}:${s.inherited ? 1 : 0}`).join(",")}`;
 
     if (specKey !== this.renderedSpecKey) {
       this.renderedEntityId = entity.id;
@@ -195,13 +225,16 @@ export class PropsPanel {
 
       for (const spec of specs) {
         const row = document.createElement("div");
-        row.className = "prop-row";
+        row.className = spec.inherited ? "prop-row prop-inherited" : "prop-row";
 
         const inputId = `prop-input-${entity.id}-${spec.key}`;
         const label = document.createElement("label");
         label.className = "prop-label";
         label.htmlFor = inputId;
         label.textContent = spec.label;
+        if (spec.inherited) {
+          label.title = `${spec.label} (inherited from linked product)`;
+        }
 
         const fieldWrap = document.createElement("div");
         fieldWrap.className = "prop-field";
@@ -215,33 +248,35 @@ export class PropsPanel {
           input.type = "number";
           input.step = "any";
           input.inputMode = "decimal";
-          input.value = displayValueForSpec(entity, spec);
+          input.value = displayValueForSpec(effective.props, spec);
         } else if (spec.kind === "bool") {
           input.type = "checkbox";
-          input.checked = Boolean(entity.props[spec.key]);
+          input.checked = Boolean(effective.props[spec.key]);
         } else if (spec.kind === "ref") {
           input.type = "text";
           input.readOnly = true;
-          input.value = displayValueForSpec(entity, spec);
+          input.value = displayValueForSpec(effective.props, spec);
         } else {
           input.type = "text";
-          input.value = displayValueForSpec(entity, spec);
+          input.value = displayValueForSpec(effective.props, spec);
         }
 
         const commitInput = (): void => {
           const live = this.store.getEntity(entity.id);
           if (!live) return;
           if (spec.kind === "ref") return;
+          const liveEff = getEffectiveEntityProps(this.store.getEntitiesMap(), live).props;
           if (spec.kind === "num") {
             const parsed = Number.parseFloat(input.value);
             if (!Number.isFinite(parsed)) {
-              input.value = displayValueForSpec(live, spec);
+              input.value = displayValueForSpec(liveEff, spec);
               return;
             }
             const ok = this.store.setEntityProp(entity.id, spec.key, parsed);
             const updated = this.store.getEntity(entity.id);
             if (!ok && updated) {
-              input.value = displayValueForSpec(updated, spec);
+              const updEff = getEffectiveEntityProps(this.store.getEntitiesMap(), updated).props;
+              input.value = displayValueForSpec(updEff, spec);
             }
           } else if (spec.kind === "bool") {
             this.store.setEntityProp(entity.id, spec.key, input.checked);
@@ -253,7 +288,7 @@ export class PropsPanel {
             if (parts.length > 0) {
               this.store.setEntityProp(entity.id, spec.key, parts);
             } else {
-              input.value = displayValueForSpec(live, spec);
+              input.value = displayValueForSpec(liveEff, spec);
             }
           } else {
             this.store.setEntityProp(entity.id, spec.key, input.value);
@@ -267,10 +302,11 @@ export class PropsPanel {
           } else if (ev.key === "Escape") {
             const live = this.store.getEntity(entity.id);
             if (live) {
+              const liveEff = getEffectiveEntityProps(this.store.getEntitiesMap(), live).props;
               if (spec.kind === "bool") {
-                input.checked = Boolean(live.props[spec.key]);
+                input.checked = Boolean(liveEff[spec.key]);
               } else {
-                input.value = displayValueForSpec(live, spec);
+                input.value = displayValueForSpec(liveEff, spec);
               }
             }
             input.blur();
@@ -296,14 +332,14 @@ export class PropsPanel {
       return;
     }
 
-    // Update live values (e.g. after undo/redo) without rebuilding the DOM.
+    // Update live values (e.g. after undo/redo or Product update) without rebuilding the DOM.
     for (const spec of specs) {
       const input = this.inputs.get(spec.key);
       if (!input || document.activeElement === input) continue;
       if (spec.kind === "bool") {
-        input.checked = Boolean(entity.props[spec.key]);
+        input.checked = Boolean(effective.props[spec.key]);
       } else {
-        const nextVal = displayValueForSpec(entity, spec);
+        const nextVal = displayValueForSpec(effective.props, spec);
         if (input.value !== nextVal) {
           input.value = nextVal;
         }

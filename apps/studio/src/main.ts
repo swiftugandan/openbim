@@ -1,4 +1,5 @@
 import initWasm, { Model } from "bim-wasm";
+import { CatalogPanel } from "./panels/catalogPanel";
 import { HistoryPanel } from "./panels/historyPanel";
 import { IssuesPanel } from "./panels/issuesPanel";
 import { PropsPanel } from "./panels/propsPanel";
@@ -44,6 +45,7 @@ async function bootstrap(): Promise<void> {
 
   const toolbar = new ToolbarPanel(store);
   const propsPanel = new PropsPanel(store);
+  const catalogPanel = new CatalogPanel(store);
   const issuesPanel = new IssuesPanel(store);
   const validatePanel = new ValidatePanel(store);
   const historyPanel = new HistoryPanel(store);
@@ -154,6 +156,7 @@ async function bootstrap(): Promise<void> {
   inspector.setAttribute("aria-label", "Inspector");
   inspector.append(
     propsPanel.element,
+    catalogPanel.element,
     issuesPanel.element,
     validatePanel.element,
     historyPanel.element,
@@ -203,6 +206,7 @@ async function bootstrap(): Promise<void> {
 
     toolbar.sync();
     propsPanel.sync();
+    catalogPanel.sync();
     issuesPanel.sync();
     validatePanel.sync();
     historyPanel.sync();
