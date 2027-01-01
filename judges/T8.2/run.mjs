@@ -4,7 +4,7 @@
 // Expected values: pen widths per spec/cli.md, ISO 128-20 dash (12 d / 3 d, d = 0.18 mm), and the
 // sheet->canvas scale measured from the drawing's own extent (no assumption about the initial fit).
 import fs from "node:fs";
-import { oracle, CHROME, ROOT } from "../lib/oracle.mjs";
+import { oracle, CHROME, CHROME_ARGS, ROOT } from "../lib/oracle.mjs";
 import { serve, deadline, importMap } from "./serve.mjs";
 import { decodePng } from "./png.mjs";
 
@@ -109,7 +109,7 @@ function measure(img, label, { full = true } = {}) {
 const { chromium } = await oracle("playwright-core");
 const PAGE = fs.readFileSync(new URL("./page.html", import.meta.url), "utf8").replace("__IMPORTMAP__", importMap(ROOT));
 const srv = await serve(ROOT, { overrides: { "/judges/T8.2/page.html": { type: "text/html; charset=utf-8", body: PAGE } } });
-const browser = await chromium.launch({ executablePath: CHROME, headless: true });
+const browser = await chromium.launch({ executablePath: CHROME, headless: true, args: [...CHROME_ARGS] });
 const errors = [];
 async function openPage(dpr) {
   const ctx = await browser.newContext({ viewport: { width: 1100, height: 2000 }, deviceScaleFactor: dpr });

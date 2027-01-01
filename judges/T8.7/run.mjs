@@ -8,7 +8,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { oracle, CHROME, ROOT } from "../lib/oracle.mjs";
+import { oracle, CHROME, CHROME_ARGS, ROOT } from "../lib/oracle.mjs";
 import { serve, deadline } from "./serve.mjs";
 import { JudgeFail, fail, check, tid, sleep, until, ready, park, shot, diff, reveal } from "./studio.mjs";
 import { cli } from "./peer.mjs";
@@ -66,7 +66,7 @@ const OPS4 = [{ op: "create", id: "ci2", kind: "ComponentInstance", props: { def
 
 const { chromium } = await oracle("playwright-core");
 const { AxeBuilder } = await oracle("@axe-core/playwright");
-const browser = await chromium.launch({ executablePath: CHROME, headless: true, args: ["--enable-unsafe-webgpu"] });
+const browser = await chromium.launch({ executablePath: CHROME, headless: true, args: ["--enable-unsafe-webgpu", ...CHROME_ARGS] });
 const errors = [];
 let srv = null;
 let code = 0;

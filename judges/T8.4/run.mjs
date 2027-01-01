@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
-import { oracle, CHROME, ROOT } from "../lib/oracle.mjs";
+import { oracle, CHROME, CHROME_ARGS, ROOT } from "../lib/oracle.mjs";
 import { serve, deadline } from "./serve.mjs";
 import {
   JudgeFail, fail, check, tid, sleep, shot, diff, segDist, centralPixel, until, ready, reveal, park,
@@ -83,7 +83,7 @@ const leafState = (page) => page.locator(tid("presence")).first().evaluate((el) 
 const { chromium } = await oracle("playwright-core");
 const { AxeBuilder } = await oracle("@axe-core/playwright");
 const srv = await serve(path.join(ROOT, "apps/studio/dist"), { spa: true });
-const browser = await chromium.launch({ executablePath: CHROME, headless: true, args: ["--enable-unsafe-webgpu"] });
+const browser = await chromium.launch({ executablePath: CHROME, headless: true, args: ["--enable-unsafe-webgpu", ...CHROME_ARGS] });
 const errors = [];
 async function openStudio(query, label) {
   const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 });

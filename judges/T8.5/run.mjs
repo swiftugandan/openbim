@@ -9,7 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { oracle, CHROME, ROOT } from "../lib/oracle.mjs";
+import { oracle, CHROME, CHROME_ARGS, ROOT } from "../lib/oracle.mjs";
 import { serve, deadline } from "./serve.mjs";
 import { JudgeFail, fail, check, tid, sleep, shot, diff, until, ready, reveal, park, clickIn } from "./studio.mjs";
 
@@ -124,7 +124,7 @@ const near = (s, want, tol) => s !== null && Math.abs(parseFloat(s) - want) <= t
 const { chromium } = await oracle("playwright-core");
 const { AxeBuilder } = await oracle("@axe-core/playwright");
 const srv = await serve(path.join(ROOT, "apps/studio/dist"), { spa: true });
-const browser = await chromium.launch({ executablePath: CHROME, headless: true, args: ["--enable-unsafe-webgpu"] });
+const browser = await chromium.launch({ executablePath: CHROME, headless: true, args: ["--enable-unsafe-webgpu", ...CHROME_ARGS] });
 const errors = [];
 const sentences = [];
 

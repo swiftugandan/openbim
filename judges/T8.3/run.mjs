@@ -2,7 +2,7 @@
 // app (apps/studio/dist) served from http://localhost. Interacts only through the spec/web.md test
 // hooks, the mouse and the keyboard. Geometry is located by pixel diffs of the views themselves.
 import path from "node:path";
-import { oracle, CHROME, ROOT } from "../lib/oracle.mjs";
+import { oracle, CHROME, CHROME_ARGS, ROOT } from "../lib/oracle.mjs";
 import { serve, deadline } from "./serve.mjs";
 import {
   JudgeFail, check, tid, sleep, shot, diff, segDist, centralPixel, until, ready, reveal, park,
@@ -17,7 +17,7 @@ const num = (v) => (v === null ? NaN : parseFloat(v));
 const { chromium } = await oracle("playwright-core");
 const srv = await serve(path.join(ROOT, "apps/studio/dist"), { spa: true });
 const URL_ = `http://localhost:${srv.port}/`;
-const browser = await chromium.launch({ executablePath: CHROME, headless: true, args: ["--enable-unsafe-webgpu"] });
+const browser = await chromium.launch({ executablePath: CHROME, headless: true, args: ["--enable-unsafe-webgpu", ...CHROME_ARGS] });
 const errors = [];
 const watch = (page, label) => {
   page.on("console", (m) => { if (m.type() === "error") errors.push(`${label}: ${m.text()}`); });
