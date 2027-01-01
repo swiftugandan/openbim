@@ -25,7 +25,7 @@
 
 use tungstenite::protocol::WebSocket;
 
-use crate::codec::{put_ops, put_str, put_summary, put_u32, Reader};
+use crate::codec::{put_bytes, put_len, put_ops, put_str, put_summary, put_u32, put_u64, Reader};
 use crate::error::SyncError;
 use crate::log::Summary;
 use crate::net::{Deadlined, MAX_MESSAGE_BYTES};
@@ -34,21 +34,67 @@ use crate::op::StampedOp;
 /// First four bytes of every frame.
 pub const MAGIC: &[u8; 4] = b"BIMS";
 /// The protocol version a frame carries; a peer that reads another one refuses the frame.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 const TAG_HELLO: u8 = 1;
 const TAG_DELTA: u8 = 2;
 const TAG_PUSH: u8 = 3;
 const TAG_ACK: u8 = 4;
 const TAG_ERROR: u8 = 5;
+const TAG_OPS_BROADCAST: u8 = 6;
+const TAG_PRESENCE_UPDATE: u8 = 7;
+const TAG_CATALOG_MANIFEST: u8 = 8;
+const TAG_CATALOG_BLOB: u8 = 9;
+
+const MODE_ONE_SHOT: u8 = 0;
+const MODE_LIVE: u8 = 1;
+
+/// Fewest bytes an encoded [`PresenceEntry`] takes: peer(4) + empty label(4) + color_index(1).
+const MIN_PRESENCE_BYTES: usize = 4 + 4 + 1;
+/// Fewest bytes an encoded [`CatalogEntry`] takes: empty name(4) + hash(8) + size(8).
+const MIN_CATALOG_ENTRY_BYTES: usize = 4 + 8 + 8;
+
+/// Whether a connection is a one-shot CLI sync or a persistent Studio live session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionMode {
+    /// CLI `bim sync`: `Hello → Delta → Push → Ack → Close`.
+    OneShot,
+    /// Studio: persistent WebSocket with `OpsBroadcast`, ephemeral `PresenceUpdate`,
+    /// and `CatalogManifest`/`CatalogBlob` sync.
+    Live,
+}
+
+/// Ephemeral presence state for one connected live peer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresenceEntry {
+    /// The peer's CRDT peer id.
+    pub peer: u32,
+    /// Display label (e.g. `"alice"` or `"P1A"`).
+    pub label: String,
+    /// Palette index (0..6).
+    pub color_index: u8,
+}
+
+/// Metadata for one project catalogue file served from `<dir>/catalogs/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogEntry {
+    /// Catalogue name (e.g. `"acme"`).
+    pub name: String,
+    /// 64-bit content hash of the raw catalogue JSON bytes.
+    pub hash: u64,
+    /// Byte length of the raw catalogue JSON.
+    pub size: u64,
+}
 
 /// One protocol message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
-    /// Client to server: who I am and what I hold.
+    /// Client to server: who I am, session mode, and what I hold.
     Hello {
         /// The client's CRDT peer id.
         peer: u32,
+        /// Whether this connection is `OneShot` (CLI) or `Live` (Studio).
+        mode: SessionMode,
         /// What the client holds.
         summary: Summary,
     },
@@ -74,6 +120,29 @@ pub enum Message {
         /// Why.
         message: String,
     },
+    /// Server to live clients: newly merged edits pushed in real time (no polling).
+    OpsBroadcast {
+        /// Newly merged stamped ops.
+        ops: Vec<StampedOp>,
+    },
+    /// Bidirectional ephemeral presence (never written to `OpLog` or `doc.oplog`).
+    /// Client sends its own entry; server broadcasts all currently connected live peers.
+    PresenceUpdate {
+        /// Connected live peers.
+        peers: Vec<PresenceEntry>,
+    },
+    /// Server to live client: list of project catalogues available under `<dir>/catalogs/`.
+    CatalogManifest {
+        /// Available catalogue entries.
+        entries: Vec<CatalogEntry>,
+    },
+    /// Server to live client: raw JSON payload for one project catalogue.
+    CatalogBlob {
+        /// Catalogue name.
+        name: String,
+        /// Raw UTF-8 JSON bytes.
+        data: Vec<u8>,
+    },
 }
 
 /// The frame for `message`.
@@ -82,9 +151,13 @@ pub fn encode(message: &Message) -> Vec<u8> {
     out.extend_from_slice(MAGIC);
     put_u32(&mut out, PROTOCOL_VERSION);
     match message {
-        Message::Hello { peer, summary } => {
+        Message::Hello { peer, mode, summary } => {
             out.push(TAG_HELLO);
             put_u32(&mut out, *peer);
+            out.push(match mode {
+                SessionMode::OneShot => MODE_ONE_SHOT,
+                SessionMode::Live => MODE_LIVE,
+            });
             put_summary(&mut out, summary);
         }
         Message::Delta { summary, ops } => {
@@ -104,6 +177,33 @@ pub fn encode(message: &Message) -> Vec<u8> {
             out.push(TAG_ERROR);
             put_str(&mut out, message);
         }
+        Message::OpsBroadcast { ops } => {
+            out.push(TAG_OPS_BROADCAST);
+            put_ops(&mut out, ops);
+        }
+        Message::PresenceUpdate { peers } => {
+            out.push(TAG_PRESENCE_UPDATE);
+            put_len(&mut out, peers.len());
+            for p in peers {
+                put_u32(&mut out, p.peer);
+                put_str(&mut out, &p.label);
+                out.push(p.color_index);
+            }
+        }
+        Message::CatalogManifest { entries } => {
+            out.push(TAG_CATALOG_MANIFEST);
+            put_len(&mut out, entries.len());
+            for e in entries {
+                put_str(&mut out, &e.name);
+                put_u64(&mut out, e.hash);
+                put_u64(&mut out, e.size);
+            }
+        }
+        Message::CatalogBlob { name, data } => {
+            out.push(TAG_CATALOG_BLOB);
+            put_str(&mut out, name);
+            put_bytes(&mut out, data);
+        }
     }
     out
 }
@@ -120,11 +220,37 @@ pub fn decode(frame: &[u8]) -> Result<Message, String> {
         return Err(format!("unsupported protocol version {version} (this bim speaks {PROTOCOL_VERSION})"));
     }
     let message = match r.u8()? {
-        TAG_HELLO => Message::Hello { peer: r.u32()?, summary: r.summary()? },
+        TAG_HELLO => {
+            let peer = r.u32()?;
+            let mode = match r.u8()? {
+                MODE_ONE_SHOT => SessionMode::OneShot,
+                MODE_LIVE => SessionMode::Live,
+                other => return Err(format!("unknown session mode {other}")),
+            };
+            Message::Hello { peer, mode, summary: r.summary()? }
+        }
         TAG_DELTA => Message::Delta { summary: r.summary()?, ops: r.ops()? },
         TAG_PUSH => Message::Push { ops: r.ops()? },
         TAG_ACK => Message::Ack { ops: r.ops()? },
         TAG_ERROR => Message::Error { message: r.str()? },
+        TAG_OPS_BROADCAST => Message::OpsBroadcast { ops: r.ops()? },
+        TAG_PRESENCE_UPDATE => {
+            let n = r.count(MIN_PRESENCE_BYTES)?;
+            let mut peers = Vec::with_capacity(n);
+            for _ in 0..n {
+                peers.push(PresenceEntry { peer: r.u32()?, label: r.str()?, color_index: r.u8()? });
+            }
+            Message::PresenceUpdate { peers }
+        }
+        TAG_CATALOG_MANIFEST => {
+            let n = r.count(MIN_CATALOG_ENTRY_BYTES)?;
+            let mut entries = Vec::with_capacity(n);
+            for _ in 0..n {
+                entries.push(CatalogEntry { name: r.str()?, hash: r.u64()?, size: r.u64()? });
+            }
+            Message::CatalogManifest { entries }
+        }
+        TAG_CATALOG_BLOB => Message::CatalogBlob { name: r.str()?, data: r.bytes()? },
         other => return Err(format!("unknown message tag {other}")),
     };
     r.finish()?;
@@ -169,6 +295,44 @@ pub(crate) fn recv(ws: &mut Socket) -> Result<Option<Message>, SyncError> {
     }
 }
 
+/// Result of a short-timeout poll read on a `Live` WebSocket.
+pub(crate) enum PollRecv {
+    Message(Message),
+    Timeout,
+    Closed,
+}
+
+/// Like [`recv`], but treats socket `TimedOut`/`WouldBlock` as [`PollRecv::Timeout`] so a `Live`
+/// connection thread can interleave inbound reads with outbound broadcasts.
+pub(crate) fn recv_poll(ws: &mut Socket) -> Result<PollRecv, SyncError> {
+    loop {
+        match ws.read() {
+            Ok(tungstenite::Message::Binary(frame)) => {
+                return decode(&frame)
+                    .map(PollRecv::Message)
+                    .map_err(|why| SyncError::Protocol(format!("bad frame: {why}")));
+            }
+            Ok(tungstenite::Message::Text(_)) => {
+                return Err(SyncError::Protocol("bad frame: text frames are not part of the protocol".to_string()));
+            }
+            Ok(tungstenite::Message::Ping(_) | tungstenite::Message::Pong(_) | tungstenite::Message::Frame(_)) => {}
+            Ok(tungstenite::Message::Close(_)) => {
+                let _ = ws.flush();
+                return Ok(PollRecv::Closed);
+            }
+            Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
+                return Ok(PollRecv::Closed);
+            }
+            Err(tungstenite::Error::Io(ref io))
+                if io.kind() == std::io::ErrorKind::TimedOut || io.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                return Ok(PollRecv::Timeout);
+            }
+            Err(e) => return Err(net_error(e)),
+        }
+    }
+}
+
 pub(crate) fn net_error(e: tungstenite::Error) -> SyncError {
     SyncError::Net(match e {
         tungstenite::Error::Io(io) => io.to_string(),
@@ -198,15 +362,29 @@ mod tests {
             digests: BTreeMap::from([(0, 0xdead_beef), (7, u64::MAX), (u32::MAX, 0)]),
         };
         vec![
-            Message::Hello { peer: 42, summary: Summary::default() },
-            Message::Hello { peer: 0, summary: summary.clone() },
+            Message::Hello { peer: 42, mode: SessionMode::OneShot, summary: Summary::default() },
+            Message::Hello { peer: 0, mode: SessionMode::Live, summary: summary.clone() },
             Message::Delta { summary: summary.clone(), ops: vec![] },
             Message::Delta { summary, ops: ops.clone() },
             Message::Push { ops: vec![] },
             Message::Push { ops: ops.clone() },
-            Message::Ack { ops },
+            Message::Ack { ops: ops.clone() },
             Message::Error { message: "ünï \"cödé\"".to_string() },
             Message::Error { message: String::new() },
+            Message::OpsBroadcast { ops: vec![] },
+            Message::OpsBroadcast { ops },
+            Message::PresenceUpdate { peers: vec![] },
+            Message::PresenceUpdate {
+                peers: vec![
+                    PresenceEntry { peer: 1, label: "alice".to_string(), color_index: 2 },
+                    PresenceEntry { peer: 99, label: "bob".to_string(), color_index: 5 },
+                ],
+            },
+            Message::CatalogManifest { entries: vec![] },
+            Message::CatalogManifest {
+                entries: vec![CatalogEntry { name: "acme".to_string(), hash: 0x1234_5678_9abc_def0, size: 42 }],
+            },
+            Message::CatalogBlob { name: "acme".to_string(), data: b"{\"catalog\":\"acme\"}".to_vec() },
         ]
     }
 
@@ -267,8 +445,11 @@ mod tests {
         assert!(decode(b"").unwrap_err().contains("too short"));
         assert!(decode(b"GET / HTTP/1.1").unwrap_err().contains("bad magic"));
         let mut future = encode(&Message::Push { ops: vec![] });
-        future[4..8].copy_from_slice(&2u32.to_le_bytes());
-        assert!(decode(&future).unwrap_err().contains("unsupported protocol version 2"));
+        future[4..8].copy_from_slice(&3u32.to_le_bytes());
+        assert!(decode(&future).unwrap_err().contains("unsupported protocol version 3"));
+        let mut legacy = encode(&Message::Push { ops: vec![] });
+        legacy[4..8].copy_from_slice(&1u32.to_le_bytes());
+        assert!(decode(&legacy).unwrap_err().contains("unsupported protocol version 1"));
         let mut unknown = encode(&Message::Push { ops: vec![] });
         unknown[8] = 99;
         assert!(decode(&unknown).unwrap_err().contains("unknown message tag 99"));
@@ -280,9 +461,9 @@ mod tests {
             vv: VersionVector::from([(1, 1), (2, 2)]),
             digests: BTreeMap::from([(1, 11), (2, 22)]),
         };
-        let mut frame = encode(&Message::Hello { peer: 1, summary });
-        // Entries start after magic, version, tag, peer and the count.
-        let first = 4 + 4 + 1 + 4 + 4;
+        let mut frame = encode(&Message::Hello { peer: 1, mode: SessionMode::OneShot, summary });
+        // Entries start after magic, version, tag, peer, mode and the count.
+        let first = 4 + 4 + 1 + 4 + 1 + 4;
         let entry = 4 + 8 + 8;
         let second = first + entry;
         let a: Vec<u8> = frame[first..second].to_vec();
@@ -296,7 +477,9 @@ mod tests {
         assert!(decode(&frame).unwrap_err().contains("ascending"));
         // A counter of 0 is not a counter anyone holds.
         let zero = Summary { vv: VersionVector::from([(1, 0)]), digests: BTreeMap::from([(1, 0)]) };
-        assert!(decode(&encode(&Message::Hello { peer: 1, summary: zero })).unwrap_err().contains("out-of-range"));
+        assert!(decode(&encode(&Message::Hello { peer: 1, mode: SessionMode::OneShot, summary: zero }))
+            .unwrap_err()
+            .contains("out-of-range"));
     }
 
     #[test]

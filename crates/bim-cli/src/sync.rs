@@ -392,6 +392,36 @@ impl Backend for DirBackend {
     fn merge(&mut self, ops: Vec<StampedOp>) -> Result<OpLog, String> {
         Local::load(&self.dir).and_then(|local| local.persist(ops)).map_err(|e| e.to_string())
     }
+
+    fn catalogs(&mut self) -> Result<Vec<(String, Vec<u8>)>, String> {
+        let root = self.dir.join("catalogs");
+        let entries = match fs::read_dir(&root) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(format!("{}: {e}", root.display())),
+        };
+        let mut out = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("{}: {e}", root.display()))?;
+            let path = entry.path();
+            if path.is_dir() {
+                let cat_json = path.join("catalog.json");
+                if cat_json.is_file() {
+                    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                        let data = fs::read(&cat_json).map_err(|e| format!("{}: {e}", cat_json.display()))?;
+                        out.push((name.to_string(), data));
+                    }
+                }
+            } else if path.extension().and_then(|s| s.to_str()) == Some("json") {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    let data = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                    out.push((stem.to_string(), data));
+                }
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
 }
 
 /// `bim sync serve <dir> --port <p>`: serves the project until killed. Prints `listening <port>`

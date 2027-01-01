@@ -47,7 +47,7 @@ pub use error::SyncError;
 pub use log::{materialize_ops, same_state, same_value, vv_max, Materialized, OpLog, Summary, VersionVector};
 pub use net::{parse_ws_url, Limits};
 pub use op::{Stamp, StampedOp, SyncOp, SyncValue, MAX_COUNTER, MAX_VALUE_DEPTH};
-pub use proto::{Message, PROTOCOL_VERSION};
+pub use proto::{CatalogEntry, Message, PresenceEntry, SessionMode, PROTOCOL_VERSION};
 
 /// A random, nonzero peer id. Mixes the operating system's per-process random keys (the ones
 /// `HashMap` is seeded with) with the clock and the process id, so projects initialised in quick
