@@ -723,7 +723,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
 
 ## M17 Pro 2D drawings and ISO 19650 sheets
 
-- [ ] T17.1: Elevation/section `Opening` HLR occlusion, material/earth hatches, `Level.name` datums & `SectionMarker`
+- [x] T17.1: Elevation/section `Opening` HLR occlusion, material/earth hatches, `Level.name` datums & `SectionMarker`
   - Files: crates/bim-model/src/drawing/mod.rs, crates/bim-model/src/drawing/symbology.rs, crates/bim-model/src/drawing/svg.rs, crates/bim-draw/src/pdf.rs, crates/bim-draw/src/dxf.rs, judges/T2.6.sh, judges/T2.8.sh, judges/T11.1.sh, judges/T17.1.sh
   - Opens: T15.1, T15.2
   - Needs: .oracles/py/bin/python
