@@ -24,7 +24,10 @@ use crate::dxf::{
     DASHED,
 };
 use crate::paper::{dim_marks, num, TEXT};
-use crate::pdf::{build_pdf, pdf_string, text_width, write_pdf_arc, write_pdf_circle, write_pdf_text, PT};
+use crate::pdf::{
+    build_multipage_pdf, is_white_fill, layer_color_setup, write_pdf_arc, write_pdf_circle,
+    write_pdf_circle_filled, PdfFontContext, PdfLink, PdfPageSpec, PT,
+};
 use crate::{
     draw, format_length, hatch_lines, inside, project_display_units, view_bounds, Drawing, Layer, Shape,
     SymbolPrim, TextAnchor, View, ViewError, P2,
@@ -349,6 +352,16 @@ pub struct ClippedSymbol {
     pub prim_range: (usize, usize),
 }
 
+/// Hyperlinkable callout bubble extracted from a `SectionMarker` or `DetailMarker`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CalloutLink {
+    pub entity: String,
+    /// Target sheet identifier from the marker's `sheet_ref` property.
+    pub sheet_ref: String,
+    /// Clipped bubble bounding rectangle `[x0, y0, x1, y1]` in sheet mm (y up).
+    pub rect: [f64; 4],
+}
+
 /// Viewport geometry transformed to sheet mm (y up) and strictly clipped to its frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComposedViewport {
@@ -360,6 +373,10 @@ pub struct ComposedViewport {
     pub y: f64,
     pub w: f64,
     pub h: f64,
+    /// Exact vector clip rectangle `[x, y, w, h]` in sheet mm (y up) for `detail:` viewports.
+    pub crop_rect: Option<[f64; 4]>,
+    /// Internal clickable callout bubbles targeting another sheet via `sheet_ref`.
+    pub callout_links: Vec<CalloutLink>,
     pub cut_regions: Vec<(String, Vec<Vec<P2>>)>,
     pub hatches: Vec<HatchRegion>,
     pub hatch_lines: Vec<(String, Vec<[P2; 2]>)>,
@@ -958,6 +975,16 @@ fn compose_single_spec(
         let mut symbol_prims: Vec<ClippedPrim> = Vec::new();
         let mut annotation_prims: Vec<ClippedPrim> = Vec::new();
         let mut dxf_symbols: Vec<ClippedSymbol> = Vec::new();
+        let mut callout_links: Vec<CalloutLink> = Vec::new();
+        let crop_rect = view.crop.map(|[cx, cy, cw, ch]| {
+            let p0 = to_sheet([cx, cy]);
+            let p1 = to_sheet([cx + cw, cy + ch]);
+            let x0 = p0[0].min(p1[0]).max(rect.x0);
+            let y0 = p0[1].min(p1[1]).max(rect.y0);
+            let x1 = p0[0].max(p1[0]).min(rect.x1);
+            let y1 = p0[1].max(p1[1]).min(rect.y1);
+            [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)]
+        });
         // Drafted at exact resolved scale, so text_scale is 1.0 exactly!
         let text_scale = 1.0;
 
@@ -1099,7 +1126,35 @@ fn compose_single_spec(
                     };
                     let start = target.len();
                     push_clipped_shape(target, &it.entity, shape, &to_sheet, mm_per_m, text_scale, rect);
-                    if let Shape::Symbol { symbol_type, origin, rotation, .. } = shape {
+                    if let Shape::Symbol { symbol_type, origin, rotation, primitives } = shape {
+                        if symbol_type == "section_marker" || symbol_type == "detail_marker" {
+                            let sheet_ref = by_name.get(&it.entity).and_then(|e| match e.props.get("sheet_ref") {
+                                Some(Value::Text(s)) => {
+                                    let t = s.trim();
+                                    (!t.is_empty()).then_some(t)
+                                }
+                                _ => None,
+                            });
+                            if let Some(sr_text) = sheet_ref {
+                                for sp in primitives {
+                                    if let SymbolPrim::Circle { center, radius, .. } = sp {
+                                        let sc = to_sheet(*center);
+                                        let sr = radius.abs() * mm_per_m;
+                                        let x0 = (sc[0] - sr).max(rect.x0);
+                                        let y0 = (sc[1] - sr).max(rect.y0);
+                                        let x1 = (sc[0] + sr).min(rect.x1);
+                                        let y1 = (sc[1] + sr).min(rect.y1);
+                                        if x1 - x0 > 0.2 && y1 - y0 > 0.2 {
+                                            callout_links.push(CalloutLink {
+                                                entity: it.entity.clone(),
+                                                sheet_ref: sr_text.to_string(),
+                                                rect: [x0, y0, x1, y1],
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if target.len() > start {
                             dxf_symbols.push(ClippedSymbol {
                                 symbol_type: symbol_type.clone(),
@@ -1131,6 +1186,8 @@ fn compose_single_spec(
             y: vp.y,
             w: vp.w,
             h: vp.h,
+            crop_rect,
+            callout_links,
             cut_regions,
             hatches,
             hatch_lines,
@@ -3779,85 +3836,106 @@ fn escape_xml(s: &str) -> String {
 
 // ------------------------------------------------------------------ PDF output
 
-/// Renders `sheet` as a single-page PDF 1.7 document whose MediaBox equals the sheet size in
-/// points (`1 mm = 72/25.4 pt`), with layer OCGs, clipped viewports, paper-mm line widths, and
-/// extractable title block text.
-/// Renders a 1-to-N [`SheetSet`] as PDF 1.7 (reusing `pdf.rs` for 1 sheet; emitting a valid
-/// multi-page PDF 1.7 for N > 1 sheets without modifying `pdf.rs`).
+/// Renders a 1-to-N [`SheetSet`] as a unified PDF 1.7 document using the built-in compact
+/// technical TTF, outline bookmarks per sheet, internal clickable `/Link` annotations from
+/// `SectionMarker`/`DetailMarker` callout bubbles to target sheets, and vector-clipped viewports.
 pub fn to_pdf_set(set: &SheetSet) -> Vec<u8> {
-    if set.sheets.len() == 1 {
-        return to_pdf(&set.sheets[0]);
-    }
-    let streams: Vec<(f64, f64, String)> = set
-        .sheets
-        .iter()
-        .map(|s| (s.width, s.height, sheet_pdf_content(s)))
-        .collect();
-    build_multipage_pdf(&streams)
+    to_pdf_set_with_fonts(set, &[])
 }
 
-fn build_multipage_pdf(pages: &[(f64, f64, String)]) -> Vec<u8> {
-    let n = pages.len();
-    // Object numbering: 1=Catalog, 2=Pages, 3=Font, 4=OCProperties/layers, then per page (Page, Stream).
-    let mut objs: Vec<Vec<u8>> = Vec::with_capacity(3 + 2 * n);
-    let kids: String = (0..n).map(|i| format!("{} 0 R", 4 + 2 * i)).collect::<Vec<_>>().join(" ");
-    objs.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
-    objs.push(format!("<< /Type /Pages /Kids [ {kids} ] /Count {n} >>").into_bytes());
-    objs.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec());
-    for (i, (w, h, content)) in pages.iter().enumerate() {
-        let page_obj = format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>",
-            num(*w * PT),
-            num(*h * PT),
-            5 + 2 * i
-        );
-        let stream_obj = format!(
-            "<< /Length {} >>\nstream\n{}\nendstream",
-            content.len(),
-            content
-        );
-        objs.push(page_obj.into_bytes());
-        objs.push(stream_obj.into_bytes());
+/// Renders a 1-to-N [`SheetSet`] as PDF 1.7 with optional external font fallback buffers.
+pub fn to_pdf_set_with_fonts(set: &SheetSet, extra_fonts: &[&[u8]]) -> Vec<u8> {
+    let mut sheet_index: HashMap<String, usize> = HashMap::new();
+    for (idx, s) in set.sheets.iter().enumerate() {
+        sheet_index.entry(s.name.trim().to_ascii_lowercase()).or_insert(idx);
+        if let Some((_, num_val)) = s.title.iter().find(|(k, _)| k.eq_ignore_ascii_case("number")) {
+            let trimmed = num_val.trim();
+            if !trimmed.is_empty() {
+                sheet_index.entry(trimmed.to_ascii_lowercase()).or_insert(idx);
+            }
+        }
     }
-    let mut pdf = Vec::new();
-    pdf.extend_from_slice(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n");
-    let mut offsets = Vec::with_capacity(objs.len() + 1);
-    offsets.push(0usize);
-    for (i, obj) in objs.iter().enumerate() {
-        offsets.push(pdf.len());
-        pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
-        pdf.extend_from_slice(obj);
-        pdf.extend_from_slice(b"\nendobj\n");
+
+    let mut fonts = PdfFontContext::new(extra_fonts);
+    let mut pages = Vec::with_capacity(set.sheets.len());
+    for sheet in &set.sheets {
+        let content = sheet_pdf_content(sheet, &mut fonts);
+        let bookmark = Some(sheet_bookmark_title(sheet));
+        let mut links = Vec::new();
+        for vp in &sheet.viewports {
+            for cl in &vp.callout_links {
+                if let Some(&target_page) = sheet_index.get(&cl.sheet_ref.trim().to_ascii_lowercase()) {
+                    links.push(PdfLink {
+                        rect: [cl.rect[0] * PT, cl.rect[1] * PT, cl.rect[2] * PT, cl.rect[3] * PT],
+                        target_page,
+                    });
+                }
+            }
+        }
+        pages.push(PdfPageSpec {
+            width_mm: sheet.width,
+            height_mm: sheet.height,
+            bookmark,
+            content,
+            links,
+        });
     }
-    let xref_pos = pdf.len();
-    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
-    for off in &offsets[1..] {
-        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
-    }
-    pdf.extend_from_slice(
-        format!(
-            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
-            objs.len() + 1
-        )
-        .as_bytes(),
-    );
-    pdf
+    build_multipage_pdf(&pages, fonts.finish_fonts())
 }
 
+/// Renders `sheet` as a single-page PDF 1.7 document whose MediaBox equals the sheet size in
+/// points (`1 mm = 72/25.4 pt`), with layer OCGs, clipped viewports, paper-mm line widths,
+/// outline bookmark, and exact Unicode CIDFontType2 text.
 pub fn to_pdf(sheet: &Sheet) -> Vec<u8> {
-    build_pdf(sheet.width, sheet.height, &sheet_pdf_content(sheet))
+    to_pdf_with_fonts(sheet, &[])
 }
 
-fn sheet_pdf_content(sheet: &Sheet) -> String {
+/// Renders a single [`Sheet`] as PDF 1.7 with optional external font fallback buffers.
+pub fn to_pdf_with_fonts(sheet: &Sheet, extra_fonts: &[&[u8]]) -> Vec<u8> {
+    let mut fonts = PdfFontContext::new(extra_fonts);
+    let page = PdfPageSpec {
+        width_mm: sheet.width,
+        height_mm: sheet.height,
+        bookmark: Some(sheet_bookmark_title(sheet)),
+        content: sheet_pdf_content(sheet, &mut fonts),
+        links: Vec::new(),
+    };
+    build_multipage_pdf(&[page], fonts.finish_fonts())
+}
+
+fn sheet_bookmark_title(sheet: &Sheet) -> String {
+    let number = sheet
+        .title
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("number"))
+        .map(|(_, v)| v.trim())
+        .filter(|v| !v.is_empty());
+    let drawing = sheet
+        .title
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("drawing"))
+        .map(|(_, v)| v.trim())
+        .filter(|v| !v.is_empty());
+    match (number, drawing) {
+        (Some(n), Some(d)) => format!("{n} {d}"),
+        (Some(n), None) => n.to_string(),
+        (None, Some(d)) => format!("{} {d}", sheet.name),
+        (None, None) => sheet.name.clone(),
+    }
+}
+
+fn sheet_pdf_content(sheet: &Sheet, fonts: &mut PdfFontContext<'_>) -> String {
     let mut c = String::new();
     for vp in &sheet.viewports {
+        let bar_h = title_bar_height(vp.h);
+        let [cx, cy, cw, ch] = vp.crop_rect.unwrap_or([vp.x, vp.y + bar_h, vp.w, (vp.h - bar_h).max(0.0)]);
         let _ = writeln!(
             c,
             "q\n{} {} {} {} re W n",
-            num(vp.x * PT),
-            num(vp.y * PT),
-            num(vp.w * PT),
-            num(vp.h * PT),
+            num(cx * PT),
+            num(cy * PT),
+            num(cw * PT),
+            num(ch * PT),
         );
         for layer in Layer::ALL {
             let mut body = String::new();
@@ -3900,29 +3978,15 @@ fn sheet_pdf_content(sheet: &Sheet) -> String {
                     for dim in &vp.dimensions {
                         pdf_segs(&mut body, &dim.segments);
                         if let Some(at) = dim.text_at {
-                            let size = TEXT * PT;
-                            if dim.text_rotation.abs() > 1e-6 {
-                                let (sa, ca) = dim.text_rotation.sin_cos();
-                                let half = text_width(&dim.text) * size * 0.5;
-                                let tx = at[0] * PT - ca * half;
-                                let ty = at[1] * PT - sa * half;
-                                let _ = writeln!(
-                                    body,
-                                    "BT /F1 {} Tf {} {} {} {} {} {} Tm ({}) Tj ET",
-                                    num(size),
-                                    num(ca),
-                                    num(sa),
-                                    num(-sa),
-                                    num(ca),
-                                    num(tx),
-                                    num(ty),
-                                    pdf_string(&dim.text)
-                                );
-                            } else {
-                                let x = at[0] * PT - text_width(&dim.text) * size / 2.0;
-                                let y = at[1] * PT;
-                                let _ = writeln!(body, "BT /F1 {} Tf {} {} Td ({}) Tj ET", num(size), num(x), num(y), pdf_string(&dim.text));
-                            }
+                            fonts.write_text(
+                                &mut body,
+                                [at[0] * PT, at[1] * PT],
+                                &dim.text,
+                                TEXT * PT,
+                                TextAnchor::Center,
+                                dim.text_rotation,
+                                true,
+                            );
                         }
                     }
                 }
@@ -3933,12 +3997,13 @@ fn sheet_pdf_content(sheet: &Sheet) -> String {
                         Layer::Annotation => &vp.annotation_prims,
                         _ => unreachable!(),
                     };
-                    write_sheet_pdf_prims(&mut body, prims, layer);
+                    write_sheet_pdf_prims(&mut body, fonts, prims, layer);
                 }
             }
             if !body.is_empty() {
                 let _ = writeln!(c, "/OC /{} BDC", layer.name());
-                let _ = writeln!(c, "q 0 G 0 g 1 J 1 j {} w", num(layer.width() * PT));
+                let color_setup = layer_color_setup(layer);
+                let _ = writeln!(c, "q {color_setup} 1 J 1 j {} w", num(layer.width() * PT));
                 if layer.dashed() {
                     let d = layer.width();
                     let _ = writeln!(c, "[{} {}] 0 d", num(12.0 * d * PT), num(3.0 * d * PT));
@@ -3970,43 +4035,43 @@ fn sheet_pdf_content(sheet: &Sheet) -> String {
         let _ = writeln!(c, "{} {} {} {} re S", num(vp.x * PT), num(vp.y * PT), num(vp.w * PT), num(vp.h * PT));
         let ch = viewport_chrome(vp, &sheet.display_units);
         pdf_segs(&mut c, &[ch.divider]);
-        let _ = writeln!(
-            c,
-            "BT /F1 {} Tf {} {} Td ({}) Tj ET",
-            num(ch.title_fs * PT),
-            num(ch.title_pos[0] * PT),
-            num(ch.title_pos[1] * PT),
-            pdf_string(&ch.title_text),
+        fonts.write_text(
+            &mut c,
+            [ch.title_pos[0] * PT, ch.title_pos[1] * PT],
+            &ch.title_text,
+            ch.title_fs * PT,
+            TextAnchor::Left,
+            0.0,
+            false,
         );
-        let _ = writeln!(
-            c,
-            "BT /F1 {} Tf {} {} Td ({}) Tj ET",
-            num(ch.scale_fs * PT),
-            num(ch.scale_pos[0] * PT),
-            num(ch.scale_pos[1] * PT),
-            pdf_string(&ch.scale_text),
+        fonts.write_text(
+            &mut c,
+            [ch.scale_pos[0] * PT, ch.scale_pos[1] * PT],
+            &ch.scale_text,
+            ch.scale_fs * PT,
+            TextAnchor::Left,
+            0.0,
+            false,
         );
         for ([bx, by, bw, bh], filled) in &ch.bar_rects {
             let op = if *filled { "B" } else { "S" };
             let _ = writeln!(c, "{} {} {} {} re {op}", num(*bx * PT), num(*by * PT), num(*bw * PT), num(*bh * PT));
         }
         for (i, (p, fs, txt)) in ch.bar_labels.iter().enumerate() {
-            let sz = *fs * PT;
-            let tw = text_width(txt) * sz;
-            let x = match i {
-                0 => p[0] * PT,
-                1 => p[0] * PT - tw * 0.5,
-                _ => p[0] * PT - tw,
+            let anchor = match i {
+                0 => TextAnchor::Left,
+                1 => TextAnchor::Center,
+                _ => TextAnchor::Right,
             };
-            let _ = writeln!(c, "BT /F1 {} Tf {} {} Td ({}) Tj ET", num(sz), num(x), num(p[1] * PT), pdf_string(txt));
+            fonts.write_text(&mut c, [p[0] * PT, p[1] * PT], txt, *fs * PT, anchor, 0.0, false);
         }
     }
     pdf_segs(&mut c, &tl.lines);
     for (p, fs, txt) in &tl.labels {
-        let _ = writeln!(c, "BT /F1 {} Tf {} {} Td ({}) Tj ET", num(*fs * PT), num(p[0] * PT), num(p[1] * PT), pdf_string(txt));
+        fonts.write_text(&mut c, [p[0] * PT, p[1] * PT], txt, *fs * PT, TextAnchor::Left, 0.0, false);
     }
     for (p, fs, txt) in &tl.values {
-        let _ = writeln!(c, "BT /F1 {} Tf {} {} Td ({}) Tj ET", num(*fs * PT), num(p[0] * PT), num(p[1] * PT), pdf_string(txt));
+        fonts.write_text(&mut c, [p[0] * PT, p[1] * PT], txt, *fs * PT, TextAnchor::Left, 0.0, false);
     }
     for tbl in &sheet.tables {
         let lay = build_table_layout(tbl);
@@ -4024,33 +4089,24 @@ fn sheet_pdf_content(sheet: &Sheet) -> String {
         }
         pdf_segs(&mut c, &lay.lines);
         let (tp, tfs, ttxt) = &lay.title;
-        let _ = writeln!(
-            c,
-            "BT /F1 {} Tf {} {} Td ({}) Tj ET",
-            num(*tfs * PT),
-            num(tp[0] * PT),
-            num(tp[1] * PT),
-            pdf_string(ttxt),
-        );
+        fonts.write_text(&mut c, [tp[0] * PT, tp[1] * PT], ttxt, *tfs * PT, TextAnchor::Left, 0.0, false);
         for cell in &lay.cells {
             if cell.text.is_empty() {
                 continue;
             }
-            let sz = cell.fs * PT;
-            let x = if cell.align_right {
-                (cell.x + cell.w - pad) * PT - text_width(&cell.text) * sz
+            let (x, anchor) = if cell.align_right {
+                ((cell.x + cell.w - pad) * PT, TextAnchor::Right)
             } else {
-                (cell.x + pad) * PT
+                ((cell.x + pad) * PT, TextAnchor::Left)
             };
             let y = (cell.y + (cell.h - cell.fs) * 0.35) * PT;
-            let _ = writeln!(c, "BT /F1 {} Tf {} {} Td ({}) Tj ET", num(sz), num(x), num(y), pdf_string(&cell.text));
+            fonts.write_text(&mut c, [x, y], &cell.text, cell.fs * PT, anchor, 0.0, false);
         }
     }
     c.push_str("Q\nEMC\n");
 
     if let Some(na) = north_arrow(sheet) {
         let _ = writeln!(c, "/OC /SYMBOL BDC\nq 0 G 0 g 1 J 1 j {} w", num(Layer::Symbol.width() * PT));
-        // Approximate circle with 48 segments.
         const N_SEG: usize = 48;
         for i in 0..N_SEG {
             let a = (i as f64 / N_SEG as f64) * std::f64::consts::TAU;
@@ -4060,27 +4116,31 @@ fn sheet_pdf_content(sheet: &Sheet) -> String {
         }
         c.push_str("h S\n");
         pdf_segs(&mut c, &[na.axis]);
-        // Filled left half of arrow.
         for (i, p) in na.arrow_left.iter().enumerate() {
             let _ = writeln!(c, "{} {} {}", num(p[0] * PT), num(p[1] * PT), if i == 0 { "m" } else { "l" });
         }
         c.push_str("h B\n");
-        // Stroked right half of arrow.
         for (i, p) in na.arrow_right.iter().enumerate() {
             let _ = writeln!(c, "{} {} {}", num(p[0] * PT), num(p[1] * PT), if i == 0 { "m" } else { "l" });
         }
         c.push_str("h S\n");
         let sz = na.label_fs * PT;
-        let x = na.label_pos[0] * PT - text_width("N") * sz * 0.5;
-        let y = na.label_pos[1] * PT - sz * 0.35;
-        let _ = writeln!(c, "BT /F1 {} Tf {} {} Td (N) Tj ET", num(sz), num(x), num(y));
+        fonts.write_text(
+            &mut c,
+            [na.label_pos[0] * PT, na.label_pos[1] * PT - sz * 0.35],
+            "N",
+            sz,
+            TextAnchor::Center,
+            0.0,
+            false,
+        );
         c.push_str("Q\nEMC\n");
     }
 
     c
 }
 
-fn write_sheet_pdf_prims(body: &mut String, prims: &[ClippedPrim], layer: Layer) {
+fn write_sheet_pdf_prims(body: &mut String, fonts: &mut PdfFontContext<'_>, prims: &[ClippedPrim], layer: Layer) {
     for p in prims {
         match p {
             ClippedPrim::Lines { segments, dashed, .. } => {
@@ -4096,8 +4156,12 @@ fn write_sheet_pdf_prims(body: &mut String, prims: &[ClippedPrim], layer: Layer)
             ClippedPrim::Arc { center, radius, start_angle, end_angle, dashed, .. } => {
                 write_pdf_arc(body, [center[0] * PT, center[1] * PT], radius.abs() * PT, *start_angle, *end_angle, *dashed, layer);
             }
-            ClippedPrim::Circle { center, radius, .. } => {
-                write_pdf_circle(body, [center[0] * PT, center[1] * PT], radius.abs() * PT, layer.dash_dot());
+            ClippedPrim::Circle { center, radius, fill, .. } => {
+                if is_white_fill(fill.as_deref()) {
+                    write_pdf_circle_filled(body, [center[0] * PT, center[1] * PT], radius.abs() * PT, layer.dash_dot(), 1.0);
+                } else {
+                    write_pdf_circle(body, [center[0] * PT, center[1] * PT], radius.abs() * PT, layer.dash_dot());
+                }
             }
             ClippedPrim::Polygon { pts, filled, .. } => {
                 if pts.len() < 3 {
@@ -4131,7 +4195,7 @@ fn write_sheet_pdf_prims(body: &mut String, prims: &[ClippedPrim], layer: Layer)
                 }
             }
             ClippedPrim::Text { at, text, height_mm, anchor, rotation, .. } => {
-                write_pdf_text(body, [at[0] * PT, at[1] * PT], text, *height_mm * PT, *anchor, *rotation);
+                fonts.write_text(body, [at[0] * PT, at[1] * PT], text, *height_mm * PT, *anchor, *rotation, true);
             }
         }
     }
@@ -4875,8 +4939,10 @@ mod tests {
         assert!(svg.contains("id=\"vp0-CUT\"") && svg.contains("id=\"vp1-PROJECTION\""));
         assert!(svg.contains("Test &lt;A&amp;B&gt;"));
         assert!(svg.contains("1:100") && svg.contains("1:50") && svg.contains("As Shown @ A3") && svg.contains("id=\"sheet-SYMBOL\""));
-        let pdf = String::from_utf8_lossy(&to_pdf(&sheet)).into_owned();
-        assert!(pdf.contains("/OC /CUT BDC") && pdf.contains("Test <A&B>") && pdf.contains("/OC /SYMBOL BDC"));
+        let pdf_bytes = to_pdf(&sheet);
+        let pdf = String::from_utf8_lossy(&pdf_bytes).into_owned();
+        let pdf_txt = crate::pdf::extract_pdf_unicode_text(&pdf_bytes);
+        assert!(pdf.contains("/OC /CUT BDC") && pdf_txt.contains("Test <A&B>") && pdf.contains("/OC /SYMBOL BDC"));
         let dxf = to_dxf(&sheet);
         assert!(dxf.contains("CONC_PRECAST") && dxf.contains("INSUL") && dxf.contains("Test <A&B>") && dxf.contains("1:100"));
     }
@@ -5029,8 +5095,10 @@ mod tests {
         assert!(svg.contains("id=\"vp0-GRID\"") && svg.contains("id=\"vp0-SYMBOL\"") && svg.contains("id=\"vp0-ANNOTATION\""));
         assert!(svg.contains("Living Room") && svg.contains("m²") && svg.contains("A"));
 
-        let pdf = String::from_utf8_lossy(&to_pdf(&sheet)).into_owned();
-        assert!(pdf.contains("/OC /GRID BDC") && pdf.contains("/OC /SYMBOL BDC") && pdf.contains("Living Room"));
+        let pdf_bytes = to_pdf(&sheet);
+        let pdf = String::from_utf8_lossy(&pdf_bytes).into_owned();
+        let pdf_txt = crate::pdf::extract_pdf_unicode_text(&pdf_bytes);
+        assert!(pdf.contains("/OC /GRID BDC") && pdf.contains("/OC /SYMBOL BDC") && pdf_txt.contains("Living Room"));
 
         let dxf = to_dxf(&sheet);
         assert!(dxf.contains("\nGRID\n") && dxf.contains("\nSYMBOL\n") && dxf.contains("\nARC\n") && dxf.contains("Living Room"));
@@ -5092,14 +5160,16 @@ mod tests {
         .unwrap();
         let elev_sheet = compose_sheet(&doc, &model, &elev_spec).unwrap();
         let elev_svg = to_svg(&elev_sheet);
-        let elev_pdf = String::from_utf8_lossy(&to_pdf(&elev_sheet)).into_owned();
+        let elev_pdf_bytes = to_pdf(&elev_sheet);
+        let elev_pdf = String::from_utf8_lossy(&elev_pdf_bytes).into_owned();
+        let elev_pdf_txt = crate::pdf::extract_pdf_unicode_text(&elev_pdf_bytes);
         let elev_dxf = to_dxf(&elev_sheet);
         assert!(!elev_svg.contains("id=\"sheet-SYMBOL\""), "elevation-only sheet must omit North arrow in SVG");
         assert!(!elev_pdf.contains("data-north-angle"), "unexpected north marker");
         assert!(!elev_dxf.contains("data-north-angle"), "unexpected north marker");
         for field in ["Oakridge", "PRJ-042", "Acme Homes", "South Elevation", "A201", "P02", "S2", "2027-01-02", "AL", "BK", "1:100 @ A3", "A3"] {
             assert!(elev_svg.contains(field), "SVG missing ISO 19650 field {field}");
-            assert!(elev_pdf.contains(field), "PDF missing ISO 19650 field {field}");
+            assert!(elev_pdf_txt.contains(field), "PDF missing ISO 19650 field {field}: {elev_pdf_txt}");
             assert!(elev_dxf.contains(field), "DXF missing ISO 19650 field {field}");
         }
 
@@ -5230,5 +5300,75 @@ mod tests {
         let pdf = to_pdf_set(&set);
         assert!(pdf.starts_with(b"%PDF-1.7\n"));
         assert!(String::from_utf8_lossy(&pdf).contains(&format!("/Count {}", set.sheets.len())));
+    }
+
+    #[test]
+    fn t242_bookmarks_links_and_detail_crop_pdf() {
+        let mut ops = Vec::new();
+        create(&mut ops, "S0", "Site", &[("name", Value::Text("Unicode ΩαβΔ".into())), ("display_units", Value::Text("mm".into()))]);
+        create(&mut ops, "L0", "Level", &[("elevation", n(0.0)), ("name", Value::Text("План".into()))]);
+        create(&mut ops, "MC", "Material", &[("name", Value::Text("concrete".into()))]);
+        create(&mut ops, "WT", "WallType", &[("layer_thickness", Value::List(vec![n(0.2)])), ("layer_material", Value::List(vec![r("MC")]))]);
+        create(&mut ops, "W_S", "Wall", &[("level", r("L0")), ("x1", n(0.0)), ("y1", n(0.0)), ("x2", n(8.0)), ("y2", n(0.0)), ("height", n(3.0)), ("type", r("WT"))]);
+        create(&mut ops, "W_E", "Wall", &[("level", r("L0")), ("x1", n(8.0)), ("y1", n(0.0)), ("x2", n(8.0)), ("y2", n(5.0)), ("height", n(3.0)), ("type", r("WT"))]);
+        create(&mut ops, "W_N", "Wall", &[("level", r("L0")), ("x1", n(8.0)), ("y1", n(5.0)), ("x2", n(0.0)), ("y2", n(5.0)), ("height", n(3.0)), ("type", r("WT"))]);
+        create(&mut ops, "W_W", "Wall", &[("level", r("L0")), ("x1", n(0.0)), ("y1", n(5.0)), ("x2", n(0.0)), ("y2", n(0.0)), ("height", n(3.0)), ("type", r("WT"))]);
+        create(&mut ops, "SP1", "Space", &[("level", r("L0")), ("x", n(4.0)), ("y", n(2.5)), ("name", Value::Text("Café ±°∅²³½¼".into()))]);
+        create(
+            &mut ops,
+            "SEC_A",
+            "SectionMarker",
+            &[
+                ("label", Value::Text("A".into())),
+                ("x1", n(-1.0)),
+                ("y1", n(2.5)),
+                ("x2", n(9.0)),
+                ("y2", n(2.5)),
+                ("direction", Value::Text("left".into())),
+                ("sheet_ref", Value::Text("A201".into())),
+                ("view", Value::Text("plan:L0@1.2".into())),
+            ],
+        );
+        create(
+            &mut ops,
+            "DET_1",
+            "DetailMarker",
+            &[
+                ("label", Value::Text("D1".into())),
+                ("x", n(0.0)),
+                ("y", n(-0.5)),
+                ("w", n(2.5)),
+                ("h", n(2.0)),
+                ("sheet_ref", Value::Text("A301".into())),
+                ("view", Value::Text("plan:L0@1.2".into())),
+            ],
+        );
+        let mut doc = Document::new();
+        for op in ops {
+            doc.apply(op).unwrap();
+        }
+        let model = Model::compile(&doc);
+        let set_spec = parse_sheet_set_spec(
+            r#"{"sheets":[
+              {"size":"A3","viewports":[{"view":"plan:L0@1.2","scale":100,"x":15,"y":90,"w":220,"h":180}],"title":{"project":"P","drawing":"Plan","number":"A101","scale":"AUTO"}},
+              {"size":"A3","viewports":[{"view":"section:-1,2.5,9,2.5,auto_dims=on","scale":"auto","x":15,"y":90,"w":340,"h":170}],"title":{"project":"P","drawing":"Section A-A","number":"A201","scale":"AUTO"}},
+              {"size":"A3","viewports":[{"view":"detail:plan:L0@1.2@0,-0.5,2.5,2.0","scale":20,"x":20,"y":70,"w":200,"h":180}],"title":{"project":"P","drawing":"Detail D1","number":"A301","scale":"AUTO"}}
+            ]}"#,
+        )
+        .unwrap();
+        let set = compose_sheet_set(&doc, &model, &set_spec).unwrap();
+        assert!(set.sheets[0].viewports[0].callout_links.iter().any(|l| l.sheet_ref == "A201"));
+        assert!(set.sheets[0].viewports[0].callout_links.iter().any(|l| l.sheet_ref == "A301"));
+        assert!(set.sheets[2].viewports[0].crop_rect.is_some());
+
+        let pdf_bytes = to_pdf_set(&set);
+        let pdf = String::from_utf8_lossy(&pdf_bytes);
+        assert!(pdf.starts_with("%PDF-1.7\n"));
+        assert!(pdf.contains("/Outlines ") && pdf.contains("/PageMode /UseOutlines"));
+        assert!(pdf.contains("/Subtype /Link") && pdf.contains("/Dest ["));
+        assert!(pdf.contains("/Subtype /CIDFontType2") && pdf.contains("/Encoding /Identity-H"));
+        assert!(pdf.contains("re W n"));
+        let txt = crate::pdf::extract_pdf_unicode_text(&pdf_bytes);
+        assert!(txt.contains("Café ±°∅²³½¼"), "missing Unicode text: {txt:?}");
     }
 }

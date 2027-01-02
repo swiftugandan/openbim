@@ -6,8 +6,9 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
+use bim_draw::pdf::validate_font;
 use bim_draw::sheet::{
-    compose_sheet_set, parse_sheet_set_spec, to_dxf_set, to_pdf_set, to_svg_set, SheetError,
+    compose_sheet_set, parse_sheet_set_spec, to_dxf_set, to_pdf_set_with_fonts, to_svg_set, SheetError,
 };
 use bim_model::Model;
 
@@ -17,14 +18,15 @@ use crate::CliError;
 
 type Outcome = Result<u8, CliError>;
 
-/// Runs `bim sheet <dir> <sheet.json> --format svg|pdf|dxf --out <file>`.
+/// Runs `bim sheet <dir> <sheet.json> --format svg|pdf|dxf [--font <path.ttf>] --out <file>`.
 pub(crate) fn sheet(args: &[OsString], _out: &mut dyn Write, err: &mut dyn Write) -> Outcome {
-    let form = "sheet <dir> <sheet.json> --format svg|pdf|dxf --out <file>";
+    let form = "sheet <dir> <sheet.json> --format svg|pdf|dxf [--font <path.ttf>] --out <file>";
     let usage = |what: String| CliError::Usage(format!("`bim {form}`: {what}"));
 
     let mut positional: Vec<&OsString> = Vec::new();
     let mut format: Option<&OsString> = None;
     let mut out_path: Option<&OsString> = None;
+    let mut font_paths: Vec<&OsString> = Vec::new();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.to_str() {
@@ -39,6 +41,9 @@ pub(crate) fn sheet(args: &[OsString], _out: &mut dyn Write, err: &mut dyn Write
                     return Err(usage("`--out` given twice".into()));
                 }
                 out_path = Some(it.next().ok_or_else(|| usage("`--out` needs a value".into()))?);
+            }
+            Some("--font") => {
+                font_paths.push(it.next().ok_or_else(|| usage("`--font` needs a value".into()))?);
             }
             Some(s) if s.starts_with("--") => {
                 return Err(usage(format!("unknown option `{s}`")));
@@ -60,6 +65,28 @@ pub(crate) fn sheet(args: &[OsString], _out: &mut dyn Write, err: &mut dyn Write
     let raw = fs::read_to_string(spec_path).map_err(|e| CliError::Input(format!("{}: {e}", spec_path.display())))?;
     let spec = parse_sheet_set_spec(&raw).map_err(|e| CliError::Input(format!("{}: {e}", spec_path.display())))?;
 
+    let mut font_buffers: Vec<Vec<u8>> = Vec::new();
+    if format == "pdf" {
+        let base_dir = spec_path.parent().unwrap_or_else(|| Path::new(""));
+        for fp in &spec.fonts {
+            let p = Path::new(fp);
+            let resolved = if p.is_absolute() { p.to_path_buf() } else { base_dir.join(p) };
+            let bytes = fs::read(&resolved)
+                .map_err(|e| CliError::Input(format!("{}: {e}", resolved.display())))?;
+            validate_font(&bytes)
+                .map_err(|e| CliError::Input(format!("{}: {e}", resolved.display())))?;
+            font_buffers.push(bytes);
+        }
+        for fp in &font_paths {
+            let p = Path::new(fp);
+            let bytes = fs::read(p)
+                .map_err(|e| CliError::Input(format!("{}: {e}", p.display())))?;
+            validate_font(&bytes)
+                .map_err(|e| CliError::Input(format!("{}: {e}", p.display())))?;
+            font_buffers.push(bytes);
+        }
+    }
+
     let model = Model::compile_with_kinds(&project.doc, &project.kinds);
     let composed = match compose_sheet_set(&project.doc, &model, &spec) {
         Ok(s) => s,
@@ -71,7 +98,10 @@ pub(crate) fn sheet(args: &[OsString], _out: &mut dyn Write, err: &mut dyn Write
     };
     let bytes = match format {
         "dxf" => to_dxf_set(&composed).into_bytes(),
-        "pdf" => to_pdf_set(&composed),
+        "pdf" => {
+            let slices: Vec<&[u8]> = font_buffers.iter().map(Vec::as_slice).collect();
+            to_pdf_set_with_fonts(&composed, &slices)
+        }
         _ => to_svg_set(&composed).into_bytes(),
     };
     write_atomically(Path::new(out_path), &bytes)?;
@@ -102,6 +132,7 @@ mod tests {
             &["sheet", "d", "s.json", "--format", "svg", "--format", "pdf", "--out", "o.svg"],
             &["sheet", "d", "s.json", "--format", "svg", "--out", "o.svg", "--json"],
             &["sheet", "d", "s.json", "extra", "--format", "svg", "--out", "o.svg"],
+            &["sheet", "d", "s.json", "--format", "pdf", "--out", "o.pdf", "--font"],
         ] {
             let (code, out, err) = run(args);
             assert_eq!(code, 2, "{args:?}");
@@ -144,7 +175,11 @@ mod tests {
             assert_eq!((code, out.as_str()), (0, ""), "{fmt}: {err}");
             let content = String::from_utf8_lossy(&fs::read(&out_file).unwrap()).into_owned();
             assert!(content.contains(marker), "{fmt}: missing {marker}");
-            assert!(content.contains("Demo") && content.contains("A-01"), "{fmt}: missing title");
+            if fmt == "pdf" {
+                assert!(content.contains("/Subtype /CIDFontType2") && content.contains("/Outlines "), "pdf missing CID font or outlines");
+            } else {
+                assert!(content.contains("Demo") && content.contains("A-01"), "{fmt}: missing title");
+            }
         }
     }
 
@@ -188,6 +223,6 @@ mod tests {
         let pdf = tmp.path().join("set.pdf");
         assert_eq!(run(&["sheet", d, spec.to_str().unwrap(), "--format", "pdf", "--out", pdf.to_str().unwrap()]).0, 0);
         let pdf_txt = String::from_utf8_lossy(&fs::read(&pdf).unwrap()).into_owned();
-        assert!(pdf_txt.starts_with("%PDF-1.7\n") && pdf_txt.contains("/Count 2"));
+        assert!(pdf_txt.starts_with("%PDF-1.7\n") && pdf_txt.contains("/Count 2") && pdf_txt.contains("/Outlines "));
     }
 }

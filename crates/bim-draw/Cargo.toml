@@ -19,4 +19,7 @@ bim-model = { path = "../bim-model", default-features = false }
 bim-incr = { path = "../bim-incr", default-features = false }
 bim-plugin = { path = "../bim-plugin", default-features = false }
 bim-struct = { path = "../engines/structural", features = ["engine"] }
+rustybuzz = "=0.20.1"
 serde_json = { version = "=1.0.140", features = ["preserve_order"] }
+subsetter = "=0.2.6"
+unicode-bidi = "=0.3.18"
