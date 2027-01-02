@@ -192,6 +192,10 @@ pub fn list_tools() -> Value {
                         "option": {
                             "type": "string",
                             "description": "Optional DesignOption entity id or name."
+                        },
+                        "detail": {
+                            "type": "boolean",
+                            "description": "When true, include part_a, part_b, centroid, and overlap_bbox on each hard clash (default false)."
                         }
                     },
                     "additionalProperties": false
@@ -783,7 +787,12 @@ fn tool_route_mep(dir: &Path, args: &Value) -> Result<Value, String> {
 }
 
 fn tool_clash_matrix(dir: &Path, args: &Value) -> Result<Value, String> {
-    let obj = expect_object(args, &["clearance", "discipline", "phase", "option"])?;
+    let obj = expect_object(args, &["clearance", "discipline", "phase", "option", "detail"])?;
+    let detail = match obj.get("detail") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("argument `detail` must be a boolean".to_string()),
+    };
     let clearance = match obj.get("clearance") {
         None => DEFAULT_CLEARANCE,
         Some(Value::Number(n)) => n
@@ -857,7 +866,7 @@ fn tool_clash_matrix(dir: &Path, args: &Value) -> Result<Value, String> {
         report = ClashReport { hard: report.hard, soft: report.soft, matrix };
     }
 
-    Ok(project::clash_report_json(&report))
+    Ok(project::clash_report_json_with_detail(&report, detail))
 }
 
 fn tool_structural_utilization(dir: &Path, args: &Value) -> Result<Value, String> {

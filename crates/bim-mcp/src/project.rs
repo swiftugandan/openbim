@@ -383,6 +383,10 @@ pub fn render_svg_with_opts(
 
 /// Encodes a [`ClashReport`] in the exact shape of `bim clash --json`.
 pub fn clash_report_json(report: &ClashReport) -> Value {
+    clash_report_json_with_detail(report, false)
+}
+
+pub fn clash_report_json_with_detail(report: &ClashReport, detail: bool) -> Value {
     let hard: Vec<Value> = report
         .hard
         .iter()
@@ -391,6 +395,33 @@ pub fn clash_report_json(report: &ClashReport) -> Value {
             obj.insert("a".to_string(), Value::String(c.a.clone()));
             obj.insert("b".to_string(), Value::String(c.b.clone()));
             obj.insert("volume".to_string(), json_num(c.volume));
+            if detail {
+                obj.insert(
+                    "part_a".to_string(),
+                    c.part_a.clone().map(Value::String).unwrap_or(Value::Null),
+                );
+                obj.insert(
+                    "part_b".to_string(),
+                    c.part_b.clone().map(Value::String).unwrap_or(Value::Null),
+                );
+                obj.insert(
+                    "centroid".to_string(),
+                    c.centroid
+                        .map(|[x, y, z]| Value::Array(vec![json_num(x), json_num(y), json_num(z)]))
+                        .unwrap_or(Value::Null),
+                );
+                obj.insert(
+                    "overlap_bbox".to_string(),
+                    c.overlap_bbox
+                        .map(|(lo, hi)| {
+                            Value::Array(vec![
+                                Value::Array(vec![json_num(lo[0]), json_num(lo[1]), json_num(lo[2])]),
+                                Value::Array(vec![json_num(hi[0]), json_num(hi[1]), json_num(hi[2])]),
+                            ])
+                        })
+                        .unwrap_or(Value::Null),
+                );
+            }
             Value::Object(obj)
         })
         .collect();

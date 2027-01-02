@@ -201,10 +201,10 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "clash",
         summary: "Compute exact hard/soft clashes and kind-pair matrix.",
-        synopsis: "bim clash <dir> [--clearance <m>] [--phase <p>] [--option <o>] [--link-root <dir>] [--json]",
-        flags: &["--clearance <m>", "--phase <p>", "--option <o>", "--link-root <dir>", "--json"],
+        synopsis: "bim clash <dir> [--clearance <m>] [--phase <p>] [--option <o>] [--link-root <dir>] [--detail] [--json]",
+        flags: &["--clearance <m>", "--phase <p>", "--option <o>", "--link-root <dir>", "--detail", "--json"],
         exit_codes: "0 no hard clashes, 1 hard clashes found, 2 error",
-        example: "bim clash ./my-house --json",
+        example: "bim clash ./my-house --detail --json",
     },
     CommandSpec {
         name: "export",
