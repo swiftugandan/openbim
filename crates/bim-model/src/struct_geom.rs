@@ -1,49 +1,122 @@
 //! Structural and site geometry (spec/schema.md, "Foundations", `Site`): the `Foundation` and
-//! `Site` rows of the kind-dispatch table. T13.2 extends this module.
+//! `Site` rows of the kind-dispatch table.
 //!
 //! * **Foundation `strip`.** A rectangular footing `width` wide centred under its host `Wall`'s
 //!   centreline from `(x1,y1)` to `(x2,y2)`, top at the wall base − `depth`, `thickness` deep.
+//!   When `stepped` is `true`, follows the graded `Site` terrain elevation in discrete horizontal
+//!   steps (`STEP_H = 0.20 m`) joined with vertical riser overlaps via [`box_union`] (closed
+//!   pinch-free 2-manifold).
 //! * **Foundation `pad`.** A `width` × `width` block centred under its host `Column` at `(x, y)`,
 //!   top at the column base − `depth`, `thickness` deep.
-//! * **Site.** The optional terrain surface: `terrain_vertices` (`x, y, z, …`, absolute) and
-//!   `terrain_triangles` (`i0, i1, i2, …`). When `earth_depth > 0` (default `1.5` m; `0` disables
-//!   the skirt), extrudes the terrain downward to `min_z − earth_depth` into a watertight closed
-//!   2-manifold earth solid (grass top + soil side walls + flat bottom cap). Excluded from `bim clash`.
+//! * **Site.** Graded terrain surface via [`crate::site::site_mesh`] (honoring all `GradingPad`
+//!   entities and watertight `earth_depth` extrusion).
 //!
 //! Missing, non-finite or non-positive sizes (`depth` may be 0 and defaults to 0), an unknown
 //! `kind`, or a host of the wrong kind leave the foundation without a solid.
 
-use std::collections::HashMap;
-
 use bim_doc::{Entity, Value};
 use bim_geom::Point3;
 
-use crate::build::{elevation, num, num_list, num_or, target, Built, Cx, Quantities};
-use crate::material::{self, MaterialDef, PartRole};
-use crate::mesh::{cut_prism, Mesh};
+use crate::build::{elevation, num, num_or, target, Built, Cx, Quantities};
+use crate::mesh::{box_union, cut_prism, Aabb, Mesh};
+
+/// Vertical step increment for `Foundation.stepped` strip footings (standard 200 mm masonry course).
+pub(crate) const FOUNDATION_STEP_H: f64 = 0.20;
 
 /// Builds a `Foundation` or a `Site`.
 pub(crate) fn build(cx: &Cx, e: &Entity) -> Option<Built> {
     match e.kind.as_str() {
         "Foundation" => Some(Built::new(e, Quantities::None, foundation(cx, e)?)),
         "Site" => {
-            let (mesh, palette) = terrain(cx, e)?;
+            let (mesh, palette) = crate::site::site_mesh(cx, e)?;
             Some(Built::with_materials(e, Quantities::None, mesh, palette))
         }
         _ => None,
     }
 }
 
+/// Builds a stepped strip footing in wall-local `(s, l, z)` frame following local `Site` terrain
+/// grade in discrete horizontal steps of [`FOUNDATION_STEP_H`], overlapping adjacent steps
+/// vertically so the union is always a pinch-free closed outward 2-manifold.
+fn stepped_strip_foundation(cx: &Cx, w: &crate::build::WallIn, width: f64, depth: f64, thickness: f64) -> Option<Mesh> {
+    let n_seg = ((w.len / 0.5).ceil() as usize).clamp(4, 128);
+    let ds = w.len / n_seg as f64;
+    let mut raw_runs: Vec<(f64, f64, f64)> = Vec::with_capacity(n_seg);
+    let mut any_terrain = false;
+    for i in 0..n_seg {
+        let s0 = i as f64 * ds;
+        let s1 = if i + 1 == n_seg { w.len } else { (i + 1) as f64 * ds };
+        let sm = 0.5 * (s0 + s1);
+        let p = w.place(sm, 0.0);
+        let z_top_raw = if let Some(zt) = crate::site::sample_any_site_z(cx, p[0], p[1]) {
+            any_terrain = true;
+            zt - depth
+        } else {
+            w.z0 - depth
+        };
+        let z_step = (z_top_raw / FOUNDATION_STEP_H).floor() * FOUNDATION_STEP_H;
+        if let Some(last) = raw_runs.last_mut() {
+            if (last.2 - z_step).abs() <= 1e-9 {
+                last.1 = s1;
+                continue;
+            }
+        }
+        raw_runs.push((s0, s1, z_step));
+    }
+    if !any_terrain || raw_runs.len() <= 1 {
+        return None;
+    }
+
+    let hw = width / 2.0;
+    let mut boxes: Vec<Aabb> = Vec::with_capacity(raw_runs.len());
+    for (i, &(s0, s1, z_top)) in raw_runs.iter().enumerate() {
+        let mut z_bot = z_top - thickness;
+        // Extend higher step underside downward to overlap neighbor step vertically by at least
+        // 0.5 * thickness so risers never create non-manifold pinch edges.
+        if i > 0 {
+            let prev_top = raw_runs[i - 1].2;
+            if prev_top < z_top - 1e-9 {
+                z_bot = z_bot.min(prev_top - 0.5 * thickness);
+            }
+        }
+        if i + 1 < raw_runs.len() {
+            let next_top = raw_runs[i + 1].2;
+            if next_top < z_top - 1e-9 {
+                z_bot = z_bot.min(next_top - 0.5 * thickness);
+            }
+        }
+        boxes.push(Aabb {
+            lo: [s0, -hw, z_bot],
+            hi: [s1, hw, z_top],
+        });
+    }
+    let (_, mut local) = box_union(&boxes);
+    if local.triangles.is_empty() {
+        return None;
+    }
+    for p in &mut local.positions {
+        let g = w.place(p.x, p.y);
+        *p = Point3::new(g[0], g[1], p.z);
+    }
+    Some(local)
+}
+
 fn foundation(cx: &Cx, e: &Entity) -> Option<Mesh> {
     let width = num(cx, e, "width").filter(|&x| x > 0.0)?;
     let thickness = num(cx, e, "thickness").filter(|&x| x > 0.0)?;
     let depth = num_or(cx, e, "depth", 0.0)?;
+    let stepped = matches!(e.props.get("stepped"), Some(Value::Bool(true)));
     let poly: Vec<[f64; 2]>;
     let top: f64;
     match e.props.get("kind") {
         Some(Value::Text(k)) if k == "strip" => {
             let wall = target(cx, e, "host", "Wall")?;
             let w = cx.db.get::<crate::query::WallInput>(&wall.id).as_ref().clone()?;
+            if stepped {
+                if let Some(m) = stepped_strip_foundation(cx, &w, width, depth, thickness) {
+                    return Some(m);
+                }
+            }
             let joins = cx
                 .db
                 .input::<crate::query::WallJoinsOfInput>(&wall.id)
@@ -98,179 +171,4 @@ fn foundation(cx: &Cx, e: &Entity) -> Option<Mesh> {
     }
     let (_, m) = cut_prism(&poly, top - thickness, thickness, &[], true);
     Some(m).filter(|m| !m.triangles.is_empty())
-}
-
-fn terrain(cx: &Cx, e: &Entity) -> Option<(Mesh, Vec<MaterialDef>)> {
-    let v = num_list(e.props.get("terrain_vertices"))?;
-    let t = num_list(e.props.get("terrain_triangles"))?;
-    if v.len() < 9 || v.len() % 3 != 0 || t.is_empty() || t.len() % 3 != 0 {
-        return None;
-    }
-    let n = v.len() / 3;
-    let raw_positions: Vec<Point3> = v.chunks(3).map(|c| Point3::new(c[0], c[1], c[2])).collect();
-    let mut raw_triangles = Vec::with_capacity(t.len() / 3);
-    for c in t.chunks(3) {
-        let mut tri = [0u32; 3];
-        for k in 0..3 {
-            let i = c[k];
-            if i.fract() != 0.0 || i < 0.0 || i >= n as f64 {
-                return None;
-            }
-            tri[k] = i as u32;
-        }
-        if tri[0] != tri[1] && tri[1] != tri[2] && tri[0] != tri[2] {
-            raw_triangles.push(tri);
-        }
-    }
-    if raw_triangles.is_empty() {
-        return None;
-    }
-
-    let top_mat = material::resolve(cx, e, "material", &[], PartRole::Terrain);
-    let earth_depth = num_or(cx, e, "earth_depth", 1.5).unwrap_or(1.5).max(0.0);
-    if earth_depth <= 1e-6 {
-        let mut m = Mesh::new(raw_positions, raw_triangles);
-        m.set_single_part(PartRole::Terrain, 0);
-        return Some((m, vec![top_mat]));
-    }
-
-    // Deduplicate bit-identical vertices and drop unreferenced points so boundary edges match cleanly.
-    let mut key_to_idx: HashMap<[u64; 3], u32> = HashMap::new();
-    let mut positions: Vec<Point3> = Vec::with_capacity(raw_positions.len());
-    let mut map_vert = |idx: u32| -> u32 {
-        let p = raw_positions[idx as usize];
-        let key = [
-            if p.x == 0.0 { 0.0f64.to_bits() } else { p.x.to_bits() },
-            if p.y == 0.0 { 0.0f64.to_bits() } else { p.y.to_bits() },
-            if p.z == 0.0 { 0.0f64.to_bits() } else { p.z.to_bits() },
-        ];
-        *key_to_idx.entry(key).or_insert_with(|| {
-            let id = positions.len() as u32;
-            positions.push(p);
-            id
-        })
-    };
-    let mut top_tris: Vec<[u32; 3]> = Vec::with_capacity(raw_triangles.len());
-    for tr in raw_triangles {
-        let tri = [map_vert(tr[0]), map_vert(tr[1]), map_vert(tr[2])];
-        if tri[0] != tri[1] && tri[1] != tri[2] && tri[0] != tri[2] {
-            top_tris.push(tri);
-        }
-    }
-    if top_tris.is_empty() {
-        return None;
-    }
-
-    // Check if the input mesh is already a closed solid (e.g. round-tripped from IFC).
-    {
-        let probe = Mesh::new(positions.clone(), top_tris.clone());
-        if probe.is_closed() {
-            let mut m = probe;
-            if m.volume() < 0.0 {
-                for tr in &mut m.triangles {
-                    tr.swap(1, 2);
-                }
-            }
-            let earth_mat = material::site_earth_builtin();
-            let top_z_eps = 1e-4;
-            let n_tris = m.triangles.len();
-            let mut is_top = vec![false; n_tris];
-            for (ti, tr) in m.triangles.iter().enumerate() {
-                let [a, b, c] = tr.map(|i| m.positions[i as usize]);
-                let nx = (b.y - a.y) * (c.z - a.z) - (b.z - a.z) * (c.y - a.y);
-                let ny = (b.z - a.z) * (c.x - a.x) - (b.x - a.x) * (c.z - a.z);
-                let nz = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-                let nlen = (nx * nx + ny * ny + nz * nz).sqrt();
-                is_top[ti] = nlen > top_z_eps && (nz / nlen) > 0.25;
-            }
-            m.assign_parts(|ti| {
-                if is_top[ti] {
-                    (PartRole::Terrain, 0)
-                } else {
-                    (PartRole::Terrain, 1)
-                }
-            });
-            return Some((m, vec![top_mat, earth_mat]));
-        }
-    }
-
-    // Ensure upward (+z) winding across the terrain top surface.
-    let signed_xy_area: f64 = top_tris
-        .iter()
-        .map(|tr| {
-            let [a, b, c] = tr.map(|i| positions[i as usize]);
-            (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
-        })
-        .sum();
-    if signed_xy_area.abs() <= 1e-12 {
-        let mut m = Mesh::new(positions, top_tris);
-        m.set_single_part(PartRole::Terrain, 0);
-        return Some((m, vec![top_mat]));
-    }
-    if signed_xy_area < 0.0 {
-        for tr in &mut top_tris {
-            tr.swap(1, 2);
-        }
-    }
-
-    // Collect directed edges of the top surface to identify open boundary edges.
-    let mut edge_counts: HashMap<(u32, u32), u32> = HashMap::new();
-    for tr in &top_tris {
-        for k in 0..3 {
-            *edge_counts.entry((tr[k], tr[(k + 1) % 3])).or_insert(0) += 1;
-        }
-    }
-    let mut boundary_edges: Vec<(u32, u32)> = Vec::new();
-    for (&(u, v), &cnt) in &edge_counts {
-        let rev = edge_counts.get(&(v, u)).copied().unwrap_or(0);
-        if cnt == 1 && rev == 0 {
-            boundary_edges.push((u, v));
-        }
-    }
-    boundary_edges.sort_unstable();
-
-    let min_z = positions.iter().map(|p| p.z).fold(f64::INFINITY, f64::min);
-    let z_bot = min_z - earth_depth;
-    if !z_bot.is_finite() || boundary_edges.is_empty() {
-        let mut m = Mesh::new(positions, top_tris);
-        m.set_single_part(PartRole::Terrain, 0);
-        return Some((m, vec![top_mat]));
-    }
-
-    let nv = positions.len() as u32;
-    let mut all_positions = Vec::with_capacity(positions.len() * 2);
-    all_positions.extend_from_slice(&positions);
-    all_positions.extend(positions.iter().map(|p| Point3::new(p.x, p.y, z_bot)));
-
-    let top_tri_count = top_tris.len();
-    let mut all_tris = Vec::with_capacity(top_tri_count * 2 + boundary_edges.len() * 2);
-    // 1. Top grass surface (PartRole::Terrain, material 0).
-    all_tris.extend_from_slice(&top_tris);
-    // 2. Soil side walls along every open boundary edge (PartRole::Terrain, material 1).
-    for &(u, v) in &boundary_edges {
-        all_tris.push([v, u, u + nv]);
-        all_tris.push([v, u + nv, v + nv]);
-    }
-    // 3. Flat bottom cap mirroring top triangles at z_bot with downward (-z) winding.
-    for tr in &top_tris {
-        all_tris.push([tr[0] + nv, tr[2] + nv, tr[1] + nv]);
-    }
-
-    let mut mesh = Mesh::new(all_positions, all_tris);
-    if mesh.volume() < 0.0 {
-        for tr in &mut mesh.triangles {
-            tr.swap(1, 2);
-        }
-    }
-    let earth_mat = material::site_earth_builtin();
-    let n_total = mesh.triangles.len() as u32;
-    let n_top = top_tri_count as u32;
-    mesh.material_ids = Vec::with_capacity(n_total as usize);
-    mesh.material_ids.resize(n_top as usize, 0);
-    mesh.material_ids.resize(n_total as usize, 1);
-    mesh.parts = vec![
-        crate::material::PartRange { role: PartRole::Terrain, material_id: 0, tri_start: 0, tri_end: n_top },
-        crate::material::PartRange { role: PartRole::Terrain, material_id: 1, tri_start: n_top, tri_end: n_total },
-    ];
-    Some((mesh, vec![top_mat, earth_mat]))
 }

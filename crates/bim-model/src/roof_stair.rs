@@ -39,6 +39,28 @@ pub(crate) fn build(cx: &Cx, e: &Entity) -> Option<Built> {
 // Roof & RoofPlane (mitred ridge / hip / valley + fascia / soffit / gutter)
 // ============================================================================
 
+/// Curved barrel-vault profile metadata attached to a [`RoofPlaneSpec`].
+#[derive(Clone)]
+pub(crate) struct VaultSpec {
+    pub radius: f64,
+    pub u_run: [f64; 2],
+    pub s_mid: f64,
+    pub half_span: f64,
+    pub h_spring: f64,
+    pub z_spring: f64,
+    pub half_angle: f64,
+    pub arc_len: f64,
+    pub segs: usize,
+}
+
+impl VaultSpec {
+    #[inline]
+    pub fn eval_s(&self, s: f64) -> f64 {
+        let ds = (s - self.s_mid).clamp(-self.radius, self.radius);
+        self.z_spring + (self.radius * self.radius - ds * ds).max(0.0).sqrt() - self.h_spring
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct RoofPlaneSpec {
     pub id: EntityId,
@@ -51,33 +73,193 @@ pub(crate) struct RoofPlaneSpec {
     pub gy: f64,
     pub thickness: f64,
     pub z_base: f64,
+    pub vault: Option<VaultSpec>,
 }
 
 impl RoofPlaneSpec {
     #[inline]
     pub fn eval(&self, x: f64, y: f64) -> f64 {
+        if let Some(v) = &self.vault {
+            return v.eval_s(x * v.u_run[0] + y * v.u_run[1]);
+        }
         self.z_base + self.gx * (x - self.x0) + self.gy * (y - self.y0)
     }
+
+    /// Ratio of true curved/sloped surface area to projected horizontal plan area.
+    #[inline]
+    pub fn area_factor(&self) -> f64 {
+        if let Some(v) = &self.vault {
+            let span = (2.0 * v.half_span).max(1e-12);
+            return v.arc_len / span;
+        }
+        (1.0 + self.slope * self.slope).sqrt()
+    }
+}
+
+/// Deduplicates a flat `[x0, y0, ...]` boundary into its authored edge vertices (preserving edge
+/// indices for `RoofPlane.anchor_edge`, dropping only consecutive/closing duplicates).
+fn raw_boundary_vertices(boundary: &Value) -> Option<Vec<[f64; 2]>> {
+    let flat = num_list(Some(boundary))?;
+    if flat.len() < 6 || flat.len() % 2 != 0 {
+        return None;
+    }
+    let pts: Vec<[f64; 2]> = flat.chunks(2).map(|c| [c[0], c[1]]).collect();
+    let dedup = mesh::dedup_ring(pts);
+    (dedup.len() >= 3).then_some(dedup)
+}
+
+/// Validates declarative `RoofPlane` v4 properties (`anchor_edge`, `eave_elevation` vs
+/// `ridge_elevation`, and `vault_radius`).
+pub(crate) fn diagnose_roof_plane_v4(cx: &Cx, e: &Entity) -> Option<crate::ModelDiagnostic> {
+    let name = entity_name(e);
+    let make = |code: &str, prop: &str, msg: String| crate::ModelDiagnostic {
+        entity: name.clone(),
+        code: code.to_string(),
+        prop: Some(prop.to_string()),
+        message: msg,
+    };
+    let has_eave = e.props.contains_key("eave_elevation");
+    let has_ridge = e.props.contains_key("ridge_elevation");
+    if has_eave && has_ridge {
+        return Some(make(
+            "geom.conflicting_props",
+            "ridge_elevation",
+            format!("RoofPlane `{name}`: `eave_elevation` and `ridge_elevation` are mutually exclusive"),
+        ));
+    }
+    if let Some(boundary) = prop(cx, e, "boundary") {
+        if let Some(raw_pts) = raw_boundary_vertices(&boundary) {
+            if let Some(ae_v) = prop(cx, e, "anchor_edge") {
+                match ae_v {
+                    Value::Num(x) if x.is_finite() && x.fract() == 0.0 && x >= 0.0 && (x as usize) < raw_pts.len() => {}
+                    _ => {
+                        return Some(make(
+                            "geom.invalid_anchor_edge",
+                            "anchor_edge",
+                            format!("RoofPlane `{name}`: `anchor_edge` must be an integer in 0..{}", raw_pts.len()),
+                        ));
+                    }
+                }
+            }
+            if let Some(vr_v) = prop(cx, e, "vault_radius") {
+                let angle = num_or(cx, e, "angle", 0.0).unwrap_or(0.0);
+                let (ca, sa) = (angle.cos(), angle.sin());
+                let (mut s_min, mut s_max) = (f64::INFINITY, f64::NEG_INFINITY);
+                for &[x, y] in &raw_pts {
+                    let s = x * ca + y * sa;
+                    s_min = s_min.min(s);
+                    s_max = s_max.max(s);
+                }
+                let half_span = 0.5 * (s_max - s_min);
+                match vr_v {
+                    Value::Num(r) if r.is_finite() && r > 0.0 && r >= half_span - 1e-6 => {}
+                    Value::Num(r) => {
+                        return Some(make(
+                            "geom.invalid_vault_radius",
+                            "vault_radius",
+                            format!(
+                                "RoofPlane `{name}`: `vault_radius` ({r:.3} m) must be >= half span ({half_span:.3} m)"
+                            ),
+                        ));
+                    }
+                    _ => {
+                        return Some(make(
+                            "geom.invalid_vault_radius",
+                            "vault_radius",
+                            format!("RoofPlane `{name}`: `vault_radius` must be a positive finite number"),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn parse_plane_spec(cx: &Cx, e: &Entity, z_level: f64) -> Option<RoofPlaneSpec> {
     let boundary = prop(cx, e, "boundary")?;
-    let flat = num_list(Some(&boundary))?;
-    if flat.len() < 6 || flat.len() % 2 != 0 {
-        return None;
-    }
-    let (x0, y0) = (flat[0], flat[1]);
+    let raw_pts = raw_boundary_vertices(&boundary)?;
     let outer = ring(Some(&boundary))?;
     let slope = num(cx, e, "slope")?;
     let angle = num(cx, e, "angle")?;
     let thickness = num(cx, e, "thickness")?;
-    let eave_elev = num_or(cx, e, "eave_elevation", 0.0)?;
-    if !(slope >= 0.0 && thickness > 0.0) || !z_level.is_finite() || !eave_elev.is_finite() {
+    let has_eave = e.props.contains_key("eave_elevation");
+    let has_ridge = e.props.contains_key("ridge_elevation");
+    if has_eave && has_ridge {
+        return None;
+    }
+    let anchor_idx = match prop(cx, e, "anchor_edge") {
+        None => 0usize,
+        Some(Value::Num(x)) if x.is_finite() && x.fract() == 0.0 && x >= 0.0 && (x as usize) < raw_pts.len() => x as usize,
+        Some(_) => return None,
+    };
+    if !(slope >= 0.0 && thickness > 0.0) || !z_level.is_finite() {
         return None;
     }
     let (ca, sa) = (angle.cos(), angle.sin());
+    let u_run = [ca, sa];
+
+    let vault = match prop(cx, e, "vault_radius") {
+        None => None,
+        Some(Value::Num(r)) if r.is_finite() && r > 0.0 => {
+            let (mut s_min, mut s_max) = (f64::INFINITY, f64::NEG_INFINITY);
+            for &[x, y] in &outer {
+                let s = x * ca + y * sa;
+                s_min = s_min.min(s);
+                s_max = s_max.max(s);
+            }
+            let half_span = 0.5 * (s_max - s_min);
+            if !(half_span > 1e-6) || r < half_span - 1e-6 {
+                return None;
+            }
+            let s_mid = 0.5 * (s_min + s_max);
+            let h_spring = (r * r - half_span * half_span).max(0.0).sqrt();
+            let rise = r - h_spring;
+            let z_spring = if has_ridge {
+                let ridge_elev = num(cx, e, "ridge_elevation")?;
+                z_level + ridge_elev - rise
+            } else {
+                let eave_elev = num_or(cx, e, "eave_elevation", 0.0)?;
+                z_level + eave_elev
+            };
+            if !z_spring.is_finite() {
+                return None;
+            }
+            let half_angle = (half_span / r).clamp(0.0, 1.0).asin();
+            let arc_len = 2.0 * r * half_angle;
+            let segs = ((2.0 * half_angle / 0.03).ceil() as usize).clamp(24, 96);
+            Some(VaultSpec {
+                radius: r,
+                u_run,
+                s_mid,
+                half_span,
+                h_spring,
+                z_spring,
+                half_angle,
+                arc_len,
+                segs,
+            })
+        }
+        Some(_) => return None,
+    };
+
     let (gx, gy) = (slope * ca, slope * sa);
-    let z_base = z_level + eave_elev;
+    let p_a = raw_pts[anchor_idx];
+    let p_b = raw_pts[(anchor_idx + 1) % raw_pts.len()];
+    let pa_proj = p_a[0] * ca + p_a[1] * sa;
+    let pb_proj = p_b[0] * ca + p_b[1] * sa;
+
+    let (x0, y0, z_base) = if let Some(ref v) = vault {
+        (v.s_mid * ca, v.s_mid * sa, v.z_spring)
+    } else if has_ridge {
+        let ridge_elev = num(cx, e, "ridge_elevation")?;
+        let anchor = if pb_proj > pa_proj { p_b } else { p_a };
+        (anchor[0], anchor[1], z_level + ridge_elev)
+    } else {
+        let eave_elev = num_or(cx, e, "eave_elevation", 0.0)?;
+        let anchor = if pb_proj < pa_proj { p_b } else { p_a };
+        (anchor[0], anchor[1], z_level + eave_elev)
+    };
     if !(gx.is_finite() && gy.is_finite() && z_base.is_finite()) {
         return None;
     }
@@ -92,6 +274,7 @@ fn parse_plane_spec(cx: &Cx, e: &Entity, z_level: f64) -> Option<RoofPlaneSpec> 
         gy,
         thickness,
         z_base,
+        vault,
     })
 }
 
@@ -210,6 +393,11 @@ pub(crate) fn roof_plane_raw_footprint(
             z_bottom = z_bottom.min(z);
             z_top = z_top.max(z + spec.thickness);
         }
+    }
+    if let Some(v) = &spec.vault {
+        let crown = v.z_spring + (v.radius - v.h_spring);
+        z_top = z_top.max(crown + spec.thickness);
+        z_bottom = z_bottom.min(v.z_spring);
     }
     Some(crate::host_graph::RoofPlaneRawFootprintData {
         id,
@@ -364,9 +552,12 @@ fn is_convex_ccw(poly: &[[f64; 2]]) -> bool {
 /// Clips `pa.outer` by all sibling mitre half-planes in `specs`, returning convex or simple CCW rings.
 fn clipped_plane_rings(idx: usize, specs: &[RoofPlaneSpec]) -> Vec<Vec<[f64; 2]>> {
     let pa = &specs[idx];
+    if pa.vault.is_some() {
+        return vec![pa.outer.clone()];
+    }
     let mut cuts: Vec<[f64; 3]> = Vec::new();
     for (j, pb) in specs.iter().enumerate() {
-        if j == idx {
+        if j == idx || pb.vault.is_some() {
             continue;
         }
         if let Some(hp) = mitre_half_plane_world(pa, pb) {
@@ -739,9 +930,200 @@ fn subtract_roof_openings(rings: &[Vec<[f64; 2]>], holes: &[Vec<[f64; 2]>]) -> V
     out
 }
 
+/// Clips a convex 2D polygon against the half-plane `dot(p, u_run) >= s_cut` (keep_pos = true)
+/// or `dot(p, u_run) <= s_cut` (keep_pos = false), using canonical edge ordering so neighboring
+/// triangles produce bit-identical split vertices (zero T-junctions).
+fn clip_poly_s(poly: &[[f64; 2]], u_run: [f64; 2], s_cut: f64, keep_pos: bool) -> Vec<[f64; 2]> {
+    let sign = if keep_pos { 1.0 } else { -1.0 };
+    let val = |p: [f64; 2]| sign * (p[0] * u_run[0] + p[1] * u_run[1] - s_cut);
+    let n = poly.len();
+    let mut out = Vec::with_capacity(n + 1);
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        let va = val(a);
+        let vb = val(b);
+        if va >= -1e-12 {
+            out.push(a);
+        }
+        if (va >= -1e-12) != (vb >= -1e-12) {
+            // Canonicalize endpoint order for exact bit-identical shared edge splits.
+            let (p0, p1, f0, f1) = if (a[0], a[1]) <= (b[0], b[1]) {
+                (a, b, va, vb)
+            } else {
+                (b, a, vb, va)
+            };
+            let denom = f0 - f1;
+            let t = if denom.abs() > 1e-18 { (f0 / denom).clamp(0.0, 1.0) } else { 0.5 };
+            out.push([p0[0] + t * (p1[0] - p0[0]), p0[1] + t * (p1[1] - p0[1])]);
+        }
+    }
+    mesh::dedup_ring(out)
+}
+
+/// Extrudes a barrel-vault [`RoofPlaneSpec`] over an arbitrary 2D [`Region2D`] (honoring
+/// `RoofOpening`s and Stratum 2 auto-voids) as a guaranteed closed outward 2-manifold mesh.
+fn extrude_vault_region(spec: &RoofPlaneSpec, vault: &VaultSpec, region: &Region2D) -> Option<Mesh> {
+    let norm_holes: Vec<Vec<[f64; 2]>> = region
+        .holes
+        .iter()
+        .filter_map(|h| poly2d::normalize_ccw(h.clone()))
+        .collect();
+    let poly = Polygon::with_holes(
+        region.outer.iter().map(|&[x, y]| Point2::new(x, y)).collect(),
+        norm_holes.iter().map(|h| h.iter().map(|&[x, y]| Point2::new(x, y)).collect()).collect(),
+    );
+    let base_tris = poly.triangulate();
+    if base_tris.is_empty() {
+        return None;
+    }
+    let flat = poly.vertices();
+
+    // Space strip breakpoints uniformly in vault angle for smooth curvature near springing edges.
+    let mut s_cuts: Vec<f64> = Vec::with_capacity(vault.segs.saturating_sub(1));
+    for k in 1..vault.segs {
+        let theta = -vault.half_angle + 2.0 * vault.half_angle * (k as f64 / vault.segs as f64);
+        s_cuts.push(vault.s_mid + vault.radius * theta.sin());
+    }
+
+    // Split every base triangle along all crossed `s_cuts`.
+    let mut cells: Vec<Vec<[f64; 2]>> = Vec::with_capacity(base_tris.len() * 4);
+    for t in base_tris {
+        let tri = vec![
+            [flat[t[0]].x, flat[t[0]].y],
+            [flat[t[1]].x, flat[t[1]].y],
+            [flat[t[2]].x, flat[t[2]].y],
+        ];
+        let s_lo = tri.iter().map(|p| p[0] * vault.u_run[0] + p[1] * vault.u_run[1]).fold(f64::INFINITY, f64::min);
+        let s_hi = tri.iter().map(|p| p[0] * vault.u_run[0] + p[1] * vault.u_run[1]).fold(f64::NEG_INFINITY, f64::max);
+        let mut cur = tri;
+        for &sc in &s_cuts {
+            if sc <= s_lo + 1e-8 || sc >= s_hi - 1e-8 {
+                continue;
+            }
+            let left = clip_poly_s(&cur, vault.u_run, sc, false);
+            let right = clip_poly_s(&cur, vault.u_run, sc, true);
+            if left.len() >= 3 && mesh::ring_area(&left) > 1e-13 {
+                cells.push(left);
+            }
+            if right.len() >= 3 && mesh::ring_area(&right) > 1e-13 {
+                cur = right;
+            } else {
+                cur.clear();
+                break;
+            }
+        }
+        if cur.len() >= 3 && mesh::ring_area(&cur) > 1e-13 {
+            cells.push(cur);
+        }
+    }
+    if cells.is_empty() {
+        return None;
+    }
+
+    // Intern 2D vertices on a 1e-9 grid so adjacent clipped strips share exact vertex indices.
+    let mut grid: std::collections::HashMap<(i64, i64), Vec<u32>> = std::collections::HashMap::new();
+    let mut pts2: Vec<[f64; 2]> = Vec::new();
+    let eps = 1e-8_f64;
+    let mut intern = |p: [f64; 2]| -> u32 {
+        let cx = (p[0] / eps).floor() as i64;
+        let cy = (p[1] / eps).floor() as i64;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if let Some(bucket) = grid.get(&(cx + dx, cy + dy)) {
+                    for &idx in bucket {
+                        let q = pts2[idx as usize];
+                        if (q[0] - p[0]).hypot(q[1] - p[1]) <= eps {
+                            return idx;
+                        }
+                    }
+                }
+            }
+        }
+        let id = pts2.len() as u32;
+        pts2.push(p);
+        grid.entry((cx, cy)).or_default().push(id);
+        id
+    };
+
+    let mut raw_idx_cells: Vec<Vec<u32>> = Vec::with_capacity(cells.len());
+    for cell in &cells {
+        let mut ring_ids: Vec<u32> = Vec::with_capacity(cell.len());
+        for &p in cell {
+            let id = intern(p);
+            if ring_ids.last().copied() != Some(id) {
+                ring_ids.push(id);
+            }
+        }
+        while ring_ids.len() > 1 && ring_ids.first() == ring_ids.last() {
+            ring_ids.pop();
+        }
+        if ring_ids.len() >= 3 {
+            raw_idx_cells.push(ring_ids);
+        }
+    }
+    drop(intern);
+    let mut idx_cells: Vec<Vec<u32>> = Vec::with_capacity(raw_idx_cells.len());
+    for mut ring_ids in raw_idx_cells {
+        let area = mesh::ring_area(&ring_ids.iter().map(|&i| pts2[i as usize]).collect::<Vec<_>>());
+        if area > 1e-13 {
+            idx_cells.push(ring_ids);
+        } else if area < -1e-13 {
+            ring_ids.reverse();
+            idx_cells.push(ring_ids);
+        }
+    }
+    if idx_cells.is_empty() {
+        return None;
+    }
+
+    // Conform any split vertex lying strictly inside a neighboring cell edge to eliminate T-junctions.
+    let mut edges: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
+    for c in &idx_cells {
+        for e in 0..c.len() {
+            edges.insert((c[e], c[(e + 1) % c.len()]));
+        }
+    }
+
+    let n2 = pts2.len() as u32;
+    let mut positions = Vec::with_capacity(pts2.len() * 2);
+    for &[x, y] in &pts2 {
+        positions.push(Point3::new(x, y, vault.eval_s(x * vault.u_run[0] + y * vault.u_run[1])));
+    }
+    for &[x, y] in &pts2 {
+        positions.push(Point3::new(x, y, vault.eval_s(x * vault.u_run[0] + y * vault.u_run[1]) + spec.thickness));
+    }
+
+    let mut triangles = Vec::new();
+    for c in &idx_cells {
+        for k in 1..(c.len() - 1) {
+            let (a, b, d) = (c[0], c[k], c[k + 1]);
+            triangles.push([a + n2, b + n2, d + n2]); // top (+z)
+            triangles.push([a, d, b]); // bottom (-z)
+        }
+        for e in 0..c.len() {
+            let (u, v) = (c[e], c[(e + 1) % c.len()]);
+            if !edges.contains(&(v, u)) {
+                triangles.push([u, v, v + n2]);
+                triangles.push([u, v + n2, u + n2]);
+            }
+        }
+    }
+    let mut m = Mesh::new(positions, triangles);
+    if m.volume() < 0.0 {
+        for t in &mut m.triangles {
+            t.swap(1, 2);
+        }
+    }
+    (m.volume() > 1e-12).then_some(m)
+}
+
 /// Extrudes a 2D [`Region2D`] (CCW outer ring + CW holes) vertically between
 /// `zb(x, y) = spec.eval(x, y)` and `zb + spec.thickness` as a closed 2-manifold mesh.
 fn extrude_sloped_region(spec: &RoofPlaneSpec, region: &Region2D) -> Option<Mesh> {
+    if let Some(ref vault) = spec.vault {
+        return extrude_vault_region(spec, vault, region);
+    }
     if region.holes.is_empty() {
         return extrude_sloped_ring(spec, &region.outer);
     }
@@ -1049,7 +1431,148 @@ fn build_ridge_caps(specs: &[RoofPlaneSpec], all_rings: &[Vec<Vec<[f64; 2]>>], h
     out
 }
 
-/// Builds corner rainwater downpipes dropping from eave gutters down to the lowest level elevation.
+/// Queries actual exterior wall faces inward from `dp_gutter` along `-out_n` and returns the
+/// downpipe shaft centreline XY hugging the closest matching wall face (6 mm bracket clearance to
+/// prevent hard clashes against masonry/floor edge tolerances while eliminating floating gaps).
+fn nearest_exterior_wall_face(
+    cx: &Cx,
+    dp_gutter: [f64; 2],
+    out_n: [f64; 2],
+    z_top: f64,
+    soffit_width: f64,
+    r_dp: f64,
+) -> Option<[f64; 2]> {
+    let max_reach = (soffit_width + 1.0).max(1.5);
+    let standoff = r_dp + 0.006;
+    let mut best: Option<(f64, [f64; 2])> = None;
+    for (_, wid) in cx.db.get::<KindList>(&"Wall".to_string()).iter() {
+        let Some(w) = cx.db.get::<crate::query::WallInput>(wid).as_ref().clone() else { continue };
+        let w_top = w.z0 + w.max_h();
+        if w.z0 >= z_top - 0.1 || w_top <= z_top - 12.0 {
+            continue;
+        }
+        let z_sample = (0.5 * (w.z0 + w_top.min(z_top)) - w.z0).max(0.0);
+        let slant_shift = z_sample * w.slant_angle.tan();
+        let (face_pt, inward_dist) = if let Some(arc) = &w.arc {
+            let (_s, l, on, left_n) = arc.project_world(dp_gutter);
+            let align = left_n[0] * out_n[0] + left_n[1] * out_n[1];
+            if align.abs() < 0.7 {
+                continue;
+            }
+            let face_sign = if align >= 0.0 { 1.0 } else { -1.0 };
+            let face_l = face_sign * (0.5 * w.t) + slant_shift;
+            let fp = [on[0] + face_l * left_n[0], on[1] + face_l * left_n[1]];
+            let dist = (dp_gutter[0] - fp[0]) * out_n[0] + (dp_gutter[1] - fp[1]) * out_n[1];
+            let _ = l;
+            (fp, dist)
+        } else {
+            let perp_align = (w.u[0] * out_n[0] + w.u[1] * out_n[1]).abs();
+            if perp_align > 0.35 {
+                continue;
+            }
+            let rel = [dp_gutter[0] - w.a[0], dp_gutter[1] - w.a[1]];
+            let s = rel[0] * w.u[0] + rel[1] * w.u[1];
+            if s < -0.25 || s > w.len + 0.25 {
+                continue;
+            }
+            let s_clamped = s.clamp(0.0, w.len);
+            let face_sign = if w.left[0] * out_n[0] + w.left[1] * out_n[1] >= 0.0 { 1.0 } else { -1.0 };
+            let face_l = face_sign * (0.5 * w.t) + slant_shift;
+            let fp = w.place(s_clamped, face_l);
+            let dist = (dp_gutter[0] - fp[0]) * out_n[0] + (dp_gutter[1] - fp[1]) * out_n[1];
+            (fp, dist)
+        };
+        if inward_dist >= -0.15 && inward_dist <= max_reach {
+            let dp_wall = [face_pt[0] + standoff * out_n[0], face_pt[1] + standoff * out_n[1]];
+            if best.map_or(true, |(bd, _)| inward_dist.abs() < bd.abs()) {
+                best = Some((inward_dist, dp_wall));
+            }
+        }
+    }
+    best.map(|(_, pt)| pt)
+}
+
+/// Samples actual local support elevation (`Site` graded terrain, ground/patio `Slab` top, or
+/// protruding `Foundation` top) across the downpipe base footprint (`pt` ± `r_dp`), strictly below
+/// `z_top - 0.1`, returning the highest valid surface so the bottom cap never dips into sloped grade.
+fn support_elevation_at(cx: &Cx, pt: [f64; 2], r_dp: f64, z_top: f64, fallback_z: f64) -> f64 {
+    let mut best: Option<f64> = None;
+    let mut sample_pts = Vec::with_capacity(9);
+    sample_pts.push(pt);
+    for k in 0..8 {
+        let a = std::f64::consts::TAU * (k as f64 / 8.0);
+        sample_pts.push([pt[0] + r_dp * a.cos(), pt[1] + r_dp * a.sin()]);
+    }
+    for &sp in &sample_pts {
+        if let Some(zt) = crate::site::sample_any_site_z(cx, sp[0], sp[1]) {
+            if zt < z_top - 0.1 {
+                best = Some(best.map_or(zt, |prev| prev.max(zt)));
+            }
+        }
+    }
+    for (_, sid) in cx.db.get::<KindList>(&"Slab".to_string()).iter() {
+        let Some(sr) = cx.db.get::<crate::query::SlabRawFootprint>(sid).as_ref().clone() else { continue };
+        if sr.z_bottom >= z_top - 0.1
+            || pt[0] + r_dp < sr.bbox[0]
+            || pt[0] - r_dp > sr.bbox[2]
+            || pt[1] + r_dp < sr.bbox[1]
+            || pt[1] - r_dp > sr.bbox[3]
+        {
+            continue;
+        }
+        for &sp in &sample_pts {
+            if let Some(zs) = sr.top_z_at(sp[0], sp[1]) {
+                if zs < z_top - 0.1 {
+                    best = Some(best.map_or(zs, |prev| prev.max(zs)));
+                }
+            }
+        }
+    }
+    // Check protruding strip/pad foundations directly beneath the downpipe footprint.
+    for (_, fid) in cx.db.get::<KindList>(&"Foundation".to_string()).iter() {
+        let Some(fe) = cx.get(*fid) else { continue };
+        let Some(width) = num(cx, &fe, "width").filter(|&x| x > 0.0) else { continue };
+        let depth = num_or(cx, &fe, "depth", 0.0).unwrap_or(0.0);
+        let stepped = matches!(fe.props.get("stepped"), Some(Value::Bool(true)));
+        match fe.props.get("kind") {
+            Some(Value::Text(k)) if k == "strip" => {
+                let Some(wall) = target(cx, &fe, "host", "Wall") else { continue };
+                let Some(w) = cx.db.get::<crate::query::WallInput>(&wall.id).as_ref().clone() else { continue };
+                let rel = [pt[0] - w.a[0], pt[1] - w.a[1]];
+                let s = rel[0] * w.u[0] + rel[1] * w.u[1];
+                let l = rel[0] * w.left[0] + rel[1] * w.left[1];
+                if s >= -r_dp && s <= w.len + r_dp && l.abs() <= 0.5 * width + r_dp {
+                    let f_top = if stepped {
+                        let zt = crate::site::sample_any_site_z(cx, pt[0], pt[1]).unwrap_or(w.z0);
+                        ((zt - depth) / crate::struct_geom::FOUNDATION_STEP_H).floor()
+                            * crate::struct_geom::FOUNDATION_STEP_H
+                    } else {
+                        w.z0 - depth
+                    };
+                    if f_top < z_top - 0.1 {
+                        best = Some(best.map_or(f_top, |prev| prev.max(f_top)));
+                    }
+                }
+            }
+            Some(Value::Text(k)) if k == "pad" => {
+                let Some(col) = target(cx, &fe, "host", "Column") else { continue };
+                let (Some(cx_p), Some(cy_p), Some(zb)) = (num(cx, &col, "x"), num(cx, &col, "y"), elevation(cx, &col, "base")) else { continue };
+                let hw = 0.5 * width + r_dp;
+                if (pt[0] - cx_p).abs() <= hw && (pt[1] - cy_p).abs() <= hw {
+                    let f_top = zb - depth;
+                    if f_top < z_top - 0.1 {
+                        best = Some(best.map_or(f_top, |prev| prev.max(f_top)));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    best.unwrap_or(fallback_z)
+}
+
+/// Builds wall- and terrain-aware rainwater downpipes dropping from eave gutters with swan-neck
+/// returns hugging the actual host exterior wall face down to local `Site` terrain / patio `Slab`.
 fn build_downpipes(
     cx: &Cx,
     specs: &[RoofPlaneSpec],
@@ -1086,7 +1609,13 @@ fn build_downpipes(
                     continue;
                 }
                 let out_n = [dy / len, -dx / len];
-                let is_eave = if spec.slope > 1e-9 { out_n[0] * down[0] + out_n[1] * down[1] > 0.5 } else { true };
+                let is_eave = if spec.vault.is_some() {
+                    (out_n[0] * down[0] + out_n[1] * down[1]).abs() > 0.5
+                } else if spec.slope > 1e-9 {
+                    out_n[0] * down[0] + out_n[1] * down[1] > 0.5
+                } else {
+                    true
+                };
                 if !is_eave {
                     continue;
                 }
@@ -1097,12 +1626,8 @@ fn build_downpipes(
                     [p1[0] - inset * tx + u_dp * out_n[0], p1[1] - inset * ty + u_dp * out_n[1]],
                 ];
                 let z_base_eaves = [spec.eval(p0[0], p0[1]), spec.eval(p1[0], p1[1])];
-                let pull_in = if soffit_width > 0.05 { (soffit_width - 0.05).max(0.0) + u_dp } else { 0.0 };
+                let fallback_pull_in = if soffit_width > 0.05 { (soffit_width - 0.05).max(0.0) + u_dp } else { 0.0 };
                 for (dp_gutter, ze) in ends.into_iter().zip(z_base_eaves) {
-                    let dp_wall = [dp_gutter[0] - pull_in * out_n[0], dp_gutter[1] - pull_in * out_n[1]];
-                    if placed.iter().any(|q| (q[0] - dp_wall[0]).hypot(q[1] - dp_wall[1]) < 0.5) {
-                        continue;
-                    }
                     let cover_t = 0.04_f64.min(spec.thickness * 0.35);
                     let z_top_gutter = (spec.thickness * 0.25).min(0.03).min(spec.thickness - cover_t);
                     let z_top = if has_gutter {
@@ -1110,13 +1635,20 @@ fn build_downpipes(
                     } else {
                         ze - fascia_depth - 0.002
                     };
-                    let z_bot = if min_level.is_finite() && min_level < z_top - 0.1 {
+                    let dp_wall = nearest_exterior_wall_face(cx, dp_gutter, out_n, z_top, soffit_width, r_dp)
+                        .unwrap_or([dp_gutter[0] - fallback_pull_in * out_n[0], dp_gutter[1] - fallback_pull_in * out_n[1]]);
+                    if placed.iter().any(|q| (q[0] - dp_wall[0]).hypot(q[1] - dp_wall[1]) < 0.5) {
+                        continue;
+                    }
+                    let fallback_z = if min_level.is_finite() && min_level < z_top - 0.1 {
                         min_level
                     } else {
                         (z_roof_level.min(0.0)).min(z_top - 2.0)
                     };
+                    let z_bot = support_elevation_at(cx, dp_wall, r_dp, z_top, fallback_z);
+                    let horiz_offset = (dp_gutter[0] - dp_wall[0]).hypot(dp_gutter[1] - dp_wall[1]);
                     if z_top - z_bot > 0.1 {
-                        let mesh_opt = if pull_in > 0.02 {
+                        let mesh_opt = if horiz_offset > 0.02 {
                             let z_neck = (ze - fascia_depth).min(z_top) - 0.04;
                             let z_elbow = z_neck - 0.28;
                             if z_elbow > z_bot + 0.15 && z_neck < z_top - 0.01 {
@@ -1133,7 +1665,7 @@ fn build_downpipes(
                                 segment_mesh([dp_wall[0], dp_wall[1], z_bot], [dp_wall[0], dp_wall[1], z_top], Section::Round { diameter: 2.0 * r_dp })
                             }
                         } else {
-                            segment_mesh([dp_gutter[0], dp_gutter[1], z_bot], [dp_gutter[0], dp_gutter[1], z_top], Section::Round { diameter: 2.0 * r_dp })
+                            segment_mesh([dp_wall[0], dp_wall[1], z_bot], [dp_wall[0], dp_wall[1], z_top], Section::Round { diameter: 2.0 * r_dp })
                         };
                         if let Some(m) = mesh_opt {
                             out.append(&m);
@@ -1509,7 +2041,7 @@ fn build_roof(cx: &Cx, e: &Entity) -> Option<Built> {
         let geom = RoofGeom {
             id: e.id,
             name: entity_name(e),
-            area: plan_area * (1.0 + spec.slope * spec.slope).sqrt(),
+            area: plan_area * spec.area_factor(),
             volume: plan_area * spec.thickness,
         };
         return Some(Built::new(e, Quantities::Roof(geom), mesh));
@@ -1528,7 +2060,7 @@ fn build_roof(cx: &Cx, e: &Entity) -> Option<Built> {
         all_holes.extend(auto_voids.iter().cloned());
         let regions = cx.db.get::<RoofPlaneRegions2D>(&specs[i].id).as_ref().clone().unwrap_or_default();
         let plan_area: f64 = regions.iter().map(|r| poly2d::region_area(r).max(0.0)).sum();
-        total_area += plan_area * (1.0 + specs[i].slope * specs[i].slope).sqrt();
+        total_area += plan_area * specs[i].area_factor();
         total_volume += plan_area * specs[i].thickness;
     }
     if !(total_volume > 0.0 && total_area.is_finite()) {
@@ -1681,8 +2213,14 @@ fn build_roof_plane(cx: &Cx, e: &Entity) -> Option<Built> {
                     continue;
                 }
                 let dot_down = out_n[0] * down[0] + out_n[1] * down[1];
-                let is_eave = if spec.slope > 1e-9 { dot_down > 0.5 } else { true };
-                let is_gable = spec.slope > 1e-9 && dot_down.abs() <= 0.5;
+                let is_eave = if spec.vault.is_some() {
+                    dot_down.abs() > 0.5
+                } else if spec.slope > 1e-9 {
+                    dot_down > 0.5
+                } else {
+                    true
+                };
+                let is_gable = spec.vault.is_none() && spec.slope > 1e-9 && dot_down.abs() <= 0.5;
                 let ae = ActiveEdge { idx: k, p0, p1, t: [dx / len, dy / len], len, out_n, kind: if is_eave { 0 } else { 1 } };
                 if is_eave {
                     eave_edges.push(ae);

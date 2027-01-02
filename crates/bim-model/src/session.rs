@@ -17,9 +17,9 @@ use crate::drawing::{self, ViewQuery};
 use crate::material::MaterialTable;
 use crate::query::{
     extension_geometries, DimensionsForInput, ElementIdsInput, ElementSolid, EntitySet,
-    ExtensionGeometries, GlobalKindInput, GridAnchoredWallsInput, HasParametricInput,
-    HostInterfaceGraphQuery, IntersectingSlabsInput, IntersectingWallsInput,
-    IsDefinitionShapeInput, KindOnLevelInput, OpeningsOfInput, Record, ResolvedParams,
+    ExtensionGeometries, GlobalKindInput, GradingPadsOfInput, GridAnchoredWallsInput,
+    HasParametricInput, HostInterfaceGraphQuery, IntersectingSlabsInput, IntersectingWallsInput,
+    IsDefinitionShapeInput, KindList, KindOnLevelInput, OpeningsOfInput, Record, ResolvedParams,
     RoofOpeningsOfInput, RoofPlanesOfInput, SlabOpeningsOfInput, SolidIdsInput,
     StairFlightsOfInput, StairLandingsOfInput, WallJoinsOfInput, WallLayers, DRAWN_KINDS,
     ELEMENT_KINDS,
@@ -54,6 +54,7 @@ struct EntityMeta {
     roof_plane_roof: Option<EntityId>,
     flight_stair: Option<EntityId>,
     landing_stair: Option<EntityId>,
+    grading_pad_site: Option<EntityId>,
     dim_view: Option<String>,
     comp_def_shape: Option<EntityId>,
 }
@@ -108,6 +109,14 @@ impl EntityMeta {
         };
         let flight_stair = if e.kind == "StairFlight" { stair_ref } else { None };
         let landing_stair = if e.kind == "StairLanding" { stair_ref } else { None };
+        let grading_pad_site = if e.kind == "GradingPad" {
+            match e.props.get("site") {
+                Some(Value::Ref(s)) => Some(*s),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let dim_view = if e.kind == "Dimension" {
             match e.props.get("view") {
                 Some(Value::Text(v)) => Some(v.clone()),
@@ -134,6 +143,7 @@ impl EntityMeta {
             roof_plane_roof,
             flight_stair,
             landing_stair,
+            grading_pad_site,
             dim_view,
             comp_def_shape,
         }
@@ -702,6 +712,7 @@ pub struct Session {
     roof_planes: HashMap<EntityId, BTreeSet<(String, EntityId)>>,
     stair_flights: HashMap<EntityId, BTreeSet<(String, EntityId)>>,
     stair_landings: HashMap<EntityId, BTreeSet<(String, EntityId)>>,
+    grading_pads: HashMap<EntityId, BTreeSet<(String, EntityId)>>,
     dimensions: HashMap<String, BTreeSet<(String, EntityId)>>,
     def_shapes: HashMap<EntityId, usize>,
     /// Incrementally maintained wall plan dependencies, slab deps, spatial join index, and wall-slab overlap index.
@@ -758,6 +769,7 @@ impl Session {
             roof_planes: HashMap::new(),
             stair_flights: HashMap::new(),
             stair_landings: HashMap::new(),
+            grading_pads: HashMap::new(),
             dimensions: HashMap::new(),
             def_shapes: HashMap::new(),
             wall_deps: WallDeps::default(),
@@ -968,6 +980,7 @@ impl Session {
         let mut dirty_roof_planes: HashSet<EntityId> = HashSet::new();
         let mut dirty_stair_flights: HashSet<EntityId> = HashSet::new();
         let mut dirty_stair_landings: HashSet<EntityId> = HashSet::new();
+        let mut dirty_grading_pads: HashSet<EntityId> = HashSet::new();
         let mut dirty_dims: HashSet<String> = HashSet::new();
         let mut dirty_def_shapes: HashSet<EntityId> = HashSet::new();
         let mut dirty_kind_levels: HashSet<(String, EntityId)> = HashSet::new();
@@ -1071,6 +1084,15 @@ impl Session {
                     }
                     dirty_stair_landings.insert(s);
                 }
+                if let Some(site_id) = old.grading_pad_site {
+                    if let Some(set) = self.grading_pads.get_mut(&site_id) {
+                        set.remove(&(old.name.clone(), id));
+                        if set.is_empty() {
+                            self.grading_pads.remove(&site_id);
+                        }
+                    }
+                    dirty_grading_pads.insert(site_id);
+                }
                 if let Some(v) = old.dim_view {
                     if let Some(set) = self.dimensions.get_mut(&v) {
                         set.remove(&(old.name.clone(), id));
@@ -1128,6 +1150,10 @@ impl Session {
                     self.stair_landings.entry(s).or_default().insert((new.name.clone(), id));
                     dirty_stair_landings.insert(s);
                 }
+                if let Some(site_id) = new.grading_pad_site {
+                    self.grading_pads.entry(site_id).or_default().insert((new.name.clone(), id));
+                    dirty_grading_pads.insert(site_id);
+                }
                 if let Some(v) = new.dim_view.clone() {
                     self.dimensions.entry(v.clone()).or_default().insert((new.name.clone(), id));
                     dirty_dims.insert(v);
@@ -1183,6 +1209,10 @@ impl Session {
         for s in dirty_stair_landings {
             let v = self.stair_landings.get(&s).map(|set| set.iter().map(|&(_, id)| id).collect());
             self.db.set::<StairLandingsOfInput>(&s, v);
+        }
+        for site_id in dirty_grading_pads {
+            let v = self.grading_pads.get(&site_id).map(|set| set.iter().map(|&(_, id)| id).collect());
+            self.db.set::<GradingPadsOfInput>(&site_id, v);
         }
         for view in dirty_dims {
             let v = self.dimensions.get(&view).map(|s| s.iter().map(|&(_, id)| id).collect());
@@ -1742,10 +1772,16 @@ impl Session {
                 });
             }
         }
+        for (_, sid) in self.db.get::<KindList>(&"Site".to_string()).iter() {
+            if let Some(gs) = self.db.get::<crate::query::GradedSite>(sid).as_ref() {
+                model.site.cut_volume_m3 += gs.cut_volume_m3;
+                model.site.fill_volume_m3 += gs.fill_volume_m3;
+            }
+        }
         {
             let cx = build::Cx { db: &self.db };
             for ent in self.doc.entities() {
-                if ent.kind == "SlabOpening" || ent.kind == "RoofOpening" {
+                if ent.kind == "SlabOpening" || ent.kind == "RoofOpening" || ent.kind == "GradingPad" {
                     model.diagnostics.extend(crate::diagnose::diagnose_auxiliary(&cx, ent));
                 }
             }
