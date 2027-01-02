@@ -54,6 +54,15 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
 | 6.2 Property-based CRDT judge (10,000 cases) | T1.2, T1.7 |
 | 6.3 Analytical engineering judge (frames, Timoshenko, pipe networks) | T1.4, T4.4, T4.6 |
 | 6.4 Performance judge (criterion, frame-time harnesses) | T7.5, T8.4 |
+| 7. v4 Strict typed core schema (55 kinds, `GradingPad`, `Product` open bag), `GeometryDiagnostic`, live solver, parallel `bim-incr` (`parallel` feature) & rigid Z-shift | T21.0, T21.1, T21.2 |
+| 7. v4 Exact Bentley–Ottmann booleans, 3-stratum `HostInterfaceGraph` (always-on auto-voids), curved/sloped primitives, `Assembly` & `ModelLink` | T22.1, T22.2, T22.3 |
+| 7. v4 Unified `bim-shaders` (`fwidth` AA, sun-path, horizon skirt), canonical instanced `RenderScene`, gizmos/LOD & visual invariant oracles | T23.1, T23.2 |
+| 7. v4 Unified 1-to-N `bim sheet` (two-pass ISO 129-1, DXF blocks/layouts, multi-page Unicode hyperlinked PDF) | T24.1, T24.2 |
+| 7. v4 Coordinated MEP/drainage/panelboards, slab plate FEM/punching shear, Energy/Carbon/4D–5D & spatial code checks | T25.1, T25.2, T25.3 |
+| 7. v4 Lossless `IFC4X3_ADD2` georeferenced round-trip, gbXML & full BCF 3.0 viewpoints | T26.1 |
+| 7. v4 `BIMS` TLS/in-protocol `Hello` auth/RBAC/compaction horizon `VV_c`, compensating undo/redo & named branching/merge review | T27.1, T27.2 |
+| 7. v4 WASM Plugin ABI `1.0.0` (signing, geometry/generator worlds), typed SDK & 18-tool MCP | T28.1, T28.2 |
+| 7. v4 Stateless compute `bim-wasm` Web Worker (canonical family views), full Studio editors, Sheet Composer & golden campus gate | T29.1, T29.2, T30.1 |
 
 ## M1 Kernel
 
@@ -810,3 +819,193 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
 - **Wave 7:** `T19.1`
 - **Wave 8:** `T19.2`
 - **Wave 9:** `T20.1`
+
+## M21 Schema v4, parallel incremental kernel and live parametric solver
+
+- [ ] T21.0: `"schema": 4` strict typed 55-kind registry (`GradingPad`, `Product` bag) & `GeometryDiagnostic`
+  - Files: crates/bim-doc/, crates/bim-schema/, crates/bim-store/, crates/bim-model/src/query.rs, crates/bim-model/src/session.rs, crates/bim-sketch/, crates/bim-cli/, crates/bim-mcp/, crates/bim-wasm/, crates/standards/ifc/, packages/bim-wasm/, apps/studio/src/state/, apps/studio/src/sync/protocol.ts, examples/oakridge-house/, judges/
+  - Opens: T20.1
+  - Verification: bash judges/T21.0.sh
+  - Spec: Move directly to `_schema = 4` (no legacy dual-reads or compat shims), migrating repo test fixtures in-place. Replace `KindDef::check_prop`'s core-kind bypass with a complete built-in typed schema registry covering all **55 core kinds** (including `GradingPad`): 54 strictly closed core kinds plus `Product` validating declared known props strictly alongside an open typed manufacturer extension bag (`Num | Text | Bool | List[Num]`, finite-checked). Make `WallType.layer_role` required, `Circuit.panel` strictly `Ref Panelboard`, `Shape.face_materials` the sole face-material prop, and `Material` the sole source of optical/physical/drafting props (`Product.material`). Remove `RoofPlane.base` and `Slab`/`RoofPlane` `auto_voids` flags. Add common lifecycle props `phase_created`, `phase_demolished`, `design_option`, `wbs_task`. Desugar `delete` modes (`cascade`/`rebind` + `rebind_to`) at authoring time into primitive `Set`/`Delete` ops before writing to `bim-doc`/`OpLog`, add stdin `-` support on `bim apply`, add transaction-group `tx_id` support in `bim-store` for compensating forward-op undo/redo, and materialize `GeometryDiagnostic` reported by `bim diagnostics` and `bim validate`.
+  - Details: `judges/T21.0.sh` verifies `"schema": 4`, rejection (exit 2) of unknown props (outside `Product`'s typed bag), missing `WallType.layer_role`, non-`Panelboard` `Circuit.panel`, typos, mismatched types, non-finite numbers, and invalid enums across core and extension kinds, CRDT order-independent `delete` cascade/rebind desugaring, and `GeometryDiagnostic` emission without silent `Option::None` drops.
+
+- [ ] T21.2: Thread-safe parallel `bim-incr` (`parallel` feature gate) & rigid Z-shift fast path
+  - Files: crates/bim-incr/, crates/bim-model/src/session.rs, crates/bim-bench/, judges/T21.2.sh
+  - Opens: T21.0
+  - Verification: bash judges/T21.2.sh
+  - Spec: Upgrade `bim-incr::Db` from single-threaded `Rc`/`RefCell` to thread-safe concurrent memoization enabling parallel `rayon` batch compilation gated behind the native **`parallel`** Cargo feature (default-on for native crates, default-off for `wasm32` / `bim-wasm`). Preserve `#![forbid(unsafe_code)]`, release memo locks before recursive `Query::execute` calls (zero re-entrant deadlocks), and keep `Db::take_log` deterministically sorted. Add a rigid Z-shift fast path so pure `Level.elevation` edits that alter no 2D topology update transforms/AABBs directly without re-running polygon booleans. Keep `crates/bim-bench/src/lib.rs` unweakened and target `incremental_ms < 25` ms on 100k elements (gate `< 50` ms).
+  - Details: `judges/T21.2.sh` verifies `cargo check --target wasm32-unknown-unknown -p bim-wasm` passes cleanly without `rayon`, deterministic hash equality between parallel and single-threaded builds, zero boolean recomputation on rigid `Level.elevation` edits, thread-safety under stress tests, and `bim bench --elements 100000 --json` beating `< 50` ms (`< 25` ms target).
+
+- [ ] T21.1: Live `bim-solver` parametric pass bound to live BIM elements (Stratum 1)
+  - Files: crates/bim-solver/, crates/bim-model/src/parametric.rs, crates/bim-model/src/query.rs, crates/bim-model/src/session.rs, crates/bim-model/src/lib.rs, judges/T21.1.sh
+  - Opens: T21.2
+  - Verification: bash judges/T21.1.sh
+  - Spec: Wire `bim-solver` (`Sketch`, `Sketch3`, and symbolic `Expr`) into `bim-model` Stratum 1 (`ResolvedParams`) ahead of footprint/geometry compilation so `Constraint` (`coincident`, `parallel`, `perpendicular`, `distance`, `angle`, `datum`, `align_grid`, `expr`), `Wall.grid_a`/`grid_b`, and coupled `Level` datums resolve live element coordinates deterministically. Over-constrained or inconsistent groups emit `ConflictDiagnostic` without corrupting geometry.
+  - Details: `judges/T21.1.sh` verifies that shifting a `Grid` pulls aligned walls/columns, shifting a `Level` updates coupled datums/stairs/roofs, symbolic `expr` constraints converge accurately, and conflicting constraints materialize `ConflictDiagnostic` cleanly.
+
+## M22 Exact booleans, 3-stratum `HostInterfaceGraph`, general primitives and federation
+
+- [ ] T22.1: Exact $O((E+I)\log E)$ Bentley–Ottmann 2D booleans & 3-stratum `HostInterfaceGraph`
+  - Files: crates/bim-geom/, crates/bim-model/src/poly2d.rs, crates/bim-model/src/host_graph.rs, crates/bim-model/src/clash.rs, crates/bim-model/src/query.rs, crates/bim-model/src/lib.rs, judges/T22.1.sh
+  - Opens: T21.1
+  - Verification: bash judges/T22.1.sh
+  - Spec: Replace the $O(E^2)$ non-convex polygon boolean fallback with an exact-predicate Bentley–Ottmann sweep-line arrangement ($O((E+I)\log E)$) while keeping convex fast paths. Codify the exact **3-stratum acyclic `bim-incr` DAG**: Stratum 1 (`ResolvedParams` → `RawFootprint` queries with zero cross-element booleans), Stratum 2 (`HostInterfaceGraph` over Stratum 1 only → per-host auto-void polygons & intentional contact edges), and Stratum 3 (`ElementSolid` reading Strata 1+2 only). Cover `Opening`–`Wall`, `Chimney`/`Stair`/`Ramp`/MEP-riser penetrating `Slab`/`RoofPlane`/`Wall`, flush `Chimney`–`Wall`, joined `Wall`s, priority-trimmed `Wall`–`Slab`, and embedded `Foundation`/`Site`. Penetrating footprints are **always** carved automatically in 2D (`SlabOpening`/`RoofOpening` reserved strictly for architectural voids with no penetrating solid), and `bim clash` reads exclusions solely from `HostInterfaceGraph` (no hardcoded kind-pair lists).
+  - Details: `judges/T22.1.sh` verifies zero dependency cycles across all 3 strata, benchmarks large non-convex polygon differences for sub-quadratic scaling, asserts exact watertight auto-voids for chimneys/stairs/risers with zero duplicate `SlabOpening`/`RoofOpening` entities, and verifies declarative clash exclusions vs genuine foreign collisions.
+
+- [ ] T22.2: Curved/slanted/piecewise walls, sloped/stepped slabs, barrel roofs, wall-aware downpipes & `GradingPad` cut/fill
+  - Files: crates/bim-model/src/build.rs, crates/bim-model/src/roof_stair.rs, crates/bim-model/src/arch.rs, crates/bim-model/src/site.rs, crates/bim-model/src/lib.rs, crates/engines/arch/, judges/T22.2.sh
+  - Opens: T22.1
+  - Verification: bash judges/T22.2.sh
+  - Spec: Add `Wall.arc_bulge` (curved arc walls), `Wall.slant_angle` (tilted walls), and `Wall.top_profile` (piecewise gable/stepped tops); `Slab.slope`/`slope_angle`/`vertex_z_offsets` plus automatic **exterior-cladding clamping** (preventing slab slivers from poking past outer masonry); declarative `RoofPlane.eave_elevation` / `ridge_elevation` + `anchor_edge` (no vertex-0 `base` prop) and `vault_radius` curved roofs; **wall-aware downpipes** querying actual host wall face positions and local `Site` terrain/patio elevation; `Foundation.stepped`; and `GradingPad` cut/fill earthworks (with `batter_slope`, default `1.5`) reporting `site.cut_volume_m3` and `site.fill_volume_m3` in `bim-arch`.
+  - Details: `judges/T22.2.sh` verifies closed outward 2-manifold solids, exact volumes for curved/slanted walls, sloped slabs, and barrel vaults, zero exterior slab slivers even when slab boundaries match wall centerlines/extents, wall-attached downpipes touching actual terrain/patio elevations, and accurate `GradingPad` cut/fill volumes.
+
+- [ ] T22.3: Parametric `AssemblyDefinition`/`AssemblyInstance`, confined `ModelLink` & `Phase`/`DesignOption` filtering
+  - Files: crates/bim-model/src/assembly.rs, crates/bim-model/src/links.rs, crates/bim-model/src/phase.rs, crates/bim-model/src/lib.rs, crates/bim-cli/src/render.rs, judges/T22.3.sh
+  - Opens: T22.2, T23.1
+  - Verification: bash judges/T22.3.sh
+  - Spec: Implement reusable sub-assemblies (`AssemblyDefinition` + transformed `AssemblyInstance` with per-instance `overrides`), read-only federated model mounting (`ModelLink` supporting relative project directories and `.ifc` submodels under `transform`, canonicalized strictly inside project root or `--link-root` rejecting `..`/symlink escapes with exit 2 and emitting `GeometryDiagnostic` on cyclic links), and consistent `Phase` (`phase_created`/`phase_demolished`) + `DesignOption` (`set`/`is_primary`) filtering across compiled geometry, clashes, BOQ, drawings, and `bim render --phase/--option`.
+  - Details: `judges/T22.3.sh` verifies instanced apartment/module assembly expansion with override isolation, cross-discipline clash detection across a linked `.ifc` / project `ModelLink`, path-traversal & cycle-detection rejections, and exact element visibility across existing/demolished/new phases and competing design options in `bim render`.
+
+## M23 Unified shading (`bim-shaders`), canonical instanced `RenderScene`, LOD/gizmos and visual oracles
+
+- [ ] T23.1: Unified `crates/bim-shaders`, canonical instanced `RenderScene`, `fwidth` AA triplanar PBR, horizon skirt & `--datetime` sun-path
+  - Files: Cargo.toml, crates/bim-shaders/, crates/bim-render/, crates/bim-cli/src/render.rs, judges/T23.1.sh
+  - Opens: T21.0
+  - Verification: bash judges/T23.1.sh
+  - Spec: Consolidate native WGSL, WebGPU WGSL, and WebGL2 GLSL into a single **`crates/bim-shaders`** source crate (transpiled cleanly to GLSL via `naga` build step). Refactor `RenderScene` in `crates/bim-render/` to store **only canonical instanced family buffers** (`family_*`, `instances`, `instance_mesh`, `instance_entity`, `materials`, `entity_flags`), removing flat world-space vertex/index buffers completely. Add `fwidth` screen-space derivative anti-aliasing to all procedural triplanar textures (eliminating oblique brick/slate moiré), horizon-clip/fade the `Site` solid skirt in unclipped renders (keeping crisp cut soil edges inside `--section-box`), and implement physical solar azimuth/elevation positioning via `bim render --datetime <ISO8601>` using `Site.latitude`/`longitude`/`true_north_angle`.
+  - Details: `judges/T23.1.sh` verifies single-source shader parity across WGSL/GLSL outputs, zero flat world-space buffers in `RenderScene`, low high-frequency aliasing energy on oblique brick/slate stills, zero visible `Site` skirt edge corners in unclipped horizon views vs sharp soil caps inside `--section-box`, and solar shadow direction matching textbook NREL SPA angles.
+
+- [ ] T23.2: `web-viewport` `bim-shaders` consumer, family-instanced LOD, 3D gizmos & visual invariant oracles
+  - Files: packages/web-viewport/, judges/T23.2.sh, judges/visual_oracles.py
+  - Opens: T23.1
+  - Needs: .oracles/py/bin/python, .oracles/node/node_modules/playwright-core
+  - Verification: bash judges/T23.2.sh
+  - Spec: Consume compiled `bim-shaders` directly in `packages/web-viewport` (WebGPU + WebGL2) rendering solely from canonical `family*()` + `instances()` views (and `mountThree` using `THREE.InstancedMesh`), add spatial-chunk progressive LOD streaming for 100k+ element models, and implement interactive 3D gizmos (orientation view cube, draggable 6-face section-box handles, live constraint dimension handles). Build `judges/visual_oracles.py` encoding automated semantic visual invariant checks (no exposed exterior slab stripes, no floating downpipes, no table/arrow/label overlaps, oblique moiré threshold, skirt corner clipping check).
+  - Details: `judges/T23.2.sh` verifies WebGL2 vs native `wgpu` shader parity, `mountThree` `InstancedMesh` rendering, interactive gizmo manipulation in Playwright, and `visual_oracles.py` catching synthetic defects while passing clean renders.
+
+## M24 Unified 1-to-N `bim sheet`, DXF blocks and Unicode PDF publishing
+
+- [ ] T24.1: Two-pass unified `bim sheet` scale resolution, ISO 129-1 vertical dims, collision solver, table pagination, `detail:` & `ft-in`
+  - Files: crates/bim-model/src/drawing/, crates/bim-draw/src/sheet.rs, crates/bim-draw/src/dxf.rs, crates/bim-cli/src/geometry.rs, crates/bim-cli/src/sheet.rs, judges/T24.1.sh
+  - Opens: T22.1, T23.2
+  - Needs: .oracles/py/bin/python
+  - Verification: bash judges/T24.1.sh
+  - Spec: Refactor `bim sheet` / `compose_sheet` into a unified 1-to-N sheet composer (`spec.json` accepts a single sheet object or `{"sheets": [...], "fonts"?: [...]}`) using **two passes** (Pass 1 computes pure model-space bounds to select the ISO 5455 scale; Pass 2 runs drafting, hatches, tags, halos, and dims at the exact resolved scale). Rotate vertical dimension text **90° CCW** (ISO 129-1), deduplicate identical elevation Tier 1/2 spans, keep small-room tags inside/leader-anchored without pushing past outer dim chains, run a **unified sheet-level collision solver** across viewports/tables/North arrow/scale bar/titles, automatically paginate or split overflowing schedule tables (zero silent row truncation), format all dimensions/areas/datums in `Site.display_units` (`mm`/`m`/`ft-in`), wire `detail:<view>@x,y,w,h` crops in `bim export`/`bim sheet`, and emit DXF `BLOCK`/`INSERT` + Paper Space `LAYOUT` tabs.
+  - Details: `judges/T24.1.sh` verifies exact resolved scale drafting, 90° CCW vertical dimension transforms in SVG/IR, zero duplicate elevation chain spans, zero dropped rows on oversized schedule tables, `ft-in` formatting (`12'-6½"`), `ezdxf` validation of `BLOCK`/`INSERT`/Paper Space layouts, and zero sheet collisions.
+
+- [ ] T24.2: Multi-page PDF 1.7 output in `bim sheet` with compact built-in TTF + on-demand font injection, bookmarks & hyperlinks
+  - Files: crates/bim-draw/src/pdf.rs, crates/bim-draw/src/sheet.rs, crates/bim-draw/src/lib.rs, crates/bim-cli/src/sheet.rs, judges/T24.2.sh
+  - Opens: T24.1
+  - Needs: .oracles/py/bin/python
+  - Verification: bash judges/T24.2.sh
+  - Spec: Replace Helvetica/WinAnsi-only output in `pdf.rs` with one compact **built-in technical sans-serif TTF (~200 KB: full Latin, Greek, Cyrillic, and CAD glyphs `±°∅²³½¼`)** plus optional **on-demand external font injection** (`--font <path.ttf>`, `fonts[]`, or caller-provided byte buffers) using `rustybuzz` shaping and `subsetter` CIDFontType2 embedding for CJK, Arabic/RTL, and custom CAD fonts. Emit unified 1-to-N page PDF 1.7 output from `bim sheet --format pdf` with outline bookmarks per sheet, **internal clickable PDF `/Link` annotations** jumping from `SectionMarker`/`DetailMarker` callout bubbles directly to target sheets, and vector-clipped `detail:` viewports.
+  - Details: `judges/T24.2.sh` verifies via `pypdf` exact Unicode extraction (incl. Cyrillic/Greek/CAD glyphs from the compact default font AND CJK/Arabic via injected `--font`), multi-page count and outline bookmarks, valid internal `/Link` targets matching marker `sheet_ref`s, and clipped enlarged detail vector bounds.
+
+## M25 Coordinated MEP, slab plate FEM, Energy/Carbon/4D–5D and spatial code packs
+
+- [ ] T25.1: Coordinated multi-system MEP router (`--all`), drainage slope/inverts, fittings K-factors & `Panelboard`s
+  - Files: crates/engines/mep/, crates/bim-cli/src/route.rs, judges/T25.1.sh
+  - Opens: T22.1
+  - Needs: .oracles/py/bin/python
+  - Verification: bash judges/T25.1.sh
+  - Spec: Upgrade `bim route` with `--all` coordinated multi-system corridor/pipe-rack allocation (automatic vertical chase discovery, inter-system clearance spacing, zero cross-system clashes). Enforce minimum gravity fall `slope` and `invert_start`/`invert_end` on `drainage` segments; evaluate explicit `fittings` via a standard K-factor minor-loss library; and implement electrical `Panelboard` load schedules, demand factors, breaker sizing, and fault checks.
+  - Details: `judges/T25.1.sh` verifies zero clashes across simultaneously routed cold water, hot water, drainage, HVAC, and electrical systems, exact gravity fall slopes on drainage runs, analytical Darcy-Weisbach + K-factor agreement against `WNTR`, and `Panelboard` demand amp / breaker sizing accuracy.
+
+- [ ] T25.2: Mindlin–Reissner 2D slab plate FEM, punching shear & lateral shear-wall distribution
+  - Files: crates/engines/structural/, judges/T25.2.sh
+  - Opens: T22.1
+  - Needs: .oracles/py/bin/python
+  - Verification: bash judges/T25.2.sh
+  - Spec: Extend `bim-struct` with a **Mindlin–Reissner 2D slab plate FEM solver** reporting `slabs[]` (`mx_max`, `my_max`, `mxy_max`, `deflection_max`, `utilization`), **slab–column punching shear checks** (`punching_shear[]`), and lateral wind/seismic shear distribution across shear walls (`shear_walls[]`).
+  - Details: `judges/T25.2.sh` validates simply supported and point-loaded rectangular plate deflections/moments against Timoshenko analytical solutions within tolerance, verifies punching shear perimeter stresses, and confirms lateral load equilibrium across shear walls.
+
+- [ ] T25.3: `energy`, `carbon` & `cost_schedule` engines, `Registry` wiring & spatial/performance code checks
+  - Files: Cargo.toml, crates/engines/energy/, crates/engines/carbon/, crates/engines/cost_schedule/, crates/standards/codes/, crates/bim-plugin/src/lib.rs, crates/bim-cli/src/engines.rs, judges/T25.3.sh
+  - Opens: T22.2, T25.1, T25.2
+  - Verification: bash judges/T25.3.sh
+  - Spec: Add three built-in `TradeEngine`s registered in `Registry` and `bim solve --trade`: `energy` (quasi-steady thermal balance with solar gain, shading, orientation, $\psi$-value thermal bridges), `carbon` (A1–A3 cradle-to-gate embodied carbon takeoff from `Material.embodied_carbon` & BOQ), and `cost_schedule` (5D BOQ cost estimation + 4D CPM schedule evaluation over `ScheduleTask`). Expand `codes/src/pack.rs` vocabulary and shipped packs with `navigable_egress_max`, `turning_circle_min`, `fire_compartment_integrity`, `punching_shear_max`, `drainage_slope_min`, `embodied_carbon_max`, and `heating_demand_max`.
+  - Details: `judges/T25.3.sh` checks closed-form thermal balance, solar gain sensitivity to `Site.true_north_angle`, carbon & cost BOQ sums, CPM critical-path calculation, and violations/passes for all 7 new declarative code checks.
+
+## M26 Lossless `IFC4X3_ADD2`, gbXML and full BCF 3.0 viewpoints
+
+- [ ] T26.1: Lossless parametric `IFC4X3_ADD2` round-trip, georeferencing, `gbxml` export & full BCF 3.0 viewpoints
+  - Files: crates/standards/ifc/, crates/standards/bcf/, crates/bim-cli/src/bcf.rs, crates/bim-cli/src/geometry.rs, judges/T26.1.sh
+  - Opens: T22.3, T25.3
+  - Needs: .oracles/py/bin/python
+  - Verification: bash judges/T26.1.sh
+  - Spec: Upgrade IFC export/import to lossless parametric **`IFC4X3_ADD2`** (`IfcProjectedCRS`/`IfcMapConversion`, curved/slanted walls, sloped slabs, barrel roofs, `RoofOpening`, `Chimney`, `Panelboard`, `IfcElementAssembly`, `IfcTask`, `DetailMarker`, sustainability/cost/acoustic psets, and MEP waypoints/slopes/inverts). Add `bim export --format gbxml` wired to the `energy` thermal model from `T25.3`. Upgrade BCF 3.0 to full camera viewpoints, section-box clipping planes, selection/visibility sets, and `bim-render` PNG snapshots.
+  - Details: `judges/T26.1.sh` validates `IFC4X3_ADD2` via `ifcopenshell` with lossless parametric round-trip fidelity, validates `gbxml` schema and zone/opening areas, and validates BCF 3.0 archives against official buildingSMART XSDs including viewpoint cameras and PNG snapshots.
+
+## M27 Secure collaboration (`BIMS`), compaction horizon, compensating undo and branching
+
+- [ ] T27.1: Async `BIMS` TLS (`wss://`), single in-protocol `Hello` auth, RBAC, compaction horizon `VV_c` & compensating undo/redo
+  - Files: crates/bim-sync/, crates/bim-store/, crates/bim-cli/src/sync.rs, crates/bim-cli/src/commands.rs, judges/T27.1.sh
+  - Opens: T21.0
+  - Verification: bash judges/T27.1.sh
+  - Spec: Replace thread-per-connection TCP sync with an async **`BIMS`** server supporting **`wss://` TLS** (`--tls-cert`/`--tls-key`), project ACLs, and discipline-scoped RBAC write enforcement (`--auth-config`). Use a **single in-protocol auth handshake** for both CLI and browser Studio: require `token` (when auth is enabled) inside the TLS-encrypted first `Hello { token?, branch, mode }` frame, emitting `AuthError { code: 401 | 403, message }` and closing before any `Delta`/`OpsBroadcast` on failure. Implement `bim compact` writing signed checkpoints recording compaction horizon `VV_c` (servers emit `CheckpointReset(snapshot, VV_c)` when a peer's `VV` does not dominate `VV_c` so offline peers cannot resurrect tombstones, rebasing only post-`VV_c` local ops), and persistent compensating forward-op `bim undo` / `bim redo` grouped by `tx_id` (never truncating `doc.oplog`).
+  - Details: `judges/T27.1.sh` tests `wss://` TLS + in-protocol `Hello` auth handshake, `AuthError 401/403` rejection on invalid tokens or out-of-discipline writes, exact `content_hash` invariance + shrinking oplog bytes + offline-peer `CheckpointReset` tombstone safety after `bim compact`, and multi-step compensating `bim undo`/`redo` preserving `OpLog` prefix digests across CLI restarts and sync.
+
+- [ ] T27.2: Named model branches, checkout, semantic 3-way merge review & live branch sync
+  - Files: crates/bim-cli/src/branch.rs, crates/bim-cli/src/lib.rs, crates/bim-store/src/revision.rs, crates/bim-sync/src/proto.rs, crates/bim-sync/src/server.rs, judges/T27.2.sh
+  - Opens: T27.1
+  - Verification: bash judges/T27.2.sh
+  - Spec: Implement `bim branch`, `bim checkout`, and `bim merge <branch> [--review] [--json]` wired in `bim-cli/src/lib.rs` supporting CRDT + semantic 3-way diffs (reporting entity, geometry, clash, violation, and `GeometryDiagnostic` deltas before merging) and replicate branch refs cleanly over `BIMS` `proto.rs`/`server.rs` sync.
+  - Details: `judges/T27.2.sh` creates divergent architectural/structural branches, verifies `--review` clash/violation deltas without mutating `main`, merges cleanly with deterministic convergence across two synced peers, and verifies branch checkout isolation.
+
+## M28 Plugin ABI `1.0.0`, typed authoring SDK and 18-tool MCP
+
+- [ ] T28.1: WASM Plugin ABI `1.0.0` (`geometry-provider`, `generator`), Ed25519 signing, semver ABI & typed SDK
+  - Files: Cargo.toml, crates/bim-plugin/, crates/bim-sdk/, crates/bim-model/src/extension.rs, crates/bim-draw/src/lib.rs, crates/bim-cli/src/commands.rs, judges/T28.1.sh
+  - Opens: T22.3, T24.2, T25.3
+  - Verification: bash judges/T28.1.sh
+  - Spec: Implement WASM plugin host on **`openbim:plugin@1.0.0` / `openbim:trade@1.0.0`** adding the `geometry-provider` world (`build-mesh` invoked from `bim-model/src/extension.rs`, `draw-2d` IR invoked from `bim-draw/src/lib.rs`) and `generator` world (`generate` returning validated ops), semver ABI range enforcement (`@^1.0`), **Ed25519 manifest/binary signature verification**, and `signed` field in `bim plugin list`. Ship `crates/bim-sdk/` providing a typed fluent authoring builder (with schema validation, declarative roof/wall/stair helpers, and zero raw op-string boilerplate) for Rust and Python bindings.
+  - Details: `judges/T28.1.sh` compiles and executes sample `geometry-provider` and `generator` WASM components rendering custom 3D mesh + 2D symbology, rejects tampered manifests and incompatible ABI versions (exit 2), and builds a multi-element building cleanly via `bim-sdk` without manual math duplication.
+
+- [ ] T28.2: 18-tool `bim-mcp` server & 7 new Datalog relations
+  - Files: crates/bim-mcp/, crates/bim-query/, judges/T28.2.sh
+  - Opens: T26.1, T27.2, T28.1
+  - Needs: .oracles/node/node_modules/@modelcontextprotocol/sdk
+  - Verification: bash judges/T28.2.sh
+  - Spec: Implement all 18 MCP tools (`query`, `get_entity`, `propose_transaction` w/ strict schema + diagnostic delta, `commit_transaction`, `render_view` w/ `datetime`/`phase`/`option`/`detail:`, `compose_sheet` handling 1-to-N sheets, `route_mep` w/ `"all"`, `clash_matrix`, `structural_utilization` w/ `slabs`/`punching_shear`, `validate`, `geometry_diagnostics`, `solve_trade`, `catalog_list`, `catalog_use`, `sketch`, `export_model` incl. `gbxml`, `bcf_issue`, `spatial_query`), resource `bim://doc/diagnostics`, and 7 new Datalog relations (`diagnostic`, `penetrates`, `phase`, `linked_entity`, `assembly`, `panel_feeds`, `schedule_task`).
+  - Details: `judges/T28.2.sh` verifies full `@modelcontextprotocol/sdk` interoperability across all 18 tools, resources, error shapes (`isError: true`), strict core schema rejection in `propose_transaction`, and exact Datalog rows for all new relations.
+
+## M29 Stateless compute `bim-wasm` Web Worker and OpenBIM Studio
+
+- [ ] T29.1: `bim-wasm` canonical family views, unified `composeSheet` & stateless compute Web Worker
+  - Files: crates/bim-wasm/, packages/bim-wasm/, judges/T29.1.sh, judges/T7.1.sh
+  - Opens: T23.2, T26.1, T27.2, T28.1
+  - Needs: .oracles/node/node_modules/playwright-core
+  - Verification: bash judges/T29.1.sh
+  - Spec: Update `bim-wasm` and `judges/T7.1.sh` to `"schema": 4` exposing **only canonical instanced views** (`familyPositions()`, `familyNormals()`, `familyIndices()`, `familyTriangleMaterial()`, `familyRanges()`, `instances()`, `instanceMesh()`, `instanceEntity()`, `materials()`, `entityFlags()` — no flat world-space vertex/index buffers). Add `undo()`, `redo()`, `setPhase()`, `spatialQuery()`, `diagnostics()`, unified `composeSheet(specJson, format, fonts?)` returning `Uint8Array` (1-to-N sheets, compact built-in TTF + optional injected TTF/OTF `Uint8Array[]`), `solve("energy"|"carbon"|"cost_schedule")`, `routeSystem("all")`, and `exportModel("gbxml")`. Ship a typed **stateless compute Web Worker bridge** (**no `SharedArrayBuffer` / COOP-COEP requirement**) executing heavy exports, sheets, routing, solves, validations, sketch batches, and `IFC4X3_ADD2` imports off the main thread and returning transferable `ArrayBuffer` results.
+  - Details: `judges/T29.1.sh` verifies zero-copy WASM views (`familyPositions()`, `instances()`, `entityFlags()`), CLI parity across new methods, and non-blocking main-thread responsiveness during heavy `composeSheet` / `routeSystem("all")` calls in Playwright without COOP/COEP headers.
+
+- [ ] T29.2: OpenBIM Studio full editors, Sheet Composer, analysis panels, phasing & in-protocol `wss://` auth
+  - Files: apps/studio/, judges/T29.2.sh
+  - Opens: T28.2, T29.1
+  - Needs: .oracles/node/node_modules/playwright-core, .oracles/node/node_modules/@axe-core/playwright
+  - Verification: bash judges/T29.2.sh
+  - Spec: Add all missing parametric authoring tools (`tool-roof-plane`, `tool-roof-opening`, `tool-chimney`, `tool-railing`, `tool-foundation`, `tool-curtain-wall`, `tool-section-marker`, `tool-detail-marker`, `tool-constraint`, `tool-model-link`), interactive **Sheet Composer** (`sheet-composer` with drag/resize viewports/tables, live ISO 5455 scale selector, `export-pdf-set` calling unified `composeSheet`), `energy-panel`, `carbon-panel`, `schedule-4d-panel`, `diagnostics-panel`, `phase-picker`, `option-picker`, `branch-picker`, and `wss://` in-protocol `Hello { token?, branch, mode }` `auth-dialog` (handling `AuthError 401/403` and `CheckpointReset`), wired through the stateless compute Web Worker bridge.
+  - Details: `judges/T29.2.sh` verifies end-to-end Playwright authoring of roofs/chimneys/stairs/constraints/links, interactive Sheet Composer drag/resize + PDF download, phase/option/branch switching, `wss://` in-protocol auth login & error handling, 0 serious/critical `axe-core` violations, and 390 px / 1440 px layout integrity.
+
+## M30 Golden house & campus gate
+
+- [ ] T30.1: Author Oakridge House & Oakridge Campus via `bim-sdk` and run golden gate
+  - Files: examples/oakridge-house/, examples/oakridge-campus/, judges/T30.1.sh, judges/T30.1/
+  - Opens: T29.2
+  - Needs: .oracles/py/bin/python, .oracles/node/node_modules/playwright-core, .oracles/node/node_modules/gltf-validator
+  - Verification: bash judges/T30.1.sh
+  - Spec: Author `examples/oakridge-house/` and `examples/oakridge-campus/` cleanly on `"schema": 4` using **`bim-sdk`** (zero raw op strings or manual geometry math), showcasing every capability: multi-phase (`Existing` / `Renovation` / `Extension`) with competing `DesignOption`s, confined federated `ModelLink`, repeated `AssemblyInstance`s, live `Constraint`/`Grid` bindings, curved arc wall, sloped slab, barrel-vault roof with declarative `eave_elevation`, zero manual `SlabOpening`/`RoofOpening` duplicates (always-on `HostInterfaceGraph` auto-voids), wall-aware downpipes, `GradingPad` cut/fill earthworks, coordinated `--all` MEP routing with gravity drainage slopes & `Panelboard`s, slab plate FEM & punching shear, `energy`/`carbon`/`cost_schedule` models, unified two-pass ISO 129-1 `bim sheet` multi-page hyperlinked Unicode PDF booklet with enlarged `DetailMarker` views, lossless `IFC4X3_ADD2`/gbXML/GLB/BCF 3.0 exports, and `wss://` in-protocol auth branch merge test.
+  - Details: `judges/T30.1.sh` asserts `"schema": 4`, 0 `GeometryDiagnostic`s, 0 violations across `ibc`/`eurocode`/`uk-regs`/`accessibility` (incl. `navigable_egress_max`, `turning_circle_min`, `fire_compartment_integrity`, `drainage_slope_min`, `punching_shear_max`), 0 hard clashes across federated links, `visual_oracles.py` clean pass on native `wgpu` + WebGL2 renders (zero slab stripe, floating pipes, moiré, skirt corners, or sheet overlaps), `pypdf` Unicode + hyperlink check, `ifcopenshell` `IFC4X3_ADD2` round-trip, `gltf-validator` 0 errors, `gbxml` validity, 100k `bim bench` `< 50` ms (`< 25` ms target), and live Studio Playwright + `axe-core` gate.
+
+### Parallel Execution Waves (`M21`–`M30`)
+
+- **Wave 1:** `T21.0` (`"schema": 4`, 55-kind registry w/ `GradingPad` & `Product` bag, `GeometryDiagnostic`)
+- **Wave 2:** `T21.2`, `T23.1`, `T27.1`
+- **Wave 3:** `T21.1`, `T23.2`, `T27.2`
+- **Wave 4:** `T22.1`
+- **Wave 5:** `T22.2`, `T24.1`, `T25.1`, `T25.2`
+- **Wave 6:** `T22.3`, `T24.2`, `T25.3`
+- **Wave 7:** `T26.1`, `T28.1`
+- **Wave 8:** `T28.2`, `T29.1`
+- **Wave 9:** `T29.2`
+- **Wave 10:** `T30.1`
