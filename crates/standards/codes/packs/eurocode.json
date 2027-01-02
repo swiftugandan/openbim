@@ -5,5 +5,8 @@
   {"id": "EC-opening-u-value", "applies_to": "Opening", "check": "opening_u_value_max", "limit": 1.4},
   {"id": "EC-column-util", "applies_to": "Column", "check": "utilization_max", "limit": 1.0},
   {"id": "EC-beam-util", "applies_to": "Beam", "check": "utilization_max", "limit": 1.0},
-  {"id": "EC-lintel-util", "applies_to": "Opening", "check": "utilization_max", "limit": 1.0}
+  {"id": "EC-lintel-util", "applies_to": "Opening", "check": "utilization_max", "limit": 1.0},
+  {"id": "EC-MEP-connected", "applies_to": "Port", "check": "mep_disconnected_port", "limit": 0},
+  {"id": "EC-MEP-continuity", "applies_to": "MepSystem", "check": "mep_continuity_max", "limit": 0.0001},
+  {"id": "EC-voltage-drop", "applies_to": "Circuit", "check": "circuit_voltage_drop_max", "limit": 4.0}
 ]}

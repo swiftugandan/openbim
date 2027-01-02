@@ -120,7 +120,7 @@ pub fn list_tools() -> Value {
             },
             {
                 "name": "route_mep",
-                "description": "Compute orthogonal 3D waypoints for all Segments in an MepSystem matching `bim route --json`.",
+                "description": "Synthesize a trunk-and-branch Segment tree if source/sink Ports lack Segments, and compute collision-free orthogonal 3D waypoints matching `bim route --json`.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -437,12 +437,12 @@ fn tool_route_mep(dir: &Path, args: &Value) -> Result<Value, String> {
     let system = require_string(obj, "system")?;
     let chase = match obj.get("chase") {
         None => None,
-        Some(Value::String(s)) => Some(bim_cli::route::parse_xy_str(s).map_err(|e| format!("argument `chase`: {e}"))?),
+        Some(Value::String(s)) => Some(bim_mep::route::parse_xy(s).map_err(|e| format!("argument `chase`: {e}"))?),
         Some(_) => return Err("argument `chase` must be an `x,y` string".to_string()),
     };
     let riser = match obj.get("riser") {
         None => None,
-        Some(Value::String(s)) => Some(bim_cli::route::parse_xy_str(s).map_err(|e| format!("argument `riser`: {e}"))?),
+        Some(Value::String(s)) => Some(bim_mep::route::parse_xy(s).map_err(|e| format!("argument `riser`: {e}"))?),
         Some(_) => return Err("argument `riser` must be an `x,y` string".to_string()),
     };
     let dry_run = match obj.get("dry_run") {
@@ -451,7 +451,31 @@ fn tool_route_mep(dir: &Path, args: &Value) -> Result<Value, String> {
         Some(_) => return Err("argument `dry_run` must be a boolean".to_string()),
     };
     let project = project::open(dir)?;
-    bim_cli::route::route_system(&project, system, chase, riser, dry_run).map_err(|e| e.to_string())
+    let model = Model::compile_with_kinds(&project.doc, &project.kinds);
+    let plan = bim_mep::route::route_document_with_model(
+        &project.doc,
+        &model,
+        system,
+        bim_mep::route::RouteOptions { chase, riser, dry_run },
+    )
+    .map_err(|e| e.to_string())?;
+    if !dry_run && !plan.ops.is_empty() {
+        let mut scratch = project.doc.clone();
+        for op in &plan.ops {
+            scratch
+                .apply(op.clone())
+                .map_err(|e| format!("route op failed: {e}"))?;
+        }
+        let name_of = |id: bim_doc::EntityId| -> String {
+            if let Some(bim_doc::Value::Text(s)) = scratch.get(id).and_then(|e| e.props.get("_name")) {
+                return s.clone();
+            }
+            project.name(id)
+        };
+        let line_ops = bim_cli::ops::LineOp::from_doc_ops(&plan.ops, &name_of);
+        project.apply_ops(&line_ops, &scratch).map_err(|e| e.to_string())?;
+    }
+    Ok(plan.output.to_json())
 }
 
 fn tool_clash_matrix(dir: &Path, args: &Value) -> Result<Value, String> {
