@@ -162,6 +162,9 @@ pub(crate) fn diagnose_missing(cx: &Cx, e: &Entity) -> Vec<GeometryDiagnostic> {
                     format!("Wall `{name}` is missing finite `height`"),
                 )),
             }
+            if let Some(d) = crate::build::diagnose_wall_v4(cx, e) {
+                out.push(d);
+            }
             if out.is_empty() {
                 out.push(diag(e, "geom.compile_failed", None, format!("Wall `{name}` geometry could not compile")));
             }
@@ -208,6 +211,9 @@ pub(crate) fn diagnose_missing(cx: &Cx, e: &Entity) -> Vec<GeometryDiagnostic> {
                 Some(t) if t > 0.0 => {}
                 Some(t) => out.push(diag(e, "geom.invalid_thickness", Some("thickness"), format!("Slab `{name}` thickness {t} must be positive"))),
                 None => out.push(diag(e, "geom.missing_prop", Some("thickness"), format!("Slab `{name}` is missing finite `thickness`"))),
+            }
+            if let Some(d) = crate::build::diagnose_slab_v4(cx, e) {
+                out.push(d);
             }
             if out.is_empty() {
                 out.push(diag(e, "geom.compile_failed", None, format!("Slab `{name}` geometry could not compile")));
@@ -266,6 +272,9 @@ pub(crate) fn diagnose_missing(cx: &Cx, e: &Entity) -> Vec<GeometryDiagnostic> {
             }
             if !matches!(num(cx, e, "thickness"), Some(t) if t > 0.0) {
                 out.push(diag(e, "geom.invalid_thickness", Some("thickness"), format!("RoofPlane `{name}` `thickness` must be positive")));
+            }
+            if let Some(d) = crate::roof_stair::diagnose_roof_plane_v4(cx, e) {
+                out.push(d);
             }
             if out.is_empty() {
                 out.push(diag(e, "geom.compile_failed", None, format!("RoofPlane `{name}` geometry could not compile")));
@@ -514,6 +523,42 @@ pub(crate) fn diagnose_auxiliary(cx: &Cx, e: &Entity) -> Vec<GeometryDiagnostic>
             }
             if let Some(d) = check_boundary(e, "boundary") {
                 out.push(d);
+            }
+        }
+        "GradingPad" => {
+            if let Some(d) = check_ref(cx, e, "site", "Site") {
+                out.push(d);
+            } else if let Some(site_ent) = target(cx, e, "site", "Site") {
+                if cx.db.get::<crate::query::GradedSite>(&site_ent.id).is_none() {
+                    out.push(diag(
+                        e,
+                        "geom.invalid_site",
+                        Some("site"),
+                        format!("GradingPad `{}` target Site `{}` has no valid terrain mesh", entity_name(e), entity_name(&site_ent)),
+                    ));
+                }
+            }
+            if let Some(d) = check_boundary(e, "boundary") {
+                out.push(d);
+            }
+            if num(cx, e, "elevation").is_none() {
+                out.push(diag(
+                    e,
+                    "geom.missing_prop",
+                    Some("elevation"),
+                    format!("GradingPad `{}` is missing finite `elevation`", entity_name(e)),
+                ));
+            }
+            if let Some(bs) = e.props.get("batter_slope") {
+                let ok = matches!(bs, Value::Num(x) if x.is_finite() && *x > 0.0);
+                if !ok {
+                    out.push(diag(
+                        e,
+                        "geom.invalid_prop",
+                        Some("batter_slope"),
+                        format!("GradingPad `{}` `batter_slope` must be positive and finite", entity_name(e)),
+                    ));
+                }
             }
         }
         _ => {}

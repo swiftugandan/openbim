@@ -102,6 +102,16 @@ impl TradeEngine for ArchEngine {
                 json!({"id": r.name, "area": num(r.area), "volume": num(r.volume)})
             }).collect()));
         }
+        let has_site = ctx.entities().iter().any(|(_, e)| e.kind == "Site" || e.kind == "GradingPad");
+        if has_site {
+            out.insert(
+                "site".into(),
+                json!({
+                    "cut_volume_m3": num(model.site.cut_volume_m3),
+                    "fill_volume_m3": num(model.site.fill_volume_m3),
+                }),
+            );
+        }
         Ok(Json::Object(out))
     }
 

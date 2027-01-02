@@ -310,6 +310,220 @@ fn finish_materials(cx: &Cx, e: &Entity, b: &mut Built) {
 
 // ------------------------------------------------------------------ walls
 
+/// Discretized circular arc centerline defined by signed sagitta `bulge` (spec/schema.md).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArcSpec {
+    pub bulge: f64,
+    pub center: [f64; 2],
+    pub radius: f64,
+    pub alpha0: f64,
+    /// `-1.0` for positive bulge (center on `-left`), `+1.0` for negative bulge (center on `+left`).
+    pub sign: f64,
+    pub theta: f64,
+    pub arc_len: f64,
+    pub segs: usize,
+}
+
+impl ArcSpec {
+    /// Builds an [`ArcSpec`] from chord endpoints `(a, b)`, chord length `len`, left normal `left`,
+    /// wall total thickness `t`, and signed sagitta `bulge`. Returns `Err(reason)` if degenerate.
+    pub(crate) fn from_chord(a: [f64; 2], b: [f64; 2], len: f64, left: [f64; 2], t: f64, bulge: f64) -> Result<Self, String> {
+        if !bulge.is_finite() {
+            return Err("arc_bulge must be finite".to_string());
+        }
+        if !(len > 1e-9) {
+            return Err("cannot curve a zero-length wall".to_string());
+        }
+        if bulge.abs() > 1.5 * len {
+            return Err(format!("|arc_bulge| ({:.3} m) exceeds 1.5× chord length ({:.3} m)", bulge.abs(), len));
+        }
+        let c = 0.5 * len;
+        let abs_b = bulge.abs();
+        let radius = (c * c + abs_b * abs_b) / (2.0 * abs_b);
+        if !radius.is_finite() || radius <= 0.5 * t + 1e-4 {
+            return Err(format!("arc radius ({radius:.4} m) is too small for wall thickness ({t:.4} m)"));
+        }
+        let d = (abs_b * abs_b - c * c) / (2.0 * bulge);
+        let mid = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
+        let center = add(mid, scale(left, d));
+        let alpha0 = (a[1] - center[1]).atan2(a[0] - center[0]);
+        let sign = if bulge > 0.0 { -1.0 } else { 1.0 };
+        let theta = 4.0 * (abs_b / c).atan();
+        let arc_len = radius * theta;
+        if !(arc_len.is_finite() && arc_len > 1e-9 && theta.is_finite()) {
+            return Err("degenerate arc_bulge".to_string());
+        }
+        let segs = ((theta / 0.025).ceil() as usize).clamp(16, 128);
+        Ok(ArcSpec { bulge, center, radius, alpha0, sign, theta, arc_len, segs })
+    }
+
+    #[inline]
+    pub(crate) fn eval_s_l(&self, s: f64, l: f64) -> [f64; 2] {
+        let alpha = self.alpha0 + self.sign * (s / self.radius);
+        let r = self.radius - self.sign * l;
+        [self.center[0] + r * alpha.cos(), self.center[1] + r * alpha.sin()]
+    }
+
+    /// World-space bounding box of the centerline arc padded by `pad`.
+    pub(crate) fn bbox(&self, pad: f64) -> [f64; 4] {
+        let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for k in 0..=self.segs {
+            let p = self.eval_s_l(self.arc_len * (k as f64 / self.segs as f64), 0.0);
+            x0 = x0.min(p[0]);
+            x1 = x1.max(p[0]);
+            y0 = y0.min(p[1]);
+            y1 = y1.max(p[1]);
+        }
+        [x0 - pad, y0 - pad, x1 + pad, y1 + pad]
+    }
+
+    /// Projects world point `pt` onto the arc, returning `(s_clamped, signed_l, point_on_arc, left_normal)`.
+    pub(crate) fn project_world(&self, pt: [f64; 2]) -> (f64, f64, [f64; 2], [f64; 2]) {
+        let dx = pt[0] - self.center[0];
+        let dy = pt[1] - self.center[1];
+        let dist = dx.hypot(dy);
+        let alpha = dy.atan2(dx);
+        let tau = std::f64::consts::TAU;
+        let mut delta = (self.sign * (alpha - self.alpha0)).rem_euclid(tau);
+        if delta > self.theta {
+            // Pick whichever endpoint of the arc is angularly closer.
+            let d_end = delta - self.theta;
+            let d_start = tau - delta;
+            delta = if d_start < d_end { 0.0 } else { self.theta };
+        }
+        let s = delta * self.radius;
+        let l = self.sign * (self.radius - dist);
+        let on = self.eval_s_l(s, 0.0);
+        let a_s = self.alpha0 + self.sign * (s / self.radius);
+        let left_n = [-self.sign * a_s.cos(), -self.sign * a_s.sin()];
+        (s, l, on, left_n)
+    }
+}
+
+/// One piecewise linear segment of `Wall.top_profile` over normalized parameter `[t0, t1] ⊆ [0, 1]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopSeg {
+    pub t0: f64,
+    pub t1: f64,
+    pub h0: f64,
+    pub h1: f64,
+}
+
+/// Validated piecewise wall top profile covering `[0, 1]` (supports gable peaks and vertical steps).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopProfileSpec {
+    pub segments: Vec<TopSeg>,
+    pub max_h: f64,
+}
+
+impl TopProfileSpec {
+    pub(crate) fn parse(v: &Value) -> Result<Self, String> {
+        let flat = num_list(Some(v)).ok_or_else(|| "top_profile must be a list of finite numbers".to_string())?;
+        if flat.len() < 4 || flat.len() % 2 != 0 {
+            return Err("top_profile must contain at least two (t, h) pairs".to_string());
+        }
+        let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(flat.len() / 2);
+        let mut prev_t = -1.0_f64;
+        for c in flat.chunks_exact(2) {
+            let (t, h) = (c[0], c[1]);
+            if !(0.0..=1.0).contains(&t) {
+                return Err(format!("top_profile t={t} must lie in [0, 1]"));
+            }
+            if t < prev_t - 1e-12 {
+                return Err("top_profile t values must be non-decreasing".to_string());
+            }
+            if !(h >= 0.0 && h.is_finite()) {
+                return Err(format!("top_profile h={h} must be finite and non-negative"));
+            }
+            pairs.push((t, h));
+            prev_t = t;
+        }
+        let mut segments = Vec::new();
+        if pairs[0].0 > 1e-12 {
+            segments.push(TopSeg { t0: 0.0, t1: pairs[0].0, h0: pairs[0].1, h1: pairs[0].1 });
+        }
+        for w in pairs.windows(2) {
+            if w[1].0 > w[0].0 + 1e-12 {
+                segments.push(TopSeg { t0: w[0].0, t1: w[1].0, h0: w[0].1, h1: w[1].1 });
+            }
+        }
+        if pairs.last().unwrap().0 < 1.0 - 1e-12 {
+            let last = *pairs.last().unwrap();
+            segments.push(TopSeg { t0: last.0, t1: 1.0, h0: last.1, h1: last.1 });
+        }
+        let max_h = segments.iter().map(|s| s.h0.max(s.h1)).fold(0.0_f64, f64::max);
+        if segments.is_empty() || !(max_h > 1e-6) {
+            return Err("top_profile must span a non-zero length with positive height".to_string());
+        }
+        Ok(TopProfileSpec { segments, max_h })
+    }
+
+    /// Evaluates linear `(h_start, h_end)` on `[ta, tb]` lying inside a single segment (chosen by midpoint).
+    pub(crate) fn segment_heights(&self, ta: f64, tb: f64) -> (f64, f64) {
+        let tm = 0.5 * (ta + tb);
+        let seg = self
+            .segments
+            .iter()
+            .find(|s| tm >= s.t0 - 1e-12 && tm <= s.t1 + 1e-12)
+            .unwrap_or_else(|| if tm < 0.5 { &self.segments[0] } else { self.segments.last().unwrap() });
+        let span = (seg.t1 - seg.t0).max(1e-18);
+        let fa = ((ta - seg.t0) / span).clamp(0.0, 1.0);
+        let fb = ((tb - seg.t0) / span).clamp(0.0, 1.0);
+        (seg.h0 + fa * (seg.h1 - seg.h0), seg.h0 + fb * (seg.h1 - seg.h0))
+    }
+
+    pub(crate) fn eval_h_left(&self, t: f64) -> f64 {
+        let seg = self
+            .segments
+            .iter()
+            .rev()
+            .find(|s| t >= s.t0 - 1e-12 && t <= s.t1 + 1e-12)
+            .unwrap_or(&self.segments[0]);
+        let span = (seg.t1 - seg.t0).max(1e-18);
+        let f = ((t - seg.t0) / span).clamp(0.0, 1.0);
+        seg.h0 + f * (seg.h1 - seg.h0)
+    }
+
+    pub(crate) fn eval_h_right(&self, t: f64) -> f64 {
+        let seg = self
+            .segments
+            .iter()
+            .find(|s| t >= s.t0 - 1e-12 && t <= s.t1 + 1e-12)
+            .unwrap_or_else(|| self.segments.last().unwrap());
+        let span = (seg.t1 - seg.t0).max(1e-18);
+        let f = ((t - seg.t0) / span).clamp(0.0, 1.0);
+        seg.h0 + f * (seg.h1 - seg.h0)
+    }
+
+    /// Minimum profile height across `[ta, tb]`.
+    pub(crate) fn min_height_on(&self, ta: f64, tb: f64) -> f64 {
+        let mut h_min = f64::INFINITY;
+        for seg in &self.segments {
+            if seg.t1 < ta - 1e-12 || seg.t0 > tb + 1e-12 {
+                continue;
+            }
+            let span = (seg.t1 - seg.t0).max(1e-18);
+            let fa = ((ta.max(seg.t0) - seg.t0) / span).clamp(0.0, 1.0);
+            let fb = ((tb.min(seg.t1) - seg.t0) / span).clamp(0.0, 1.0);
+            let ha = seg.h0 + fa * (seg.h1 - seg.h0);
+            let hb = seg.h0 + fb * (seg.h1 - seg.h0);
+            h_min = h_min.min(ha).min(hb);
+        }
+        if h_min.is_finite() { h_min } else { 0.0 }
+    }
+}
+
+/// Validates `slant_angle` (rad tilt from vertical).
+pub(crate) fn validate_slant_angle(angle: f64) -> Result<f64, String> {
+    if !angle.is_finite() {
+        return Err("slant_angle must be finite".to_string());
+    }
+    if angle.abs() > 1.4 {
+        return Err(format!("|slant_angle| ({:.3} rad) exceeds maximum allowed tilt (1.400 rad)", angle.abs()));
+    }
+    Ok(if angle.abs() <= 1e-9 { 0.0 } else { angle })
+}
+
 /// A wall's parsed inputs: plan line, layers, thickness, base and height.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WallIn {
@@ -328,6 +542,9 @@ pub struct WallIn {
     pub t: f64,
     pub z0: f64,
     pub h: f64,
+    pub arc: Option<ArcSpec>,
+    pub slant_angle: f64,
+    pub top_profile: Option<TopProfileSpec>,
 }
 
 impl WallIn {
@@ -353,7 +570,35 @@ impl WallIn {
     }
     /// The model point of local coordinates `(s along u from (x1,y1), l along left)`.
     pub(crate) fn place(&self, s: f64, l: f64) -> [f64; 2] {
-        add(self.a, add(scale(self.u, s), scale(self.left, l)))
+        match &self.arc {
+            Some(arc) => arc.eval_s_l(s, l),
+            None => add(self.a, add(scale(self.u, s), scale(self.left, l))),
+        }
+    }
+    /// The model point of local curvilinear `(s, l, dz)` including `slant_angle` horizontal shear.
+    pub(crate) fn place_slanted(&self, s: f64, l: f64, dz: f64) -> [f64; 2] {
+        let l_eff = l + dz * self.slant_angle.tan();
+        self.place(s, l_eff)
+    }
+    /// Effective wall length along its centerline (arc length when curved).
+    pub(crate) fn path_len(&self) -> f64 {
+        self.arc.as_ref().map_or(self.len, |a| a.arc_len)
+    }
+    /// Effective maximum height of this wall (peak of `top_profile` if present).
+    pub(crate) fn max_h(&self) -> f64 {
+        self.top_profile.as_ref().map_or(self.h, |p| p.max_h)
+    }
+    /// True if this wall uses curved (`arc_bulge`), slanted (`slant_angle`), or piecewise (`top_profile`) geometry.
+    pub(crate) fn is_general(&self) -> bool {
+        self.arc.is_some() || self.slant_angle.abs() > 1e-9 || self.top_profile.is_some()
+    }
+    /// Layer lateral extent `(lo, hi)` (`layer 0` on left at `+t/2`).
+    pub(crate) fn layer_bounds(&self, i: usize) -> (f64, f64) {
+        let mut top = self.t / 2.0;
+        for l in &self.layers[..i] {
+            top -= l.0;
+        }
+        (top - self.layers[i].0, top)
     }
 }
 
@@ -398,6 +643,9 @@ pub struct WallPlan2DData {
     pub layer_roles: Vec<Option<String>>,
     pub t: f64,
     pub h: f64,
+    pub arc: Option<ArcSpec>,
+    pub slant_angle: f64,
+    pub top_profile: Option<TopProfileSpec>,
 }
 
 impl WallPlan2DData {
@@ -415,8 +663,57 @@ impl WallPlan2DData {
             t: self.t,
             z0,
             h: self.h,
+            arc: self.arc.clone(),
+            slant_angle: self.slant_angle,
+            top_profile: self.top_profile.clone(),
         }
     }
+}
+
+/// Validates optional v4 Wall properties (`arc_bulge`, `slant_angle`, `top_profile`) for diagnostics.
+pub(crate) fn diagnose_wall_v4(cx: &Cx, e: &Entity) -> Option<ModelDiagnostic> {
+    let name = entity_name(e);
+    let make = |code: &str, prop: &str, msg: String| ModelDiagnostic {
+        entity: name.clone(),
+        code: code.to_string(),
+        prop: Some(prop.to_string()),
+        message: msg,
+    };
+    if let (Some(x1), Some(y1), Some(x2), Some(y2)) = (num(cx, e, "x1"), num(cx, e, "y1"), num(cx, e, "x2"), num(cx, e, "y2")) {
+        let len = (x2 - x1).hypot(y2 - y1);
+        let u = if len > 1e-9 { [(x2 - x1) / len, (y2 - y1) / len] } else { [1.0, 0.0] };
+        let t = target(cx, e, "type", "WallType")
+            .and_then(|wt| num_list(wt.props.get("layer_thickness")))
+            .map(|xs| xs.into_iter().sum::<f64>())
+            .unwrap_or(0.0);
+        if let Some(bv) = e.props.get("arc_bulge") {
+            match bv {
+                Value::Num(b) if b.abs() <= 1e-9 => {}
+                Value::Num(b) => {
+                    if let Err(msg) = ArcSpec::from_chord([x1, y1], [x2, y2], len, perp(u), t, *b) {
+                        return Some(make("geom.invalid_arc_bulge", "arc_bulge", format!("Wall `{name}`: {msg}")));
+                    }
+                }
+                _ => return Some(make("geom.invalid_arc_bulge", "arc_bulge", format!("Wall `{name}`: arc_bulge must be a finite number"))),
+            }
+        }
+    }
+    if let Some(sv) = e.props.get("slant_angle") {
+        match sv {
+            Value::Num(a) => {
+                if let Err(msg) = validate_slant_angle(*a) {
+                    return Some(make("geom.invalid_slant_angle", "slant_angle", format!("Wall `{name}`: {msg}")));
+                }
+            }
+            _ => return Some(make("geom.invalid_slant_angle", "slant_angle", format!("Wall `{name}`: slant_angle must be a finite number"))),
+        }
+    }
+    if let Some(pv) = e.props.get("top_profile") {
+        if let Err(msg) = TopProfileSpec::parse(pv) {
+            return Some(make("geom.invalid_top_profile", "top_profile", format!("Wall `{name}`: {msg}")));
+        }
+    }
+    None
 }
 
 /// The elevation-independent parsed inputs of Wall `e` (no dependency on `Elevation`).
@@ -464,9 +761,40 @@ pub(crate) fn wall_plan_2d(cx: &Cx, e: &Entity) -> Option<WallPlan2DData> {
         return None;
     }
     let u = scale(sub(b, a), 1.0 / len);
+    let left = perp(u);
+    let arc = match prop(cx, e, "arc_bulge") {
+        None => None,
+        Some(Value::Num(bv)) if bv.is_finite() && bv.abs() <= 1e-9 => None,
+        Some(Value::Num(bv)) => Some(ArcSpec::from_chord(a, b, len, left, t, bv).ok()?),
+        Some(_) => return None,
+    };
+    let slant_angle = match prop(cx, e, "slant_angle") {
+        None => 0.0,
+        Some(Value::Num(av)) => validate_slant_angle(av).ok()?,
+        Some(_) => return None,
+    };
+    let top_profile = match e.props.get("top_profile") {
+        None => None,
+        Some(pv) => Some(TopProfileSpec::parse(pv).ok()?),
+    };
     let layers = thick.iter().enumerate().map(|(i, &lt)| (lt, mats.get(i).copied().flatten())).collect();
     let layer_roles = (0..thick.len()).map(|i| raw_roles.get(i).cloned().flatten()).collect();
-    Some(WallPlan2DData { id: e.id, name: entity_name(e), a, b, len, u, left: perp(u), layers, layer_roles, t, h })
+    Some(WallPlan2DData {
+        id: e.id,
+        name: entity_name(e),
+        a,
+        b,
+        len,
+        u,
+        left,
+        layers,
+        layer_roles,
+        t,
+        h,
+        arc,
+        slant_angle,
+        top_profile,
+    })
 }
 
 /// The parsed inputs of Wall `e` (the body of the [`crate::query::WallInput`] query): combines
@@ -675,11 +1003,38 @@ pub(crate) fn wall_aabb_from_doc(
     if !(t > 0.0 && t.is_finite()) {
         return None;
     }
-    // Pad XY by t (covers half-thickness plus generous mitre projection at L/T joins).
-    let pad = t;
+    let slant_pad = match e.props.get("slant_angle") {
+        Some(Value::Num(a)) if a.is_finite() && a.abs() <= 1.4 => {
+            let max_h = e
+                .props
+                .get("top_profile")
+                .and_then(|pv| TopProfileSpec::parse(pv).ok())
+                .map_or(plan.h, |tp| tp.max_h);
+            max_h * a.tan().abs()
+        }
+        _ => 0.0,
+    };
+    let top_h = e
+        .props
+        .get("top_profile")
+        .and_then(|pv| TopProfileSpec::parse(pv).ok())
+        .map_or(plan.h, |tp| tp.max_h);
+    // Pad XY by t + slant shear (covers half-thickness plus generous mitre projection at L/T joins).
+    let pad = t + slant_pad;
+    if let Some(Value::Num(bulge)) = e.props.get("arc_bulge") {
+        if bulge.is_finite() && bulge.abs() > 1e-9 {
+            if let Ok(arc) = ArcSpec::from_chord(plan.a, plan.b, plan.len, plan.left, t, *bulge) {
+                let bb = arc.bbox(pad);
+                return Some(SpatialAabb {
+                    min: [bb[0], bb[1], plan.z0],
+                    max: [bb[2], bb[3], plan.z0 + top_h],
+                });
+            }
+        }
+    }
     Some(SpatialAabb {
         min: [plan.a[0].min(plan.b[0]) - pad, plan.a[1].min(plan.b[1]) - pad, plan.z0],
-        max: [plan.a[0].max(plan.b[0]) + pad, plan.a[1].max(plan.b[1]) + pad, plan.z0 + plan.h],
+        max: [plan.a[0].max(plan.b[0]) + pad, plan.a[1].max(plan.b[1]) + pad, plan.z0 + top_h],
     })
 }
 
@@ -712,11 +1067,29 @@ pub(crate) fn slab_aabb_from_doc(
             _ => return None,
         }
     };
-    let outer = ring(e.props.get("boundary"))?;
+    let (outer, offs) = ring_with_vertex_offsets(e.props.get("boundary"), e.props.get("vertex_z_offsets")).ok()?;
     let bb = poly2d::poly_bbox(&outer);
+    let slope = match e.props.get("slope") {
+        Some(Value::Num(s)) if s.is_finite() => *s,
+        _ => 0.0,
+    };
+    let slope_angle = match e.props.get("slope_angle") {
+        Some(Value::Num(a)) if a.is_finite() => *a,
+        _ => 0.0,
+    };
+    let slope_spec = (slope.abs() > 1e-12).then(|| SlabSlopeSpec::from_outer(&outer, slope, slope_angle));
+    let mut z_lo = f64::INFINITY;
+    let mut z_hi = f64::NEG_INFINITY;
+    for (i, &p) in outer.iter().enumerate() {
+        let zs = slope_spec.as_ref().map_or(0.0, |s| s.eval(p[0], p[1]));
+        let zo = offs.as_ref().map_or(0.0, |o| o[i]);
+        let zt = top + zs + zo;
+        z_lo = z_lo.min(zt - th);
+        z_hi = z_hi.max(zt);
+    }
     Some(SpatialAabb {
-        min: [bb[0], bb[1], top - th],
-        max: [bb[2], bb[3], top],
+        min: [bb[0], bb[1], z_lo],
+        max: [bb[2], bb[3], z_hi],
     })
 }
 
@@ -1108,10 +1481,11 @@ pub(crate) fn is_outer_leaf_default(role: Option<&str>, join_priority: f64) -> b
     }
 }
 
-/// True iff `slab` (priority `slab_priority`) subtracts wall `layer` in 2D.
+/// True iff `slab` (priority `slab_priority`) subtracts wall `layer` in 2D (`layer_role` in
+/// `{"cladding","cavity","insulation"}` or `layer_priority > slab_priority`).
 #[inline]
 pub(crate) fn slab_subtracts_layer(role: Option<&str>, layer_priority: f64, slab_priority: f64) -> bool {
-    is_outer_leaf_default(role, layer_priority) && (role.is_some() || layer_priority > slab_priority)
+    matches!(role, Some("cladding" | "cavity" | "insulation")) || layer_priority > slab_priority
 }
 
 /// True iff `slab` (priority `slab_priority`) trims wall `layer` at the slab soffit (exact logical
@@ -1119,6 +1493,209 @@ pub(crate) fn slab_subtracts_layer(role: Option<&str>, layer_priority: f64, slab
 #[inline]
 pub(crate) fn slab_trims_layer(role: Option<&str>, layer_priority: f64, slab_priority: f64) -> bool {
     !slab_subtracts_layer(role, layer_priority, slab_priority)
+}
+
+/// Planar slope definition for `Slab.slope` + `Slab.slope_angle`, anchored at the minimum
+/// projection point along `(cos slope_angle, sin slope_angle)` so `z_rel >= 0` across the slab.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SlabSlopeSpec {
+    pub slope: f64,
+    pub slope_angle: f64,
+    pub x_ref: f64,
+    pub y_ref: f64,
+    pub gx: f64,
+    pub gy: f64,
+}
+
+impl SlabSlopeSpec {
+    pub(crate) fn from_outer(outer: &[[f64; 2]], slope: f64, slope_angle: f64) -> Self {
+        let (ca, sa) = (slope_angle.cos(), slope_angle.sin());
+        let (mut min_proj, mut x_ref, mut y_ref) = (f64::INFINITY, outer[0][0], outer[0][1]);
+        for &[x, y] in outer {
+            let p = x * ca + y * sa;
+            if p < min_proj {
+                min_proj = p;
+                x_ref = x;
+                y_ref = y;
+            }
+        }
+        SlabSlopeSpec {
+            slope,
+            slope_angle,
+            x_ref,
+            y_ref,
+            gx: slope * ca,
+            gy: slope * sa,
+        }
+    }
+
+    #[inline]
+    pub fn eval(&self, x: f64, y: f64) -> f64 {
+        self.gx * (x - self.x_ref) + self.gy * (y - self.y_ref)
+    }
+}
+
+/// Triangulated per-vertex elevation offset field for `Slab.vertex_z_offsets`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SlabVertexOffsets {
+    pub vertices: Vec<[f64; 2]>,
+    pub offsets: Vec<f64>,
+    pub tris: Vec<[usize; 3]>,
+}
+
+impl SlabVertexOffsets {
+    pub(crate) fn from_ccw(outer: Vec<[f64; 2]>, offsets: Vec<f64>) -> Option<Self> {
+        if outer.len() < 3 || outer.len() != offsets.len() {
+            return None;
+        }
+        let tris = if outer.len() == 4 && is_convex_ccw_2d(&outer) {
+            vec![[0, 1, 2], [0, 2, 3]]
+        } else {
+            Polygon::new(outer.iter().map(|&q| p2(q)).collect()).triangulate()
+        };
+        if tris.is_empty() {
+            return None;
+        }
+        Some(SlabVertexOffsets { vertices: outer, offsets, tris })
+    }
+
+    pub fn eval(&self, x: f64, y: f64) -> f64 {
+        // Exact vertex match first.
+        for (i, &v) in self.vertices.iter().enumerate() {
+            if (v[0] - x).hypot(v[1] - y) <= 1e-9 {
+                return self.offsets[i];
+            }
+        }
+        // Barycentric lookup inside the canonical triangulation.
+        for &[i0, i1, i2] in &self.tris {
+            let (a, b, c) = (self.vertices[i0], self.vertices[i1], self.vertices[i2]);
+            let v0x = b[0] - a[0];
+            let v0y = b[1] - a[1];
+            let v1x = c[0] - a[0];
+            let v1y = c[1] - a[1];
+            let denom = v0x * v1y - v1x * v0y;
+            if denom.abs() <= 1e-18 {
+                continue;
+            }
+            let vx = x - a[0];
+            let vy = y - a[1];
+            let u = (vx * v1y - v1x * vy) / denom;
+            let v = (v0x * vy - vx * v0y) / denom;
+            let w = 1.0 - u - v;
+            if u >= -1e-6 && v >= -1e-6 && w >= -1e-6 {
+                return w * self.offsets[i0] + u * self.offsets[i1] + v * self.offsets[i2];
+            }
+        }
+        // Nearest vertex fallback (handles tiny boundary tolerance drift).
+        self.vertices
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let da = (a[0] - x).hypot(a[1] - y);
+                let db = (b[0] - x).hypot(b[1] - y);
+                da.total_cmp(&db)
+            })
+            .map_or(0.0, |(i, _)| self.offsets[i])
+    }
+}
+
+fn is_convex_ccw_2d(poly: &[[f64; 2]]) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    for i in 0..n {
+        let (a, b, c) = (poly[i], poly[(i + 1) % n], poly[(i + 2) % n]);
+        if (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]) < -1e-11 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Parses a slab boundary keeping exact correspondence with optional `vertex_z_offsets`
+/// (reversing offsets too if a CW ring is normalized to CCW).
+fn ring_with_vertex_offsets(
+    boundary_v: Option<&Value>,
+    offsets_v: Option<&Value>,
+) -> Result<(Vec<[f64; 2]>, Option<Vec<f64>>), String> {
+    let flat = num_list(boundary_v).ok_or_else(|| "missing valid boundary".to_string())?;
+    if flat.len() < 6 || flat.len() % 2 != 0 {
+        return Err("boundary must have at least 3 XY pairs".to_string());
+    }
+    let mut pts: Vec<[f64; 2]> = flat.chunks(2).map(|c| [c[0], c[1]]).collect();
+    let close = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() <= 1e-12 && (a[1] - b[1]).abs() <= 1e-12;
+    let mut dedup: Vec<[f64; 2]> = Vec::with_capacity(pts.len());
+    for p in pts.drain(..) {
+        if dedup.last().map_or(true, |&q| !close(p, q)) {
+            dedup.push(p);
+        }
+    }
+    while dedup.len() > 1 && close(dedup[0], dedup[dedup.len() - 1]) {
+        dedup.pop();
+    }
+    if dedup.len() < 3 {
+        return Err("degenerate boundary with fewer than 3 unique vertices".to_string());
+    }
+    let mut offsets: Option<Vec<f64>> = None;
+    if let Some(ov) = offsets_v {
+        let list = num_list(Some(ov)).ok_or_else(|| "vertex_z_offsets must be a list of finite numbers".to_string())?;
+        if list.len() != dedup.len() {
+            return Err(format!(
+                "vertex_z_offsets length ({}) must match boundary vertex count ({})",
+                list.len(),
+                dedup.len()
+            ));
+        }
+        offsets = Some(list);
+    }
+    // Only strip collinear vertices when vertex_z_offsets is unset (preserving user offset indices).
+    if offsets.is_none() {
+        loop {
+            let n = dedup.len();
+            if n < 3 {
+                return Err("degenerate boundary".to_string());
+            }
+            let k = (0..n).find(|&i| {
+                let (a, b, c) = (dedup[(i + n - 1) % n], dedup[i], dedup[(i + 1) % n]);
+                bim_geom::orient2d(p2(a), p2(b), p2(c)) == 0.0
+            });
+            match k {
+                Some(i) => {
+                    dedup.remove(i);
+                }
+                None => break,
+            }
+        }
+    }
+    let a = mesh::ring_area(&dedup);
+    if !(a.abs() > 0.0) {
+        return Err("boundary has zero area".to_string());
+    }
+    if a < 0.0 {
+        dedup.reverse();
+        if let Some(ref mut o) = offsets {
+            o.reverse();
+        }
+    }
+    Ok((dedup, offsets))
+}
+
+/// Validates optional v4 Slab properties (`vertex_z_offsets`, `slope`, `slope_angle`) for diagnostics.
+pub(crate) fn diagnose_slab_v4(cx: &Cx, e: &Entity) -> Option<ModelDiagnostic> {
+    let name = entity_name(e);
+    let _ = cx;
+    if let Err(msg) = ring_with_vertex_offsets(e.props.get("boundary"), e.props.get("vertex_z_offsets")) {
+        if e.props.contains_key("vertex_z_offsets") && msg.contains("vertex_z_offsets") {
+            return Some(ModelDiagnostic {
+                entity: name.clone(),
+                code: "geom.invalid_vertex_z_offsets".to_string(),
+                prop: Some("vertex_z_offsets".to_string()),
+                message: format!("Slab `{name}`: {msg}"),
+            });
+        }
+    }
+    None
 }
 
 /// Output of the elevation-independent [`crate::query::SlabPlan2D`] query.
@@ -1130,6 +1707,17 @@ pub struct SlabPlan2DData {
     pub bbox: [f64; 4],
     pub thickness: f64,
     pub join_priority: f64,
+    pub slope: Option<SlabSlopeSpec>,
+    pub vertex_offsets: Option<SlabVertexOffsets>,
+}
+
+impl SlabPlan2DData {
+    #[inline]
+    pub fn top_rel_at(&self, x: f64, y: f64) -> f64 {
+        let zs = self.slope.as_ref().map_or(0.0, |s| s.eval(x, y));
+        let zo = self.vertex_offsets.as_ref().map_or(0.0, |o| o.eval(x, y));
+        zs + zo
+    }
 }
 
 /// Output of the acyclic [`crate::query::SlabRawFootprint`] query (zero dependency on walls).
@@ -1139,10 +1727,30 @@ pub struct SlabRawFootprintData {
     pub holes: Vec<Vec<[f64; 2]>>,
     pub regions: Vec<Region2D>,
     pub bbox: [f64; 4],
+    pub z_level: f64,
     pub z_bottom: f64,
     pub z_top: f64,
     pub thickness: f64,
     pub join_priority: f64,
+    pub slope: Option<SlabSlopeSpec>,
+    pub vertex_offsets: Option<SlabVertexOffsets>,
+}
+
+impl SlabRawFootprintData {
+    /// Returns the world Z top elevation of this slab at `(x, y)` if `(x, y)` lies inside the raw
+    /// slab footprint (`outer \ holes`), or `None` otherwise.
+    pub(crate) fn top_z_at(&self, x: f64, y: f64) -> Option<f64> {
+        if x < self.bbox[0] - 1e-6 || x > self.bbox[2] + 1e-6 || y < self.bbox[1] - 1e-6 || y > self.bbox[3] + 1e-6 {
+            return None;
+        }
+        let inside = self.regions.iter().any(|r| poly2d::region_contains_parts(&r.outer, &r.holes, [x, y]));
+        if !inside {
+            return None;
+        }
+        let zs = self.slope.as_ref().map_or(0.0, |s| s.eval(x, y));
+        let zo = self.vertex_offsets.as_ref().map_or(0.0, |o| o.eval(x, y));
+        Some(self.z_level + zs + zo)
+    }
 }
 
 /// Output of the elevation-independent [`crate::query::SlabCutRegions`] query.
@@ -1153,12 +1761,14 @@ pub struct SlabCutRegionsData {
 }
 
 /// Output of the elevation-independent [`crate::query::SlabBaseMesh`] query.
-/// Vertices carry `z = 0.0` for slab bottom and `z = 1.0` for slab top (stored in `is_top`).
+/// Vertices carry `z = 0.0` for slab bottom and `z = 1.0` for slab top (stored in `is_top`), plus
+/// optional per-vertex relative top elevation offset `z_rel` for sloped/stepped slabs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SlabBaseMeshData {
     pub area: f64,
     pub mesh: Mesh,
     pub is_top: Vec<bool>,
+    pub z_rel: Option<Vec<f64>>,
 }
 
 /// One continuous outer-leaf layer footprint in world XY coordinates.
@@ -1176,6 +1786,7 @@ pub struct WallOuterLeafLayer {
 pub struct WallOuterLeafData {
     pub z_bottom: f64,
     pub z_top: f64,
+    pub slant_angle: f64,
     pub layers: Vec<WallOuterLeafLayer>,
 }
 
@@ -1201,14 +1812,21 @@ pub struct WallBaseSolidData {
 }
 
 /// Body of [`crate::query::SlabPlan2D`]: parses `Slab` boundary minus `SlabOpening`s, thickness,
-/// and join priority with ZERO wall or `Elevation` dependencies.
+/// slope, vertex offsets, and join priority with ZERO wall or `Elevation` dependencies.
 pub(crate) fn slab_plan_2d(cx: &Cx, id: EntityId) -> Option<SlabPlan2DData> {
     let e = cx.get(id).filter(|e| e.kind == "Slab")?;
     let th = num(cx, &e, "thickness")?;
-    let outer = ring(e.props.get("boundary"))?;
+    let (outer, raw_offsets) = ring_with_vertex_offsets(e.props.get("boundary"), e.props.get("vertex_z_offsets")).ok()?;
     if !(th > 0.0 && th.is_finite()) {
         return None;
     }
+    let slope_val = num_or(cx, &e, "slope", 0.0)?;
+    let slope_angle = num_or(cx, &e, "slope_angle", 0.0)?;
+    let slope = (slope_val.abs() > 1e-12).then(|| SlabSlopeSpec::from_outer(&outer, slope_val, slope_angle));
+    let vertex_offsets = match raw_offsets {
+        Some(offs) => Some(SlabVertexOffsets::from_ccw(outer.clone(), offs)?),
+        None => None,
+    };
     let openings: Vec<Arc<Entity>> = cx
         .db
         .input::<SlabOpeningsOfInput>(&id)
@@ -1231,6 +1849,8 @@ pub(crate) fn slab_plan_2d(cx: &Cx, id: EntityId) -> Option<SlabPlan2DData> {
         bbox,
         thickness: th,
         join_priority: mat.join_priority,
+        slope,
+        vertex_offsets,
     })
 }
 
@@ -1242,15 +1862,28 @@ pub(crate) fn slab_raw_footprint(cx: &Cx, id: EntityId) -> Option<SlabRawFootpri
         return None;
     }
     let plan = cx.db.get::<SlabPlan2D>(&id).as_ref().clone()?;
+    let (mut z_lo, mut z_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &[x, y] in &plan.outer {
+        let zt = top + plan.top_rel_at(x, y);
+        z_lo = z_lo.min(zt - plan.thickness);
+        z_hi = z_hi.max(zt);
+    }
+    if !(z_lo.is_finite() && z_hi.is_finite()) {
+        z_lo = top - plan.thickness;
+        z_hi = top;
+    }
     Some(SlabRawFootprintData {
         outer: plan.outer.clone(),
         holes: plan.holes.clone(),
         regions: plan.regions.clone(),
         bbox: plan.bbox,
-        z_bottom: top - plan.thickness,
-        z_top: top,
+        z_level: top,
+        z_bottom: z_lo,
+        z_top: z_hi,
         thickness: plan.thickness,
         join_priority: plan.join_priority,
+        slope: plan.slope.clone(),
+        vertex_offsets: plan.vertex_offsets.clone(),
     })
 }
 
@@ -1299,13 +1932,17 @@ pub(crate) fn wall_outer_leaf_2d(cx: &Cx, id: EntityId) -> Option<Vec<WallOuterL
     let plan2d = cx.db.get::<WallPlan2D>(&id).as_ref().clone()?;
     let w = plan2d.as_wall_in(0.0);
     let mats = layer_materials(cx, &e, &w);
-    let has_outer_leaf = w.layers.iter().enumerate().any(|(i, &(lt, _))| {
-        lt > 0.0 && is_outer_leaf_default(w.layer_roles.get(i).and_then(|r| r.as_deref()), mats[i].0.join_priority)
+    let has_any = w.layers.iter().enumerate().any(|(i, &(lt, _))| {
+        lt > 0.0 && (is_outer_leaf_default(w.layer_roles.get(i).and_then(|r| r.as_deref()), mats[i].0.join_priority) || mats[i].0.join_priority > 0.0)
     });
-    if !has_outer_leaf {
+    if !has_any {
         return Some(Vec::new());
     }
-    let (cuts, ext, _) = wall_join_cuts_2d(cx, &w);
+    let (cuts, ext, _) = if w.arc.is_some() {
+        (Vec::new(), [0.0, 0.0], [None, None])
+    } else {
+        wall_join_cuts_2d(cx, &w)
+    };
     let mut layers = Vec::new();
     let mut top = w.t / 2.0;
     for (i, &(lt, _)) in w.layers.iter().enumerate() {
@@ -1317,14 +1954,27 @@ pub(crate) fn wall_outer_leaf_2d(cx: &Cx, id: EntityId) -> Option<Vec<WallOuterL
         }
         let role = w.layer_roles.get(i).and_then(|r| r.as_deref());
         let jp = mats[i].0.join_priority;
-        if !is_outer_leaf_default(role, jp) {
+        if !is_outer_leaf_default(role, jp) && !(jp > 0.0) {
             continue;
         }
-        let local_poly = wall_plan(&w, lo, hi, ext, &cuts);
-        if local_poly.len() < 3 {
-            continue;
-        }
-        let world_poly: Vec<[f64; 2]> = local_poly.into_iter().map(|[s, l]| w.place(s, l)).collect();
+        let world_poly: Vec<[f64; 2]> = if let Some(arc) = &w.arc {
+            let mut ring_pts = Vec::with_capacity((arc.segs + 1) * 2);
+            for k in 0..=arc.segs {
+                let s = arc.arc_len * (k as f64 / arc.segs as f64);
+                ring_pts.push(arc.eval_s_l(s, lo));
+            }
+            for k in (0..=arc.segs).rev() {
+                let s = arc.arc_len * (k as f64 / arc.segs as f64);
+                ring_pts.push(arc.eval_s_l(s, hi));
+            }
+            ring_pts
+        } else {
+            let local_poly = wall_plan(&w, lo, hi, ext, &cuts);
+            if local_poly.len() < 3 {
+                continue;
+            }
+            local_poly.into_iter().map(|[s, l]| w.place(s, l)).collect()
+        };
         let Some(ccw) = poly2d::normalize_ccw(world_poly) else { continue };
         let bbox = poly2d::poly_bbox(&ccw);
         layers.push(WallOuterLeafLayer {
@@ -1344,9 +1994,330 @@ pub(crate) fn wall_outer_leaf_footprint(cx: &Cx, id: EntityId) -> Option<WallOut
     let layers = cx.db.get::<WallOuterLeaf2D>(&id).as_ref().clone()?;
     Some(WallOuterLeafData {
         z_bottom: w.z0,
-        z_top: w.z0 + w.h,
+        z_top: w.z0 + w.max_h(),
+        slant_angle: w.slant_angle,
         layers: layers.to_vec(),
     })
+}
+
+/// Merges sorted coordinates closer than `1e-7`, keeping the first of each run.
+fn merge_levels_local(mut v: Vec<f64>) -> Vec<f64> {
+    v.retain(|x| x.is_finite());
+    v.sort_by(|a, b| a.total_cmp(b));
+    let mut out: Vec<f64> = Vec::with_capacity(v.len());
+    for x in v {
+        if out.last().map_or(true, |&y| x - y > 1e-7) {
+            out.push(x);
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WCell {
+    Empty,
+    Full,
+    Rise,
+    Fall,
+}
+
+/// Structured curvilinear `(s, l, z)` cell-complex wall builder supporting `arc_bulge`,
+/// `slant_angle` (exact Cavalieri volume via horizontal shear), piecewise `top_profile`
+/// (gable/stepped tops), multi-layer `WallType` palettes, and openings along arc length.
+/// Guaranteed closed outward 2-manifold by face-cancellation construction.
+fn build_general_wall_grid(
+    w: &WallIn,
+    slots: &[Slot],
+    mats: &[(MaterialDef, Option<EntityId>)],
+    only_layer: Option<usize>,
+) -> (f64, Mesh, Vec<LayerGeom>, Vec<MaterialDef>) {
+    let total_len = w.path_len();
+    // Build ascending lateral layer bounds `l_bounds[0] = -t/2 .. l_bounds[L] = +t/2`.
+    let mut l_bounds: Vec<f64> = Vec::new();
+    let mut orig_layers: Vec<usize> = Vec::new();
+    if let Some(i) = only_layer {
+        let (lo, hi) = w.layer_bounds(i);
+        if hi - lo > 1e-9 {
+            l_bounds.push(lo);
+            l_bounds.push(hi);
+            orig_layers.push(i);
+        }
+    } else {
+        let mut cursor = -0.5 * w.t;
+        l_bounds.push(cursor);
+        for i in (0..w.layers.len()).rev() {
+            let lt = w.layers[i].0;
+            if lt > 1e-9 {
+                cursor += lt;
+                l_bounds.push(cursor);
+                orig_layers.push(i);
+            }
+        }
+        if let Some(last) = l_bounds.last_mut() {
+            *last = 0.5 * w.t;
+        }
+    }
+    let n_l = orig_layers.len();
+    if n_l == 0 || !(total_len > 1e-9) {
+        return (0.0, Mesh::default(), Vec::new(), Vec::new());
+    }
+
+    let mut s_breaks = vec![0.0, total_len];
+    if let Some(arc) = &w.arc {
+        for k in 1..arc.segs {
+            s_breaks.push(total_len * (k as f64 / arc.segs as f64));
+        }
+    }
+    if let Some(tp) = &w.top_profile {
+        for seg in &tp.segments {
+            s_breaks.push(seg.t0 * total_len);
+            s_breaks.push(seg.t1 * total_len);
+        }
+    }
+    for sl in slots {
+        s_breaks.push(sl.s0.clamp(0.0, total_len));
+        s_breaks.push(sl.s1.clamp(0.0, total_len));
+    }
+    let mut s_vals = merge_levels_local(s_breaks);
+    if s_vals.len() < 2 {
+        return (0.0, Mesh::default(), Vec::new(), Vec::new());
+    }
+
+    let mut z_breaks = vec![0.0];
+    if let Some(tp) = &w.top_profile {
+        for seg in &tp.segments {
+            z_breaks.push(seg.h0.max(0.0));
+            z_breaks.push(seg.h1.max(0.0));
+        }
+        for sl in slots {
+            let ta = (sl.s0 / total_len).clamp(0.0, 1.0);
+            let tb = (sl.s1 / total_len).clamp(0.0, 1.0);
+            z_breaks.push(tp.eval_h_left(ta).max(0.0));
+            z_breaks.push(tp.eval_h_right(ta).max(0.0));
+            z_breaks.push(tp.eval_h_left(tb).max(0.0));
+            z_breaks.push(tp.eval_h_right(tb).max(0.0));
+        }
+    } else {
+        z_breaks.push(w.h);
+    }
+    for sl in slots {
+        z_breaks.push((sl.z0 - w.z0).max(0.0));
+        z_breaks.push((sl.z1 - w.z0).max(0.0));
+    }
+    let zs = merge_levels_local(z_breaks);
+    if zs.len() < 2 {
+        return (0.0, Mesh::default(), Vec::new(), Vec::new());
+    }
+
+    if let Some(tp) = &w.top_profile {
+        let mut extra_s = Vec::new();
+        for seg in &tp.segments {
+            if (seg.h1 - seg.h0).abs() > 1e-7 {
+                let hlo = seg.h0.min(seg.h1);
+                let hhi = seg.h0.max(seg.h1);
+                for &zv in &zs {
+                    if zv > hlo + 1e-7 && zv < hhi - 1e-7 {
+                        let f = (zv - seg.h0) / (seg.h1 - seg.h0);
+                        extra_s.push((seg.t0 + f * (seg.t1 - seg.t0)) * total_len);
+                    }
+                }
+            }
+        }
+        s_vals.extend(extra_s);
+        s_vals = merge_levels_local(s_vals);
+    }
+
+    let n_s = s_vals.len() - 1;
+    let n_z = zs.len() - 1;
+    let snap_z = |h: f64| -> usize {
+        zs.iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| (**a - h).abs().total_cmp(&(**b - h).abs()))
+            .map_or(0, |(i, _)| i)
+    };
+
+    // Classify every `(j, k)` cell (`Empty`, `Full`, `Rise`, `Fall`).
+    let mut cells = vec![vec![WCell::Empty; n_z]; n_s];
+    for j in 0..n_s {
+        let (s0, s1) = (s_vals[j], s_vals[j + 1]);
+        let sm = 0.5 * (s0 + s1);
+        let (kl, kr) = if let Some(tp) = &w.top_profile {
+            let (hl, hr) = tp.segment_heights((s0 / total_len).clamp(0.0, 1.0), (s1 / total_len).clamp(0.0, 1.0));
+            (snap_z(hl), snap_z(hr))
+        } else {
+            (n_z, n_z)
+        };
+        for k in 0..n_z {
+            let zm = 0.5 * (zs[k] + zs[k + 1]);
+            let in_slot = slots
+                .iter()
+                .any(|sl| sl.s0 <= sm && sm <= sl.s1 && (sl.z0 - w.z0) <= zm && zm <= (sl.z1 - w.z0));
+            if in_slot {
+                continue;
+            }
+            if kl.min(kr) >= k + 1 {
+                cells[j][k] = WCell::Full;
+            } else if kl == k && kr >= k + 1 {
+                cells[j][k] = WCell::Rise;
+            } else if kr == k && kl >= k + 1 {
+                cells[j][k] = WCell::Fall;
+            }
+        }
+    }
+
+    // Intern grid vertices lazily so unused opening/empty vertices are never emitted.
+    let stride_l = n_z + 1;
+    let stride_s = (n_l + 1) * stride_l;
+    let mut vids = vec![u32::MAX; (n_s + 1) * stride_s];
+    let mut positions: Vec<Point3> = Vec::new();
+    let mut vid = |i: usize, li: usize, k: usize| -> u32 {
+        let slot = i * stride_s + li * stride_l + k;
+        if vids[slot] == u32::MAX {
+            let dz = zs[k];
+            let p = w.place_slanted(s_vals[i], l_bounds[li], dz);
+            positions.push(Point3::new(p[0], p[1], w.z0 + dz));
+            vids[slot] = (positions.len() - 1) as u32;
+        }
+        vids[slot]
+    };
+
+    let mut pal: Vec<MaterialDef> = Vec::new();
+    let mut layer_mat: Vec<u32> = Vec::with_capacity(mats.len());
+    for (def, _) in mats {
+        let k = pal.iter().position(|d| d == def).unwrap_or_else(|| {
+            pal.push(def.clone());
+            pal.len() - 1
+        });
+        layer_mat.push(k as u32);
+    }
+
+    let mut triangles: Vec<[u32; 3]> = Vec::new();
+    let mut tri_meta: Vec<(PartRole, u32)> = Vec::new();
+    let mut push_tri = |tri: [u32; 3], li: usize| {
+        if tri[0] != tri[1] && tri[1] != tri[2] && tri[0] != tri[2] {
+            let orig_i = orig_layers[li];
+            triangles.push(tri);
+            tri_meta.push((PartRole::WallLayer(orig_i), layer_mat[orig_i]));
+        }
+    };
+
+    let covers_left = |c: WCell| matches!(c, WCell::Full | WCell::Fall);
+    let covers_right = |c: WCell| matches!(c, WCell::Full | WCell::Rise);
+
+    for j in 0..n_s {
+        for k in 0..n_z {
+            let c = cells[j][k];
+            if c == WCell::Empty {
+                continue;
+            }
+            let below_full = k > 0 && cells[j][k - 1] == WCell::Full;
+            let above_nonempty = k + 1 < n_z && cells[j][k + 1] != WCell::Empty;
+            let left_cov = j > 0 && covers_right(cells[j - 1][k]);
+            let right_cov = j + 1 < n_s && covers_left(cells[j + 1][k]);
+
+            for li in 0..n_l {
+                let v00 = vid(j, li, k);
+                let v10 = vid(j + 1, li, k);
+                let v11 = vid(j + 1, li + 1, k);
+                let v01 = vid(j, li + 1, k);
+                let v00t = vid(j, li, k + 1);
+                let v10t = vid(j + 1, li, k + 1);
+                let v11t = vid(j + 1, li + 1, k + 1);
+                let v01t = vid(j, li + 1, k + 1);
+
+                // Bottom face (-z)
+                if !below_full {
+                    push_tri([v00, v01, v11], li);
+                    push_tri([v00, v11, v10], li);
+                }
+                // Top face (+z flat or sloped)
+                match c {
+                    WCell::Full => {
+                        if !above_nonempty {
+                            push_tri([v00t, v10t, v11t], li);
+                            push_tri([v00t, v11t, v01t], li);
+                        }
+                    }
+                    WCell::Rise => {
+                        push_tri([v00, v10t, v11t], li);
+                        push_tri([v00, v11t, v01], li);
+                    }
+                    WCell::Fall => {
+                        push_tri([v00t, v10, v11], li);
+                        push_tri([v00t, v11, v01t], li);
+                    }
+                    WCell::Empty => {}
+                }
+                // Front face (-l) only on outer right face of wall.
+                if li == 0 {
+                    match c {
+                        WCell::Full => {
+                            push_tri([v00, v10, v10t], li);
+                            push_tri([v00, v10t, v00t], li);
+                        }
+                        WCell::Rise => push_tri([v00, v10, v10t], li),
+                        WCell::Fall => push_tri([v00, v10, v00t], li),
+                        WCell::Empty => {}
+                    }
+                }
+                // Back face (+l) only on outer left face of wall.
+                if li + 1 == n_l {
+                    match c {
+                        WCell::Full => {
+                            push_tri([v11, v01, v01t], li);
+                            push_tri([v11, v01t, v11t], li);
+                        }
+                        WCell::Rise => push_tri([v11, v01, v11t], li),
+                        WCell::Fall => push_tri([v11, v01, v01t], li),
+                        WCell::Empty => {}
+                    }
+                }
+                // Left end face (-s)
+                if covers_left(c) && !left_cov {
+                    push_tri([v01, v00, v00t], li);
+                    push_tri([v01, v00t, v01t], li);
+                }
+                // Right end face (+s)
+                if covers_right(c) && !right_cov {
+                    push_tri([v10, v11, v11t], li);
+                    push_tri([v10, v11t, v10t], li);
+                }
+            }
+        }
+    }
+
+    let mut mesh = Mesh::new(positions, triangles);
+    if !mesh.triangles.is_empty() {
+        if mesh.volume() < 0.0 {
+            for tr in &mut mesh.triangles {
+                tr.swap(1, 2);
+            }
+        }
+        mesh.assign_parts(|ti| tri_meta[ti]);
+    }
+    let vol = mesh.volume().max(0.0);
+
+    let mut layer_geoms = Vec::with_capacity(w.layers.len());
+    if only_layer.is_none() {
+        if w.layers.len() == 1 {
+            let (def, material_id) = &mats[0];
+            let name = if material_id.is_some() { def.name.clone() } else { String::new() };
+            layer_geoms.push(LayerGeom { material: name, material_id: *material_id, thickness: w.layers[0].0, volume: vol });
+        } else {
+            for (i, &(lt, _)) in w.layers.iter().enumerate() {
+                let lv = if lt > 1e-9 {
+                    let (v_i, _, _, _) = build_general_wall_grid(w, slots, mats, Some(i));
+                    v_i
+                } else {
+                    0.0
+                };
+                let (def, material_id) = &mats[i];
+                let name = if material_id.is_some() { def.name.clone() } else { String::new() };
+                layer_geoms.push(LayerGeom { material: name, material_id: *material_id, thickness: lt, volume: lv });
+            }
+        }
+    }
+    (vol, mesh, layer_geoms, pal)
 }
 
 /// Body of [`crate::query::WallBaseSolid`]: builds a wall's solid at `z0 = 0.0` (with exact
@@ -1356,6 +2327,59 @@ pub(crate) fn wall_base_solid(cx: &Cx, id: EntityId) -> Option<WallBaseSolidData
     let e = cx.get(id).filter(|e| e.kind == "Wall")?;
     let plan2d = cx.db.get::<WallPlan2D>(&id).as_ref().clone()?;
     let w = plan2d.as_wall_in(0.0);
+    let mats = layer_materials(cx, &e, &w);
+    if w.is_general() {
+        let mut slots: Vec<Slot> = Vec::new();
+        let mut exceeding_openings: Vec<(String, f64, f64)> = Vec::new();
+        let mut z_candidates: Vec<(f64, f64, f64)> = vec![(0.0, 0.0, 0.0), (w.h, 0.0, w.h)];
+        let total_len = w.path_len();
+        if let Some(ops) = cx.db.input::<OpeningsOfInput>(&id) {
+            for op_id in ops.iter() {
+                let Some(p) = cx.db.get::<OpeningParams>(op_id).as_ref().clone() else { continue };
+                slots.push(p.slot(&w));
+                z_candidates.push((p.sill, p.sill, 0.0));
+                z_candidates.push((p.sill + p.height, p.sill, p.height));
+                let top_lim = if let Some(tp) = &w.top_profile {
+                    let ta = (p.offset / total_len).clamp(0.0, 1.0);
+                    let tb = ((p.offset + p.width) / total_len).clamp(0.0, 1.0);
+                    tp.min_height_on(ta, tb)
+                } else {
+                    w.h
+                };
+                if p.sill + p.height > top_lim + 1e-6 {
+                    let op_name = cx.get(*op_id).map(|oe| entity_name(&oe)).unwrap_or_else(|| op_id.to_string());
+                    exceeding_openings.push((op_name, p.sill, p.height));
+                }
+            }
+        }
+        let (volume, mesh, layers, palette) = build_general_wall_grid(&w, &slots, &mats, None);
+        let z_expr: Vec<(f64, f64)> = mesh
+            .positions
+            .iter()
+            .map(|p| {
+                z_candidates
+                    .iter()
+                    .find(|&&(val, _, _)| p.z == val)
+                    .map(|&(_, a, b)| (a, b))
+                    .unwrap_or((p.z, 0.0))
+            })
+            .collect();
+        return Some(WallBaseSolidData {
+            id: w.id,
+            name: w.name.clone(),
+            volume,
+            thickness: w.t,
+            side_area: volume / w.t,
+            u_value: wall_u_value(&w, &mats),
+            layers,
+            joins: [None, None],
+            palette,
+            mesh,
+            z_expr,
+            exceeding_openings,
+            wall_height: w.max_h(),
+        });
+    }
     let (cuts, ext, joins) = wall_join_cuts_2d(cx, &w);
     let mut slots: Vec<Slot> = Vec::new();
     let mut z_candidates: Vec<(f64, f64, f64)> = vec![(0.0, 0.0, 0.0), (w.h, 0.0, w.h)];
@@ -1380,7 +2404,6 @@ pub(crate) fn wall_base_solid(cx: &Cx, id: EntityId) -> Option<WallBaseSolidData
         (top - w.layers[i].0, top)
     };
     let plan = wall_plan(&w, -w.t / 2.0, w.t / 2.0, ext, &cuts);
-    let mats = layer_materials(cx, &e, &w);
     let (volume, mut local) = cut_prism(&plan, 0.0, w.h, &slots, true);
     let u_value = wall_u_value(&w, &mats);
     let mut layers = Vec::with_capacity(w.layers.len());
@@ -1517,6 +2540,36 @@ fn wall_layer_trim_spec(cx: &Cx, f: &WallFrame, mats: &[(MaterialDef, Option<Ent
 /// [`crate::query::WallLayers`].
 fn wall(cx: &Cx, e: &Entity) -> Option<Built> {
     let w = cx.db.get::<crate::query::WallInput>(&e.id).as_ref().clone()?;
+    if w.is_general() {
+        let base = cx.db.get::<WallBaseSolid>(&e.id).as_ref().clone()?;
+        let mut mesh = base.mesh.clone();
+        for (p, &(a, b)) in mesh.positions.iter_mut().zip(&base.z_expr) {
+            p.z = (w.z0 + a) + b;
+        }
+        let geom = WallGeom {
+            id: base.id,
+            name: base.name.clone(),
+            volume: base.volume,
+            thickness: base.thickness,
+            side_area: base.side_area,
+            u_value: base.u_value,
+            layers: base.layers.clone(),
+            joins: base.joins,
+        };
+        let mut built = Built::with_materials(e, Quantities::Wall(geom), mesh, base.palette.clone());
+        for (op_name, sill, height) in &base.exceeding_openings {
+            built.diagnostics.push(ModelDiagnostic {
+                entity: op_name.clone(),
+                code: "geom.opening_exceeds_wall".to_string(),
+                prop: Some("height".to_string()),
+                message: format!(
+                    "diagnostic: Opening `{}` on Wall `{}` exceeds wall top/profile (opening top {:.3} m)",
+                    op_name, base.name, (w.z0 + sill) + height
+                ),
+            });
+        }
+        return Some(built);
+    }
     let roofs = crate::roof_stair::wall_roof_clips(cx, e, &w);
     let has_slabs = cx.db.input::<IntersectingSlabsInput>(&e.id).is_some_and(|s| !s.is_empty());
     // Fast path for rigid Z shifts: when no roofs or overlapping slabs affect this wall, reuse the
@@ -1665,6 +2718,26 @@ pub struct LayerSolid {
 /// their volumes sum to the wall volume.
 pub(crate) fn wall_layers(cx: &Cx, id: EntityId) -> Option<Vec<LayerSolid>> {
     let e = cx.get(id).filter(|e| e.kind == "Wall")?;
+    let w = cx.db.get::<crate::query::WallInput>(&id).as_ref().clone()?;
+    if w.is_general() {
+        let mats = layer_materials(cx, &e, &w);
+        let mut slots = Vec::new();
+        if let Some(ops) = cx.db.input::<OpeningsOfInput>(&id) {
+            for op_id in ops.iter() {
+                if let Some(p) = cx.db.get::<OpeningParams>(op_id).as_ref().clone() {
+                    slots.push(p.slot(&w));
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(w.layers.len());
+        for (i, &(lt, _)) in w.layers.iter().enumerate() {
+            let (volume, mut mesh, _, _) = build_general_wall_grid(&w, &slots, &mats, Some(i));
+            mesh.set_single_part(PartRole::WallLayer(i), 0);
+            let (material, material_id) = mats[i].clone();
+            out.push(LayerSolid { index: i, material, material_id, thickness: lt, volume, mesh });
+        }
+        return Some(out);
+    }
     let f = wall_frame(cx, &e)?;
     let mats = layer_materials(cx, &e, &f.w);
     let trim_spec = wall_layer_trim_spec(cx, &f, &mats);
@@ -1723,6 +2796,8 @@ fn beam(cx: &Cx, e: &Entity) -> Option<Mesh> {
 
 /// Body of [`crate::query::SlabWallCutters`]: returns only the 2D outer-leaf polygons that
 /// currently subtract from `Slab` `id`, enabling early cutoff on pure Z shifts.
+/// When a continuous outer leaf belongs to a slanted wall, expands the cutter along the slab's
+/// vertical overlap band so zero exterior slab slivers poke past the outer masonry.
 pub(crate) fn slab_wall_cutters(cx: &Cx, id: EntityId) -> Vec<Vec<[f64; 2]>> {
     let Some(raw) = cx.db.get::<SlabRawFootprint>(&id).as_ref().clone() else {
         return Vec::new();
@@ -1747,6 +2822,78 @@ pub(crate) fn slab_wall_cutters(cx: &Cx, id: EntityId) -> Vec<Vec<[f64; 2]>> {
     wall_cutters
 }
 
+/// Removes exact collinear points and 180-degree hairpin spike vertices (e.g. a 1-ULP edge
+/// mismatch on a rotated exterior wall leaving a zero-area needle poking out to the cladding face).
+fn strip_collinear_and_hairpins(mut ring: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    loop {
+        let n = ring.len();
+        if n <= 3 {
+            return ring;
+        }
+        let drop_idx = (0..n).find(|&i| {
+            let a = ring[(i + n - 1) % n];
+            let b = ring[i];
+            let c = ring[(i + 1) % n];
+            let (ux, uy) = (b[0] - a[0], b[1] - a[1]);
+            let (vx, vy) = (c[0] - b[0], c[1] - b[1]);
+            let lu = ux.hypot(uy);
+            let lv = vx.hypot(vy);
+            if lu <= 1e-12 || lv <= 1e-12 {
+                return true;
+            }
+            let cross = (ux * vy - uy * vx).abs();
+            let dot = ux * vx + uy * vy;
+            // True collinear point (dot > 0) or 180-deg hairpin spike (dot < 0) with zero area.
+            cross <= 1e-9 * lu * lv && (dot >= 0.0 || 0.5 * cross <= 1e-9)
+        });
+        match drop_idx {
+            Some(i) => {
+                ring.remove(i);
+            }
+            None => return ring,
+        }
+    }
+}
+
+/// Drops razor-thin sliver regions and zero-area hairpin spikes left behind by outer-leaf
+/// cladding subtraction.
+fn filter_slivers(regions: Vec<Region2D>, has_wall_cutters: bool) -> Vec<Region2D> {
+    regions
+        .into_iter()
+        .filter_map(|mut r| {
+            if has_wall_cutters {
+                r.outer = strip_collinear_and_hairpins(r.outer);
+                r.holes = r
+                    .holes
+                    .into_iter()
+                    .map(strip_collinear_and_hairpins)
+                    .filter(|h| h.len() >= 3)
+                    .collect();
+            }
+            if r.outer.len() < 3 {
+                return None;
+            }
+            let area = poly2d::region_area(&r);
+            if !(area > 1e-8 && area.is_finite()) {
+                return None;
+            }
+            if has_wall_cutters {
+                let n = r.outer.len();
+                let perim: f64 = (0..n)
+                    .map(|i| {
+                        let (a, b) = (r.outer[i], r.outer[(i + 1) % n]);
+                        (b[0] - a[0]).hypot(b[1] - a[1])
+                    })
+                    .sum();
+                if perim > 1e-9 && (2.0 * area / perim) < 1e-4 {
+                    return None;
+                }
+            }
+            Some(r)
+        })
+        .collect()
+}
+
 /// Body of [`crate::query::SlabCutRegions`]: subtracts [`SlabWallCutters`] and Stratum 2
 /// [`SlabAutoVoids2D`] from [`SlabPlan2D`] in 2D prior to extrusion.
 pub(crate) fn slab_cut_regions(cx: &Cx, id: EntityId) -> Option<SlabCutRegionsData> {
@@ -1761,22 +2908,55 @@ pub(crate) fn slab_cut_regions(cx: &Cx, id: EntityId) -> Option<SlabCutRegionsDa
         cutters.extend(plan.holes.iter().cloned());
         cutters.extend(wall_cutters.iter().cloned());
         cutters.extend(auto_voids.iter().cloned());
-        poly2d::subtract_polygons(&plan.outer, &cutters)
+        filter_slivers(poly2d::subtract_polygons(&plan.outer, &cutters), !wall_cutters.is_empty())
     };
     let area: f64 = regions.iter().map(poly2d::region_area).sum();
     Some(SlabCutRegionsData { regions, area })
 }
 
-/// Body of [`crate::query::SlabBaseMesh`]: triangulates [`SlabCutRegions`] at normalized `z ∈ [0, 1]`.
+/// Body of [`crate::query::SlabBaseMesh`]: triangulates [`SlabCutRegions`] at normalized `z ∈ [0, 1]`,
+/// recording per-vertex `z_rel` offsets when planar `slope` or `vertex_z_offsets` are present.
 pub(crate) fn slab_base_mesh(cx: &Cx, id: EntityId) -> Option<SlabBaseMeshData> {
+    let plan = cx.db.get::<SlabPlan2D>(&id).as_ref().clone()?;
     let cut = cx.db.get::<SlabCutRegions>(&id).as_ref().clone()?;
+    let has_rel = plan.slope.is_some() || plan.vertex_offsets.is_some();
     let mut mesh = Mesh::default();
-    for r in &cut.regions {
-        let sub = extrude_with_holes(&r.outer, &r.holes, 0.0, 1.0);
+    if has_rel && cut.regions.len() == 1 && cut.regions[0].holes.is_empty() && plan.vertex_offsets.is_some() {
+        // Use the canonical triangulation of the outer ring so quad diagonal folds stay exact.
+        let r = &cut.regions[0];
+        let sub = extrude_with_holes_canonical(&r.outer, &[], 0.0, 1.0);
         mesh.append(&sub);
+    } else {
+        for r in &cut.regions {
+            let sub = extrude_with_holes(&r.outer, &r.holes, 0.0, 1.0);
+            mesh.append(&sub);
+        }
     }
     let is_top: Vec<bool> = mesh.positions.iter().map(|p| p.z > 0.5).collect();
-    Some(SlabBaseMeshData { area: cut.area, mesh, is_top })
+    let z_rel = has_rel.then(|| mesh.positions.iter().map(|p| plan.top_rel_at(p.x, p.y)).collect());
+    Some(SlabBaseMeshData { area: cut.area, mesh, is_top, z_rel })
+}
+
+fn extrude_with_holes_canonical(outer: &[[f64; 2]], holes: &[Vec<[f64; 2]>], z0: f64, z1: f64) -> Mesh {
+    if holes.is_empty() && outer.len() == 4 && is_convex_ccw_2d(outer) {
+        let mut positions = Vec::with_capacity(8);
+        for &p in outer {
+            positions.push(Point3::new(p[0], p[1], z0));
+        }
+        for &p in outer {
+            positions.push(Point3::new(p[0], p[1], z1));
+        }
+        let triangles = vec![
+            [0, 2, 1], [0, 3, 2],
+            [4, 5, 6], [4, 6, 7],
+            [0, 1, 5], [0, 5, 4],
+            [1, 2, 6], [1, 6, 5],
+            [2, 3, 7], [2, 7, 6],
+            [3, 0, 4], [3, 4, 7],
+        ];
+        return Mesh::new(positions, triangles);
+    }
+    extrude_with_holes(outer, holes, z0, z1)
 }
 
 fn slab(cx: &Cx, e: &Entity) -> Option<(SlabGeom, Mesh)> {
@@ -1793,13 +2973,25 @@ fn slab(cx: &Cx, e: &Entity) -> Option<(SlabGeom, Mesh)> {
     }
     let plan = cx.db.get::<SlabPlan2D>(&e.id).as_ref().clone()?;
     let base = cx.db.get::<SlabBaseMesh>(&e.id).as_ref().clone()?;
-    let z_bottom = top - plan.thickness;
     let mut mesh = base.mesh.clone();
-    for (p, &is_top) in mesh.positions.iter_mut().zip(&base.is_top) {
-        p.z = if is_top { top } else { z_bottom };
+    if let Some(z_rel) = &base.z_rel {
+        for ((p, &is_top), &zr) in mesh.positions.iter_mut().zip(&base.is_top).zip(z_rel) {
+            let zt = top + zr;
+            p.z = if is_top { zt } else { zt - plan.thickness };
+        }
+    } else {
+        let z_bottom = top - plan.thickness;
+        for (p, &is_top) in mesh.positions.iter_mut().zip(&base.is_top) {
+            p.z = if is_top { top } else { z_bottom };
+        }
     }
+    let volume = if base.z_rel.is_some() {
+        mesh.volume().abs()
+    } else {
+        base.area * plan.thickness
+    };
     let name = entity_name(e);
-    Some((SlabGeom { id: e.id, name, volume: base.area * plan.thickness, area: base.area }, mesh))
+    Some((SlabGeom { id: e.id, name, volume, area: base.area }, mesh))
 }
 
 /// Extrusion between `z0 < z1` of a counter-clockwise outer ring with clockwise (or CCW) holes

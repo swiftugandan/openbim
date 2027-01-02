@@ -25,7 +25,7 @@ use bim_doc::{EntityId, Value};
 use bim_geom::{orient2d, Point2, Polygon};
 use bim_spatial::{Aabb as SpatialAabb, RStarTree};
 
-use crate::build::{elevation, num, num_list, num_or, prop, ring, target, Cx, WallIn};
+use crate::build::{elevation, num, num_or, prop, ring, target, Cx, WallIn};
 use crate::poly2d::{self, P2};
 use crate::query::{
     ChimneyFootprint, FoundationFootprint, IntersectingWallsInput, KindList, MepRiserFootprint,
@@ -474,19 +474,37 @@ pub(crate) fn foundation_footprint(cx: &Cx, id: EntityId) -> Option<FoundationFo
     let width = num(cx, &e, "width").filter(|&x| x > 0.0)?;
     let thickness = num(cx, &e, "thickness").filter(|&x| x > 0.0)?;
     let depth = num_or(cx, &e, "depth", 0.0)?;
+    let stepped = matches!(e.props.get("stepped"), Some(Value::Bool(true)));
     match e.props.get("kind") {
         Some(Value::Text(k)) if k == "strip" => {
             let wall = target(cx, &e, "host", "Wall")?;
             let w = cx.db.get::<WallInput>(&wall.id).as_ref().clone()?;
             let pad = width * 2.0 + 0.1;
-            let bbox = [
-                w.a[0].min(w.b[0]) - pad,
-                w.a[1].min(w.b[1]) - pad,
-                w.a[0].max(w.b[0]) + pad,
-                w.a[1].max(w.b[1]) + pad,
-            ];
-            let top = w.z0 - depth;
-            Some(FoundationFootprintData { id, host: wall.id, bbox, z_bottom: top - thickness, z_top: top })
+            let bbox = match &w.arc {
+                Some(arc) => arc.bbox(pad),
+                None => [
+                    w.a[0].min(w.b[0]) - pad,
+                    w.a[1].min(w.b[1]) - pad,
+                    w.a[0].max(w.b[0]) + pad,
+                    w.a[1].max(w.b[1]) + pad,
+                ],
+            };
+            let mut z_top = w.z0 - depth;
+            let mut z_bottom = z_top - thickness;
+            if stepped {
+                let n = ((w.len / 0.5).ceil() as usize).clamp(4, 32);
+                for k in 0..=n {
+                    let s = w.len * (k as f64 / n as f64);
+                    let p = w.place(s, 0.0);
+                    if let Some(zt) = crate::site::sample_any_site_z(cx, p[0], p[1]) {
+                        let top_k = ((zt - depth) / crate::struct_geom::FOUNDATION_STEP_H).floor()
+                            * crate::struct_geom::FOUNDATION_STEP_H;
+                        z_top = z_top.max(top_k);
+                        z_bottom = z_bottom.min(top_k - thickness);
+                    }
+                }
+            }
+            Some(FoundationFootprintData { id, host: wall.id, bbox, z_bottom, z_top })
         }
         Some(Value::Text(k)) if k == "pad" => {
             let col = target(cx, &e, "host", "Column")?;
@@ -501,27 +519,18 @@ pub(crate) fn foundation_footprint(cx: &Cx, id: EntityId) -> Option<FoundationFo
     }
 }
 
-/// Stratum 1: `Site` terrain surface bounds and solid skirt Z span.
+/// Stratum 1: `Site` terrain surface bounds and solid skirt Z span (reflecting `GradingPad`s).
 pub(crate) fn site_terrain_surface(cx: &Cx, id: EntityId) -> Option<SiteTerrainSurfaceData> {
-    let e = cx.get(id).filter(|e| e.kind == "Site")?;
-    let v = num_list(e.props.get("terrain_vertices"))?;
-    let t = num_list(e.props.get("terrain_triangles"))?;
-    if v.len() < 9 || v.len() % 3 != 0 || t.is_empty() || t.len() % 3 != 0 {
-        return None;
-    }
-    let (mut x0, mut y0, mut z0) = (f64::INFINITY, f64::INFINITY, f64::INFINITY);
-    let (mut x1, mut y1, mut z1) = (f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-    for c in v.chunks_exact(3) {
-        x0 = x0.min(c[0]);
-        x1 = x1.max(c[0]);
-        y0 = y0.min(c[1]);
-        y1 = y1.max(c[1]);
-        z0 = z0.min(c[2]);
-        z1 = z1.max(c[2]);
-    }
-    let earth_depth = num_or(cx, &e, "earth_depth", 1.5).unwrap_or(1.5).max(0.0);
-    let z_bottom = if earth_depth > 1e-6 { z0 - earth_depth } else { z0 };
-    Some(SiteTerrainSurfaceData { id, bbox: [x0, y0, x1, y1], z_min: z0, z_max: z1, earth_depth, z_bottom })
+    let gs = cx.db.get::<crate::query::GradedSite>(&id);
+    let data = gs.as_ref().as_ref()?;
+    Some(SiteTerrainSurfaceData {
+        id,
+        bbox: data.bbox,
+        z_min: data.z_min,
+        z_max: data.z_max,
+        earth_depth: data.earth_depth,
+        z_bottom: data.z_bot,
+    })
 }
 
 // ------------------------------------------------------------------ Stratum 2 penetrator index
@@ -794,6 +803,16 @@ fn is_flush_chimney_wall(ch: &ChimneyFootprintData, w: &WallIn) -> bool {
 /// Exact world-XY wall strip polygon for checking vertical riser penetration and Site overlap.
 fn wall_world_polygon(w: &WallIn) -> Vec<P2> {
     let hw = w.t / 2.0;
+    if let Some(arc) = &w.arc {
+        let mut pts = Vec::with_capacity((arc.segs + 1) * 2);
+        for k in 0..=arc.segs {
+            pts.push(arc.eval_s_l(arc.arc_len * (k as f64 / arc.segs as f64), -hw));
+        }
+        for k in (0..=arc.segs).rev() {
+            pts.push(arc.eval_s_l(arc.arc_len * (k as f64 / arc.segs as f64), hw));
+        }
+        return poly2d::normalize_ccw(pts).unwrap_or_default();
+    }
     vec![w.place(0.0, -hw), w.place(w.len, -hw), w.place(w.len, hw), w.place(0.0, hw)]
 }
 
@@ -830,11 +849,17 @@ pub(crate) fn build_host_interface_graph(cx: &Cx) -> HostInterfaceGraph {
         }
         if let Some(w) = db.get::<WallInput>(wid).as_ref().clone() {
             let idx = wall_inputs.len();
-            let pad = w.t;
-            let bb = SpatialAabb::new(
-                [w.a[0].min(w.b[0]) - pad, w.a[1].min(w.b[1]) - pad, w.z0],
-                [w.a[0].max(w.b[0]) + pad, w.a[1].max(w.b[1]) + pad, w.z0 + w.h],
-            );
+            let top_h = w.max_h();
+            let pad = w.t + top_h * w.slant_angle.tan().abs();
+            let bb = if let Some(arc) = &w.arc {
+                let ab = arc.bbox(pad);
+                SpatialAabb::new([ab[0], ab[1], w.z0], [ab[2], ab[3], w.z0 + top_h])
+            } else {
+                SpatialAabb::new(
+                    [w.a[0].min(w.b[0]) - pad, w.a[1].min(w.b[1]) - pad, w.z0],
+                    [w.a[0].max(w.b[0]) + pad, w.a[1].max(w.b[1]) + pad, w.z0 + top_h],
+                )
+            };
             wall_boxes.push((bb, idx));
             wall_inputs.push(w);
         }

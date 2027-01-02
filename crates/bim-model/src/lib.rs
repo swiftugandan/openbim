@@ -80,6 +80,7 @@ mod roof_stair;
 pub mod segment;
 mod session;
 pub mod shape;
+mod site;
 mod struct_geom;
 
 use std::collections::HashSet;
@@ -102,6 +103,7 @@ pub use mesh::{box_union, cut_prism, cut_prism_clipped, cut_prism_clipped_trimme
 pub use parametric::{ConflictDiagnostic, ResolvedParamsData};
 pub use roof_stair::RoofPlaneRaw2DData;
 pub use session::{RecomputeStats, Session};
+pub use site::SiteEarthworks;
 
 /// Endpoint coincidence tolerance for wall joins (spec/schema.md).
 pub const JOIN_TOL: f64 = 1e-6;
@@ -257,6 +259,8 @@ pub struct Model {
     pub resolved_params: std::sync::Arc<ResolvedParamsData>,
     /// Stratum 2 relational graph of intentional contacts, penetrations, and auto-void 2D polygons.
     pub host_interface_graph: std::sync::Arc<HostInterfaceGraph>,
+    /// Aggregate cut/fill earthworks volumes across all `Site` entities (cubic metres).
+    pub site: SiteEarthworks,
 }
 
 impl Default for Model {
@@ -273,6 +277,7 @@ impl Default for Model {
             conflicts: Vec::new(),
             resolved_params: std::sync::Arc::new(ResolvedParamsData::default()),
             host_interface_graph: std::sync::Arc::new(HostInterfaceGraph::default()),
+            site: SiteEarthworks::default(),
         }
     }
 }

@@ -98,6 +98,13 @@ impl Input for StairLandingsOfInput {
     type Value = Vec<EntityId>;
 }
 
+/// Input: the GradingPads referencing a Site, in name order (maintained incrementally by `Session`).
+pub struct GradingPadsOfInput;
+impl Input for GradingPadsOfInput {
+    type Key = EntityId;
+    type Value = Vec<EntityId>;
+}
+
 /// Input: the Dimensions whose `view` prop equals a view string, in name order.
 pub struct DimensionsForInput;
 impl Input for DimensionsForInput {
@@ -277,6 +284,8 @@ pub struct CatalogData {
     pub stair_flights: BTreeMap<EntityId, Vec<EntityId>>,
     /// StairLandings by parent Stair, in name order.
     pub stair_landings: BTreeMap<EntityId, Vec<EntityId>>,
+    /// GradingPads by target Site, in name order.
+    pub grading_pads: BTreeMap<EntityId, Vec<EntityId>>,
     /// Dimensions by `view` prop, in name order.
     pub dimensions: BTreeMap<String, Vec<EntityId>>,
     /// Shapes referenced by a ComponentDefinition (not placed themselves).
@@ -315,6 +324,11 @@ impl Query for Catalog {
                     "StairFlight" => data.stair_flights.entry(*stair).or_default().push(e.id),
                     "StairLanding" => data.stair_landings.entry(*stair).or_default().push(e.id),
                     _ => {}
+                }
+            }
+            if e.kind == "GradingPad" {
+                if let Some(Value::Ref(site)) = e.props.get("site") {
+                    data.grading_pads.entry(*site).or_default().push(e.id);
                 }
             }
             if e.kind == "Dimension" {
@@ -399,6 +413,16 @@ impl Query for StairLandingsOf {
     type Value = Vec<EntityId>;
     fn execute(db: &Db, stair: &EntityId) -> Self::Value {
         db.get::<Catalog>(&()).stair_landings.get(stair).cloned().unwrap_or_default()
+    }
+}
+
+/// The GradingPads referencing a Site, in name order.
+pub struct GradingPadsOf;
+impl Query for GradingPadsOf {
+    type Key = EntityId;
+    type Value = Vec<EntityId>;
+    fn execute(db: &Db, site: &EntityId) -> Self::Value {
+        db.get::<Catalog>(&()).grading_pads.get(site).cloned().unwrap_or_default()
     }
 }
 
@@ -740,6 +764,17 @@ impl Query for SiteTerrainSurface {
     }
 }
 
+/// Stratum 1: graded terrain TIN surface, sampling index, and cut/fill earthworks volumes of a
+/// `Site` with all referencing `GradingPad`s applied deterministically.
+pub struct GradedSite;
+impl Query for GradedSite {
+    type Key = EntityId;
+    type Value = Option<Arc<crate::site::GradedSiteData>>;
+    fn execute(db: &Db, id: &EntityId) -> Self::Value {
+        crate::site::graded_site(&Cx { db }, *id).map(Arc::new)
+    }
+}
+
 /// Stratum 2: spatial index of all penetrating footprints (`Chimney`, `Stair`/`StairFlight`/
 /// `StairLanding`, `Ramp`, vertical `Segment` risers). Zero dependency on walls, slabs, or roofs.
 pub struct PenetratorIndex;
@@ -879,6 +914,8 @@ pub const QUERY_STRATA: &[(&str, u8)] = &[
     ("RampFootprint", 1),
     ("MepRiserFootprint", 1),
     ("FoundationFootprint", 1),
+    ("GradingPadsOf", 1),
+    ("GradedSite", 1),
     ("SiteTerrainSurface", 1),
     // Stratum 2: HostInterfaceGraph & penetrator index
     ("PenetratorIndex", 2),
