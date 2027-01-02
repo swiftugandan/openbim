@@ -46,19 +46,26 @@ pub enum Check {
     RoofUValueMax,
     SlopeMax,
     EgressDistanceMax,
+    NavigableEgressMax,
+    TurningCircleMin,
+    FireCompartmentIntegrity,
     UtilizationMax,
+    PunchingShearMax,
     WallBearingMax,
     FoundationBearingMax,
     MepDisconnectedPort,
     MepContinuityMax,
     MepVelocityMax,
     MepPressureMin,
+    DrainageSlopeMin,
     CircuitVoltageDropMax,
+    EmbodiedCarbonMax,
+    HeatingDemandMax,
 }
 
 impl Check {
     /// Every check, in the order of the table in spec/plugins.md.
-    pub const ALL: [Check; 26] = [
+    pub const ALL: [Check; 33] = [
         Check::MinWidth,
         Check::MinArea,
         Check::MinClearHeight,
@@ -77,14 +84,21 @@ impl Check {
         Check::RoofUValueMax,
         Check::SlopeMax,
         Check::EgressDistanceMax,
+        Check::NavigableEgressMax,
+        Check::TurningCircleMin,
+        Check::FireCompartmentIntegrity,
         Check::UtilizationMax,
+        Check::PunchingShearMax,
         Check::WallBearingMax,
         Check::FoundationBearingMax,
         Check::MepDisconnectedPort,
         Check::MepContinuityMax,
         Check::MepVelocityMax,
         Check::MepPressureMin,
+        Check::DrainageSlopeMin,
         Check::CircuitVoltageDropMax,
+        Check::EmbodiedCarbonMax,
+        Check::HeatingDemandMax,
     ];
 
     /// The check named `name` in a pack file (`"min_width"`, …), if it is one of the vocabulary.
@@ -113,14 +127,21 @@ impl Check {
             Check::RoofUValueMax => "roof_u_value_max",
             Check::SlopeMax => "slope_max",
             Check::EgressDistanceMax => "egress_distance_max",
+            Check::NavigableEgressMax => "navigable_egress_max",
+            Check::TurningCircleMin => "turning_circle_min",
+            Check::FireCompartmentIntegrity => "fire_compartment_integrity",
             Check::UtilizationMax => "utilization_max",
+            Check::PunchingShearMax => "punching_shear_max",
             Check::WallBearingMax => "wall_bearing_max",
             Check::FoundationBearingMax => "foundation_bearing_max",
             Check::MepDisconnectedPort => "mep_disconnected_port",
             Check::MepContinuityMax => "mep_continuity_max",
             Check::MepVelocityMax => "mep_velocity_max",
             Check::MepPressureMin => "mep_pressure_min",
+            Check::DrainageSlopeMin => "drainage_slope_min",
             Check::CircuitVoltageDropMax => "circuit_voltage_drop_max",
+            Check::EmbodiedCarbonMax => "embodied_carbon_max",
+            Check::HeatingDemandMax => "heating_demand_max",
         }
     }
 
@@ -133,7 +154,10 @@ impl Check {
             | Check::EgressClearAreaMin
             | Check::EgressSillMax
             | Check::DaylightRatioMin
-            | Check::EgressDistanceMax => &["Space"],
+            | Check::EgressDistanceMax
+            | Check::NavigableEgressMax
+            | Check::TurningCircleMin => &["Space"],
+            Check::FireCompartmentIntegrity => &["Space", "Wall"],
             Check::RiserMax
             | Check::RiserMin
             | Check::TreadMin
@@ -146,12 +170,14 @@ impl Check {
             Check::RoofUValueMax => &["Roof", "RoofPlane"],
             Check::SlopeMax => &["Ramp"],
             Check::UtilizationMax => &["Column", "Beam", "Opening"],
+            Check::PunchingShearMax => &["Slab", "Column"],
             Check::WallBearingMax => &["Wall"],
             Check::FoundationBearingMax => &["Foundation"],
             Check::MepDisconnectedPort | Check::MepPressureMin => &["Port"],
             Check::MepContinuityMax => &["MepSystem"],
-            Check::MepVelocityMax => &["Segment"],
+            Check::MepVelocityMax | Check::DrainageSlopeMin => &["Segment"],
             Check::CircuitVoltageDropMax => &["Circuit"],
+            Check::EmbodiedCarbonMax | Check::HeatingDemandMax => &["Site"],
         }
     }
 }
@@ -291,11 +317,15 @@ mod tests {
                 ("Space", Check::EgressClearAreaMin, Limit::Value(0.53)),
                 ("Space", Check::EgressSillMax, Limit::Value(1.118)),
                 ("Space", Check::MinClearHeight, Limit::Value(2.134)),
+                ("Space", Check::NavigableEgressMax, Limit::Value(61.0)),
                 ("Column", Check::UtilizationMax, Limit::Value(1.0)),
                 ("Beam", Check::UtilizationMax, Limit::Value(1.0)),
                 ("Opening", Check::UtilizationMax, Limit::Value(1.0)),
+                ("Slab", Check::PunchingShearMax, Limit::Value(1.0)),
+                ("Column", Check::PunchingShearMax, Limit::Value(1.0)),
                 ("Wall", Check::WallBearingMax, Limit::Value(1.0)),
                 ("Foundation", Check::FoundationBearingMax, Limit::Value(1.0)),
+                ("Segment", Check::DrainageSlopeMin, Limit::Value(0.0125)),
                 ("Port", Check::MepDisconnectedPort, Limit::Value(0.0)),
                 ("MepSystem", Check::MepContinuityMax, Limit::Value(0.0001)),
                 ("Circuit", Check::CircuitVoltageDropMax, Limit::Value(5.0)),
@@ -308,6 +338,8 @@ mod tests {
                 ("Column", Check::UtilizationMax, Limit::Value(1.0)),
                 ("Beam", Check::UtilizationMax, Limit::Value(1.0)),
                 ("Opening", Check::UtilizationMax, Limit::Value(1.0)),
+                ("Slab", Check::PunchingShearMax, Limit::Value(1.0)),
+                ("Column", Check::PunchingShearMax, Limit::Value(1.0)),
                 ("Wall", Check::WallBearingMax, Limit::Value(1.0)),
                 ("Foundation", Check::FoundationBearingMax, Limit::Value(1.0)),
                 ("Port", Check::MepDisconnectedPort, Limit::Value(0.0)),
@@ -322,6 +354,9 @@ mod tests {
                 ("Railing", Check::GuardHeightMin, Limit::Value(0.90)),
                 ("Space", Check::EgressClearAreaMin, Limit::Value(0.33)),
                 ("Space", Check::EgressSillMax, Limit::Value(1.10)),
+                ("Space", Check::NavigableEgressMax, Limit::Value(45.0)),
+                ("Space", Check::FireCompartmentIntegrity, Limit::Value(1.0)),
+                ("Wall", Check::FireCompartmentIntegrity, Limit::Value(1.0)),
                 ("Space", Check::DaylightRatioMin, Limit::Value(0.05)),
                 ("Wall", Check::UValueMax, Limit::Value(0.26)),
                 ("RoofPlane", Check::RoofUValueMax, Limit::Value(0.16)),
@@ -329,6 +364,9 @@ mod tests {
                 ("Opening", Check::MinWidth, Limit::Value(0.85)),
                 ("Space", Check::MinWidth, Limit::Value(1.20)),
                 ("Ramp", Check::SlopeMax, Limit::Value(1.0 / 12.0)),
+                ("Segment", Check::DrainageSlopeMin, Limit::Value(0.0125)),
+                ("Slab", Check::PunchingShearMax, Limit::Value(1.0)),
+                ("Column", Check::PunchingShearMax, Limit::Value(1.0)),
                 ("Wall", Check::WallBearingMax, Limit::Value(1.0)),
                 ("Foundation", Check::FoundationBearingMax, Limit::Value(1.0)),
                 ("Port", Check::MepDisconnectedPort, Limit::Value(0.0)),
@@ -338,6 +376,7 @@ mod tests {
             "accessibility" => vec![
                 ("Opening", Check::MinWidth, Limit::Value(0.85)),
                 ("Space", Check::MinWidth, Limit::Value(1.5)),
+                ("Space", Check::TurningCircleMin, Limit::Value(1.5)),
                 ("Ramp", Check::SlopeMax, Limit::Value(1.0 / 12.0)),
                 ("Stair", Check::StairWidthMin, Limit::Value(1.0)),
             ],
@@ -358,9 +397,10 @@ mod tests {
         }
         // The ramp limit is exactly 1:12 and the door/corridor rules are filtered.
         let acc = Pack::parse(crate::SHIPPED_PACKS[3].2).unwrap();
-        assert_eq!(acc.rules[2].limit, Limit::Value(1.0 / 12.0));
+        assert_eq!(acc.rules[3].limit, Limit::Value(1.0 / 12.0));
         assert_eq!(acc.rules[0].where_, vec![("kind".to_string(), Json::from("door"))]);
         assert_eq!(acc.rules[1].where_, vec![("use".to_string(), Json::from("corridor"))]);
+        assert_eq!(acc.rules[2].where_, vec![("use".to_string(), Json::from("corridor"))]);
     }
 
     #[test]
@@ -385,14 +425,21 @@ mod tests {
             "roof_u_value_max",
             "slope_max",
             "egress_distance_max",
+            "navigable_egress_max",
+            "turning_circle_min",
+            "fire_compartment_integrity",
             "utilization_max",
+            "punching_shear_max",
             "wall_bearing_max",
             "foundation_bearing_max",
             "mep_disconnected_port",
             "mep_continuity_max",
             "mep_velocity_max",
             "mep_pressure_min",
+            "drainage_slope_min",
             "circuit_voltage_drop_max",
+            "embodied_carbon_max",
+            "heating_demand_max",
         ];
         assert_eq!(names, expected);
         for check in Check::ALL {

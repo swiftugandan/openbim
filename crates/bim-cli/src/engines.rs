@@ -1,9 +1,8 @@
 //! The trades and standards of `bim`, resolved only through a [`bim_plugin::Registry`]:
 //!
-//! * [`registry`] registers the shipped engines (the `arch` trade, [`bim_arch::ArchEngine`], and
-//!   the `struct` trade, [`bim_struct::StructEngine`], and the `mep` trade, [`bim_mep::MepEngine`])
-//!   and the shipped declarative code packs (`ibc`, `eurocode`, `accessibility`:
-//!   [`bim_codes::shipped`]); `bim-plugin` itself has no built-ins.
+//! * [`registry`] registers the shipped engines (`arch`, `struct`, `mep`, `energy`, `carbon`,
+//!   `cost_schedule`) and the shipped declarative code packs (`ibc`, `eurocode`, `uk-regs`,
+//!   `accessibility`: [`bim_codes::shipped`]); `bim-plugin` itself has no built-ins.
 //! * `bim solve <dir> --trade <trade> [--method newton|hardy-cross] [--json]` looks the trade up
 //!   with [`Registry::engine`] and prints its result: with `--json` as one JSON document, without
 //!   it as text, one line per element of each list in the result (`wall W1 volume 2.4 side_area
@@ -35,7 +34,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use bim_arch::ArchEngine;
+use bim_carbon::CarbonEngine;
 use bim_codes::PackRuleSet;
+use bim_cost_schedule::CostScheduleEngine;
+use bim_energy::EnergyEngine;
 use bim_mep::{Method, MepEngine};
 use bim_plugin::{EngineContext, EngineError, Metric, Registry, StandardRuleSet, TradeEngine, Violation, WasmRuleSet, WasmTradeEngine};
 
@@ -104,6 +106,9 @@ pub(crate) fn registry() -> Registry {
     registry.register_engine(Box::new(ArchEngine::new()));
     registry.register_engine(Box::new(bim_struct::StructEngine::new()));
     registry.register_engine(Box::new(MepEngine::new()));
+    registry.register_engine(Box::new(EnergyEngine::new()));
+    registry.register_engine(Box::new(CarbonEngine::new()));
+    registry.register_engine(Box::new(CostScheduleEngine::new()));
     for rule_set in bim_codes::shipped() {
         registry.register_rule_set(rule_set); // lazy: a pack file is read when the rule set runs
     }
@@ -503,13 +508,14 @@ mod tests {
     }
 
     #[test]
-    fn the_registry_has_arch_struct_mep_and_the_shipped_packs() {
+    fn the_registry_has_all_six_engines_and_the_shipped_packs() {
         let registry = registry();
-        assert_eq!(registry.engine("arch").map(|e| e.name()), Some("arch"));
-        assert_eq!(registry.engine("struct").map(|e| e.name()), Some("struct"));
-        assert_eq!(registry.engine("mep").map(|e| e.name()), Some("mep"));
+        assert_eq!(registry.engine_names(), ["arch", "carbon", "cost_schedule", "energy", "mep", "struct"]);
+        for name in ["arch", "struct", "mep", "energy", "carbon", "cost_schedule"] {
+            assert_eq!(registry.engine(name).map(|e| e.name()), Some(name));
+        }
         assert!(registry.engine("nope").is_none());
-        for id in ["ibc", "eurocode", "accessibility"] {
+        for id in ["ibc", "eurocode", "uk-regs", "accessibility"] {
             assert_eq!(registry.rule_set(id).map(|r| r.id()), Some(id));
             assert!(registry.engine(id).is_none(), "{id} is a pack, not a trade");
         }

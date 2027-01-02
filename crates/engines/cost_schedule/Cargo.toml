@@ -1,0 +1,18 @@
+[package]
+name = "bim-cost-schedule"
+description = "5D BOQ cost estimation and 4D CPM critical-path schedule engine over ScheduleTask precedence graphs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["parallel"]
+parallel = ["bim-arch/parallel", "bim-model/parallel", "bim-plugin/parallel"]
+
+[dependencies]
+bim-arch = { path = "../arch", default-features = false }
+bim-doc = { path = "../../bim-doc" }
+bim-model = { path = "../../bim-model", default-features = false }
+bim-plugin = { path = "../../bim-plugin", default-features = false }
+serde_json = { version = "=1.0.140", features = ["preserve_order"] }

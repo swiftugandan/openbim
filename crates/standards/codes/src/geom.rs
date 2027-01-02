@@ -187,6 +187,196 @@ pub(crate) fn egress_distance(poly: &[P], doors: &[P]) -> Option<f64> {
     dist_to_door[..poly.len()].iter().copied().filter(|d| d.is_finite()).max_by(f64::total_cmp)
 }
 
+/// Signed distance from `p` to the boundary of `poly`: positive inside, negative outside.
+fn signed_dist_inside(poly: &[P], p: P) -> f64 {
+    let Some((_, d)) = nearest_on_boundary(poly, p) else { return f64::NEG_INFINITY };
+    if contains(poly, p) { d } else { -d }
+}
+
+/// Clearance from `p` to the room boundary minus obstacle polygons (positive = unobstructed radius).
+fn clearance_at(room: &[P], obstacles: &[Vec<P>], p: P) -> f64 {
+    let mut r = signed_dist_inside(room, p);
+    if r <= 0.0 {
+        return r;
+    }
+    for obs in obstacles {
+        if obs.len() < 3 {
+            continue;
+        }
+        if contains(obs, p) {
+            let d = nearest_on_boundary(obs, p).map_or(0.0, |(_, d)| d);
+            return -d;
+        }
+        if let Some((_, d)) = nearest_on_boundary(obs, p) {
+            r = r.min(d);
+        }
+    }
+    r
+}
+
+/// Maximum inscribed unobstructed horizontal circle diameter inside `room`, excluding `obstacles`
+/// (Pole of Inaccessibility branch-and-bound quadtree search, accurate to `< 1e-4 m`).
+pub(crate) fn max_inscribed_circle_diameter(room: &[P], obstacles: &[Vec<P>]) -> Option<f64> {
+    if room.len() < 3 {
+        return None;
+    }
+    let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
+    let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for &p in room {
+        if !p[0].is_finite() || !p[1].is_finite() {
+            return None;
+        }
+        min_x = min_x.min(p[0]);
+        min_y = min_y.min(p[1]);
+        max_x = max_x.max(p[0]);
+        max_y = max_y.max(p[1]);
+    }
+    let width = max_x - min_x;
+    let height = max_y - min_y;
+    let cell_size = width.min(height);
+    if !(cell_size > 1e-9 && width.is_finite() && height.is_finite()) {
+        return None;
+    }
+    let h = cell_size * 0.5;
+    let precision = 1e-4_f64;
+    let sqrt2 = std::f64::consts::SQRT_2;
+
+    #[derive(Clone, Copy)]
+    struct Cell {
+        x: f64,
+        y: f64,
+        h: f64,
+        max_r: f64,
+    }
+
+    let make_cell = |x: f64, y: f64, h: f64| -> Cell {
+        let r = clearance_at(room, obstacles, [x, y]);
+        Cell { x, y, h, max_r: r + h * sqrt2 }
+    };
+
+    // Seed grid covering the bounding box + centroid probe.
+    let mut best_r = clearance_at(room, obstacles, [(min_x + max_x) * 0.5, (min_y + max_y) * 0.5]).max(0.0);
+    let mut heap: std::collections::BinaryHeap<OrderedCell> = std::collections::BinaryHeap::new();
+
+    #[derive(Clone, Copy)]
+    struct OrderedCell(Cell);
+    impl PartialEq for OrderedCell {
+        fn eq(&self, other: &Self) -> bool {
+            self.0.max_r.to_bits() == other.0.max_r.to_bits()
+        }
+    }
+    impl Eq for OrderedCell {}
+    impl PartialOrd for OrderedCell {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for OrderedCell {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            self.0.max_r.total_cmp(&other.0.max_r)
+        }
+    }
+
+    let mut x = min_x;
+    while x < max_x {
+        let mut y = min_y;
+        while y < max_y {
+            let c = make_cell(x + h, y + h, h);
+            let r = clearance_at(room, obstacles, [c.x, c.y]);
+            if r > best_r {
+                best_r = r;
+            }
+            if c.max_r - best_r > precision {
+                heap.push(OrderedCell(c));
+            }
+            y += cell_size;
+        }
+        x += cell_size;
+    }
+
+    // Also try room centroid for faster tightening.
+    let rc = bim_arch::rooms::centroid(room);
+    if rc[0].is_finite() && rc[1].is_finite() {
+        let r = clearance_at(room, obstacles, rc);
+        if r > best_r {
+            best_r = r;
+        }
+    }
+
+    let mut iters = 0usize;
+    while let Some(OrderedCell(c)) = heap.pop() {
+        iters += 1;
+        if c.max_r - best_r <= precision || iters > 20_000 {
+            continue;
+        }
+        let nh = c.h * 0.5;
+        for (dx, dy) in [(-nh, -nh), (nh, -nh), (-nh, nh), (nh, nh)] {
+            let child = make_cell(c.x + dx, c.y + dy, nh);
+            let r = clearance_at(room, obstacles, [child.x, child.y]);
+            if r > best_r {
+                best_r = r;
+            }
+            if child.max_r - best_r > precision {
+                heap.push(OrderedCell(child));
+            }
+        }
+    }
+
+    Some(best_r.max(0.0) * 2.0)
+}
+
+/// Shortest geodesic distance inside `poly` from every node (`poly` vertices followed by `portals`)
+/// to every portal in `portals`.
+///
+/// Returns `(portal_to_portal, vertex_to_portal)` where:
+/// - `portal_to_portal[i][j]` is the shortest path inside `poly` between `portals[i]` and `portals[j]`.
+/// - `vertex_to_portal[v][j]` is the shortest path inside `poly` from `poly[v]` to `portals[j]`.
+pub(crate) fn portal_distances(poly: &[P], portals: &[P]) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
+    let vn = poly.len();
+    let pn = portals.len();
+    let nodes: Vec<P> = poly.iter().chain(portals).copied().collect();
+    let count = nodes.len();
+
+    // Precompute visibility graph edges once.
+    let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); count];
+    for i in 0..count {
+        for j in (i + 1)..count {
+            if visible(poly, nodes[i], nodes[j]) {
+                let d = dist(nodes[i], nodes[j]);
+                adj[i].push((j, d));
+                adj[j].push((i, d));
+            }
+        }
+    }
+
+    let mut p2p = vec![vec![f64::INFINITY; pn]; pn];
+    let mut v2p = vec![vec![f64::INFINITY; pn]; vn];
+    for src_p in 0..pn {
+        let src = vn + src_p;
+        let mut d = vec![f64::INFINITY; count];
+        let mut done = vec![false; count];
+        d[src] = 0.0;
+        while let Some(u) =
+            (0..count).filter(|&i| !done[i] && d[i].is_finite()).min_by(|&i, &j| d[i].total_cmp(&d[j]))
+        {
+            done[u] = true;
+            for &(v, w) in &adj[u] {
+                let nd = d[u] + w;
+                if nd < d[v] {
+                    d[v] = nd;
+                }
+            }
+        }
+        for dst_p in 0..pn {
+            p2p[src_p][dst_p] = d[vn + dst_p];
+        }
+        for v in 0..vn {
+            v2p[v][src_p] = d[v];
+        }
+    }
+    (p2p, v2p)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

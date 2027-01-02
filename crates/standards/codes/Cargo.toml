@@ -8,11 +8,13 @@ publish.workspace = true
 
 [features]
 default = ["parallel"]
-parallel = ["bim-arch/parallel", "bim-mep/parallel", "bim-model/parallel", "bim-plugin/parallel"]
+parallel = ["bim-arch/parallel", "bim-carbon/parallel", "bim-energy/parallel", "bim-mep/parallel", "bim-model/parallel", "bim-plugin/parallel"]
 
 [dependencies]
 bim-arch = { path = "../../engines/arch", default-features = false }
+bim-carbon = { path = "../../engines/carbon", default-features = false }
 bim-doc = { path = "../../bim-doc" }
+bim-energy = { path = "../../engines/energy", default-features = false }
 bim-mep = { path = "../../engines/mep", default-features = false }
 bim-model = { path = "../../bim-model", default-features = false }
 bim-plugin = { path = "../../bim-plugin", default-features = false }
