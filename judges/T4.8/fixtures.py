@@ -67,7 +67,7 @@ ops = [c("L0", "Level", elevation=0.0), c("L1", "Level", elevation=3.0),
        c("C1", "Column", x=0.0, y=0.0, base=ref("L0"), top=ref("L1"), section_b=0.2, section_h=0.2, material=ref("S355")),
        c("C2", "Column", x=5.0, y=0.0, base=ref("L0"), top=ref("L1"), section_b=0.2, section_h=0.2, material=ref("S355")),
        c("B1", "Beam", level=ref("L1"), x1=0.0, y1=0.0, x2=5.0, y2=0.0, section_b=0.2, section_h=0.4, material=ref("S355")),
-       c("P1", "PointLoad", x=2.5, y=0.0, z=2.8, fx=5e3, fy=0.0, fz=-40e3, mx=0.0, my=0.0, mz=0.0, case="D"),
+       c("P1", "PointLoad", x=2.5, y=0.0, z=3.0, fx=5e3, fy=0.0, fz=-40e3, mx=0.0, my=0.0, mz=0.0, case="D"),
        c("ULS", "LoadCombination", name="ULS", cases=["D"], factors=[1.35])]
 model("struct", ops, "struct", "members", "utilization")
 

@@ -25,7 +25,7 @@ const FIXTURE = { schema: 3, ops: [
   mk("C1", "Column", { x: 3, y: 3, base: ref("L1"), top: ref("L2"), section_b: 0.3, section_h: 0.3, material: ref("MS") }),
 ] };
 const EXTRA = { schema: 3, ops: [mk("W3", "Wall", { level: ref("L1"), x1: 0, y1: 5, x2: 6, y2: 5, height: 3, type: ref("WT") })] };
-const STRIDE = 8; // base RGBA, roughness, metallic, transmission, hatch (spec/web.md)
+const STRIDE = 12; // base RGBA, roughness, metallic, transmission, hatch, texture_id, texture_scale, pad, pad (spec/web.md)
 
 async function loadPkg(dir, label) {
   const pj = path.join(dir, "package.json");
