@@ -131,7 +131,7 @@ fn an_isolated_wall_and_walls_on_other_levels_give_no_rooms() {
 
 #[test]
 fn ordering_groups_near_equal_x() {
-    let room = |x: f64, y: f64| Room { boundary: Vec::new(), area: 1.0, centroid: [x, y], host_walls: Vec::new() };
+    let room = |x: f64, y: f64| Room { boundary: Vec::new(), area: 1.0, centroid: [x, y], wall_spans: Vec::new() };
     let mut rs = vec![room(1.0 + 5e-7, 0.0), room(1.0, 2.0), room(0.5, 9.0), room(1.0 + 9e-7, 1.0)];
     order(&mut rs);
     let got: Vec<[f64; 2]> = rs.iter().map(|r| r.centroid).collect();
@@ -188,3 +188,71 @@ fn stairs_and_curtain_walls_are_listed_with_their_quantities() {
     assert!(out["rooms"].as_array().unwrap().is_empty() && out.get("ramps").is_none());
     assert_eq!(b.solve(), out, "deterministic");
 }
+
+#[test]
+fn three_rooms_sharing_one_wall_have_exact_clipped_glazing() {
+    let mut b = base();
+    // 12 m south wall shared by Living [0, 5], Bedroom [5, 9], WC [9, 12]; depth 4 m.
+    b.wall("WS", "L0", "EXT", [0.0, 0.0, 12.0, 0.0])
+        .wall("WN", "L0", "EXT", [12.0, 4.0, 0.0, 4.0])
+        .wall("WW", "L0", "EXT", [0.0, 4.0, 0.0, 0.0])
+        .wall("WE", "L0", "EXT", [12.0, 0.0, 12.0, 4.0])
+        .wall("P1", "L0", "INT", [5.0, 0.0, 5.0, 4.0])
+        .wall("P2", "L0", "INT", [9.0, 0.0, 9.0, 4.0]);
+    // Living window [1.5, 3.5] h=1.5 -> area 3.0
+    b.add("W_LIV", "Opening", &[("host", r("WS")), ("kind", Value::Text("window".into())), ("offset", n(1.5)), ("sill", n(0.9)), ("width", n(2.0)), ("height", n(1.5))]);
+    // Bedroom window [6.0, 7.5] h=1.2 -> area 1.8
+    b.add("W_BED", "Opening", &[("host", r("WS")), ("kind", Value::Text("window".into())), ("offset", n(6.0)), ("sill", n(0.9)), ("width", n(1.5)), ("height", n(1.2))]);
+    // Tiny WC window [10.2, 10.8] h=0.8 -> area 0.48
+    b.add("W_WC", "Opening", &[("host", r("WS")), ("kind", Value::Text("window".into())), ("offset", n(10.2)), ("sill", n(1.2)), ("width", n(0.6)), ("height", n(0.8))]);
+    // Straddling window [4.5, 5.5] h=1.0 -> 0.5 Living + 0.5 Bedroom
+    b.add("W_STR", "Opening", &[("host", r("WS")), ("kind", Value::Text("window".into())), ("offset", n(4.5)), ("sill", n(1.0)), ("width", n(1.0)), ("height", n(1.0))]);
+    // Internal window on P1 -> 0.0 for both rooms
+    b.add("W_INT", "Opening", &[("host", r("P1")), ("kind", Value::Text("window".into())), ("offset", n(1.0)), ("sill", n(1.0)), ("width", n(1.0)), ("height", n(1.0))]);
+
+    let out = b.solve();
+    let rooms = out["rooms"].as_array().unwrap();
+    assert_eq!(rooms.len(), 3);
+    let r_liv = &rooms[0];
+    let r_bed = &rooms[1];
+    let r_wc = &rooms[2];
+    let g_liv = f(&r_liv["glazing_ratio"]) * f(&r_liv["area"]);
+    let g_bed = f(&r_bed["glazing_ratio"]) * f(&r_bed["area"]);
+    let g_wc = f(&r_wc["glazing_ratio"]) * f(&r_wc["area"]);
+    assert!(close(g_liv, 3.5), "living glazing area {g_liv}");
+    assert!(close(g_bed, 2.3), "bedroom glazing area {g_bed}");
+    assert!(close(g_wc, 0.48), "wc glazing area {g_wc}");
+    assert!(close(g_liv + g_bed + g_wc, 3.0 + 1.8 + 0.48 + 1.0));
+}
+
+#[test]
+fn opening_tags_honor_explicit_and_avoid_collisions() {
+    let mut b = base();
+    b.wall("W", "L0", "EXT", [0.0, 0.0, 10.0, 0.0])
+        .add("d_b", "Opening", &[("host", r("W")), ("kind", Value::Text("door".into())), ("offset", n(1.0)), ("sill", n(0.0)), ("width", n(0.9)), ("height", n(2.1))])
+        .add("d_custom", "Opening", &[("host", r("W")), ("kind", Value::Text("door".into())), ("tag", Value::Text("D01".into())), ("offset", n(2.5)), ("sill", n(0.0)), ("width", n(0.9)), ("height", n(2.1))])
+        .add("d_a", "Opening", &[("host", r("W")), ("kind", Value::Text("door".into())), ("offset", n(4.0)), ("sill", n(0.0)), ("width", n(0.9)), ("height", n(2.1))])
+        .add("w_b", "Opening", &[("host", r("W")), ("kind", Value::Text("window".into())), ("offset", n(5.5)), ("sill", n(0.9)), ("width", n(1.0)), ("height", n(1.0))])
+        .add("w_a", "Opening", &[("host", r("W")), ("kind", Value::Text("window".into())), ("tag", Value::Text("W-EX".into())), ("offset", n(7.0)), ("sill", n(0.9)), ("width", n(1.0)), ("height", n(1.0))])
+        .add("w_c", "Opening", &[("host", r("W")), ("kind", Value::Text("window".into())), ("offset", n(8.5)), ("sill", n(0.9)), ("width", n(1.0)), ("height", n(1.0))]);
+
+    let out = b.solve();
+    let got: Vec<(&str, &str)> = out["openings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| (o["id"].as_str().unwrap(), o["tag"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("d_a", "D02"),
+            ("d_b", "D03"),
+            ("d_custom", "D01"),
+            ("w_a", "W-EX"),
+            ("w_b", "W01"),
+            ("w_c", "W02"),
+        ]
+    );
+}
+

@@ -593,7 +593,8 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
-    /// Exterior windows bounding `room`: `(opening, area, sill)`.
+    /// Exterior windows whose host-wall interval overlaps `room`'s exterior boundary edges:
+    /// `(opening, clipped_area, sill)`.
     fn exterior_windows(&self, room: &Room) -> Vec<(&'a Entity, f64, Option<f64>)> {
         let mut out = Vec::new();
         for &(_, opening) in &self.ents {
@@ -601,14 +602,18 @@ impl<'a> Run<'_, 'a> {
                 continue;
             }
             let Some(host) = self.target(opening, "host", "Wall").filter(|h| room.walls.contains(&h.id)) else { continue };
-            if self.is_internal_partition(host) {
+            let (Some(offset), Some(w), Some(h)) =
+                (self.num(opening, "offset"), self.num(opening, "width"), self.num(opening, "height"))
+            else {
+                continue;
+            };
+            if !(w > 0.0 && h > 0.0) {
                 continue;
             }
-            let (Some(w), Some(h)) = (self.num(opening, "width"), self.num(opening, "height")) else { continue };
-            if !(w >= 0.0 && h >= 0.0) {
-                continue;
+            let clipped_w = bim_arch::rooms::clipped_opening_width(&room.wall_spans, host.id, offset, w, true);
+            if clipped_w > 0.0 {
+                out.push((opening, clipped_w * h, self.num(opening, "sill")));
             }
-            out.push((opening, w * h, self.num(opening, "sill")));
         }
         out
     }

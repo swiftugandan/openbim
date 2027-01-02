@@ -53,6 +53,9 @@ pub const BUILTINS: &[(&str, usize)] = &[
     ("foundation", 2),
     ("bears_on", 2),
     ("feeds", 2),
+    ("opening_tag", 2),
+    ("chimney", 1),
+    ("section_marker", 2),
 ];
 
 /// The arity of built-in relation `name`, if it is one.
