@@ -42,15 +42,18 @@
 //! model metres in the view's `(u, v)` frame; [`svg::to_svg`] scales them to paper millimetres at
 //! 1:100.
 
+mod auto_dim;
 mod clip;
 pub mod ir;
+mod layout;
 pub mod paper;
 mod rooms;
 pub use rooms::space_rooms;
 pub mod svg;
 mod symbology;
+pub use symbology::opening_tags;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use bim_doc::{Document, Entity, EntityId, Value};
@@ -267,6 +270,8 @@ pub struct Drawing {
     pub scale: f64,
     /// Active project display units (`"mm"`, `"m"`, `"ft-in"`).
     pub display_units: String,
+    /// Optional layout-solver overrides `(model_pos, rotation_rad)` for `Layer::Dimension` items keyed by `items` index.
+    pub dim_label_overrides: BTreeMap<usize, (P2, f64)>,
 }
 
 impl Default for Drawing {
@@ -278,6 +283,7 @@ impl Default for Drawing {
             hatch_regions: Vec::new(),
             scale: SCALE,
             display_units: "mm".into(),
+            dim_label_overrides: BTreeMap::new(),
         }
     }
 }
@@ -293,7 +299,7 @@ pub enum ViewKind {
     Elevation { side: char },
 }
 
-/// A parsed `--view` specification (with optional depth, hidden-line, discipline, underlay, overhead, scale).
+/// A parsed `--view` specification (with optional depth, hidden-line, discipline, underlay, overhead, auto_dims, scale).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ViewSpec {
     /// The base view string (`plan:<level>@<h>`, `section:...`, `elevation:...`) for Dimension matching.
@@ -309,6 +315,8 @@ pub struct ViewSpec {
     pub underlay: Option<(EntityId, f64)>,
     /// Optional overhead projection toggle for plan views (`overhead=on`).
     pub overhead: bool,
+    /// Automatic exterior/vertical dimension chains (`auto_dims=on|off`, default `false`).
+    pub auto_dims: bool,
     /// Optional drawing scale denominator (default 100.0 for 1:100).
     pub scale_denom: Option<f64>,
 }
@@ -434,6 +442,7 @@ impl ViewSpec {
             disciplines: None,
             underlay: None,
             overhead: false,
+            auto_dims: false,
             scale_denom: None,
         };
 
@@ -454,6 +463,13 @@ impl ViewSpec {
                         "off" => false,
                         _ => return err(format!("hidden `{v}` must be `on` or `off`")),
                     });
+                }
+                "auto_dims" => {
+                    spec.auto_dims = match v {
+                        "on" => true,
+                        "off" => false,
+                        _ => return err(format!("auto_dims `{v}` must be `on` or `off`")),
+                    };
                 }
                 "discipline" => {
                     let ds = parse_disciplines(v).map_err(|m| ViewError(format!("invalid view `{text}`: {m}")))?;
@@ -810,8 +826,8 @@ pub fn draw(doc: &Document, model: &Model, view: &View) -> Drawing {
     let mut drawing = compose(view, &parts, items);
     drawing.display_units = display_units.clone();
 
-    // Plan extras: overhead/underlay dashed outlines + 2D symbology & annotations.
-    if let ViewKind::Plan { z, level_z, .. } = view.kind {
+    // Plan extras: overhead/underlay dashed outlines + 2D symbology & annotations + auto_dims + layout solver.
+    if let ViewKind::Plan { level, z, level_z } = view.kind {
         if view.overhead {
             add_plan_dashed_band(
                 view,
@@ -830,7 +846,34 @@ pub fn draw(doc: &Document, model: &Model, view: &View) -> Drawing {
                 level_z - 1e-4,
             );
         }
-        drawing.items.extend(symbology::collect_plan_items(view, &all_ents, &display_units, &get));
+        let tags = symbology::opening_tags(doc);
+        let auto_env = if view.auto_dims {
+            auto_dim::plan_envelope(level, level_z, z, &all_ents, &drawing, &get)
+        } else {
+            None
+        };
+        let auto_grid_ext = auto_env.map(|e| auto_dim::plan_grid_extent(&e, drawing.scale));
+        let (plan_items, hints) = symbology::collect_plan_items(
+            view,
+            &all_ents,
+            &display_units,
+            &tags,
+            auto_grid_ext,
+            drawing.items.len(),
+            &get,
+        );
+        drawing.items.extend(plan_items);
+        if let Some(env) = auto_env {
+            drawing.items.extend(auto_dim::emit_plan_auto_dims(
+                level,
+                &env,
+                &all_ents,
+                &display_units,
+                drawing.scale,
+                &get,
+            ));
+        }
+        layout::solve(&mut drawing, view, &hints);
     } else {
         let active_ids: BTreeSet<EntityId> = parts_with_ids.iter().map(|&(id, _)| id).collect();
         let elem_mats: Vec<(&str, &str, &Mesh, &[MaterialDef])> = model
@@ -866,6 +909,16 @@ pub fn draw(doc: &Document, model: &Model, view: &View) -> Drawing {
                 Some(z_bounds),
                 &display_units,
             ));
+            if view.auto_dims {
+                drawing.items.extend(auto_dim::emit_vertical_auto_dims(
+                    view,
+                    &all_ents,
+                    u_bounds,
+                    z_bounds,
+                    &display_units,
+                    &get,
+                ));
+            }
         }
 
         let sites: Vec<Rc<Entity>> = all_ents.iter().filter(|e| e.kind == "Site").cloned().collect();
@@ -879,6 +932,7 @@ pub fn draw(doc: &Document, model: &Model, view: &View) -> Drawing {
             drawing.items.extend(earth_items);
             drawing.hatch_regions.extend(earth_hatches);
         }
+        layout::solve(&mut drawing, view, &layout::LayoutHints::default());
     }
     drawing
 }
@@ -1207,6 +1261,7 @@ pub fn compose(view: &View, parts: &[Rc<Cut>], dims: Vec<Item>) -> Drawing {
         hatch_regions: Vec::new(),
         scale: view.paper_scale(),
         display_units: "mm".into(),
+        dim_label_overrides: BTreeMap::new(),
     };
     let mut scene: Vec<(&str, &Solid)> = Vec::new();
     let mut cut_rings: Vec<&Vec<P2>> = Vec::new();
@@ -1344,9 +1399,38 @@ impl Query for ElementCut {
     }
 }
 
+/// Global deterministic opening tag map (`D01`/`W01`, matching `bim_arch::opening_tags`) memoized
+/// with `bim-incr` early cutoff.
+pub struct OpeningTagsQuery;
+impl Query for OpeningTagsQuery {
+    type Key = ();
+    type Value = Rc<BTreeMap<EntityId, String>>;
+    fn execute(db: &Db, _key: &()) -> Self::Value {
+        let cx = Cx { db };
+        let solid_ids = db.input::<SolidIdsInput>(&()).unwrap_or_default();
+        let openings: Vec<Rc<Entity>> = solid_ids
+            .iter()
+            .filter_map(|(_, id)| cx.get(*id))
+            .filter(|e| e.kind == "Opening")
+            .collect();
+        Rc::new(symbology::opening_tags_from(&openings, &|id| cx.get(id)))
+    }
+}
+
+/// Per-opening tag lookup with `bim-incr` early cutoff so adding or editing an opening on another
+/// level never dirties this level's plan view when this opening's assigned tag is unchanged.
+pub struct OpeningTagOf;
+impl Query for OpeningTagOf {
+    type Key = EntityId;
+    type Value = Option<String>;
+    fn execute(db: &Db, id: &EntityId) -> Self::Value {
+        db.get::<OpeningTagsQuery>(&()).get(id).cloned()
+    }
+}
+
 /// The drawing of a view string over the session's current solids (`None` when the view is
 /// invalid): [`compose`] over the [`ElementCut`] of every element, in element order, plus the
-/// Dimensions, symbology, and annotations of the view.
+/// Dimensions, symbology, annotations, optional `auto_dims`, and layout solver.
 pub struct ViewQuery;
 impl Query for ViewQuery {
     type Key = String;
@@ -1386,7 +1470,7 @@ impl Query for ViewQuery {
         let mut drawing = compose(&view, &parts, dims);
         drawing.display_units = display_units.clone();
 
-        if let ViewKind::Plan { level, .. } = view.kind {
+        if let ViewKind::Plan { level, z, level_z } = view.kind {
             let mut target_levels = vec![level];
             if let Some((ul, _)) = view.underlay {
                 if ul != level {
@@ -1460,7 +1544,52 @@ impl Query for ViewQuery {
             }
             let mut ents: Vec<Rc<Entity>> = cand_ids.into_iter().filter_map(|id| cx.get(id)).collect();
             ents.sort_by(|a, b| entity_name(a).cmp(&entity_name(b)).then_with(|| a.id.cmp(&b.id)));
-            drawing.items.extend(symbology::collect_plan_items(&view, &ents, &display_units, &|id| cx.get(id)));
+            let mut plan_tags = BTreeMap::new();
+            for e in &ents {
+                if e.kind == "Opening" {
+                    if let Some(tag) = db.get::<OpeningTagOf>(&e.id).as_ref().clone() {
+                        plan_tags.insert(e.id, tag);
+                    }
+                }
+            }
+            let tags_ref = &plan_tags;
+            let all_for_auto: Option<Vec<Rc<Entity>>> = if view.auto_dims {
+                let mut v: Vec<Rc<Entity>> = db
+                    .input::<crate::query::EntitySet>(&())
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|id| cx.get(*id))
+                    .collect();
+                v.sort_by(|a, b| entity_name(a).cmp(&entity_name(b)).then_with(|| a.id.cmp(&b.id)));
+                Some(v)
+            } else {
+                None
+            };
+            let auto_env = all_for_auto
+                .as_deref()
+                .and_then(|all| auto_dim::plan_envelope(level, level_z, z, all, &drawing, &|id| cx.get(id)));
+            let auto_grid_ext = auto_env.map(|e| auto_dim::plan_grid_extent(&e, drawing.scale));
+            let (plan_items, hints) = symbology::collect_plan_items(
+                &view,
+                &ents,
+                &display_units,
+                tags_ref,
+                auto_grid_ext,
+                drawing.items.len(),
+                &|id| cx.get(id),
+            );
+            drawing.items.extend(plan_items);
+            if let (Some(env), Some(all)) = (auto_env, all_for_auto.as_deref()) {
+                drawing.items.extend(auto_dim::emit_plan_auto_dims(
+                    level,
+                    &env,
+                    all,
+                    &display_units,
+                    drawing.scale,
+                    &|id| cx.get(id),
+                ));
+            }
+            layout::solve(&mut drawing, &view, &hints);
         } else {
             let built_elems: Vec<Rc<crate::build::Built>> = parts_with_ids
                 .iter()
@@ -1497,6 +1626,23 @@ impl Query for ViewQuery {
                     Some(z_bounds),
                     &display_units,
                 ));
+                if view.auto_dims {
+                    let mut all_ents: Vec<Rc<Entity>> = db
+                        .input::<crate::query::EntitySet>(&())
+                        .unwrap_or_default()
+                        .iter()
+                        .filter_map(|id| cx.get(*id))
+                        .collect();
+                    all_ents.sort_by(|a, b| entity_name(a).cmp(&entity_name(b)).then_with(|| a.id.cmp(&b.id)));
+                    drawing.items.extend(auto_dim::emit_vertical_auto_dims(
+                        &view,
+                        &all_ents,
+                        u_bounds,
+                        z_bounds,
+                        &display_units,
+                        &|id| cx.get(id),
+                    ));
+                }
             }
             if view.allows_kind("Site") && !sites.is_empty() {
                 let (earth_items, earth_hatches) = emit_site_earth_cut(
@@ -1508,6 +1654,7 @@ impl Query for ViewQuery {
                 drawing.items.extend(earth_items);
                 drawing.hatch_regions.extend(earth_hatches);
             }
+            layout::solve(&mut drawing, &view, &layout::LayoutHints::default());
         }
         Some(Rc::new(drawing))
     }

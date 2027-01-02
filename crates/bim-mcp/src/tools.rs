@@ -102,6 +102,7 @@ pub fn list_tools() -> Value {
                         },
                         "depth": { "type": "number" },
                         "hidden": { "type": "boolean" },
+                        "auto_dims": { "type": "boolean" },
                         "discipline": { "type": "string" },
                         "eye": { "type": "string" },
                         "target": { "type": "string" },
@@ -308,6 +309,7 @@ fn tool_render_view(dir: &Path, args: &Value) -> Result<Value, String> {
             "format",
             "depth",
             "hidden",
+            "auto_dims",
             "discipline",
             "eye",
             "target",
@@ -323,11 +325,20 @@ fn tool_render_view(dir: &Path, args: &Value) -> Result<Value, String> {
     )?;
     let view = require_string(obj, "view")?;
     let format = require_string(obj, "format")?;
+    let auto_dims = match obj.get("auto_dims") {
+        None => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err("argument `auto_dims` must be a boolean".to_string()),
+    };
     let project = project::open(dir)?;
 
     match format {
         "svg" => {
-            let svg = project::render_svg(&project, view)?;
+            let eff_view = match auto_dims {
+                Some(b) => format!("{view};auto_dims={}", if b { "on" } else { "off" }),
+                None => view.to_string(),
+            };
+            let svg = project::render_svg(&project, &eff_view)?;
             Ok(json!({ "svg": svg }))
         }
         "png" => {

@@ -69,10 +69,10 @@ impl Parsed<'_> {
 }
 
 /// `bim export <dir> --format gltf|ifc|ifcjson --out <file>` and
-/// `bim export <dir> --format svg|dxf|pdf --view <view> [--depth <m>] [--hidden on|off] [--discipline <list>] [--scale <n>] --out <file>`.
+/// `bim export <dir> --format svg|dxf|pdf --view <view> [--depth <m>] [--hidden on|off] [--auto-dims on|off] [--discipline <list>] [--scale <n>] --out <file>`.
 pub(crate) fn export(args: &[OsString], _out: &mut dyn Write, err: &mut dyn Write) -> Outcome {
-    let form = "export <dir> --format <format> [--view <view>] [--depth <m>] [--hidden on|off] [--discipline <list>] [--scale <n>] --out <file>";
-    let p = parse(args, &["--format", "--out", "--view", "--depth", "--hidden", "--discipline", "--scale"], form)?;
+    let form = "export <dir> --format <format> [--view <view>] [--depth <m>] [--hidden on|off] [--auto-dims on|off] [--discipline <list>] [--scale <n>] --out <file>";
+    let p = parse(args, &["--format", "--out", "--view", "--depth", "--hidden", "--auto-dims", "--discipline", "--scale"], form)?;
     if p.json {
         return Err(CliError::Usage(format!("`bim {form}`: `--json` is not an option of export")));
     }
@@ -87,7 +87,7 @@ pub(crate) fn export(args: &[OsString], _out: &mut dyn Write, err: &mut dyn Writ
         return Err(CliError::Usage(format!("`bim {form}`: `--view` is required for a drawing format")));
     }
     if !drawing_format {
-        for flag in ["--view", "--depth", "--hidden", "--discipline", "--scale"] {
+        for flag in ["--view", "--depth", "--hidden", "--auto-dims", "--discipline", "--scale"] {
             if p.value(flag).is_some() {
                 return Err(CliError::Usage(format!("`bim {form}`: `{flag}` applies to drawing formats only")));
             }
@@ -112,6 +112,19 @@ pub(crate) fn export(args: &[OsString], _out: &mut dyn Write, err: &mut dyn Writ
             _ => {
                 return Err(CliError::Usage(format!(
                     "invalid `--hidden {}`: expected `on` or `off`",
+                    v.to_string_lossy()
+                )))
+            }
+        },
+        None => None,
+    };
+    let auto_dims_opt = match p.value("--auto-dims") {
+        Some(v) => match v.to_str() {
+            Some("on") => Some(true),
+            Some("off") => Some(false),
+            _ => {
+                return Err(CliError::Usage(format!(
+                    "invalid `--auto-dims {}`: expected `on` or `off`",
                     v.to_string_lossy()
                 )))
             }
@@ -154,6 +167,9 @@ pub(crate) fn export(args: &[OsString], _out: &mut dyn Write, err: &mut dyn Writ
         }
         if let Some(h) = hidden_opt {
             view.hidden = Some(h);
+        }
+        if let Some(ad) = auto_dims_opt {
+            view.auto_dims = ad;
         }
         if let Some(ds) = discipline_opt {
             view.disciplines = Some(ds);

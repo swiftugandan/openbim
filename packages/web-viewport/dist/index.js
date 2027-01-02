@@ -4028,7 +4028,7 @@ async function createViewport(canvas, model, opts) {
 }
 
 // src/sheet/svg.ts
-var LAYERS = /* @__PURE__ */ new Set(["CUT", "PROJECTION", "HIDDEN", "HATCH", "DIMENSION", "ANNOTATION"]);
+var LAYERS = /* @__PURE__ */ new Set(["CUT", "PROJECTION", "HIDDEN", "HATCH", "DIMENSION", "ANNOTATION", "GRID", "SYMBOL"]);
 var MM_PER_UNIT = {
   mm: 1,
   cm: 10,
@@ -4078,7 +4078,8 @@ var STYLE_KEYS = /* @__PURE__ */ new Set([
   "font-style",
   "text-anchor",
   "dominant-baseline",
-  "alignment-baseline"
+  "alignment-baseline",
+  "paint-order"
 ]);
 var INHERITED_KEYS = /* @__PURE__ */ new Set([
   "stroke",
@@ -4100,7 +4101,8 @@ var INHERITED_KEYS = /* @__PURE__ */ new Set([
   "font-style",
   "text-anchor",
   "dominant-baseline",
-  "alignment-baseline"
+  "alignment-baseline",
+  "paint-order"
 ]);
 var NUM_RE = /[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/g;
 var NUM_ONE_RE = /^\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*([a-zA-Z%]*)\s*$/;
@@ -4372,6 +4374,7 @@ function resolveStyleProps(props, dataEntity, layer, mmToUser) {
     fontStyle: props["font-style"] ?? "normal",
     textAnchor: normalizeTextAnchor(props["text-anchor"]),
     dominantBaseline: props["dominant-baseline"] ?? props["alignment-baseline"] ?? "alphabetic",
+    paintOrder: props["paint-order"] ?? "normal",
     clipRule: normalizeFillRule(props["clip-rule"]),
     dataEntity,
     layer
@@ -5349,18 +5352,20 @@ var LIGHT_VECTOR_THEME = {
   mutedInk: "#5b6d82",
   hatchStroke: "#73869c",
   hatchFill: "rgba(209, 219, 232, 0.45)",
-  gridInk: "#64748b",
+  gridInk: "#8a94a0",
   dimInk: "#334155",
-  accent: "#1d5bbf"
+  accent: "#1d5bbf",
+  haloColor: "#ffffff"
 };
 var DARK_VECTOR_THEME = {
   ink: "#e4ebf5",
   mutedInk: "#8ea4be",
   hatchStroke: "#6b829e",
   hatchFill: "rgba(48, 64, 84, 0.55)",
-  gridInk: "#7f95b0",
+  gridInk: "#8a94a0",
   dimInk: "#b8c7d9",
-  accent: "#5b9bff"
+  accent: "#5b9bff",
+  haloColor: "#141920"
 };
 var PAPER_MARGIN_MM = 10;
 function isVectorDrawingJson(input) {
@@ -5571,7 +5576,7 @@ function drawHatchPattern(ctx, pattern, bounds, strokeColor, lineWidth, spacingP
     }
   }
 }
-function drawTextLabel(ctx, x, y, text, fontPx, anchor, rotationRad, color) {
+function drawTextLabel(ctx, x, y, text, fontPx, anchor, rotationRad, color, haloColor = "#ffffff") {
   if (!text || fontPx < 2) return;
   const clampedPx = Math.max(7, Math.min(48, fontPx));
   ctx.save();
@@ -5582,11 +5587,19 @@ function drawTextLabel(ctx, x, y, text, fontPx, anchor, rotationRad, color) {
   ctx.font = `500 ${clampedPx}px "Inter", "SF Pro Text", system-ui, sans-serif`;
   ctx.textAlign = mapTextAlign(anchor);
   ctx.textBaseline = "middle";
+  if (haloColor && haloColor !== "none") {
+    ctx.strokeStyle = haloColor;
+    ctx.lineWidth = Math.max(2, clampedPx * 0.32);
+    ctx.lineJoin = "round";
+    ctx.miterLimit = 2;
+    ctx.setLineDash([]);
+    ctx.strokeText(text, 0, 0);
+  }
   ctx.fillStyle = color;
   ctx.fillText(text, 0, 0);
   ctx.restore();
 }
-function drawDimensionSegment(ctx, a, b, offset, text, mapPt, fontPx, strokeWidth, color) {
+function drawDimensionSegment(ctx, a, b, offset, text, mapPt, fontPx, strokeWidth, color, haloColor, labelAt, labelRotation) {
   const dx = b[0] - a[0];
   const dy = b[1] - a[1];
   const len = Math.hypot(dx, dy);
@@ -5625,14 +5638,19 @@ function drawDimensionSegment(ctx, a, b, offset, text, mapPt, fontPx, strokeWidt
   ctx.moveTo(box - tx, boy - ty);
   ctx.lineTo(box + tx, boy + ty);
   ctx.stroke();
-  const mx = (aox + box) * 0.5;
-  const my = (aoy + boy) * 0.5;
-  let textRot = -ang;
-  while (textRot > Math.PI * 0.5) textRot -= Math.PI;
-  while (textRot < -Math.PI * 0.5) textRot += Math.PI;
-  const perpX = Math.sin(ang) * (fontPx * 0.72);
-  const perpY = -Math.cos(ang) * (fontPx * 0.72);
-  drawTextLabel(ctx, mx + perpX, my + perpY, text, fontPx, "middle", textRot, color);
+  if (labelAt) {
+    const [lx, ly] = mapPt(labelAt[0], labelAt[1]);
+    drawTextLabel(ctx, lx, ly, text, fontPx, "middle", labelRotation ?? 0, color, haloColor);
+  } else {
+    const mx = (aox + box) * 0.5;
+    const my = (aoy + boy) * 0.5;
+    let textRot = -ang;
+    while (textRot > Math.PI * 0.5) textRot -= Math.PI;
+    while (textRot < -Math.PI * 0.5) textRot += Math.PI;
+    const perpX = Math.sin(ang) * (fontPx * 0.72);
+    const perpY = -Math.cos(ang) * (fontPx * 0.72);
+    drawTextLabel(ctx, mx + perpX, my + perpY, text, fontPx, "middle", textRot, color, haloColor);
+  }
   ctx.restore();
 }
 function renderVectorDrawing(ctx, ir, mapPt, pxPerMetre, theme = LIGHT_VECTOR_THEME) {
@@ -5749,25 +5767,39 @@ function renderVectorDrawing(ctx, ir, mapPt, pxPerMetre, theme = LIGHT_VECTOR_TH
       for (const t of prim.texts) {
         const [tx, ty] = mapPt(t.at[0], t.at[1]);
         const fontPx = t.height_mm * pxPerMm;
-        drawTextLabel(ctx, tx, ty, t.text, fontPx, t.anchor, t.rotation, col);
+        drawTextLabel(ctx, tx, ty, t.text, fontPx, t.anchor, t.rotation, col, theme.haloColor ?? "#ffffff");
       }
       ctx.restore();
     } else if (prim.kind === "dimension") {
       const col = colorFor(prim.layer, prim.entity);
       const sw = Math.max(0.85, strokePx(prim.layer));
       const fontPx = Math.max(9, 2.5 * pxPerMm);
+      const halo = theme.haloColor ?? "#ffffff";
       if (prim.chain && prim.chain.length > 0) {
         for (const seg of prim.chain) {
-          drawDimensionSegment(ctx, seg.a, seg.b, prim.offset, seg.text, mapPt, fontPx, sw, col);
+          drawDimensionSegment(ctx, seg.a, seg.b, prim.offset, seg.text, mapPt, fontPx, sw, col, halo);
         }
       } else {
-        drawDimensionSegment(ctx, prim.a, prim.b, prim.offset, prim.text, mapPt, fontPx, sw, col);
+        drawDimensionSegment(
+          ctx,
+          prim.a,
+          prim.b,
+          prim.offset,
+          prim.text,
+          mapPt,
+          fontPx,
+          sw,
+          col,
+          halo,
+          prim.label_at,
+          prim.label_rotation
+        );
       }
     } else if (prim.kind === "text") {
       const col = colorFor(prim.layer, prim.entity);
       const [tx, ty] = mapPt(prim.at[0], prim.at[1]);
       const fontPx = prim.height_mm * pxPerMm;
-      drawTextLabel(ctx, tx, ty, prim.text, fontPx, prim.anchor, prim.rotation, col);
+      drawTextLabel(ctx, tx, ty, prim.text, fontPx, prim.anchor, prim.rotation, col, theme.haloColor ?? "#ffffff");
     }
   }
 }
@@ -6042,21 +6074,35 @@ function createSheetView(canvas, svgOrDrawing, opts) {
         target.font = `${st.fontStyle} ${st.fontWeight} ${st.fontSize * textScale}px ${st.fontFamily}`;
         target.textAlign = mapTextAlign2(st.textAnchor);
         target.textBaseline = mapTextBaseline(st.dominantBaseline);
-        if (isVisiblePaint(st.fill) && st.fillOpacity > 0) {
-          target.save();
-          target.globalAlpha *= st.fillOpacity;
-          target.fillStyle = st.fill;
-          target.fillText(span.text, 0, 0);
-          target.restore();
-        }
-        if (isVisiblePaint(st.stroke) && st.strokeWidth > 0 && st.strokeOpacity > 0) {
-          target.save();
-          target.globalAlpha *= st.strokeOpacity;
-          target.strokeStyle = st.stroke;
-          target.lineWidth = st.strokeWidth * textScale;
-          target.setLineDash([]);
-          target.strokeText(span.text, 0, 0);
-          target.restore();
+        const drawFill = () => {
+          if (isVisiblePaint(st.fill) && st.fillOpacity > 0) {
+            target.save();
+            target.globalAlpha *= st.fillOpacity;
+            target.fillStyle = st.fill;
+            target.fillText(span.text, 0, 0);
+            target.restore();
+          }
+        };
+        const drawStroke = () => {
+          if (isVisiblePaint(st.stroke) && st.strokeWidth > 0 && st.strokeOpacity > 0) {
+            target.save();
+            target.globalAlpha *= st.strokeOpacity;
+            target.strokeStyle = st.stroke;
+            target.lineWidth = st.strokeWidth * textScale;
+            target.lineJoin = "round";
+            target.miterLimit = 2;
+            target.setLineDash([]);
+            target.strokeText(span.text, 0, 0);
+            target.restore();
+          }
+        };
+        const po = st.paintOrder.trim().toLowerCase();
+        if (po.startsWith("stroke")) {
+          drawStroke();
+          drawFill();
+        } else {
+          drawFill();
+          drawStroke();
         }
         const metrics = target.measureText(span.text);
         curX += metrics.width / textScale;

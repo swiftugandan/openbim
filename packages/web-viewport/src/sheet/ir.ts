@@ -66,6 +66,8 @@ export type VectorPrimitive =
       readonly b: VectorPoint;
       readonly offset: number;
       readonly text: string;
+      readonly label_at?: VectorPoint;
+      readonly label_rotation?: number;
       readonly chain?: readonly VectorDimensionSegment[];
     }
   | {
@@ -99,6 +101,7 @@ export interface VectorRenderTheme {
   readonly gridInk: string;
   readonly dimInk: string;
   readonly accent: string;
+  readonly haloColor?: string;
   readonly selectedEntity?: string | null;
   readonly entityColors?: ReadonlyMap<string, string>;
   /** When true, stroke widths are drawn strictly at paper scale (sheet mode). */
@@ -110,9 +113,10 @@ export const LIGHT_VECTOR_THEME: VectorRenderTheme = {
   mutedInk: "#5b6d82",
   hatchStroke: "#73869c",
   hatchFill: "rgba(209, 219, 232, 0.45)",
-  gridInk: "#64748b",
+  gridInk: "#8a94a0",
   dimInk: "#334155",
   accent: "#1d5bbf",
+  haloColor: "#ffffff",
 };
 
 export const DARK_VECTOR_THEME: VectorRenderTheme = {
@@ -120,9 +124,10 @@ export const DARK_VECTOR_THEME: VectorRenderTheme = {
   mutedInk: "#8ea4be",
   hatchStroke: "#6b829e",
   hatchFill: "rgba(48, 64, 84, 0.55)",
-  gridInk: "#7f95b0",
+  gridInk: "#8a94a0",
   dimInk: "#b8c7d9",
   accent: "#5b9bff",
+  haloColor: "#141920",
 };
 
 const PAPER_MARGIN_MM = 10.0;
@@ -381,6 +386,7 @@ function drawTextLabel(
   anchor: "start" | "middle" | "end",
   rotationRad: number,
   color: string,
+  haloColor = "#ffffff",
 ): void {
   if (!text || fontPx < 2) return;
   const clampedPx = Math.max(7, Math.min(48, fontPx));
@@ -393,6 +399,14 @@ function drawTextLabel(
   ctx.font = `500 ${clampedPx}px "Inter", "SF Pro Text", system-ui, sans-serif`;
   ctx.textAlign = mapTextAlign(anchor);
   ctx.textBaseline = "middle";
+  if (haloColor && haloColor !== "none") {
+    ctx.strokeStyle = haloColor;
+    ctx.lineWidth = Math.max(2, clampedPx * 0.32);
+    ctx.lineJoin = "round";
+    ctx.miterLimit = 2;
+    ctx.setLineDash([]);
+    ctx.strokeText(text, 0, 0);
+  }
   ctx.fillStyle = color;
   ctx.fillText(text, 0, 0);
   ctx.restore();
@@ -408,6 +422,9 @@ function drawDimensionSegment(
   fontPx: number,
   strokeWidth: number,
   color: string,
+  haloColor: string,
+  labelAt?: VectorPoint,
+  labelRotation?: number,
 ): void {
   const dx = b[0] - a[0];
   const dy = b[1] - a[1];
@@ -455,16 +472,21 @@ function drawDimensionSegment(
   ctx.lineTo(box + tx, boy + ty);
   ctx.stroke();
 
-  // Text label centered slightly above dimension line
-  const mx = (aox + box) * 0.5;
-  const my = (aoy + boy) * 0.5;
-  let textRot = -ang;
-  // Keep label upright (between -90 and +90 deg)
-  while (textRot > Math.PI * 0.5) textRot -= Math.PI;
-  while (textRot < -Math.PI * 0.5) textRot += Math.PI;
-  const perpX = Math.sin(ang) * (fontPx * 0.72);
-  const perpY = -Math.cos(ang) * (fontPx * 0.72);
-  drawTextLabel(ctx, mx + perpX, my + perpY, text, fontPx, "middle", textRot, color);
+  if (labelAt) {
+    const [lx, ly] = mapPt(labelAt[0], labelAt[1]);
+    drawTextLabel(ctx, lx, ly, text, fontPx, "middle", labelRotation ?? 0, color, haloColor);
+  } else {
+    // Text label centered slightly above dimension line
+    const mx = (aox + box) * 0.5;
+    const my = (aoy + boy) * 0.5;
+    let textRot = -ang;
+    // Keep label upright (between -90 and +90 deg)
+    while (textRot > Math.PI * 0.5) textRot -= Math.PI;
+    while (textRot < -Math.PI * 0.5) textRot += Math.PI;
+    const perpX = Math.sin(ang) * (fontPx * 0.72);
+    const perpY = -Math.cos(ang) * (fontPx * 0.72);
+    drawTextLabel(ctx, mx + perpX, my + perpY, text, fontPx, "middle", textRot, color, haloColor);
+  }
   ctx.restore();
 }
 
@@ -606,25 +628,39 @@ export function renderVectorDrawing(
       for (const t of prim.texts) {
         const [tx, ty] = mapPt(t.at[0], t.at[1]);
         const fontPx = t.height_mm * pxPerMm;
-        drawTextLabel(ctx, tx, ty, t.text, fontPx, t.anchor, t.rotation, col);
+        drawTextLabel(ctx, tx, ty, t.text, fontPx, t.anchor, t.rotation, col, theme.haloColor ?? "#ffffff");
       }
       ctx.restore();
     } else if (prim.kind === "dimension") {
       const col = colorFor(prim.layer, prim.entity);
       const sw = Math.max(0.85, strokePx(prim.layer));
       const fontPx = Math.max(9, 2.5 * pxPerMm);
+      const halo = theme.haloColor ?? "#ffffff";
       if (prim.chain && prim.chain.length > 0) {
         for (const seg of prim.chain) {
-          drawDimensionSegment(ctx, seg.a, seg.b, prim.offset, seg.text, mapPt, fontPx, sw, col);
+          drawDimensionSegment(ctx, seg.a, seg.b, prim.offset, seg.text, mapPt, fontPx, sw, col, halo);
         }
       } else {
-        drawDimensionSegment(ctx, prim.a, prim.b, prim.offset, prim.text, mapPt, fontPx, sw, col);
+        drawDimensionSegment(
+          ctx,
+          prim.a,
+          prim.b,
+          prim.offset,
+          prim.text,
+          mapPt,
+          fontPx,
+          sw,
+          col,
+          halo,
+          prim.label_at,
+          prim.label_rotation,
+        );
       }
     } else if (prim.kind === "text") {
       const col = colorFor(prim.layer, prim.entity);
       const [tx, ty] = mapPt(prim.at[0], prim.at[1]);
       const fontPx = prim.height_mm * pxPerMm;
-      drawTextLabel(ctx, tx, ty, prim.text, fontPx, prim.anchor, prim.rotation, col);
+      drawTextLabel(ctx, tx, ty, prim.text, fontPx, prim.anchor, prim.rotation, col, theme.haloColor ?? "#ffffff");
     }
   }
 }

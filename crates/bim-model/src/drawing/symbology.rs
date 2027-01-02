@@ -3,16 +3,18 @@
 //! Emits format-agnostic [`Item`] primitives on `SYMBOL`, `GRID`, `HIDDEN`, `DIMENSION`, and
 //! `ANNOTATION` layers so SVG, DXF, PDF, and Vector IR JSON achieve 100% parity.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::rc::Rc;
 
-use bim_doc::{Entity, EntityId, Value};
+use bim_doc::{Document, Entity, EntityId, Value};
 use bim_geom::Point3;
 use bim_schema::{kind_plan_repr, PlanRepr};
 
+use super::auto_dim::extend_grid_for_auto_dims;
 use super::ir::{format_area, format_datum_elevation, format_length};
-use super::rooms::space_net_areas;
+use super::layout::{LayoutHints, OpeningTagHint, SpaceHint, StairLabelHint};
+use super::rooms::space_rooms;
 use super::{Item, Layer, Shape, SymbolPrim, TextAnchor, ViewKind, ViewSpec, P2};
 use crate::entity_name;
 
@@ -35,6 +37,69 @@ fn ref_prop(e: &Entity, key: &str) -> Option<EntityId> {
         Some(Value::Ref(id)) => Some(*id),
         _ => None,
     }
+}
+
+fn eff_text_prop<'a>(e: &'a Entity, key: &str, get: &impl Fn(EntityId) -> Option<Rc<Entity>>) -> Option<String> {
+    text_prop(e, key).map(str::to_owned).or_else(|| {
+        ref_prop(e, "product")
+            .filter(|&pid| pid != e.id)
+            .and_then(get)
+            .and_then(|p| text_prop(&p, key).map(str::to_owned))
+    })
+}
+
+/// Resolve deterministic opening tags (`D01`, `D02`, … for doors; `W01`, `W02`, … for windows).
+///
+/// Honors any explicit non-empty `Opening.tag` authored directly on the entity (not inherited from
+/// `Product`). Remaining openings are sorted deterministically by `(name, id)` and assigned the
+/// lowest unused `{prefix}{n:02}` tag (`W` for `kind == "window"`, `D` otherwise). Identical rule to
+/// `bim_arch::opening_tags`.
+pub fn opening_tags(doc: &Document) -> BTreeMap<EntityId, String> {
+    let all: Vec<Rc<Entity>> = doc.entities().filter(|e| e.kind == "Opening").cloned().map(Rc::new).collect();
+    opening_tags_from(&all, &|id| doc.get(id).cloned().map(Rc::new))
+}
+
+pub(crate) fn opening_tags_from(
+    openings_in: &[Rc<Entity>],
+    get: &impl Fn(EntityId) -> Option<Rc<Entity>>,
+) -> BTreeMap<EntityId, String> {
+    let mut openings: Vec<(String, EntityId, &Rc<Entity>)> = openings_in
+        .iter()
+        .filter(|e| e.kind == "Opening")
+        .map(|e| (entity_name(e), e.id, e))
+        .collect();
+    openings.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+
+    let mut used = BTreeSet::new();
+    let mut out = BTreeMap::new();
+    for (_, id, e) in &openings {
+        if let Some(Value::Text(t)) = e.props.get("tag") {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() {
+                used.insert(trimmed.to_string());
+                out.insert(*id, trimmed.to_string());
+            }
+        }
+    }
+
+    let mut next_d: usize = 1;
+    let mut next_w: usize = 1;
+    for (_, id, e) in &openings {
+        if out.contains_key(id) {
+            continue;
+        }
+        let kind = eff_text_prop(e, "kind", get).unwrap_or_else(|| "door".into());
+        let (prefix, counter) = if kind == "window" { ("W", &mut next_w) } else { ("D", &mut next_d) };
+        let tag = loop {
+            let candidate = format!("{prefix}{:02}", *counter);
+            *counter += 1;
+            if used.insert(candidate.clone()) {
+                break candidate;
+            }
+        };
+        out.insert(*id, tag);
+    }
+    out
 }
 
 fn level_elevation(e: &Entity, key: &str, get: &impl Fn(EntityId) -> Option<Rc<Entity>>) -> Option<f64> {
@@ -135,20 +200,26 @@ fn furniture_has_symbol(e: &Entity, get: &impl Fn(EntityId) -> Option<Rc<Entity>
     false
 }
 
-/// Emits all plan-view architectural symbology and annotations (doors, windows, stairs,
-/// stairwell void crosses, catalogue `plan_symbol`s, automatic `Space` room name + net area tags,
-/// `Grid` lines/bubbles, `SectionMarker`s, and `Scene` section callouts) in deterministic entity order.
+/// Emits all plan-view architectural symbology and annotations (doors, windows, `D01`/`W01` opening
+/// tags, stairs, stairwell void crosses, catalogue `plan_symbol`s, automatic `Space` room name +
+/// net area tags, `Grid` lines/bubbles, `SectionMarker`s, and `Scene` section callouts) in
+/// deterministic entity order, along with [`LayoutHints`] whose indices are offset by `base_idx`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_plan_items(
     view: &ViewSpec,
     ents: &[Rc<Entity>],
     display_units: &str,
+    opening_tags: &BTreeMap<EntityId, String>,
+    auto_grid_extent: Option<(P2, P2)>,
+    base_idx: usize,
     get: &impl Fn(EntityId) -> Option<Rc<Entity>>,
-) -> Vec<Item> {
+) -> (Vec<Item>, LayoutHints) {
     let ViewKind::Plan { level: plan_level, z: cut_z, level_z } = view.kind else {
-        return Vec::new();
+        return (Vec::new(), LayoutHints::default());
     };
     let scale = view.paper_scale();
     let mut out = Vec::new();
+    let mut hints = LayoutHints::default();
 
     // 1. Pre-compute StairFlight riser counts per parent Stair for auto riser heights.
     let mut stair_total_risers: BTreeMap<EntityId, u64> = BTreeMap::new();
@@ -162,18 +233,29 @@ pub(crate) fn collect_plan_items(
         }
     }
 
-    // 2. Doors, windows, catalogue furniture symbols, and stairs (ascending UP & descending DN).
+    // 2. Doors, windows (+ D01/W01 tag bubbles), catalogue furniture symbols, and stairs (UP / DN).
     for e in ents {
         if !view.allows_kind(&e.kind) {
             continue;
         }
         match e.kind.as_str() {
-            "Opening" => emit_opening_plan(view, e, get, &mut out),
+            "Opening" => emit_opening_plan(view, e, opening_tags, base_idx, get, &mut out, &mut hints),
             "Furniture" => emit_furniture_plan(view, e, get, &mut out),
-            "StairFlight" => emit_stair_flight_plan(view, plan_level, level_z, cut_z, e, &stair_total_risers, get, &mut out),
+            "StairFlight" => emit_stair_flight_plan(
+                view,
+                plan_level,
+                level_z,
+                cut_z,
+                e,
+                &stair_total_risers,
+                base_idx,
+                get,
+                &mut out,
+                &mut hints,
+            ),
             "Stair" => {
                 if !stair_total_risers.contains_key(&e.id) {
-                    emit_standalone_stair_plan(view, plan_level, level_z, cut_z, e, get, &mut out);
+                    emit_standalone_stair_plan(view, plan_level, level_z, cut_z, e, base_idx, get, &mut out, &mut hints);
                 }
             }
             _ => {}
@@ -187,12 +269,12 @@ pub(crate) fn collect_plan_items(
 
     // 3. Automatic Space room name + net area tags (subtracting SlabOpenings on plan_level).
     if view.allows_kind("Space") {
-        emit_space_tags(plan_level, ents, display_units, scale, get, &mut out);
+        emit_space_tags(plan_level, ents, display_units, scale, base_idx, get, &mut out, &mut hints);
     }
 
-    // 4. Grid lines & bubbles on GRID layer.
+    // 4. Grid lines & bubbles on GRID layer (light drafting grey, honoring Grid.bubbles).
     if view.allows_kind("Grid") {
-        emit_plan_grids(ents, scale, &mut out);
+        emit_plan_grids(ents, scale, auto_grid_extent, &mut out);
     }
 
     // 5. SectionMarker cut lines, directional view arrows, and callout bubbles (A / A201).
@@ -205,14 +287,18 @@ pub(crate) fn collect_plan_items(
         emit_section_callouts(ents, scale, &mut out);
     }
 
-    out
+    (out, hints)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_opening_plan(
     view: &ViewSpec,
     e: &Entity,
+    opening_tags: &BTreeMap<EntityId, String>,
+    base_idx: usize,
     get: &impl Fn(EntityId) -> Option<Rc<Entity>>,
     out: &mut Vec<Item>,
+    hints: &mut LayoutHints,
 ) {
     let Some(host_id) = ref_prop(e, "host") else { return };
     let Some(host) = get(host_id).filter(|h| h.kind == "Wall") else { return };
@@ -256,8 +342,10 @@ fn emit_opening_plan(
 
     let ent_name = entity_name(e);
     let origin = xform(offset + width * 0.5, 0.0);
-    let is_window = text_prop(e, "kind") == Some("window");
+    let is_window = eff_text_prop(e, "kind", get).as_deref() == Some("window");
     let mut prims: Vec<SymbolPrim> = Vec::new();
+    let mut preferred_sign = -1.0f64;
+    let mut extra_perp = 0.0f64;
 
     if is_window {
         let s0 = offset;
@@ -278,6 +366,7 @@ fn emit_opening_plan(
             prims.push(SymbolPrim::Line([xform(s0, sp), xform(s1, sp)]));
             prims.push(SymbolPrim::Line([xform(s0, -ht), xform(s0, sp)]));
             prims.push(SymbolPrim::Line([xform(s1, -ht), xform(s1, sp)]));
+            extra_perp = sill_proj;
         }
         // Double glazing lines.
         let gl = 0.01f64.min(hd * 0.4);
@@ -295,7 +384,7 @@ fn emit_opening_plan(
         }
         out.push(Item {
             layer: Layer::Symbol,
-            entity: ent_name,
+            entity: ent_name.clone(),
             shape: Shape::Symbol { symbol_type: "window".into(), origin, rotation: theta, primitives: prims },
         });
     } else {
@@ -315,6 +404,7 @@ fn emit_opening_plan(
         let swing = text_prop(e, "swing").unwrap_or("left_in");
         match swing {
             "left_out" => {
+                preferred_sign = 1.0;
                 let hinge = xform(cs0, -hd);
                 rect_prims(cs0, cs0 + lt, -hd - cw, -hd, &mut prims);
                 prims.push(SymbolPrim::Arc {
@@ -337,6 +427,7 @@ fn emit_opening_plan(
                 });
             }
             "right_out" => {
+                preferred_sign = 1.0;
                 let hinge = xform(cs1, -hd);
                 rect_prims(cs1 - lt, cs1, -hd - cw, -hd, &mut prims);
                 prims.push(SymbolPrim::Arc {
@@ -369,6 +460,7 @@ fn emit_opening_plan(
                 });
             }
             "sliding" => {
+                preferred_sign = 1.0;
                 let mid = (cs0 + cs1) * 0.5;
                 rect_prims(cs0, mid + 0.02, -lt * 0.75, 0.0, &mut prims);
                 rect_prims(mid - 0.02, cs1, 0.0, lt * 0.75, &mut prims);
@@ -399,8 +491,47 @@ fn emit_opening_plan(
         }
         out.push(Item {
             layer: Layer::Symbol,
-            entity: ent_name,
+            entity: ent_name.clone(),
             shape: Shape::Symbol { symbol_type: "door".into(), origin, rotation: theta, primitives: prims },
+        });
+    }
+
+    // Crisp D01 / W01 opening tag bubble on ANNOTATION layer (positioned by layout.rs).
+    if let Some(tag) = opening_tags.get(&e.id) {
+        let sc = view.paper_scale().max(1e-6);
+        let r_mm = (tag.chars().count() as f64 * 0.68 + 0.55).max(2.5);
+        let r_m = r_mm / sc;
+        let wall_half_t = wall_t * 0.5 + extra_perp;
+        let bubble_c = xform(offset + width * 0.5, preferred_sign * (wall_half_t + r_m + 1.2 / sc));
+        let item_idx = base_idx + out.len();
+        out.push(Item {
+            layer: Layer::Annotation,
+            entity: ent_name.clone(),
+            shape: Shape::Symbol {
+                symbol_type: "opening_tag".into(),
+                origin: bubble_c,
+                rotation: 0.0,
+                primitives: vec![
+                    SymbolPrim::Circle { center: bubble_c, radius: r_m, fill: Some("#ffffff".into()) },
+                    SymbolPrim::Text {
+                        at: bubble_c,
+                        text: tag.clone(),
+                        height_mm: 1.9,
+                        anchor: TextAnchor::Center,
+                        rotation: 0.0,
+                    },
+                ],
+            },
+        });
+        hints.opening_tags.push(OpeningTagHint {
+            entity: ent_name,
+            item_idx,
+            wall_mid_model: origin,
+            host_dir: [ux, uy],
+            host_normal: [lx, ly],
+            preferred_sign,
+            wall_half_t,
+            radius_mm: r_mm,
         });
     }
 }
@@ -507,6 +638,7 @@ fn emit_furniture_plan(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_stair_flight_plan(
     view: &ViewSpec,
     plan_level: EntityId,
@@ -514,8 +646,10 @@ fn emit_stair_flight_plan(
     cut_z: f64,
     e: &Entity,
     stair_total_risers: &BTreeMap<EntityId, u64>,
+    base_idx: usize,
     get: &impl Fn(EntityId) -> Option<Rc<Entity>>,
     out: &mut Vec<Item>,
+    hints: &mut LayoutHints,
 ) {
     let Some(sid) = ref_prop(e, "stair") else { return };
     let Some(stair) = get(sid).filter(|s| s.kind == "Stair") else { return };
@@ -538,17 +672,20 @@ fn emit_stair_flight_plan(
         .filter(|v| *v > 0.0)
         .unwrap_or_else(|| ((zt - zb) / total_r as f64).max(0.05));
     let is_top_level = ref_prop(&stair, "top") == Some(plan_level);
-    emit_stair_geometry(view, level_z, cut_z, is_top_level, &entity_name(e), x, y, z0, angle, width, risers, tread, rh, out);
+    emit_stair_geometry(view, level_z, cut_z, is_top_level, &entity_name(e), x, y, z0, angle, width, risers, tread, rh, base_idx, out, hints);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_standalone_stair_plan(
     view: &ViewSpec,
     plan_level: EntityId,
     level_z: f64,
     cut_z: f64,
     e: &Entity,
+    base_idx: usize,
     get: &impl Fn(EntityId) -> Option<Rc<Entity>>,
     out: &mut Vec<Item>,
+    hints: &mut LayoutHints,
 ) {
     let (Some(zb), Some(zt)) = (level_elevation(e, "base", get), level_elevation(e, "top", get)) else {
         return;
@@ -565,7 +702,7 @@ fn emit_standalone_stair_plan(
     let risers = rc as usize;
     let rh = (zt - zb) / risers as f64;
     let is_top_level = ref_prop(e, "top") == Some(plan_level);
-    emit_stair_geometry(view, level_z, cut_z, is_top_level, &entity_name(e), x, y, zb, angle, width, risers, tread, rh, out);
+    emit_stair_geometry(view, level_z, cut_z, is_top_level, &entity_name(e), x, y, zb, angle, width, risers, tread, rh, base_idx, out, hints);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -583,7 +720,9 @@ fn emit_stair_geometry(
     risers: usize,
     tread: f64,
     rh: f64,
+    base_idx: usize,
     out: &mut Vec<Item>,
+    hints: &mut LayoutHints,
 ) {
     let z_top = z0 + risers as f64 * rh;
     let descending = z_top > z0 + 1e-4
@@ -628,16 +767,28 @@ fn emit_stair_geometry(
             },
         });
         let label_s = (arrow_start - (arrow_start - arrow_end) * 0.3).max(arrow_end + head_len * 0.8).min(run_len - 0.1);
+        let anchor_model = xform(label_s, 0.0);
+        let item_idx = base_idx + out.len();
         out.push(Item {
             layer: Layer::Annotation,
             entity: ent_name.to_string(),
             shape: Shape::Text {
-                at: xform(label_s, 0.0),
+                at: anchor_model,
                 text: "DN".into(),
                 height_mm: 2.2,
                 anchor: TextAnchor::Center,
                 rotation: 0.0,
             },
+        });
+        hints.stair_labels.push(StairLabelHint {
+            entity: ent_name.to_string(),
+            item_idx,
+            anchor_model,
+            run_dir: [ca, sa],
+            run_perp: [lx, ly],
+            text: "DN".into(),
+            height_mm: 2.2,
+            half_run: run_len * 0.5,
         });
         return;
     }
@@ -733,16 +884,28 @@ fn emit_stair_geometry(
 
     // "UP" label near the start of the run centerline.
     let label_s = (arrow_start + (arrow_end - arrow_start) * 0.4).min(arrow_end - head_len * 0.5).max(0.1);
+    let anchor_model = xform(label_s, 0.0);
+    let item_idx = base_idx + out.len();
     out.push(Item {
         layer: Layer::Annotation,
         entity: ent_name.to_string(),
         shape: Shape::Text {
-            at: xform(label_s, 0.0),
+            at: anchor_model,
             text: "UP".into(),
             height_mm: 2.2,
             anchor: TextAnchor::Center,
             rotation: 0.0,
         },
+    });
+    hints.stair_labels.push(StairLabelHint {
+        entity: ent_name.to_string(),
+        item_idx,
+        anchor_model,
+        run_dir: [ca, sa],
+        run_perp: [lx, ly],
+        text: "UP".into(),
+        height_mm: 2.2,
+        half_run: run_len * 0.5,
     });
 }
 
@@ -820,13 +983,16 @@ fn emit_slab_openings_plan(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_space_tags(
     plan_level: EntityId,
     ents: &[Rc<Entity>],
     display_units: &str,
     scale: f64,
+    base_idx: usize,
     get: &impl Fn(EntityId) -> Option<Rc<Entity>>,
     out: &mut Vec<Item>,
+    hints: &mut LayoutHints,
 ) {
     // Collect spaces on this level.
     let mut spaces: Vec<(String, String, P2)> = Vec::new();
@@ -845,13 +1011,21 @@ fn emit_space_tags(
     // Collect walls on this level (centreline + half thickness) and SlabOpenings on Slabs of this level.
     let mut walls: Vec<(P2, P2, f64)> = Vec::new();
     let mut slab_levels: BTreeMap<EntityId, EntityId> = BTreeMap::new();
+    let (mut b_lo, mut b_hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
     for e in ents {
         match e.kind.as_str() {
             "Wall" if ref_prop(e, "level") == Some(plan_level) => {
                 if let (Some(x1), Some(y1), Some(x2), Some(y2)) =
                     (num_prop(e, "x1"), num_prop(e, "y1"), num_prop(e, "x2"), num_prop(e, "y2"))
                 {
-                    walls.push(([x1, y1], [x2, y2], wall_thickness(e, get) * 0.5));
+                    let ht = wall_thickness(e, get) * 0.5;
+                    walls.push(([x1, y1], [x2, y2], ht));
+                    for p in [[x1 - ht, y1 - ht], [x1 + ht, y1 + ht], [x2 - ht, y2 - ht], [x2 + ht, y2 + ht]] {
+                        b_lo[0] = b_lo[0].min(p[0]);
+                        b_lo[1] = b_lo[1].min(p[1]);
+                        b_hi[0] = b_hi[0].max(p[0]);
+                        b_hi[1] = b_hi[1].max(p[1]);
+                    }
                 }
             }
             "Slab" => {
@@ -861,6 +1035,9 @@ fn emit_space_tags(
             }
             _ => {}
         }
+    }
+    if b_lo[0].is_finite() {
+        hints.building_bounds_model = Some([b_lo, b_hi]);
     }
     let mut slab_openings: Vec<Vec<P2>> = Vec::new();
     for e in ents {
@@ -877,38 +1054,67 @@ fn emit_space_tags(
     }
 
     let pts: Vec<P2> = spaces.iter().map(|(_, _, p)| *p).collect();
-    let areas = space_net_areas(&walls, &slab_openings, &pts);
+    let rooms = space_rooms(&walls, &slab_openings, &pts);
     let line_gap = (2.8 / scale.max(1e-6)).max(0.18);
 
-    for ((ent_id, label, pt), net_area) in spaces.into_iter().zip(areas) {
+    for ((ent_id, label, pt), room_info) in spaces.into_iter().zip(rooms) {
+        let name_idx = base_idx + out.len();
         out.push(Item {
             layer: Layer::Annotation,
             entity: ent_id.clone(),
             shape: Shape::Text {
                 at: [pt[0], pt[1] + line_gap * 0.5],
-                text: label,
+                text: label.clone(),
                 height_mm: 2.8,
                 anchor: TextAnchor::Center,
                 rotation: 0.0,
             },
         });
-        if let Some(a) = net_area {
+        let (room_poly, area_idx, area_text) = if let Some((poly, _gross, net_area)) = room_info {
+            let txt = format_area(net_area, display_units);
+            let a_idx = base_idx + out.len();
             out.push(Item {
                 layer: Layer::Annotation,
-                entity: ent_id,
+                entity: ent_id.clone(),
                 shape: Shape::Text {
                     at: [pt[0], pt[1] - line_gap * 0.6],
-                    text: format_area(a, display_units),
+                    text: txt.clone(),
                     height_mm: 2.2,
                     anchor: TextAnchor::Center,
                     rotation: 0.0,
                 },
             });
-        }
+            (Some(poly), Some(a_idx), Some(txt))
+        } else {
+            (None, None, None)
+        };
+        hints.spaces.push(SpaceHint {
+            entity: ent_id,
+            name_idx,
+            area_idx,
+            anchor_model: pt,
+            line_gap_m: line_gap,
+            room_poly,
+            label_text: label,
+            area_text,
+        });
     }
 }
 
-fn emit_plan_grids(ents: &[Rc<Entity>], scale: f64, out: &mut Vec<Item>) {
+fn grid_bubble_flags(e: &Entity) -> (bool, bool) {
+    match text_prop(e, "bubbles").map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("start") => (true, false),
+        Some("end") => (false, true),
+        _ => (true, true), // "both" default per spec/schema.md
+    }
+}
+
+fn emit_plan_grids(
+    ents: &[Rc<Entity>],
+    scale: f64,
+    auto_grid_extent: Option<(P2, P2)>,
+    out: &mut Vec<Item>,
+) {
     let bubble_r = 3.5 / scale.max(1e-6); // 3.5 mm paper radius
     for e in ents {
         if e.kind != "Grid" {
@@ -919,36 +1125,48 @@ fn emit_plan_grids(ents: &[Rc<Entity>], scale: f64, out: &mut Vec<Item>) {
         else {
             continue;
         };
-        let len = (x2 - x1).hypot(y2 - y1);
+        let (p0, p1) = match auto_grid_extent {
+            Some((lo, hi)) => extend_grid_for_auto_dims([x1, y1], [x2, y2], lo, hi, bubble_r),
+            None => ([x1, y1], [x2, y2]),
+        };
+        let len = (p1[0] - p0[0]).hypot(p1[1] - p0[1]);
         if !(len > 1e-6) {
             continue;
         }
-        let (ux, uy) = ((x2 - x1) / len, (y2 - y1) / len);
+        let (ux, uy) = ((p1[0] - p0[0]) / len, (p1[1] - p0[1]) / len);
         let ent = entity_name(e);
         let label = text_prop(e, "label").map(str::to_owned).unwrap_or_else(|| ent.clone());
-        let bubble_c = [x2 + ux * bubble_r, y2 + uy * bubble_r];
+        let (show_start, show_end) = grid_bubble_flags(e);
 
         out.push(Item {
             layer: Layer::Grid,
             entity: ent.clone(),
-            shape: Shape::Lines(vec![[[x1, y1], [x2, y2]]]),
+            shape: Shape::Lines(vec![[p0, p1]]),
         });
-        out.push(Item {
-            layer: Layer::Grid,
-            entity: ent.clone(),
-            shape: Shape::Circle { center: bubble_c, radius: bubble_r, fill: None },
-        });
-        out.push(Item {
-            layer: Layer::Grid,
-            entity: ent,
-            shape: Shape::Text {
-                at: bubble_c,
-                text: label,
-                height_mm: 2.8,
-                anchor: TextAnchor::Center,
-                rotation: 0.0,
-            },
-        });
+        for (enabled, bc) in [
+            (show_start, [p0[0] - ux * bubble_r, p0[1] - uy * bubble_r]),
+            (show_end, [p1[0] + ux * bubble_r, p1[1] + uy * bubble_r]),
+        ] {
+            if !enabled {
+                continue;
+            }
+            out.push(Item {
+                layer: Layer::Grid,
+                entity: ent.clone(),
+                shape: Shape::Circle { center: bc, radius: bubble_r, fill: Some("#ffffff".into()) },
+            });
+            out.push(Item {
+                layer: Layer::Grid,
+                entity: ent.clone(),
+                shape: Shape::Text {
+                    at: bc,
+                    text: label.clone(),
+                    height_mm: 2.8,
+                    anchor: TextAnchor::Center,
+                    rotation: 0.0,
+                },
+            });
+        }
     }
 }
 
@@ -1218,28 +1436,36 @@ pub(crate) fn collect_vertical_annotations(
             let u = view.project(mid)[0];
             let ent = entity_name(e);
             let label = text_prop(e, "label").map(str::to_owned).unwrap_or_else(|| ent.clone());
-            let bc = [u, z_hi + bubble_r];
+            let (show_start, show_end) = grid_bubble_flags(e);
             out.push(Item {
                 layer: Layer::Grid,
                 entity: ent.clone(),
                 shape: Shape::Lines(vec![[[u, z_lo], [u, z_hi]]]),
             });
-            out.push(Item {
-                layer: Layer::Grid,
-                entity: ent.clone(),
-                shape: Shape::Circle { center: bc, radius: bubble_r, fill: None },
-            });
-            out.push(Item {
-                layer: Layer::Grid,
-                entity: ent,
-                shape: Shape::Text {
-                    at: bc,
-                    text: label,
-                    height_mm: 2.8,
-                    anchor: TextAnchor::Center,
-                    rotation: 0.0,
-                },
-            });
+            for (enabled, bc) in [
+                (show_start, [u, z_lo - bubble_r]),
+                (show_end, [u, z_hi + bubble_r]),
+            ] {
+                if !enabled {
+                    continue;
+                }
+                out.push(Item {
+                    layer: Layer::Grid,
+                    entity: ent.clone(),
+                    shape: Shape::Circle { center: bc, radius: bubble_r, fill: Some("#ffffff".into()) },
+                });
+                out.push(Item {
+                    layer: Layer::Grid,
+                    entity: ent.clone(),
+                    shape: Shape::Text {
+                        at: bc,
+                        text: label.clone(),
+                        height_mm: 2.8,
+                        anchor: TextAnchor::Center,
+                        rotation: 0.0,
+                    },
+                });
+            }
         }
     }
 

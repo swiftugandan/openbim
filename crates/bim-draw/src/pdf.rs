@@ -35,14 +35,18 @@ pub fn to_pdf(drawing: &Drawing) -> Vec<u8> {
 
     let mut c = String::new();
     for layer in Layer::ALL {
-        let items: Vec<_> = drawing.items.iter().filter(|it| it.layer == layer).collect();
+        let items: Vec<_> = drawing.items.iter().enumerate().filter(|(_, it)| it.layer == layer).collect();
         let has_legacy_sym = layer == Layer::Symbol && !drawing.symbols.is_empty();
         if items.is_empty() && !has_legacy_sym {
             continue;
         }
         let _ = writeln!(c, "/OC /{} BDC", layer.name());
-        let stroke_g = if layer == Layer::Hatch { "0.38" } else { "0" };
-        let _ = writeln!(c, "q {stroke_g} G 0 g 1 J 1 j {} w", num(layer.width() * PT));
+        let color_setup = match layer {
+            Layer::Hatch => "0.38 G 0 g",
+            Layer::Grid => "0.5412 0.5804 0.6275 RG 0.5412 0.5804 0.6275 rg",
+            _ => "0 G 0 g",
+        };
+        let _ = writeln!(c, "q {color_setup} 1 J 1 j {} w", num(layer.width() * PT));
         if layer.dashed() {
             let d = layer.width();
             let _ = writeln!(c, "[{} {}] 0 d", num(12.0 * d * PT), num(3.0 * d * PT));
@@ -57,7 +61,7 @@ pub fn to_pdf(drawing: &Drawing) -> Vec<u8> {
                 num(4.0 * gd * PT)
             );
         }
-        for it in items {
+        for (idx, it) in items {
             match &it.shape {
                 Shape::Region(rings) => {
                     let mut any = false;
@@ -91,8 +95,15 @@ pub fn to_pdf(drawing: &Drawing) -> Vec<u8> {
                         layer,
                     );
                 }
-                Shape::Circle { center, radius, .. } => {
-                    write_pdf_circle(&mut c, pt_xy(*center), radius.abs() * frame.scale * PT, layer.dash_dot());
+                Shape::Circle { center, radius, fill } => {
+                    let white_fill = fill.as_deref().is_some_and(|col| {
+                        matches!(col.trim().to_ascii_lowercase().as_str(), "#fff" | "#ffffff" | "white")
+                    });
+                    if white_fill {
+                        write_pdf_circle_filled(&mut c, pt_xy(*center), radius.abs() * frame.scale * PT, layer.dash_dot(), 1.0);
+                    } else {
+                        write_pdf_circle(&mut c, pt_xy(*center), radius.abs() * frame.scale * PT, layer.dash_dot());
+                    }
                 }
                 Shape::Fill { rings, .. } => {
                     let mut any = false;
@@ -112,12 +123,14 @@ pub fn to_pdf(drawing: &Drawing) -> Vec<u8> {
                 }
                 Shape::Dimension { a, b, text } => {
                     let marks = dim_marks(frame.down(*a), frame.down(*b));
-                    write_pdf_dim(&mut c, &marks, text, frame.height, &pt_down);
+                    let ov = drawing.dim_label_overrides.get(&idx).map(|&(p, r)| (pt_xy(p), r));
+                    write_pdf_dim(&mut c, &marks, text, frame.height, &pt_down, ov);
                 }
                 Shape::OffsetDimension { a, b, offset, text } => {
                     let (a_off, b_off) = offset_dim_points(*a, *b, *offset);
                     let marks = offset_dim_marks(frame.down(*a), frame.down(*b), frame.down(a_off), frame.down(b_off));
-                    write_pdf_dim(&mut c, &marks, text, frame.height, &pt_down);
+                    let ov = drawing.dim_label_overrides.get(&idx).map(|&(p, r)| (pt_xy(p), r));
+                    write_pdf_dim(&mut c, &marks, text, frame.height, &pt_down, ov);
                 }
                 Shape::Symbol { primitives, .. } => {
                     let mut any_line = false;
@@ -194,16 +207,16 @@ fn write_pdf_dim(
     text: &str,
     frame_height: f64,
     pt_down: &impl Fn(P2) -> String,
+    label_override: Option<(P2, f64)>,
 ) {
     for [p, q] in &marks.segments {
         let _ = writeln!(c, "{} m {} l", pt_down(*p), pt_down(*q));
     }
     c.push_str("S\n");
     let size = TEXT * PT;
-    let at = marks.text_at;
-    let x = at[0] * PT - text_width(text) * size / 2.0;
-    let y = (frame_height - at[1]) * PT;
-    let _ = writeln!(c, "BT /F1 {} Tf {} {} Td ({}) Tj ET", num(size), num(x), num(y), pdf_string(text));
+    let (at_pt, rot) = label_override
+        .unwrap_or(([marks.text_at[0] * PT, (frame_height - marks.text_at[1]) * PT], marks.text_rotation));
+    write_pdf_text(c, at_pt, text, size, TextAnchor::Center, rot);
 }
 
 pub(crate) fn write_pdf_text(c: &mut String, at: P2, text: &str, size_pt: f64, anchor: TextAnchor, rotation: f64) {
@@ -214,8 +227,29 @@ pub(crate) fn write_pdf_text(c: &mut String, at: P2, text: &str, size_pt: f64, a
         TextAnchor::Right => -w,
     };
     let dy = -size_pt * 0.35;
+    // Emit a crisp white filled halo rectangle behind text before drawing glyphs.
+    let pad_x = size_pt * 0.14;
+    let pad_y = size_pt * 0.10;
+    let rw = w + 2.0 * pad_x;
+    let rh = size_pt * 1.05 + 2.0 * pad_y;
+    let rx = dx - pad_x;
+    let ry = -size_pt * 0.525 - pad_y;
     if rotation.abs() > 1e-6 {
         let (sa, ca) = rotation.sin_cos();
+        let _ = writeln!(
+            c,
+            "q 1 g {} {} {} {} {} {} cm {} {} {} {} re f Q",
+            num(ca),
+            num(sa),
+            num(-sa),
+            num(ca),
+            num(at[0]),
+            num(at[1]),
+            num(rx),
+            num(ry),
+            num(rw),
+            num(rh)
+        );
         let x = at[0] + dx * ca - dy * sa;
         let y = at[1] + dx * sa + dy * ca;
         let _ = writeln!(
@@ -231,6 +265,14 @@ pub(crate) fn write_pdf_text(c: &mut String, at: P2, text: &str, size_pt: f64, a
             pdf_string(text)
         );
     } else {
+        let _ = writeln!(
+            c,
+            "q 1 g {} {} {} {} re f Q",
+            num(at[0] + rx),
+            num(at[1] + ry),
+            num(rw),
+            num(rh)
+        );
         let _ = writeln!(
             c,
             "BT /F1 {} Tf {} {} Td ({}) Tj ET",

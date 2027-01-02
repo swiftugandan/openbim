@@ -110,6 +110,9 @@ impl Frame {
                 }
             }
         }
+        for &(p, _) in drawing.dim_label_overrides.values() {
+            grow(&mut lo, &mut hi, p);
+        }
         for (_, segs) in &drawing.symbols {
             segs.iter().flatten().for_each(|&p| grow(&mut lo, &mut hi, p));
         }
@@ -137,6 +140,23 @@ impl Frame {
     }
 }
 
+/// Approximate advance width of `s` in Helvetica/sans-serif, per unit font size.
+/// Shared by the layout solver (`layout.rs`) and PDF writer (`bim-draw::pdf`).
+pub fn text_advance_ratio(s: &str) -> f64 {
+    s.chars()
+        .map(|ch| match ch {
+            ' ' | '.' | ',' | '/' | ':' | ';' | '!' | 'I' | 'f' | 't' => 278,
+            'i' | 'j' | 'l' => 222,
+            '-' | '(' | ')' | 'r' | '\u{00b2}' | '\u{00b3}' | '\u{00b0}' => 333,
+            'm' | 'M' => 833,
+            'W' | '\u{2014}' => 944,
+            'w' => 722,
+            _ => 556,
+        })
+        .sum::<u32>() as f64
+        / 1000.0
+}
+
 /// Computes the offset dimension line endpoints in model `(u, v)` metres by shifting `a` and `b`
 /// by `offset` metres along the left normal of `a -> b`.
 pub fn offset_dim_points(a: P2, b: P2, offset: f64) -> (P2, P2) {
@@ -154,15 +174,17 @@ pub fn offset_dim_points(a: P2, b: P2, offset: f64) -> (P2, P2) {
 pub struct DimMarks {
     /// The dimension line (absent when both ends coincide), optional witness lines, and 45° ticks.
     pub segments: Vec<[P2; 2]>,
-    /// The text anchor: the middle of the baseline, one [`TICK`] above the line on paper.
+    /// The text anchor: the middle of the label, offset perpendicular to the line on paper.
     pub text_at: P2,
+    /// Upright text rotation in model radians (CCW positive; `0.0` horizontal, `+PI/2` vertical).
+    pub text_rotation: f64,
 }
 
 /// The marks of a dimension between paper points `a` and `b` (y down).
 pub fn dim_marks(a: P2, b: P2) -> DimMarks {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
     let len = dx.hypot(dy);
-    // Unit direction along the line and its normal pointing up on paper.
+    // Unit direction along the line and its normal pointing up/left on paper.
     let (ux, uy) = if len > 1e-9 { (dx / len, dy / len) } else { (1.0, 0.0) };
     let (mut nx, mut ny) = (uy, -ux);
     if ny > 0.0 || (ny == 0.0 && nx < 0.0) {
@@ -178,7 +200,22 @@ pub fn dim_marks(a: P2, b: P2) -> DimMarks {
     for p in [a, b] {
         segments.push([[p[0] - tx, p[1] - ty], [p[0] + tx, p[1] + ty]]);
     }
-    DimMarks { segments, text_at: [(a[0] + b[0]) / 2.0 + nx * TICK, (a[1] + b[1]) / 2.0 + ny * TICK] }
+    // Upright reading angle in model space (flip y from y-down paper back to y-up model).
+    let mut text_rotation = (-uy).atan2(ux);
+    if text_rotation <= -std::f64::consts::FRAC_PI_2 + 1e-6 {
+        text_rotation += std::f64::consts::PI;
+    } else if text_rotation > std::f64::consts::FRAC_PI_2 + 1e-6 {
+        text_rotation -= std::f64::consts::PI;
+    }
+    if text_rotation.abs() < 1e-4 {
+        text_rotation = 0.0;
+    }
+    let text_off = TICK + 0.52 * TEXT;
+    DimMarks {
+        segments,
+        text_at: [(a[0] + b[0]) / 2.0 + nx * text_off, (a[1] + b[1]) / 2.0 + ny * text_off],
+        text_rotation,
+    }
 }
 
 /// The marks of an offset dimension whose measured points on paper (y down) are `a`, `b` and whose

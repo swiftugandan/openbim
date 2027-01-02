@@ -359,21 +359,35 @@ export function createSheetView(
         target.textAlign = mapTextAlign(st.textAnchor);
         target.textBaseline = mapTextBaseline(st.dominantBaseline);
 
-        if (isVisiblePaint(st.fill) && st.fillOpacity > 0) {
-          target.save();
-          target.globalAlpha *= st.fillOpacity;
-          target.fillStyle = st.fill;
-          target.fillText(span.text, 0, 0);
-          target.restore();
-        }
-        if (isVisiblePaint(st.stroke) && st.strokeWidth > 0 && st.strokeOpacity > 0) {
-          target.save();
-          target.globalAlpha *= st.strokeOpacity;
-          target.strokeStyle = st.stroke;
-          target.lineWidth = st.strokeWidth * textScale;
-          target.setLineDash([]);
-          target.strokeText(span.text, 0, 0);
-          target.restore();
+        const drawFill = () => {
+          if (isVisiblePaint(st.fill) && st.fillOpacity > 0) {
+            target.save();
+            target.globalAlpha *= st.fillOpacity;
+            target.fillStyle = st.fill;
+            target.fillText(span.text, 0, 0);
+            target.restore();
+          }
+        };
+        const drawStroke = () => {
+          if (isVisiblePaint(st.stroke) && st.strokeWidth > 0 && st.strokeOpacity > 0) {
+            target.save();
+            target.globalAlpha *= st.strokeOpacity;
+            target.strokeStyle = st.stroke;
+            target.lineWidth = st.strokeWidth * textScale;
+            target.lineJoin = "round";
+            target.miterLimit = 2;
+            target.setLineDash([]);
+            target.strokeText(span.text, 0, 0);
+            target.restore();
+          }
+        };
+        const po = st.paintOrder.trim().toLowerCase();
+        if (po.startsWith("stroke")) {
+          drawStroke();
+          drawFill();
+        } else {
+          drawFill();
+          drawStroke();
         }
         const metrics = target.measureText(span.text);
         curX += metrics.width / textScale;

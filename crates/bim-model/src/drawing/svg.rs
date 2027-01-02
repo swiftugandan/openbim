@@ -30,7 +30,11 @@ pub fn to_svg(drawing: &Drawing) -> String {
         v = escape(&drawing.view)
     );
     for layer in Layer::ALL {
-        let stroke = if layer == Layer::Hatch { "#59636e" } else { "#000" };
+        let stroke = match layer {
+            Layer::Hatch => "#59636e",
+            Layer::Grid => "#8a94a0",
+            _ => "#000",
+        };
         let _ = writeln!(
             s,
             "<g id=\"{}\" fill=\"none\" stroke=\"{stroke}\" stroke-linecap=\"round\" stroke-linejoin=\"round\">",
@@ -46,7 +50,7 @@ pub fn to_svg(drawing: &Drawing) -> String {
         };
         let common = format!("stroke-width=\"{sw}\"{dash}");
         let solid_common = format!("stroke-width=\"{sw}\"");
-        for it in drawing.items.iter().filter(|it| it.layer == layer) {
+        for (idx, it) in drawing.items.iter().enumerate().filter(|(_, it)| it.layer == layer) {
             let ent = escape(&it.entity);
             let ea = entity_attr(&ent);
             match &it.shape {
@@ -116,16 +120,18 @@ pub fn to_svg(drawing: &Drawing) -> String {
                     }
                 }
                 Shape::Text { at, text, height_mm, anchor, rotation } => {
-                    write_svg_text(&mut s, &ent, paper(*at), text, *height_mm, *anchor, *rotation, true);
+                    write_svg_text(&mut s, &ent, paper(*at), text, *height_mm, *anchor, *rotation, true, stroke);
                 }
                 Shape::Dimension { a, b, text } => {
                     let marks = dim_marks(paper(*a), paper(*b));
-                    write_svg_dim(&mut s, &ent, &common, &marks, text);
+                    let ov = drawing.dim_label_overrides.get(&idx).map(|&(p, r)| (paper(p), r));
+                    write_svg_dim(&mut s, &ent, &common, &marks, text, ov);
                 }
                 Shape::OffsetDimension { a, b, offset, text } => {
                     let (a_off, b_off) = offset_dim_points(*a, *b, *offset);
                     let marks = offset_dim_marks(paper(*a), paper(*b), paper(a_off), paper(b_off));
-                    write_svg_dim(&mut s, &ent, &common, &marks, text);
+                    let ov = drawing.dim_label_overrides.get(&idx).map(|&(p, r)| (paper(p), r));
+                    write_svg_dim(&mut s, &ent, &common, &marks, text, ov);
                 }
                 Shape::Symbol { primitives, .. } => {
                     let mut line_d = String::new();
@@ -176,7 +182,7 @@ pub fn to_svg(drawing: &Drawing) -> String {
                                 }
                             }
                             SymbolPrim::Text { at, text, height_mm, anchor, rotation } => {
-                                write_svg_text(&mut s, &ent, paper(*at), text, *height_mm, *anchor, *rotation, true);
+                                write_svg_text(&mut s, &ent, paper(*at), text, *height_mm, *anchor, *rotation, true, stroke);
                             }
                         }
                     }
@@ -206,22 +212,22 @@ pub fn to_svg(drawing: &Drawing) -> String {
     s
 }
 
-fn write_svg_dim(s: &mut String, ent: &str, common: &str, marks: &super::paper::DimMarks, text: &str) {
+fn write_svg_dim(
+    s: &mut String,
+    ent: &str,
+    common: &str,
+    marks: &super::paper::DimMarks,
+    text: &str,
+    label_override: Option<(P2, f64)>,
+) {
     let ea = entity_attr(ent);
     let mut d = String::new();
     for [p, q] in &marks.segments {
         let _ = write!(d, "M{} {} L{} {} ", num(p[0]), num(p[1]), num(q[0]), num(q[1]));
     }
     let _ = writeln!(s, "<path{ea} {common} d=\"{}\"/>", d.trim_end());
-    let m = marks.text_at;
-    let _ = writeln!(
-        s,
-        "<text{ea} x=\"{}\" y=\"{}\" font-size=\"{}\" font-family=\"sans-serif\" text-anchor=\"middle\" fill=\"#000\" stroke=\"none\">{}</text>",
-        num(m[0]),
-        num(m[1]),
-        num(TEXT),
-        escape(text)
-    );
+    let (m, rot) = label_override.unwrap_or((marks.text_at, marks.text_rotation));
+    write_svg_text(s, ent, m, text, TEXT, TextAnchor::Center, rot, true, "#000");
 }
 
 fn write_svg_arc(
@@ -278,6 +284,7 @@ fn write_svg_text(
     anchor: TextAnchor,
     rotation: f64,
     middle_baseline: bool,
+    text_fill: &str,
 ) {
     let ea = entity_attr(ent);
     let svg_anchor = match anchor {
@@ -291,9 +298,10 @@ fn write_svg_text(
     } else {
         String::new()
     };
+    let halo_w = num((height_mm * 0.35).clamp(0.55, 1.1));
     let _ = writeln!(
         s,
-        "<text{ea} x=\"{}\" y=\"{}\" font-size=\"{}\" font-family=\"sans-serif\" text-anchor=\"{svg_anchor}\"{baseline}{rot_attr} fill=\"#000\" stroke=\"none\">{}</text>",
+        "<text{ea} x=\"{}\" y=\"{}\" font-size=\"{}\" font-family=\"sans-serif\" text-anchor=\"{svg_anchor}\"{baseline}{rot_attr} fill=\"{text_fill}\" stroke=\"#ffffff\" stroke-width=\"{halo_w}\" stroke-linejoin=\"round\" paint-order=\"stroke\">{}</text>",
         num(at[0]),
         num(at[1]),
         num(height_mm),
