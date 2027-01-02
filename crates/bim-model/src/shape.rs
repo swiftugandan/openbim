@@ -150,7 +150,7 @@ mod tests {
         doc
     }
 
-    const BOX: &str = r#"{"schema": 1, "commands": [
+    const BOX: &str = r#"{"schema": 4, "commands": [
         {"op": "rect", "shape": "box", "corner": [0, 0, 0], "u": [4, 0, 0], "v": [0, 3, 0]},
         {"op": "pushpull", "shape": "box", "face": 1, "distance": 2.5}]}"#;
 
@@ -168,7 +168,7 @@ mod tests {
     #[test]
     fn transforms_and_open_surfaces() {
         let mut doc = doc_with(
-            r#"{"schema": 1, "commands": [
+            r#"{"schema": 4, "commands": [
             {"op": "rect", "shape": "box", "corner": [0, 0, 0], "u": [4, 0, 0], "v": [0, 3, 0]},
             {"op": "pushpull", "shape": "box", "face": 1, "distance": 2.5},
             {"op": "rect", "shape": "open", "corner": [0, 0, 5], "u": [1, 0, 0], "v": [0, 2, 0]}]}"#,
@@ -191,7 +191,7 @@ mod tests {
     fn a_new_pushpull_prism_is_a_closed_mesh_either_way() {
         for d in [1.5, -1.5] {
             let doc = doc_with(&format!(
-                r#"{{"schema": 1, "commands": [
+                r#"{{"schema": 4, "commands": [
                 {{"op": "rect", "shape": "lone", "corner": [1, 1, 1], "u": [0, 3, 0], "v": [0, 0, 2]}},
                 {{"op": "pushpull", "shape": "lone", "face": 1, "distance": {d}, "new": true}}]}}"#
             ));
@@ -206,7 +206,7 @@ mod tests {
     #[test]
     fn punched_box_is_closed_with_a_ring_face() {
         let doc = doc_with(
-            r#"{"schema": 1, "commands": [
+            r#"{"schema": 4, "commands": [
             {"op": "rect", "shape": "p", "corner": [20, 0, 0], "u": [3, 0, 0], "v": [0, 3, 0]},
             {"op": "pushpull", "shape": "p", "face": 1, "distance": 1},
             {"op": "rect", "shape": "p", "corner": [21, 1, 1], "u": [1, 0, 0], "v": [0, 1, 0]},
@@ -223,7 +223,7 @@ mod tests {
         let t: Vec<Value> = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 10.0, 0.0, 0.0, 1.0].iter().map(|&x| Value::Num(x)).collect();
         doc.apply(Op::Set { id: EntityId::parse("box"), key: "transform".into(), value: Value::List(t) }).unwrap();
         let sketch = |doc: &mut Document, cmds: &str| {
-            for op in bim_sketch::run(doc, &format!(r#"{{"schema": 1, "commands": [{cmds}]}}"#)).unwrap() {
+            for op in bim_sketch::run(doc, &format!(r#"{{"schema": 4, "commands": [{cmds}]}}"#)).unwrap() {
                 doc.apply(op).unwrap();
             }
         };

@@ -74,11 +74,6 @@ fn product_material(cx: &Cx, e: &Entity, fallback: &MaterialDef) -> Option<Mater
     material::material_entity(cx, p.props.get("material")).map(|m| MaterialDef::from_entity(&m, fallback))
 }
 
-fn product_optics(cx: &Cx, e: &Entity, fallback: &MaterialDef) -> Option<MaterialDef> {
-    let p = target(cx, e, "product", "Product")?;
-    MaterialDef::from_product_optics(&p, fallback)
-}
-
 /// Resolves one opening part's material (see the module docs).
 fn part_material(cx: &Cx, e: &Entity, role: PartRole) -> MaterialDef {
     let fallback = builtin("Opening", role, None);
@@ -94,9 +89,9 @@ fn part_material(cx: &Cx, e: &Entity, role: PartRole) -> MaterialDef {
         return MaterialDef::from_entity(&m, &fallback);
     }
     let found = match role {
-        PartRole::Glazing => product_optics(cx, e, &fallback).or_else(|| product_material(cx, e, &fallback)),
+        PartRole::Glazing => product_material(cx, e, &fallback),
         PartRole::Leaf => product_material(cx, e, &fallback)
-            .or_else(|| product_optics(cx, e, &fallback).map(|m| MaterialDef { transmission: 0.0, ..m })),
+            .map(|m| MaterialDef { transmission: 0.0, ..m }),
         _ => product_material(cx, e, &fallback).filter(|m| m.transmission <= 0.0),
     };
     found.unwrap_or(fallback)

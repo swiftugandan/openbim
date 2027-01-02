@@ -59,7 +59,7 @@ pub fn propose(dir: &Path, store: &mut TxStore, ops_value: &Value) -> Result<Val
         "ops": ops_value,
     });
     let wrapped_text = serde_json::to_string(&wrapped).map_err(|e| e.to_string())?;
-    let parsed = match ops::parse_json_ops(&wrapped_text) {
+    let parsed = match ops::parse_authored_json_ops(&wrapped_text) {
         Ok(parsed) => parsed,
         Err(reason) => return Ok(invalid(vec![reason])),
     };
@@ -78,17 +78,21 @@ pub fn propose(dir: &Path, store: &mut TxStore, ops_value: &Value) -> Result<Val
         return Ok(invalid(reserved_reasons));
     }
 
+    let authored: Vec<(String, ops::AuthoredOp)> = parsed
+        .into_iter()
+        .map(|(index, op)| (format!("ops[{index}]"), op))
+        .collect();
     let mut after_doc = project.doc.clone();
-    for (index, op) in &parsed {
-        if let Err(err) = check_kinds(&project.kinds, &after_doc, op) {
-            return Ok(invalid(vec![format!("ops[{index}]: {err}")]));
-        }
-        if let Err(err) = op.apply_to(&mut after_doc) {
-            return Ok(invalid(vec![format!("ops[{index}]: {}", op.describe_error(&err))]));
-        }
-    }
+    let ops: Vec<LineOp> = match ops::desugar_and_validate(
+        &authored,
+        &mut after_doc,
+        &project.kinds,
+        project.names_map(),
+    ) {
+        Ok(ops) => ops,
+        Err(reason) => return Ok(invalid(vec![reason])),
+    };
 
-    let ops: Vec<LineOp> = parsed.into_iter().map(|(_, op)| op).collect();
     let mut after_names: HashMap<EntityId, String> =
         project.doc.entities().map(|e| (e.id, project.name(e.id))).collect();
     for d in project.dangling() {
@@ -239,10 +243,10 @@ fn invalid(reasons: Vec<String>) -> Value {
 /// Mirrors `bim apply`'s kind-registry validation (spec/schema.md, Extension kinds).
 fn check_kinds(kinds: &KindRegistry, doc: &Document, op: &LineOp) -> Result<(), SchemaError> {
     match op {
-        LineOp::Create { kind, .. } => kinds.check_create(kind, &[]),
+        LineOp::Create { kind, .. } => kinds.check_author_create(kind, &[]),
         LineOp::Set { seed, key, value } => match doc.get(ops::resolve_id(seed)) {
             Some(entity) if kinds.kind(&entity.kind).is_some() => {
-                kinds.check_set(&entity.kind, key, &value.to_value())
+                kinds.check_author_set(&entity.kind, key, &value.to_value())
             }
             _ => Ok(()),
         },

@@ -313,7 +313,7 @@ def build_ops() -> list[dict]:
             "slope": 0.60,
             "angle": math.pi / 2.0,
             "thickness": 0.30,
-            "base": 0.16,
+            "eave_elevation": 0.16,
         }),
         create("RP_NORTH", "RoofPlane", {
             "roof": ref("ROOF_MAIN"),
@@ -321,7 +321,7 @@ def build_ops() -> list[dict]:
             "slope": 0.60,
             "angle": -math.pi / 2.0,
             "thickness": 0.30,
-            "base": 3.04,
+            "eave_elevation": 3.04,
         }),
         create("ROOF_OPEN_CHIMNEY", "RoofOpening", {
             "host": ref("ROOF_MAIN"),
@@ -348,7 +348,7 @@ def build_ops() -> list[dict]:
             "slope": 0.30,
             "angle": math.pi / 2.0,
             "thickness": 0.16,
-            "base": 0.0,
+            "eave_elevation": 0.0,
         }),
     ]
 
@@ -655,10 +655,6 @@ def build_ops() -> list[dict]:
             "material": ref("MAT_CHIMNEY"),
             "coping_material": ref("MAT_STONE"),
         }),
-        create("FND_CHIMNEY", "Foundation", {
-            "kind": "pad", "host": ref("CHIMNEY_MAIN"),
-            "width": 1.25, "depth": 0.30, "thickness": 0.30, "material": ref("MAT_CONCRETE"),
-        }),
         # Structural supports & loads
         create("SUP_PORCH_W", "Support", {
             "x": 4.00, "y": -1.35, "z": 0.0,
@@ -769,8 +765,18 @@ def build_ops() -> list[dict]:
         create("P_EL_PANEL", "Port", {"system": ref("MEP_ELEC"), "x": 4.40, "y": 0.45, "z": 1.50, "kind": "source"}),
         create("P_EL_LIV",   "Port", {"system": ref("MEP_ELEC"), "x": 2.10, "y": 4.30, "z": 2.65, "kind": "sink"}),
         create("P_EL_KITCH", "Port", {"system": ref("MEP_ELEC"), "x": 8.20, "y": 6.20, "z": 2.65, "kind": "sink"}),
+        create("PB_GROUND", "Panelboard", {
+            "system": ref("MEP_ELEC"),
+            "level": ref("L0_GROUND"),
+            "x": 4.40, "y": 0.45, "z": 1.50,
+            "voltage": 230.0,
+            "max_amps": 100.0,
+            "demand_factor": 0.8,
+            "phases": 1,
+            "circuit_breaker_amps": 16.0,
+        }),
         create("CIRC_GROUND", "Circuit", {
-            "panel": ref("P_EL_PANEL"),
+            "panel": ref("PB_GROUND"),
             "voltage": 230.0,
             "loads": [ref("P_EL_LIV"), ref("P_EL_KITCH")],
             "load_watts": [450.0, 1200.0],
@@ -829,7 +835,7 @@ def main() -> None:
     # Apply all model ops
     ops = build_ops()
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
-        json.dump({"schema": 3, "ops": ops}, tf, indent=2)
+        json.dump({"schema": 4, "ops": ops}, tf, indent=2)
         ops_path = tf.name
     try:
         run_bim(bim, ["apply", str(HERE), ops_path])
@@ -846,8 +852,8 @@ def main() -> None:
     ):
         run_bim(bim, ["route", str(HERE), "--system", sys_id, "--chase", chase])
 
-    run_bim(bim, ["commit", str(HERE), "-m", "Oakridge House v3 reference model"])
-    print(f"Built Oakridge House v3 in {HERE} ({len(ops)} ops + {len(cat['products'])} catalog products)")
+    run_bim(bim, ["commit", str(HERE), "-m", "Oakridge House v4 reference model"])
+    print(f"Built Oakridge House v4 in {HERE} ({len(ops)} ops + {len(cat['products'])} catalog products)")
 
 
 if __name__ == "__main__":

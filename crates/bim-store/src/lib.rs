@@ -51,8 +51,26 @@ pub use revision::{diff_rows, EntityRow, RevDiff, Revision, Rows, KIND_KEY};
 /// File name of the store inside a project directory.
 pub const STORE_FILE: &str = "bim.sqlite";
 
-/// The schema version this crate reads and writes.
-pub const SCHEMA_VERSION: &str = "1";
+/// The schema version this crate reads and writes (v2 adds `tx_id` transaction grouping).
+pub const SCHEMA_VERSION: &str = "2";
+
+/// Monotonic identifier grouping ops applied in a single transaction (for compensating forward-op
+/// undo/redo without truncating `doc.oplog`).
+pub type TxId = i64;
+
+/// Metadata and op entries of one grouped transaction stored in `bim.sqlite`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxGroup {
+    pub tx_id: TxId,
+    /// Transaction role (e.g. `"apply"`, `"undo"`, `"redo"`).
+    pub kind: String,
+    /// Optional referenced transaction id (for compensating undo/redo entries).
+    pub target_tx_id: Option<TxId>,
+    /// `oplog.seq` at the time the group was created.
+    pub created_seq: i64,
+    /// `(op_id, canonical_line)` entries belonging to this transaction in apply order.
+    pub ops: Vec<(String, String)>,
+}
 
 /// How long a connection waits for another process's transaction before giving up.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -211,6 +229,46 @@ impl Store {
             &[],
         )
     }
+
+    /// The highest recorded transaction-group id, if any.
+    pub fn latest_tx_id(&self) -> Result<Option<TxId>, StoreError> {
+        Ok(self.conn.query_row("SELECT MAX(tx_id) FROM tx_groups", [], |row| row.get(0))?)
+    }
+
+    /// Returns `(op_id, canonical_line)` for every op recorded under `tx_id`, in apply order.
+    pub fn tx_ops(&self, tx_id: TxId) -> Result<Vec<(String, String)>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT l.op_id, o.line FROM oplog l JOIN ops o ON o.id = l.op_id WHERE l.tx_id = ?1 ORDER BY l.seq",
+        )?;
+        let rows = stmt.query_map([tx_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Returns every recorded transaction group in ascending `tx_id` order with its ops.
+    pub fn transactions(&self) -> Result<Vec<TxGroup>, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let headers: Vec<(TxId, String, Option<TxId>, i64)> = {
+            let mut stmt = tx.prepare(
+                "SELECT tx_id, kind, target_tx_id, created_seq FROM tx_groups ORDER BY tx_id",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let mut ops_stmt = tx.prepare(
+            "SELECT l.op_id, o.line FROM oplog l JOIN ops o ON o.id = l.op_id WHERE l.tx_id = ?1 ORDER BY l.seq",
+        )?;
+        let mut out = Vec::with_capacity(headers.len());
+        for (tx_id, kind, target_tx_id, created_seq) in headers {
+            let rows = ops_stmt.query_map([tx_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let ops = rows.collect::<Result<Vec<_>, _>>()?;
+            out.push(TxGroup { tx_id, kind, target_tx_id, created_seq, ops });
+        }
+        Ok(out)
+    }
 }
 
 /// A write transaction on a [`Store`]; see [`Store::transaction`].
@@ -235,13 +293,46 @@ impl Txn<'_> {
         Ok(())
     }
 
-    /// Appends ops to the op log, in order. Each is given as its canonical text; its id is
-    /// [`op_id`] of it. A text the store already has is not stored again, but still takes its
-    /// place in the log. Two different texts with one id are an error ([`StoreError::Corrupt`]).
+    /// Appends ops to the op log, in order, with no transaction group (`tx_id = NULL`). Each is
+    /// given as its canonical text; its id is [`op_id`] of it. A text the store already has is not
+    /// stored again, but still takes its place in the log. Two different texts with one id are an
+    /// error ([`StoreError::Corrupt`]).
     pub fn append_ops<'s>(&self, canonical: impl IntoIterator<Item = &'s str>) -> Result<(), StoreError> {
+        self.append_ops_inner(canonical, None)?;
+        Ok(())
+    }
+
+    /// Appends ops grouped under a fresh [`TxId`] in `tx_groups` (for compensating forward-op
+    /// undo/redo). Returns `Ok(None)` without creating a group when `canonical` yields no ops.
+    pub fn append_tx_ops<'s>(
+        &self,
+        canonical: impl IntoIterator<Item = &'s str>,
+        kind: &str,
+        target_tx_id: Option<TxId>,
+    ) -> Result<Option<TxId>, StoreError> {
+        let lines: Vec<&'s str> = canonical.into_iter().collect();
+        if lines.is_empty() {
+            return Ok(None);
+        }
+        let created_seq: i64 =
+            self.tx.query_row("SELECT COALESCE(MAX(seq), 0) FROM oplog", [], |row| row.get(0))?;
+        self.tx.execute(
+            "INSERT INTO tx_groups(kind, target_tx_id, created_seq) VALUES(?1, ?2, ?3)",
+            params![kind, target_tx_id, created_seq],
+        )?;
+        let tx_id = self.tx.last_insert_rowid();
+        self.append_ops_inner(lines, Some(tx_id))?;
+        Ok(Some(tx_id))
+    }
+
+    fn append_ops_inner<'s>(
+        &self,
+        canonical: impl IntoIterator<Item = &'s str>,
+        tx_id: Option<TxId>,
+    ) -> Result<(), StoreError> {
         let mut store = self.tx.prepare_cached("INSERT INTO ops(id, line) VALUES(?1, ?2) ON CONFLICT(id) DO NOTHING")?;
         let mut stored = self.tx.prepare_cached("SELECT line FROM ops WHERE id = ?1")?;
-        let mut log = self.tx.prepare_cached("INSERT INTO oplog(op_id) VALUES(?1)")?;
+        let mut log = self.tx.prepare_cached("INSERT INTO oplog(op_id, tx_id) VALUES(?1, ?2)")?;
         for line in canonical {
             let id = op_id(line);
             if store.execute(params![id, line])? == 0 {
@@ -250,7 +341,7 @@ impl Txn<'_> {
                     return Err(StoreError::Corrupt(format!("op id {id} belongs to two different ops")));
                 }
             }
-            log.execute([&id])?;
+            log.execute(params![id, tx_id])?;
         }
         Ok(())
     }

@@ -117,7 +117,7 @@ mod tests {
         let ops = tmp.path().join("ops.json");
         std::fs::write(
             &ops,
-            r#"{"schema":3,"ops":[{"op":"create","id":"L1","kind":"Level","props":{"elevation":3}},
+            r#"{"schema":4,"ops":[{"op":"create","id":"L1","kind":"Level","props":{"elevation":3}},
                 {"op":"create","id":"I1","kind":"Issue","props":{"title":"t","status":"open","entities":[{"ref":"L1"}]}}]}"#,
         )
         .unwrap();

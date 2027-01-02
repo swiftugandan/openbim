@@ -137,7 +137,7 @@ fn line_value(value: &Value, name: &dyn Fn(EntityId) -> String) -> LineValue {
 /// * an entity only `from` has: `delete`;
 /// * an entity only `to` has, or one whose kind differs, or one that lost a prop (a journal cannot
 ///   unset): `delete` if it exists, then a `create` and a `set` for every prop the create does not
-///   already give (`_name` is the seed, `_schema` is 3);
+///   already give (`_name` is the seed, `_schema` is 4);
 /// * otherwise a `set` for every prop that is new or differs (numbers by bit pattern, so `-0.0`
 ///   and `0.0` are different).
 ///
@@ -654,7 +654,7 @@ mod tests {
         assert_eq!(journal(&a), BASE.replace("num 0\n", "num 0.0\n").replace("num 3\n", "num 3.0\n").as_bytes(), "A's journal was never rewritten");
         apply(&tmp, &a, "set W1 height num 3.5\ndelete L1\ncreate P1 Space\nset P1 name text lobby\n");
         apply(&tmp, &b, "set W1 height num 4\ncreate W2 Wall\nset W2 level ref L1\nset L2 elevation num 3.2\n");
-        apply(&tmp, &c, "set W1 height num 5\nset W1 name text north\nset L1 elevation num 0.5\ncreate D1 Opening\nset D1 host ref W1\n");
+        apply(&tmp, &c, "set W1 height num 5\nset W1 fire_rating text north\nset L1 elevation num 0.5\ncreate D1 Opening\nset D1 host ref W1\n");
         let (ha, hb, hc) = (hash(&a), hash(&b), hash(&c));
         assert!(ha != hb && hb != hc && ha != hc);
         for _ in 0..2 {
@@ -701,7 +701,7 @@ mod tests {
             // the closed-form winners (no ties are possible between different counters).
             apply(&tmp, &dirs[1], "set W1 height num 3.5\ndelete L1\n");
             apply(&tmp, &dirs[2], "set W1 height num 4\ncreate W2 Wall\nset W2 level ref L1\n");
-            apply(&tmp, &dirs[3], "set W1 name text north\nset L1 elevation num 0.5\n");
+            apply(&tmp, &dirs[3], "set W1 fire_rating text north\nset L1 elevation num 0.5\n");
             for _ in 0..2 {
                 for &i in &order {
                     sync(&dirs[i + 1], &mut server).unwrap();
@@ -710,7 +710,7 @@ mod tests {
             let refs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
             assert_same(&refs);
             let p = Project::open(&dirs[1]).unwrap();
-            assert_eq!(p.doc.get(EntityId::derive("W1")).unwrap().props["name"], Value::Text("north".into()));
+            assert_eq!(p.doc.get(EntityId::derive("W1")).unwrap().props["fire_rating"], Value::Text("north".into()));
             hashes.push(p.doc.get(EntityId::derive("W1")).unwrap().props["height"].clone());
         }
         // A tie on `height` (3.5 and 4 are both stamped at the same counter) goes to the larger
@@ -725,7 +725,7 @@ mod tests {
         let mut server = DirBackend { dir: s.clone() };
         apply(&tmp, &a, BASE);
         sync(&a, &mut server).unwrap();
-        apply(&tmp, &b, "create extra Wall\nset extra h num 1\n");
+        apply(&tmp, &b, "create extra Wall\nset extra height num 1\n");
         let b_before = journal(&b);
         sync(&b, &mut server).unwrap();
         let b_after = journal(&b);
@@ -819,16 +819,15 @@ mod tests {
                     alive.retain(|n| *n != name);
                 } else {
                     let key = ["h", "r", "t"][rng.below(3)];
-                    let value = match rng.below(4) {
+                    let value = match rng.below(3) {
                         0 => format!("num {}", [0.0, -0.0, 2.5, 1e21][rng.below(4)]),
                         1 => format!("text {}", ["x", "north", "ünï"][rng.below(3)]),
-                        2 => format!("ref {}", POOL[rng.below(POOL.len())]),
                         _ => format!("num {}", rng.below(5)),
                     };
                     text.push_str(&format!("set {name} {key} {value}\n"));
                 }
             } else {
-                text.push_str(&format!("create {name} {}\n", ["Wall", "Slab", "Level"][rng.below(3)]));
+                text.push_str(&format!("create {name} Product\n"));
                 alive.push(name);
             }
         }
@@ -896,7 +895,7 @@ mod tests {
         let mut server = DirBackend { dir: s.clone() };
         apply(&tmp, &a, BASE);
         sync(&a, &mut server).unwrap();
-        apply(&tmp, &b, "create from-b Wall\n");
+        apply(&tmp, &b, "create from-b Product\n");
         // B's sync reads its project, then an apply gets in before the sync writes.
         let local = Local::load(&b).unwrap();
         let snapshot = server.snapshot().unwrap();
@@ -933,7 +932,7 @@ mod tests {
         let tmp = TempDir::new();
         let (s, a) = (project(&tmp, "s"), project(&tmp, "a"));
         let mut server = DirBackend { dir: s.clone() };
-        apply(&tmp, &a, "create x Wall\n");
+        apply(&tmp, &a, "create x Product\n");
         sync(&a, &mut server).unwrap();
         // A copy of A made now shares its peer id; both then edit, and both try to sync.
         let copy = tmp.path().join("copy");

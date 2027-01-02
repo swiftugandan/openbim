@@ -1848,7 +1848,10 @@ impl<'a> Importer<'a> {
     /// Emits an entity made from IFC object `e` with `props`, then its name and property sets.
     fn emit_object(&mut self, e: &Entity, id: EntityId, kind: &str, mut props: Vec<(String, Value)>, extra_psets: &[u64]) {
         if let Some(n) = e.param(P_NAME).and_then(Param::as_str).filter(|s| !s.is_empty()) {
-            if !props.iter().any(|(k, _)| k == "name") {
+            let allows_name = bim_schema::core_spec(kind)
+                .and_then(|spec| bim_schema::prop_spec(spec, "name"))
+                .is_some();
+            if allows_name && !props.iter().any(|(k, _)| k == "name") {
                 props.insert(0, ("name".into(), Value::Text(n.to_string())));
             }
         }
@@ -2268,14 +2271,14 @@ impl<'a> Importer<'a> {
                 self.handled.insert(pe.id());
                 let Some(pid) = self.product_id(&pe) else { continue };
                 let mut pprops = vec![("roof".into(), Value::Ref(roof_id))];
-                for key in ["boundary", "slope", "angle", "thickness", "base"] {
+                for key in ["boundary", "slope", "angle", "thickness", "eave_elevation"] {
                     if let Some(v) = rp_ps.get(key) {
                         pprops.push((key.into(), v.clone()));
                     }
                 }
-                let base_z = rp_ps.get("base").and_then(|v| match v { Value::Num(x) => Some(*x), _ => None }).unwrap_or(0.0);
+                let eave_z = rp_ps.get("eave_elevation").and_then(|v| match v { Value::Num(x) => Some(*x), _ => None }).unwrap_or(0.0);
                 let thick = rp_ps.get("thickness").and_then(|v| match v { Value::Num(x) => Some(*x), _ => None }).unwrap_or(0.2);
-                let z0 = roof_elev + base_z;
+                let z0 = roof_elev + eave_z;
                 self.roof_planes.insert(pe.id(), (pid, z0, z0 + thick + 2.0));
                 self.emit_object(&pe, pid, "RoofPlane", pprops, &[]);
             }
@@ -3337,16 +3340,16 @@ impl<'a> Importer<'a> {
                     Value::Ref(mid)
                 })
                 .collect();
-            let mut props = vec![
+            let roles = match layer_roles {
+                Some(rs) if rs.len() == layers.len() => rs.to_vec(),
+                _ => vec![Value::Text("core".to_string()); layers.len()],
+            };
+            let props = vec![
                 ("layer_thickness".into(), Value::List(layers.iter().map(|l| Value::Num(l.0)).collect())),
                 ("layer_material".into(), Value::List(mats)),
+                ("layer_role".into(), Value::List(roles)),
             ];
-            if let Some(rs) = layer_roles {
-                props.push(("layer_role".into(), Value::List(rs.to_vec())));
-            }
-            if !name.is_empty() {
-                props.insert(0, ("name".into(), Value::Text(name)));
-            }
+            let _ = name;
             self.emit(seed, id, "WallType", props);
         }
         id
@@ -3940,7 +3943,7 @@ mod tests {
         assert_eq!(prop(w, "PS.Load"), &Value::Bool(false));
         assert_eq!(prop(w, "PS.Code"), &Value::Text("X1".into()));
         assert_eq!(prop(w, "PS.N"), &Value::Num(3.0));
-        assert_eq!(prop(w, "name"), &Value::Text("W".into()));
+        assert!(!w.props.iter().any(|(k, _)| k == "name"), "Wall does not declare `name` in schema v4");
         // The opening, in the wall's frame; its window is not imported on its own.
         let o = get(&im, 8);
         assert_eq!(o.kind, "Opening");
@@ -4570,7 +4573,7 @@ mod tests {
             ("slab-0", "Slab", vec![("level", r("lvl0")), ("boundary", nl(&[0.0, 0.0, 8.0, 0.0, 8.0, 6.0, 0.0, 6.0])), ("thickness", n(0.2)), ("material", r("mat-conc"))]),
             ("slab-open", "SlabOpening", vec![("host", r("slab-0")), ("boundary", nl(&[1.0, 1.0, 2.5, 1.0, 2.5, 2.0, 1.0, 2.0]))]),
             ("roof-1", "Roof", vec![("level", r("lvl1")), ("material", r("mat-brick"))]),
-            ("rp-1", "RoofPlane", vec![("roof", r("roof-1")), ("boundary", nl(&[0.0, 0.0, 8.0, 0.0, 8.0, 6.0, 0.0, 6.0])), ("slope", n(0.25)), ("angle", n(1.5)), ("thickness", n(0.2)), ("base", n(0.0))]),
+            ("rp-1", "RoofPlane", vec![("roof", r("roof-1")), ("boundary", nl(&[0.0, 0.0, 8.0, 0.0, 8.0, 6.0, 0.0, 6.0])), ("slope", n(0.25)), ("angle", n(1.5)), ("thickness", n(0.2)), ("eave_elevation", n(0.0))]),
             ("stair-1", "Stair", vec![("base", r("lvl0")), ("top", r("lvl1")), ("structure", t("waist_slab")), ("waist_thickness", n(0.18)), ("material", r("mat-conc"))]),
             ("flight-1", "StairFlight", vec![("stair", r("stair-1")), ("x", n(1.5)), ("y", n(1.5)), ("z", n(0.0)), ("angle", n(0.0)), ("width", n(1.0)), ("riser_count", n(8.0)), ("tread", n(0.28))]),
             ("landing-1", "StairLanding", vec![("stair", r("stair-1")), ("boundary", nl(&[3.74, 1.0, 4.74, 1.0, 4.74, 2.0, 3.74, 2.0])), ("elevation", n(1.5)), ("thickness", n(0.18))]),
@@ -4592,7 +4595,8 @@ mod tests {
             ("p-as", "Port", vec![("system", r("sys-air")), ("x", n(0.5)), ("y", n(2.0)), ("z", n(2.6)), ("kind", t("source")), ("pressure", n(250.0))]),
             ("p-ak", "Port", vec![("system", r("sys-air")), ("x", n(7.0)), ("y", n(2.0)), ("z", n(2.6)), ("kind", t("sink")), ("flow", n(0.15))]),
             ("seg-air", "Segment", vec![("from", r("p-as")), ("to", r("p-ak")), ("shape", t("rect")), ("width", n(0.3)), ("height", n(0.2)), ("roughness", n(0.00015)), ("service", t("supply_air"))]),
-            ("cir-1", "Circuit", vec![("panel", r("p-src")), ("voltage", n(230.0)), ("loads", rl(&["p-snk1"])), ("load_watts", nl(&[1500.0])), ("conductor_area", n(2.5e-6)), ("resistivity", n(1.72e-8)), ("length", n(12.0))]),
+            ("pb-1", "Panelboard", vec![("system", r("sys-cw")), ("level", r("lvl0")), ("x", n(0.5)), ("y", n(0.5)), ("z", n(1.5)), ("voltage", n(230.0)), ("max_amps", n(100.0))]),
+            ("cir-1", "Circuit", vec![("panel", r("pb-1")), ("voltage", n(230.0)), ("loads", rl(&["p-snk1"])), ("load_watts", nl(&[1500.0])), ("conductor_area", n(2.5e-6)), ("resistivity", n(1.72e-8)), ("length", n(12.0))]),
         ];
         for (name, kind, props) in ents {
             let id = EntityId::derive(name);

@@ -26,7 +26,7 @@
 //! * a file with `openbimEntity` members (an export of `bim`) *rebuilds the document*: one entity
 //!   per member, with the id of its GlobalId, the recorded kind, props and name. Doing `doc →
 //!   ifcJSON → doc` preserves `content_hash` (provenance props excepted, as everywhere) for every
-//!   document whose entities have a `_name` (as every entity `bim` makes) and `_schema` 3. The IFC
+//!   document whose entities have a `_name` (as every entity `bim` makes) and `_schema` 4. The IFC
 //!   content of those files is not read, objects without the member are ignored;
 //! * any other file is IFC content: it is turned into a [`StepFile`] ([`ifcjson_to_step`]) and
 //!   imported like the `.ifc` it stands for, [`import_ifc`], so ifcJSON made by other tools has
@@ -886,7 +886,7 @@ mod tests {
             let id = EntityId::parse(name);
             doc.apply(Op::Create { id, kind: kind.to_string() }).unwrap();
             doc.apply(Op::Set { id, key: "_name".into(), value: t(name) }).unwrap();
-            doc.apply(Op::Set { id, key: "_schema".into(), value: n(3.0) }).unwrap();
+            doc.apply(Op::Set { id, key: "_schema".into(), value: n(4.0) }).unwrap();
             for (key, value) in props {
                 doc.apply(Op::Set { id, key: key.to_string(), value: value.clone() }).unwrap();
             }
@@ -900,7 +900,7 @@ mod tests {
         for e in &imported.entities {
             doc.apply(Op::Create { id: e.id, kind: e.kind.clone() }).unwrap();
             doc.apply(Op::Set { id: e.id, key: "_name".into(), value: Value::Text(e.seed.clone()) }).unwrap();
-            doc.apply(Op::Set { id: e.id, key: "_schema".into(), value: n(3.0) }).unwrap();
+            doc.apply(Op::Set { id: e.id, key: "_schema".into(), value: n(4.0) }).unwrap();
             for (key, value) in &e.props {
                 doc.apply(Op::Set { id: e.id, key: key.clone(), value: value.clone() }).unwrap();
             }
@@ -956,7 +956,7 @@ mod tests {
             if let Some(name) = name {
                 doc.apply(Op::Set { id, key: "_name".into(), value: t(name) }).unwrap();
             }
-            doc.apply(Op::Set { id, key: "_schema".into(), value: n(3.0) }).unwrap();
+            doc.apply(Op::Set { id, key: "_schema".into(), value: n(4.0) }).unwrap();
             doc.apply(Op::Set { id, key: "elevation".into(), value: n(k as f64) }).unwrap();
         }
         let back = doc_from(&import_ifcjson(&export_ifcjson_string(&doc).unwrap()).unwrap());
@@ -1303,7 +1303,7 @@ END-ISO-10303-21;
             assert!(e.contains(why), "{payload}: {e}");
         }
         // Reserved props the import itself sets are accepted and not carried.
-        let ok = import_ifcjson(&carrier(json!({"kind": "Level", "props": {"_name": "x", "_schema": 3, "_stamp": 3, "_created_by": 4}}))).unwrap();
+        let ok = import_ifcjson(&carrier(json!({"kind": "Level", "props": {"_name": "x", "_schema": 4, "_stamp": 3, "_created_by": 4}}))).unwrap();
         assert!(ok.entities[0].props.is_empty());
         // A member needs a GlobalId, and two members cannot share one.
         let no_id = json!({"type": "ifcJSON", "data": [{"type": "IfcProxy", EXTENSION_KEY: {"kind": "Level"}}]}).to_string();

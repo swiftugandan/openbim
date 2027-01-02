@@ -22,23 +22,24 @@ import { Model } from "./packages/bim-wasm/pkg-node/bim_wasm.js";
 const fail = (m) => { console.error("JUDGE FAIL:", m); process.exit(1); };
 let threw = false;
 try {
-  Model.fromOps(JSON.stringify({ schema: 2, ops: [{ op: "create", id: "L1", kind: "Level", props: { elevation: 0 } }] }));
+  Model.fromOps(JSON.stringify({ schema: 3, ops: [{ op: "create", id: "L1", kind: "Level", props: { elevation: 0 } }] }));
 } catch (e) {
   threw = true;
 }
-if (!threw) fail("WASM Model.fromOps accepted schema 2");
+if (!threw) fail("WASM Model.fromOps accepted schema 3");
 const m = Model.fromOps(JSON.stringify({
-  schema: 3,
+  schema: 4,
   ops: [
     { op: "create", id: "L1", kind: "Level", props: { elevation: 0, name: "Ground Floor" } },
+    { op: "create", id: "M1", kind: "Material", props: { name: "brick" } },
     { op: "create", id: "R1", kind: "Roof", props: { level: { ref: "L1" } } },
     { op: "create", id: "RO1", kind: "RoofOpening", props: { host: { ref: "R1" }, boundary: [0,0,1,0,1,1,0,1] } },
-    { op: "create", id: "CH1", kind: "Chimney", props: { level: { ref: "L1" }, height: 6.0, x: 0, y: 0, width: 0.8, depth: 0.6 } },
+    { op: "create", id: "CH1", kind: "Chimney", props: { level: { ref: "L1" }, height: 6.0, x: 0, y: 0, width: 0.8, depth: 0.6, material: { ref: "M1" } } },
     { op: "create", id: "SM1", kind: "SectionMarker", props: { label: "A", x1: 0, y1: 0, x2: 5, y2: 0 } },
   ]
 }));
 if (m.hash().length !== 16) fail("WASM Model.hash() invalid: " + m.hash());
-console.log("WASM schema 3 OK:", m.hash());
+console.log("WASM schema 4 OK:", m.hash());
 '
 
 bash judges/T3.1.sh || fail "T3.1 isolation invariance failed"

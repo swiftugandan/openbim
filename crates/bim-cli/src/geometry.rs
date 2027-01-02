@@ -243,11 +243,11 @@ mod tests {
         let d = dir.to_str().unwrap();
         assert_eq!(run(&["init", d]).0, 0);
         let ops = tmp.path().join("m.ops.json");
-        fs::write(&ops, r#"{"schema":3,"ops":[
+        fs::write(&ops, r#"{"schema":4,"ops":[
           {"op":"create","id":"L1","kind":"Level","props":{"elevation":0}},
           {"op":"create","id":"MA","kind":"Material","props":{"name":"a"}},
           {"op":"create","id":"MB","kind":"Material","props":{"name":"b"}},
-          {"op":"create","id":"T","kind":"WallType","props":{"layer_thickness":[0.1,0.1],"layer_material":[{"ref":"MA"},{"ref":"MB"}]}},
+          {"op":"create","id":"T","kind":"WallType","props":{"layer_thickness":[0.1,0.1],"layer_material":[{"ref":"MA"},{"ref":"MB"}],"layer_role":["cladding","core"]}},
           {"op":"create","id":"W","kind":"Wall","props":{"level":{"ref":"L1"},"type":{"ref":"T"},"x1":0,"y1":0,"x2":4,"y2":0,"height":3}},
           {"op":"create","id":"S","kind":"Slab","props":{"level":{"ref":"L1"},"boundary":[0,0,4,0,4,4,0,4],"thickness":0.2}}
         ]}"#).unwrap();

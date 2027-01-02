@@ -118,7 +118,7 @@ function initProject(name, opsDoc, sketchCmds) {
   }
   if (sketchCmds) {
     const f = path.join(tmpDir, `${name}-sketch.json`);
-    fs.writeFileSync(f, JSON.stringify({ schema: 1, commands: sketchCmds }));
+    fs.writeFileSync(f, JSON.stringify({ schema: 4, commands: sketchCmds }));
     bim(["sketch", dir, f]);
   }
   return dir;
@@ -153,7 +153,7 @@ const stripInternal = (props) =>
   );
 
 const MAIN_FIXTURE = {
-  schema: 3,
+  schema: 4,
   ops: [
     { op: "create", id: "L0", kind: "Level", props: { elevation: 0.0, name: "Ground Floor" } },
     { op: "create", id: "L1", kind: "Level", props: { elevation: 3.0, name: "First Floor" } },
@@ -219,7 +219,7 @@ async function main() {
 
   const paintDir = initProject(
     "paint",
-    { schema: 3, ops: [{ op: "create", id: "L0", kind: "Level", props: { elevation: 0.0 } }] },
+    { schema: 4, ops: [{ op: "create", id: "L0", kind: "Level", props: { elevation: 0.0 } }] },
     [
       { op: "rect", shape: "BOX", corner: [0, 0, 0], u: [2, 0, 0], v: [0, 2, 0] },
       { op: "pushpull", shape: "BOX", face: 1, distance: 1.5 },

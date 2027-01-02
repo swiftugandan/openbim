@@ -349,7 +349,7 @@ pub struct MepSolution {
 }
 
 fn solve_one_circuit(ctx: &EngineContext<'_>, name: &str, e: &Entity) -> Result<SolvedCircuit, EngineError> {
-    reference(ctx, name, e, "panel", "Port")?;
+    reference(ctx, name, e, "panel", "Panelboard")?;
     let loads = reference_list(ctx, name, e, "loads", "Port")?;
     let watts = number_list(name, e, "load_watts")?;
     if watts.len() != loads.len() {

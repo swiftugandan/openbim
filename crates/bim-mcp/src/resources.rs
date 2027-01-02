@@ -12,6 +12,7 @@ use crate::rpc::RpcError;
 
 const HASH_URI: &str = "bim://doc/hash";
 const ENTITIES_URI: &str = "bim://doc/entities";
+const DIAGNOSTICS_URI: &str = "bim://doc/diagnostics";
 const CLASH_URI: &str = "bim://clash/matrix";
 const VIEW_TEMPLATE: &str = "bim://view/{view}.svg";
 
@@ -35,6 +36,12 @@ pub fn list_resources() -> Value {
                 "uri": CLASH_URI,
                 "name": "Clash Matrix",
                 "description": "Hard/soft clash report and kind-pair matrix matching `bim clash --json`.",
+                "mimeType": "application/json"
+            },
+            {
+                "uri": DIAGNOSTICS_URI,
+                "name": "Geometry Diagnostics",
+                "description": "Materialized GeometryDiagnostic records matching `bim diagnostics --json`.",
                 "mimeType": "application/json"
             }
         ]
@@ -88,6 +95,25 @@ fn read_inner(dir: &Path, uri: &str) -> Result<Value, RpcError> {
             let model = Model::compile(&project.doc);
             let report = clash(&project.doc, &model, DEFAULT_CLEARANCE);
             let text = serde_json::to_string(&project::clash_report_json(&report))
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+            Ok(resource_content(uri, "application/json", text))
+        }
+        DIAGNOSTICS_URI => {
+            let project = project::open(dir).map_err(RpcError::internal)?;
+            let model = Model::compile_with_kinds(&project.doc, &project.kinds);
+            let diagnostics: Vec<Value> = model
+                .diagnostics
+                .iter()
+                .map(|d| {
+                    json!({
+                        "entity": d.entity,
+                        "code": d.code,
+                        "prop": d.prop,
+                        "message": d.message,
+                    })
+                })
+                .collect();
+            let text = serde_json::to_string(&json!({ "diagnostics": diagnostics }))
                 .map_err(|e| RpcError::internal(e.to_string()))?;
             Ok(resource_content(uri, "application/json", text))
         }

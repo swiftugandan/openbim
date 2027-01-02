@@ -68,13 +68,13 @@ fn parse_plane_spec(cx: &Cx, e: &Entity, z_level: f64) -> Option<RoofPlaneSpec> 
     let slope = num(cx, e, "slope")?;
     let angle = num(cx, e, "angle")?;
     let thickness = num(cx, e, "thickness")?;
-    let base = num_or(cx, e, "base", 0.0)?;
-    if !(slope >= 0.0 && thickness > 0.0) || !z_level.is_finite() || !base.is_finite() {
+    let eave_elev = num_or(cx, e, "eave_elevation", 0.0)?;
+    if !(slope >= 0.0 && thickness > 0.0) || !z_level.is_finite() || !eave_elev.is_finite() {
         return None;
     }
     let (ca, sa) = (angle.cos(), angle.sin());
     let (gx, gy) = (slope * ca, slope * sa);
-    let z_base = z_level + base;
+    let z_base = z_level + eave_elev;
     if !(gx.is_finite() && gy.is_finite() && z_base.is_finite()) {
         return None;
     }

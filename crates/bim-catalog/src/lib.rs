@@ -102,6 +102,34 @@ pub struct Product {
     pub plan_symbol_json: Option<String>,
 }
 
+/// Keys belonging exclusively on the linked `Material` entity (`<catalog>:<sku>:mat`) rather than
+/// directly on `Product` (spec/catalogs.md, spec/schema.md).
+const MATERIAL_ONLY_KEYS: [&str; 23] = [
+    "E",
+    "G",
+    "acoustic_rw",
+    "base_color",
+    "bearing_capacity",
+    "color",
+    "colour",
+    "conductivity",
+    "cost_rate",
+    "cut_color",
+    "density",
+    "embodied_carbon",
+    "fc",
+    "fy",
+    "hatch_pattern",
+    "join_priority",
+    "metallic",
+    "roughness",
+    "shgc",
+    "solar_absorptance",
+    "texture",
+    "texture_scale",
+    "transmission",
+];
+
 impl Product {
     /// The `Product` entity id string (`<catalog>:<sku>`).
     pub fn entity_id_str(&self, catalog: &str) -> String {
@@ -110,7 +138,8 @@ impl Product {
 
     /// All non-reserved props of the `Product` entity (spec/catalogs.md): `catalog`,
     /// `catalog_version`, `sku`, `category`, `name`, `manufacturer`, optional geometry props,
-    /// and each product prop.
+    /// and each manufacturer extension prop (material-only optical/physical/drafting props are
+    /// emitted exclusively via [`Self::material_props`]).
     pub fn entity_props(&self, catalog: &Catalog) -> BTreeMap<String, Value> {
         let mut out = BTreeMap::new();
         out.insert("catalog".to_string(), Value::Text(catalog.catalog.clone()));
@@ -132,22 +161,33 @@ impl Product {
             out.insert("plan_symbol".to_string(), Value::Text(sym.clone()));
         }
         for (k, v) in &self.props {
+            if MATERIAL_ONLY_KEYS.contains(&k.as_str()) {
+                continue;
+            }
             out.insert(k.clone(), v.clone());
         }
         out
     }
 
-    /// Builds the props for a linked `Material` entity when this product has optical, drafting,
-    /// or physical properties (`colour`, `roughness`, `metallic`, `transmission`, `hatch_pattern`,
-    /// `conductivity`, `density`). Returns `None` when none are present.
+    /// Builds the props for a linked `Material` entity when this product has optical, procedural
+    /// PBR, drafting, sustainability/cost, join, or physical properties. Returns `None` when none
+    /// are present.
     pub fn material_props(&self) -> Option<BTreeMap<String, Value>> {
         let mut out = BTreeMap::new();
         let mut has_any = false;
-        if let Some(v) = self.props.get("colour") {
+        if let Some(v) = self
+            .props
+            .get("base_color")
+            .or_else(|| self.props.get("colour"))
+            .or_else(|| self.props.get("color"))
+        {
             out.insert("base_color".to_string(), v.clone());
             has_any = true;
         }
-        for key in ["roughness", "metallic", "transmission", "hatch_pattern", "conductivity", "density"] {
+        for key in MATERIAL_ONLY_KEYS {
+            if matches!(key, "base_color" | "colour" | "color") {
+                continue;
+            }
             if let Some(v) = self.props.get(key) {
                 out.insert(key.to_string(), v.clone());
                 has_any = true;

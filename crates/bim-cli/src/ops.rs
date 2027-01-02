@@ -31,9 +31,11 @@
 //! compact JSON object form when the op cannot be written in words. Parsing the canonical form
 //! gives back the same op bit for bit.
 
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 
 use bim_doc::{DocError, Document, EntityId, Op, Value};
+use bim_schema::KindRegistry;
 
 use crate::json::{self, Json};
 
@@ -86,6 +88,35 @@ pub enum LineOp {
         /// Name of the entity to remove.
         seed: String,
     },
+}
+
+/// Authoring-time deletion mode (`spec/cli.md`, `spec/schema.md`). Desugared into concrete
+/// primitive [`LineOp::Set`] / [`LineOp::Delete`] ops before entering `bim-doc` or `doc.oplog`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeleteMode {
+    /// Leave referencing props in place as dangling refs (default).
+    Dangle,
+    /// Transitively delete all live entities referencing this entity (dependents first).
+    Cascade,
+    /// Rewrite every live reference to `rebind_to`, then delete this entity.
+    Rebind { rebind_to: String },
+}
+
+/// An op parsed from user-authored input (CLI or MCP) prior to delete-mode desugaring.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AuthoredOp {
+    Prim(LineOp),
+    Delete { seed: String, mode: DeleteMode },
+}
+
+impl AuthoredOp {
+    /// The prop key this op writes, if it is a `set`.
+    pub fn key(&self) -> Option<&str> {
+        match self {
+            AuthoredOp::Prim(op) => op.key(),
+            AuthoredOp::Delete { .. } => None,
+        }
+    }
 }
 
 /// The id an entity name stands for: a ULID as-is, any other string derived as a seed.
@@ -450,9 +481,29 @@ pub fn op_from_json(v: &Json, allow_props: bool) -> Result<Vec<LineOp>, String> 
     Ok(ops)
 }
 
-/// Parses a JSON ops file (spec/cli.md): `{"schema": 3, "ops": [<op>, …]}`. Each op comes with
-/// its index in `ops`. Nothing is checked against a document here.
+/// Parses a JSON ops file (spec/cli.md): `{"schema": 4, "ops": [<op>, …]}`. Each op comes with
+/// its index in `ops`. Rejects delete `mode`/`rebind_to` (use [`parse_authored_json_ops`] for
+/// authoring inputs that desugar delete modes).
 pub fn parse_json_ops(text: &str) -> Result<Vec<(usize, LineOp)>, String> {
+    let authored = parse_authored_json_ops(text)?;
+    let mut out = Vec::with_capacity(authored.len());
+    for (index, op) in authored {
+        match op {
+            AuthoredOp::Prim(p) => out.push((index, p)),
+            AuthoredOp::Delete { seed, mode: DeleteMode::Dangle } => {
+                out.push((index, LineOp::Delete { seed }));
+            }
+            AuthoredOp::Delete { .. } => {
+                return Err(format!("ops[{index}]: delete `mode` must be desugared before entering the op log"));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Parses an authored JSON ops object allowing optional `"mode": "dangle"|"cascade"|"rebind"` and
+/// `"rebind_to"` on `delete` ops.
+pub fn parse_authored_json_ops(text: &str) -> Result<Vec<(usize, AuthoredOp)>, String> {
     let root = json::parse(text)?;
     let Json::Object(members) = &root else {
         return Err(format!("a JSON ops file must be an object, found {}", root.type_name()));
@@ -473,10 +524,278 @@ pub fn parse_json_ops(text: &str) -> Result<Vec<(usize, LineOp)>, String> {
     };
     let mut out = Vec::new();
     for (index, op) in ops.iter().enumerate() {
-        for op in op_from_json(op, true).map_err(|e| format!("ops[{index}]: {e}"))? {
+        for op in authored_op_from_json(op, true).map_err(|e| format!("ops[{index}]: {e}"))? {
             out.push((index, op));
         }
     }
+    Ok(out)
+}
+
+/// Parses one authored JSON op object allowing `delete` `mode` / `rebind_to`.
+pub fn authored_op_from_json(v: &Json, allow_props: bool) -> Result<Vec<AuthoredOp>, String> {
+    let Json::Object(members) = v else {
+        return Err(format!("an op must be an object, found {}", v.type_name()));
+    };
+    let mut fields = Fields::new(members)?;
+    let op = fields.string("op")?;
+    let ops = match op.as_str() {
+        "create" => {
+            let seed = fields.string("id")?;
+            let kind = fields.string("kind")?;
+            if kind.is_empty() {
+                return Err("`kind` must not be empty".to_string());
+            }
+            let mut ops = vec![AuthoredOp::Prim(LineOp::Create { seed: seed.clone(), kind })];
+            if let Some(props) = fields.take("props") {
+                if !allow_props {
+                    return Err("a one-line `create` takes no `props` (write them as `set` ops)".to_string());
+                }
+                let Json::Object(props) = props else {
+                    return Err(format!("`props` must be an object, found {}", props.type_name()));
+                };
+                check_unique(props, "props")?;
+                for (key, value) in props {
+                    let value = LineValue::from_json(value).map_err(|e| format!("prop `{key}`: {e}"))?;
+                    ops.push(AuthoredOp::Prim(LineOp::Set { seed: seed.clone(), key: key.clone(), value }));
+                }
+            }
+            ops
+        }
+        "set" => {
+            let seed = fields.string("id")?;
+            let key = fields.string("key")?;
+            let value = fields.take("value").ok_or("missing member `value`")?;
+            let value = LineValue::from_json(value).map_err(|e| format!("`value`: {e}"))?;
+            vec![AuthoredOp::Prim(LineOp::Set { seed, key, value })]
+        }
+        "delete" => {
+            let seed = fields.string("id")?;
+            let mode_val = fields.take("mode");
+            let rebind_val = fields.take("rebind_to");
+            let mode = match (mode_val, rebind_val) {
+                (None, None) => DeleteMode::Dangle,
+                (Some(Json::Str(m)), None) if m == "dangle" => DeleteMode::Dangle,
+                (Some(Json::Str(m)), None) if m == "cascade" => DeleteMode::Cascade,
+                (Some(Json::Str(m)), Some(Json::Str(target))) if m == "rebind" => {
+                    if target == &seed {
+                        return Err("`rebind_to` must differ from `id`".to_string());
+                    }
+                    DeleteMode::Rebind { rebind_to: target.clone() }
+                }
+                (Some(Json::Str(m)), None) if m == "rebind" => {
+                    return Err("delete with mode `rebind` requires `rebind_to`".to_string());
+                }
+                (Some(Json::Str(m)), Some(_)) if m == "rebind" => {
+                    return Err("`rebind_to` must be a string".to_string());
+                }
+                (Some(Json::Str(m)), Some(_)) => {
+                    return Err(format!("`rebind_to` is only valid with mode `rebind`, not `{m}`"));
+                }
+                (None, Some(_)) => {
+                    return Err("`rebind_to` requires `mode`: \"rebind\"".to_string());
+                }
+                (Some(Json::Str(m)), None) => {
+                    return Err(format!("unknown delete mode `{m}` (expected dangle, cascade or rebind)"));
+                }
+                (Some(other), _) => {
+                    return Err(format!("`mode` must be a string, found {}", other.type_name()));
+                }
+            };
+            vec![AuthoredOp::Delete { seed, mode }]
+        }
+        other => return Err(format!("unknown op `{other}` (expected create, set or delete)")),
+    };
+    fields.finish()?;
+    Ok(ops)
+}
+
+/// Parses an authored line-format ops text (`\n` or `\r\n`), allowing JSON-line deletes with
+/// `mode` / `rebind_to`.
+pub fn parse_authored_text(text: &str) -> Result<Vec<(usize, AuthoredOp)>, ParseError> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut ops = Vec::new();
+    for (index, raw) in text.lines().enumerate() {
+        let line = index + 1;
+        let trimmed = raw.trim_start();
+        if trimmed.starts_with('{') {
+            let value = json::parse(trimmed).map_err(|reason| ParseError { line, reason })?;
+            let expanded = authored_op_from_json(&value, false).map_err(|reason| ParseError { line, reason })?;
+            for op in expanded {
+                ops.push((line, op));
+            }
+            continue;
+        }
+        match parse_line(raw) {
+            Ok(Some(op)) => ops.push((line, AuthoredOp::Prim(op))),
+            Ok(None) => {}
+            Err(reason) => return Err(ParseError { line, reason }),
+        }
+    }
+    Ok(ops)
+}
+
+/// Validates user-authored ops strictly against `kinds` (both core 55 and extension kinds),
+/// rejects reserved keys and kernel-only kinds, desugars `delete` modes (`cascade`/`rebind`) into
+/// concrete primitive [`LineOp`]s, applies them to `scratch`, and checks cross-prop / `Ref`
+/// target-kind invariants on every created or modified live entity.
+pub fn desugar_and_validate(
+    authored: &[(String, AuthoredOp)],
+    scratch: &mut Document,
+    kinds: &KindRegistry,
+    existing_names: &HashMap<EntityId, String>,
+) -> Result<Vec<LineOp>, String> {
+    let mut names = existing_names.clone();
+    for e in scratch.entities() {
+        if let Some(Value::Text(n)) = e.props.get(NAME_PROP) {
+            names.entry(e.id).or_insert_with(|| n.clone());
+        }
+    }
+    let name_of = |id: EntityId, map: &HashMap<EntityId, String>, doc: &Document| -> String {
+        if let Some(Value::Text(n)) = doc.get(id).and_then(|e| e.props.get(NAME_PROP)) {
+            return n.clone();
+        }
+        map.get(&id).cloned().unwrap_or_else(|| id.to_ulid_string())
+    };
+
+    let mut out = Vec::new();
+    let mut touched = BTreeSet::new();
+
+    for (at, op) in authored {
+        if let Some(key) = op.key().filter(|k| k.starts_with('_')) {
+            return Err(format!("{at}: key `{key}` is reserved (keys starting with `_` are set by bim itself)"));
+        }
+        match op {
+            AuthoredOp::Prim(LineOp::Create { seed, kind }) => {
+                kinds.check_author_create(kind, &[]).map_err(|e| format!("{at}: {e}"))?;
+                let id = resolve_id(seed);
+                let prim = LineOp::Create { seed: seed.clone(), kind: kind.clone() };
+                prim.apply_to(scratch).map_err(|e| format!("{at}: {}", prim.describe_error(&e)))?;
+                names.insert(id, seed.clone());
+                touched.insert(id);
+                out.push(prim);
+            }
+            AuthoredOp::Prim(LineOp::Set { seed, key, value }) => {
+                let id = resolve_id(seed);
+                let Some(entity) = scratch.get(id) else {
+                    return Err(format!("{at}: entity `{seed}` not found"));
+                };
+                if kinds.kind(&entity.kind).is_some() {
+                    kinds
+                        .check_author_set(&entity.kind, key, &value.to_value())
+                        .map_err(|e| format!("{at}: {e}"))?;
+                } else if bim_schema::is_kernel_only(&entity.kind) {
+                    return Err(format!("{at}: kind `{}` is kernel-materialized and cannot be authored", entity.kind));
+                }
+                let prim = LineOp::Set { seed: seed.clone(), key: key.clone(), value: value.clone() };
+                prim.apply_to(scratch).map_err(|e| format!("{at}: {}", prim.describe_error(&e)))?;
+                let mut ref_list = Vec::new();
+                value.ref_names(&mut ref_list);
+                for rn in ref_list {
+                    names.entry(resolve_id(rn)).or_insert_with(|| rn.to_string());
+                }
+                touched.insert(id);
+                out.push(prim);
+            }
+            AuthoredOp::Prim(LineOp::Delete { seed }) | AuthoredOp::Delete { seed, mode: DeleteMode::Dangle } => {
+                let id = resolve_id(seed);
+                if let Some(ent) = scratch.get(id) {
+                    if bim_schema::is_kernel_only(&ent.kind) {
+                        return Err(format!("{at}: kind `{}` is kernel-materialized and cannot be authored", ent.kind));
+                    }
+                }
+                let prim = LineOp::Delete { seed: seed.clone() };
+                prim.apply_to(scratch).map_err(|e| format!("{at}: {}", prim.describe_error(&e)))?;
+                touched.remove(&id);
+                out.push(prim);
+            }
+            AuthoredOp::Delete { seed, mode: DeleteMode::Cascade } => {
+                let root = resolve_id(seed);
+                let Some(ent) = scratch.get(root) else {
+                    return Err(format!("{at}: entity `{seed}` not found"));
+                };
+                if bim_schema::is_kernel_only(&ent.kind) {
+                    return Err(format!("{at}: kind `{}` is kernel-materialized and cannot be authored", ent.kind));
+                }
+                let ids = scratch.cascade_delete_ids(root);
+                for del_id in ids {
+                    let del_seed = if del_id == root {
+                        seed.clone()
+                    } else {
+                        name_of(del_id, &names, scratch)
+                    };
+                    let prim = LineOp::Delete { seed: del_seed };
+                    prim.apply_to(scratch).map_err(|e| format!("{at}: {}", prim.describe_error(&e)))?;
+                    touched.remove(&del_id);
+                    out.push(prim);
+                }
+            }
+            AuthoredOp::Delete { seed, mode: DeleteMode::Rebind { rebind_to } } => {
+                let del_id = resolve_id(seed);
+                let target_id = resolve_id(rebind_to);
+                if del_id == target_id {
+                    return Err(format!("{at}: `rebind_to` must differ from `id`"));
+                }
+                let Some(ent) = scratch.get(del_id) else {
+                    return Err(format!("{at}: entity `{seed}` not found"));
+                };
+                if bim_schema::is_kernel_only(&ent.kind) {
+                    return Err(format!("{at}: kind `{}` is kernel-materialized and cannot be authored", ent.kind));
+                }
+                if scratch.get(target_id).is_none() {
+                    return Err(format!("{at}: rebind target `{rebind_to}` not found"));
+                }
+                names.entry(target_id).or_insert_with(|| rebind_to.clone());
+                let mut rewrites: Vec<(EntityId, String, String, Value)> = Vec::new();
+                for e in scratch.entities() {
+                    if e.id == del_id || bim_schema::is_kernel_only(&e.kind) {
+                        continue;
+                    }
+                    let src_name = name_of(e.id, &names, scratch);
+                    for (key, val) in &e.props {
+                        if key.starts_with('_') {
+                            continue;
+                        }
+                        let (next_val, changed) = val.rewrite_refs(del_id, target_id);
+                        if changed {
+                            if kinds.kind(&e.kind).is_some() {
+                                kinds
+                                    .check_author_set(&e.kind, key, &next_val)
+                                    .map_err(|err| format!("{at}: rebind on `{src_name}.{key}`: {err}"))?;
+                            }
+                            rewrites.push((e.id, src_name.clone(), key.clone(), next_val));
+                        }
+                    }
+                }
+                for (src_id, src_seed, key, next_val) in rewrites {
+                    let lv = LineValue::from_value(&next_val, &|id| {
+                        if id == target_id {
+                            rebind_to.clone()
+                        } else {
+                            name_of(id, &names, scratch)
+                        }
+                    });
+                    let prim = LineOp::Set { seed: src_seed, key, value: lv };
+                    prim.apply_to(scratch).map_err(|e| format!("{at}: {}", prim.describe_error(&e)))?;
+                    touched.insert(src_id);
+                    out.push(prim);
+                }
+                let del_prim = LineOp::Delete { seed: seed.clone() };
+                del_prim.apply_to(scratch).map_err(|e| format!("{at}: {}", del_prim.describe_error(&e)))?;
+                touched.remove(&del_id);
+                out.push(del_prim);
+            }
+        }
+    }
+
+    // End-of-transaction cross-prop and Ref target-kind validation for all live touched entities.
+    for id in touched {
+        if let Some(entity) = scratch.get(id) {
+            kinds
+                .check_entity(scratch, entity)
+                .map_err(|e| format!("{}: {e}", name_of(id, &names, scratch)))?;
+        }
+    }
+
     Ok(out)
 }
 
@@ -752,7 +1071,7 @@ mod tests {
             vec![
                 Op::Create { id: wall, kind: "Wall".into() },
                 Op::Set { id: wall, key: "_name".into(), value: Value::Text("wall".into()) },
-                Op::Set { id: wall, key: "_schema".into(), value: Value::Num(3.0) },
+                Op::Set { id: wall, key: "_schema".into(), value: Value::Num(4.0) },
             ]
         );
         assert_eq!(
@@ -816,7 +1135,7 @@ mod tests {
 
     #[test]
     fn json_ops_files_expand_create_props_in_order() {
-        let text = r#"{"schema": 3, "ops": [
+        let text = r#"{"schema": 4, "ops": [
             {"op": "create", "id": "L1", "kind": "Level", "props": {"elevation": 0, "on": true}},
             {"op": "set", "id": "L1", "key": "refs", "value": [{"ref": "X"}, [1.5]]},
             {"op": "create", "id": "w", "kind": "Wall"},
@@ -834,7 +1153,7 @@ mod tests {
             ]
         );
         assert_eq!(ops[3].1.names().collect::<Vec<_>>(), ["L1", "X"]);
-        assert_eq!(parse_json_ops(r#"{"ops": [], "schema": 3.0}"#), Ok(vec![]));
+        assert_eq!(parse_json_ops(r#"{"ops": [], "schema": 4.0}"#), Ok(vec![]));
     }
 
     #[test]
@@ -842,26 +1161,27 @@ mod tests {
         let cases = [
             ("[]", "must be an object"),
             (r#"{"schema": 1, "ops": []}"#, "unsupported schema version 1"),
+            (r#"{"schema": 3, "ops": []}"#, "unsupported schema version 3"),
             (r#"{"schema": "1", "ops": []}"#, "`schema` must be a number"),
             (r#"{"ops": []}"#, "missing member `schema`"),
-            (r#"{"schema": 3}"#, "missing member `ops`"),
-            (r#"{"schema": 3, "ops": {}}"#, "`ops` must be an array"),
-            (r#"{"schema": 3, "ops": [], "x": 1}"#, "unknown member `x`"),
-            (r#"{"schema": 3, "schema": 3, "ops": []}"#, "duplicate member `schema`"),
-            (r#"{"schema": 3, "ops": [3]}"#, "ops[0]: an op must be an object"),
-            (r#"{"schema": 3, "ops": [{"id": "a"}]}"#, "missing member `op`"),
-            (r#"{"schema": 3, "ops": [{"op": "create", "id": "a"}]}"#, "missing member `kind`"),
-            (r#"{"schema": 3, "ops": [{"op": "create", "id": "a", "kind": ""}]}"#, "`kind` must not be empty"),
-            (r#"{"schema": 3, "ops": [{"op": "create", "id": 1, "kind": "W"}]}"#, "`id` must be a string"),
-            (r#"{"schema": 3, "ops": [{"op": "create", "id": "a", "kind": "W", "props": []}]}"#, "`props` must be an object"),
-            (r#"{"schema": 3, "ops": [{"op": "create", "id": "a", "kind": "W", "props": {"k": 1, "k": 2}}]}"#, "duplicate member `k`"),
-            (r#"{"schema": 3, "ops": [{"op": "create", "id": "a", "kind": "W", "props": {"k": [null]}}]}"#, "null"),
-            (r#"{"schema": 3, "ops": [{"op": "set", "id": "a", "key": "k"}]}"#, "missing member `value`"),
-            (r#"{"schema": 3, "ops": [{"op": "set", "id": "a", "key": "k", "value": {"ref": 1}}]}"#, "{\"ref\""),
-            (r#"{"schema": 3, "ops": [{"op": "set", "id": "a", "key": "k", "value": {"ref": "x", "y": 1}}]}"#, "{\"ref\""),
-            (r#"{"schema": 3, "ops": [{"op": "set", "id": "a", "key": "k", "value": 1e999}]}"#, "not a finite"),
-            (r#"{"schema": 3, "ops": [{"op": "Delete", "id": "a"}]}"#, "unknown op `Delete`"),
-            (r#"{"schema": 3, "ops": []} x"#, "invalid JSON"),
+            (r#"{"schema": 4}"#, "missing member `ops`"),
+            (r#"{"schema": 4, "ops": {}}"#, "`ops` must be an array"),
+            (r#"{"schema": 4, "ops": [], "x": 1}"#, "unknown member `x`"),
+            (r#"{"schema": 4, "schema": 4, "ops": []}"#, "duplicate member `schema`"),
+            (r#"{"schema": 4, "ops": [3]}"#, "ops[0]: an op must be an object"),
+            (r#"{"schema": 4, "ops": [{"id": "a"}]}"#, "missing member `op`"),
+            (r#"{"schema": 4, "ops": [{"op": "create", "id": "a"}]}"#, "missing member `kind`"),
+            (r#"{"schema": 4, "ops": [{"op": "create", "id": "a", "kind": ""}]}"#, "`kind` must not be empty"),
+            (r#"{"schema": 4, "ops": [{"op": "create", "id": 1, "kind": "W"}]}"#, "`id` must be a string"),
+            (r#"{"schema": 4, "ops": [{"op": "create", "id": "a", "kind": "W", "props": []}]}"#, "`props` must be an object"),
+            (r#"{"schema": 4, "ops": [{"op": "create", "id": "a", "kind": "W", "props": {"k": 1, "k": 2}}]}"#, "duplicate member `k`"),
+            (r#"{"schema": 4, "ops": [{"op": "create", "id": "a", "kind": "W", "props": {"k": [null]}}]}"#, "null"),
+            (r#"{"schema": 4, "ops": [{"op": "set", "id": "a", "key": "k"}]}"#, "missing member `value`"),
+            (r#"{"schema": 4, "ops": [{"op": "set", "id": "a", "key": "k", "value": {"ref": 1}}]}"#, "{\"ref\""),
+            (r#"{"schema": 4, "ops": [{"op": "set", "id": "a", "key": "k", "value": {"ref": "x", "y": 1}}]}"#, "{\"ref\""),
+            (r#"{"schema": 4, "ops": [{"op": "set", "id": "a", "key": "k", "value": 1e999}]}"#, "not a finite"),
+            (r#"{"schema": 4, "ops": [{"op": "Delete", "id": "a"}]}"#, "unknown op `Delete`"),
+            (r#"{"schema": 4, "ops": []} x"#, "invalid JSON"),
         ];
         for (text, want) in cases {
             let err = parse_json_ops(text).unwrap_err();

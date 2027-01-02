@@ -120,11 +120,11 @@ mod tests {
         let ops = tmp.path().join("ops.json");
         fs::write(
             &ops,
-            r#"{"schema":3,"ops":[
+            r#"{"schema":4,"ops":[
               {"op":"create","id":"L0","kind":"Level","props":{"elevation":0}},
               {"op":"create","id":"MC","kind":"Material","props":{"name":"concrete"}},
               {"op":"create","id":"MI","kind":"Material","props":{"name":"insulation"}},
-              {"op":"create","id":"WT1","kind":"WallType","props":{"layer_thickness":[0.2,0.1],"layer_material":[{"ref":"MC"},{"ref":"MI"}]}},
+              {"op":"create","id":"WT1","kind":"WallType","props":{"layer_thickness":[0.2,0.1],"layer_material":[{"ref":"MC"},{"ref":"MI"}],"layer_role":["core","insulation"]}},
               {"op":"create","id":"W1","kind":"Wall","props":{"level":{"ref":"L0"},"x1":0,"y1":0,"x2":10,"y2":0,"height":3,"type":{"ref":"WT1"}}}
             ]}"#,
         )

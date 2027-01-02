@@ -312,10 +312,10 @@ mod tests {
         (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
     }
 
-    const MODEL: &str = r#"{"schema":3,"ops":[
+    const MODEL: &str = r#"{"schema":4,"ops":[
       {"op":"create","id":"L0","kind":"Level","props":{"elevation":0}},
       {"op":"create","id":"MC","kind":"Material","props":{"name":"Concrete"}},
-      {"op":"create","id":"WT","kind":"WallType","props":{"layer_thickness":[0.2],"layer_material":[{"ref":"MC"}]}},
+      {"op":"create","id":"WT","kind":"WallType","props":{"layer_thickness":[0.2],"layer_material":[{"ref":"MC"}],"layer_role":["core"]}},
       {"op":"create","id":"W1","kind":"Wall","props":{"level":{"ref":"L0"},"type":{"ref":"WT"},"x1":0,"y1":0,"x2":5,"y2":0,"height":3}},
       {"op":"create","id":"W2","kind":"Wall","props":{"level":{"ref":"L0"},"type":{"ref":"WT"},"x1":5,"y1":0,"x2":5,"y2":4,"height":3}},
       {"op":"create","id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","kind":"Level","props":{"elevation":3}}
@@ -423,7 +423,7 @@ mod tests {
         let tmp = TempDir::new();
         let dir = project(&tmp, "p");
         let ops = tmp.path().join("issue.json");
-        std::fs::write(&ops, r#"{"schema":3,"ops":[{"op":"create","id":"I1","kind":"Issue","props":{"title":"From apply","status":"Closed","entities":[{"ref":"W1"}],"priority":"high"}}]}"#).unwrap();
+        std::fs::write(&ops, r#"{"schema":4,"ops":[{"op":"create","id":"I1","kind":"Issue","props":{"title":"From apply","status":"Closed","entities":[{"ref":"W1"}]}}]}"#).unwrap();
         assert_eq!(run(&["apply", &dir, ops.to_str().unwrap()]).0, 0);
         let file = tmp.path().join("i.bcfzip");
         assert_eq!(run(&["bcf", &dir, "export", file.to_str().unwrap()]).0, 0);
@@ -486,7 +486,7 @@ mod tests {
         // `partial` has W1 but not W2: whichever topics come first, none may be applied.
         assert_eq!(run(&["init", &partial]).0, 0);
         let ops = tmp.path().join("partial.ops");
-        std::fs::write(&ops, "create L0 Level\ncreate WT WallType\ncreate W1 Wall\n").unwrap();
+        std::fs::write(&ops, "create L0 Level\ncreate W1 Wall\n").unwrap();
         assert_eq!(run(&["apply", &partial, ops.to_str().unwrap()]).0, 0);
         let before = journal(&partial);
         let (code, out, err) = run(&["bcf", &partial, "import", file.to_str().unwrap()]);

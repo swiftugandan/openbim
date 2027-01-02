@@ -7,10 +7,11 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
 from v2 import Bim, create, fail, ops_doc, ref  # noqa: E402
 
-CORE_KINDS = sorted("""Site Level Material WallType Wall Opening Slab SlabOpening CurtainWall Stair StairFlight StairLanding
+CORE_KINDS = sorted("""Site GradingPad Level Material WallType Wall Opening Slab SlabOpening CurtainWall Stair StairFlight StairLanding
 Railing Ramp Roof RoofOpening RoofPlane Chimney Furniture Product Space Foundation Grid Point Column Beam Support
-PointLoad LineLoad AreaLoad LoadCombination MepSystem Port Segment Circuit Constraint Dimension SectionMarker Issue
-Shape ComponentDefinition ComponentInstance Guide Scene ConflictDiagnostic""".split())
+PointLoad LineLoad AreaLoad LoadCombination MepSystem Port Segment Circuit Panelboard Constraint Dimension SectionMarker
+DetailMarker Phase DesignOption ScheduleTask ModelLink AssemblyDefinition AssemblyInstance Issue Shape
+ComponentDefinition ComponentInstance Guide Scene ConflictDiagnostic GeometryDiagnostic""".split())
 
 
 def mcp_call(mcp_bin, project_dir, requests):
@@ -25,10 +26,10 @@ def main():
     bim_bin, mcp_bin = sys.argv[1], sys.argv[2]
     b = Bim(bim_bin)
 
-    # 1. Reject schema 1, 2, 4 with exit 2 and no mutation
+    # 1. Reject schema 1, 2, 3, 5 with exit 2 and no mutation
     d = b.project("reject")
     h0 = b.run(["hash", d]).stdout
-    for bad in (1, 2, 4):
+    for bad in (1, 2, 3, 5):
         b.apply(d, ops_doc(create("L1", "Level", {"elevation": 0.0}), schema=bad), ok=(2,), name=f"s{bad}.json")
         if b.run(["hash", d]).stdout != h0:
             fail(f"rejected schema {bad} modified project hash")
@@ -84,17 +85,17 @@ def main():
         create("SM1", "SectionMarker", {"label": "A", "x1": -1, "y1": 2, "x2": 7, "y2": 2, "direction": "left", "sheet_ref": "A201"}),
     ]
     d3 = b.project("v3")
-    b.apply(d3, ops_doc(*ops, schema=3), name="v3.json")
+    b.apply(d3, ops_doc(*ops, schema=4), name="v4.json")
     for eid in ("L1", "RO1", "CH1", "SM1"):
         ent = b.show(d3, eid)
-        if ent["props"].get("_schema") != 3:
-            fail(f"{eid}: _schema is {ent['props'].get('_schema')!r}, want 3")
+        if ent["props"].get("_schema") != 4:
+            fail(f"{eid}: _schema is {ent['props'].get('_schema')!r}, want 4")
     if b.show(d3, "L1")["props"].get("name") != "Ground Floor":
         fail("Level.name did not round-trip")
 
     # Separate doc for electrical MepSystem schema acceptance (engine support lands in T16.2)
-    d_elec = b.project("v3_elec")
-    b.apply(d_elec, ops_doc(create("ELEC", "MepSystem", {"name": "power", "service": "electrical", "medium": "electricity"}), schema=3), name="elec.json")
+    d_elec = b.project("v4_elec")
+    b.apply(d_elec, ops_doc(create("ELEC", "MepSystem", {"name": "power", "service": "electrical", "medium": "electricity"}), schema=4), name="elec.json")
     if b.show(d_elec, "ELEC")["props"].get("service") != "electrical":
         fail("MepSystem electrical service did not round-trip")
 
@@ -108,16 +109,16 @@ def main():
     if not get_resp or get_resp.get("result", {}).get("isError"):
         fail(f"MCP get_entity CH1 failed: {get_resp}")
     sc = get_resp["result"].get("structuredContent", {})
-    if sc.get("props", {}).get("_schema") != 3:
-        fail(f"MCP get_entity CH1 _schema={sc.get('props', {}).get('_schema')!r}, want 3")
+    if sc.get("props", {}).get("_schema") != 4:
+        fail(f"MCP get_entity CH1 _schema={sc.get('props', {}).get('_schema')!r}, want 4")
     prop_resp = next((r for r in resps if r.get("id") == 3), None)
     if not prop_resp or prop_resp.get("result", {}).get("isError"):
         fail(f"MCP propose_transaction SectionMarker failed: {prop_resp}")
 
-    # 5. Oakridge House example migrated to schema 3
+    # 5. Oakridge House example migrated to schema 4
     oak_ent = b.show("examples/oakridge-house", "L0_GROUND")
-    if oak_ent["props"].get("_schema") != 3:
-        fail(f"examples/oakridge-house L0_GROUND _schema={oak_ent['props'].get('_schema')!r}, want 3")
+    if oak_ent["props"].get("_schema") != 4:
+        fail(f"examples/oakridge-house L0_GROUND _schema={oak_ent['props'].get('_schema')!r}, want 4")
 
     print("T15.0 python checks passed")
 

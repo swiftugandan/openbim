@@ -576,12 +576,12 @@ impl<'a> Run<'_, 'a> {
         if !contains(&boundary, pt) {
             return None;
         }
-        let base = self.num(rp, "base").unwrap_or(0.0);
+        let eave_elev = self.num(rp, "eave_elevation").unwrap_or(0.0);
         let slope = self.num(rp, "slope").unwrap_or(0.0);
         let angle = self.num(rp, "angle").unwrap_or(0.0);
         let origin = boundary[0];
         let run = (pt[0] - origin[0]) * angle.cos() + (pt[1] - origin[1]) * angle.sin();
-        Some(level_z + base + slope * run)
+        Some(level_z + eave_elev + slope * run)
     }
 
     /// Railing: effective `height` prop (defaults to 1.0 per spec/schema.md when omitted).

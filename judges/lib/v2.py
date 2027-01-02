@@ -69,7 +69,7 @@ def ref(x):
     return {"ref": x}
 
 
-def ops_doc(*ops, schema=3):
+def ops_doc(*ops, schema=4):
     return {"schema": schema, "ops": list(ops)}
 
 

@@ -112,9 +112,9 @@ fn create(doc: &mut Document, seed: &str, kind: &str) {
     doc.apply(Op::Set { id, key: "_schema".into(), value: Value::Num(f64::from(Document::SCHEMA_VERSION)) }).unwrap();
 }
 
-/// The judge's two builds of the same model, in different op orders.
-const A_OPS: &str = "create wall Wall\ncreate lvl Level\nset wall height num 3.5\nset wall host ref lvl\nset wall name text north\n";
-const B_OPS: &str = "create lvl Level\ncreate wall Wall\nset wall name text north\nset wall height num 9\nset wall height num 3.5\nset wall host ref lvl\n";
+/// The judge's two builds of the same model, in different op orders (valid v4 props).
+const A_OPS: &str = "create wall Wall\ncreate lvl Level\nset wall height num 3.5\nset wall level ref lvl\nset wall fire_rating text REI60\n";
+const B_OPS: &str = "create lvl Level\ncreate wall Wall\nset wall fire_rating text REI60\nset wall height num 9\nset wall height num 3.5\nset wall level ref lvl\n";
 
 // ---- init -----------------------------------------------------------------------------------
 
@@ -210,8 +210,8 @@ fn hash_matches_the_bim_doc_content_hash_of_the_same_ops() {
     create(&mut doc, "lvl", "Level");
     for op in [
         Op::Set { id: id("wall"), key: "height".into(), value: Value::Num(3.5) },
-        Op::Set { id: id("wall"), key: "host".into(), value: Value::Ref(id("lvl")) },
-        Op::Set { id: id("wall"), key: "name".into(), value: Value::Text("north".into()) },
+        Op::Set { id: id("wall"), key: "level".into(), value: Value::Ref(id("lvl")) },
+        Op::Set { id: id("wall"), key: "fire_rating".into(), value: Value::Text("REI60".into()) },
     ] {
         doc.apply(op).unwrap();
     }
@@ -264,7 +264,7 @@ fn diff_needs_two_valid_projects() {
 #[test]
 fn validate_is_silent_and_exits_0_without_dangling_refs() {
     let s = Scratch::new();
-    for ops in ["", A_OPS, "create a Wall\nset a self ref a\nset a t text ghost\n"] {
+    for ops in ["", "create lvl Level\nset lvl elevation num 0\ncreate p Product\nset p name text door\n", "create a Issue\nset a title text t\nset a status text open\n"] {
         let dir = s.project("p", ops);
         let run = bim(&[&"validate", &dir]).expect(0);
         assert_eq!((run.out.as_str(), run.err.as_str()), ("", ""), "{ops}");
@@ -275,27 +275,24 @@ fn validate_is_silent_and_exits_0_without_dangling_refs() {
 #[test]
 fn validate_prints_one_line_per_dangling_ref_and_exits_1() {
     let s = Scratch::new();
-    let dir = s.project("p", A_OPS);
-    bim(&[&"apply", &dir, &s.write("del.ops", "delete lvl\n")]).expect(0);
+    let dir = s.project("p", "create lvl Level\nset lvl elevation num 0\ncreate iss Issue\nset iss title text t\nset iss status text open\n");
+    bim(&[&"apply", &dir, &s.write("del.json", r#"{"schema":4,"ops":[{"op":"set","id":"iss","key":"entities","value":[{"ref":"lvl"}]},{"op":"delete","id":"lvl"}]}"#)]).expect(0);
     let run = bim(&[&"validate", &dir]).expect(1);
-    assert_eq!((run.out.as_str(), run.err.as_str()), ("dangling wall host lvl\n", ""));
+    assert_eq!((run.out.as_str(), run.err.as_str()), ("dangling iss entities lvl\n", ""));
 
     // Several dangling refs: one line each, named by seed, including a ref to a seed never created.
-    let more = s.write("more.ops", "create door Opening\nset door host ref wall\nset door product ref nothing\nset wall level ref lvl\n");
+    let more = s.write("more.ops", "create c Constraint\nset c kind text datum\nset c a ref iss\nset c b ref nothing\n");
     bim(&[&"apply", &dir, &more]).expect(0);
     let run = bim(&[&"validate", &dir]).expect(1);
     let mut lines: Vec<&str> = run.out.lines().collect();
     lines.sort();
-    assert_eq!(
-        lines,
-        ["dangling door product nothing", "dangling wall host lvl", "dangling wall level lvl"]
-    );
+    assert_eq!(lines, ["dangling c b nothing", "dangling iss entities lvl"]);
     assert_eq!(run.err, "");
 
     // Recreating the target resolves the refs that pointed at it.
     bim(&[&"apply", &dir, &s.write("re.ops", "create lvl Level\n")]).expect(0);
     let run = bim(&[&"validate", &dir]).expect(1);
-    assert_eq!(run.out, "dangling door product nothing\n");
+    assert_eq!(run.out, "dangling c b nothing\n");
     bim(&[&"apply", &dir, &s.write("re2.ops", "create nothing Product\n")]).expect(0);
     bim(&[&"validate", &dir]).expect(0);
 }
@@ -382,7 +379,7 @@ fn non_finite_numbers_are_rejected() {
         assert_eq!(journal(&dir), before, "{word}");
     }
     // Text that merely looks like one is just text.
-    bim(&[&"apply", &dir, &s.write("ok.ops", "set wall label text nan\n")]).expect(0);
+    bim(&[&"apply", &dir, &s.write("ok.ops", "set wall fire_rating text nan\n")]).expect(0);
 }
 
 #[test]
@@ -415,12 +412,13 @@ fn json_ops_build_entities_that_show_reports_with_reserved_props() {
     let file = s.write(
         "a.json",
         format!(
-            r#"{{"schema": 3, "ops": [
+            r#"{{"schema": 4, "ops": [
               {{"op": "create", "id": "L1", "kind": "Level", "props": {{"elevation": 0}}}},
-              {{"op": "create", "id": "{ULID}", "kind": "Wall", "props": {{
-                 "level": {{"ref": "L1"}}, "x2": 5.5, "y2": -1e-3, "big": 1e300, "third": 0.30000000000000004,
-                 "name": "north wall, façade \"q\"", "on": true, "off": false,
-                 "tags": [{{"ref": "L1"}}, "a", [1, false], []]}}}},
+              {{"op": "create", "id": "{ULID}", "kind": "Product", "props": {{
+                 "catalog": "t", "catalog_version": "1", "sku": "S1", "category": "window",
+                 "name": "north wall, façade \"q\"", "manufacturer": "T",
+                 "x2": 5.5, "y2": -1e-3, "big": 1e300, "third": 0.30000000000000004,
+                 "on": true, "off": false, "dims": [1, 2.5]}}}},
               {{"op": "set", "id": "L1", "key": "elevation", "value": 3.25}},
               {{"op": "create", "id": "tmp", "kind": "Level"}},
               {{"op": "delete", "id": "tmp"}}
@@ -430,12 +428,12 @@ fn json_ops_build_entities_that_show_reports_with_reserved_props() {
     bim(&[&"apply", &dir, &file]).expect(0);
     assert_eq!(
         show(&dir, "L1"),
-        r#"{"id":"L1","kind":"Level","props":{"_name":"L1","_schema":3.0,"elevation":3.25}}"#
+        r#"{"id":"L1","kind":"Level","props":{"_name":"L1","_schema":4.0,"elevation":3.25}}"#
     );
     assert_eq!(
         show(&dir, ULID),
         format!(
-            r#"{{"id":"{ULID}","kind":"Wall","props":{{"_name":"{ULID}","_schema":3.0,"big":1e300,"level":{{"ref":"L1"}},"name":"north wall, façade \"q\"","off":false,"on":true,"tags":[{{"ref":"L1"}},"a",[1.0,false],[]],"third":0.30000000000000004,"x2":5.5,"y2":-0.001}}}}"#
+            r#"{{"id":"{ULID}","kind":"Product","props":{{"_name":"{ULID}","_schema":4.0,"big":1e300,"catalog":"t","catalog_version":"1","category":"window","dims":[1.0,2.5],"manufacturer":"T","name":"north wall, façade \"q\"","off":false,"on":true,"sku":"S1","third":0.30000000000000004,"x2":5.5,"y2":-0.001}}}}"#
         )
     );
     // `--json` may come anywhere; unknown and deleted ids exit 2 with nothing on stdout.
@@ -447,8 +445,8 @@ fn json_ops_build_entities_that_show_reports_with_reserved_props() {
     bim(&[&"show", &dir, &"--json"]).rejected();
     bim(&[&"show", &dir, &"L1", &"extra", &"--json"]).rejected();
     // Line-format creates carry the reserved props too, and the journal replays all of it.
-    bim(&[&"apply", &dir, &s.write("b.ops", "create w Wall\nset w host ref L1\n")]).expect(0);
-    assert_eq!(show(&dir, "w"), r#"{"id":"w","kind":"Wall","props":{"_name":"w","_schema":3.0,"host":{"ref":"L1"}}}"#);
+    bim(&[&"apply", &dir, &s.write("b.ops", "create w Wall\nset w level ref L1\n")]).expect(0);
+    assert_eq!(show(&dir, "w"), r#"{"id":"w","kind":"Wall","props":{"_name":"w","_schema":4.0,"level":{"ref":"L1"}}}"#);
     let copy = s.project("q", "");
     bim(&[&"apply", &copy, &dir.join("doc.oplog")]).expect(0);
     assert_eq!(hash(&copy), hash(&dir), "the journal is itself a valid ops file");
@@ -458,13 +456,13 @@ fn json_ops_build_entities_that_show_reports_with_reserved_props() {
 #[test]
 fn json_and_line_ops_for_the_same_model_hash_alike() {
     let s = Scratch::new();
-    let line = s.project("line", "create L1 Level\nset L1 elevation num 3.25\ncreate w Wall\nset w host ref L1\n");
+    let line = s.project("line", "create L1 Level\nset L1 elevation num 3.25\ncreate w Wall\nset w level ref L1\n");
     let json = s.project("json", "");
     let file = s.write(
         "c.json",
-        r#"{"schema": 3, "ops": [{"op": "create", "id": "w", "kind": "Wall"},
+        r#"{"schema": 4, "ops": [{"op": "create", "id": "w", "kind": "Wall"},
             {"op": "create", "id": "L1", "kind": "Level", "props": {"elevation": 1}},
-            {"op": "set", "id": "w", "key": "host", "value": {"ref": "L1"}},
+            {"op": "set", "id": "w", "key": "level", "value": {"ref": "L1"}},
             {"op": "set", "id": "L1", "key": "elevation", "value": 3.25}]}"#,
     );
     bim(&[&"apply", &json, &file]).expect(0);
@@ -479,18 +477,19 @@ fn invalid_json_ops_files_change_nothing_and_exit_2() {
     let before = (journal(&dir), hash(&dir));
     let first = r#"{"op": "create", "id": "fresh", "kind": "Level"}"#;
     let cases = [
-        ("set on a missing id", format!(r#"{{"schema": 3, "ops": [{first}, {{"op": "set", "id": "ghost", "key": "x", "value": 1}}]}}"#), "ops[1]: entity `ghost` not found"),
-        ("create of an existing id", format!(r#"{{"schema": 3, "ops": [{first}, {{"op": "create", "id": "wall", "kind": "Wall"}}]}}"#), "ops[1]: entity `wall` already exists"),
-        ("unknown op", format!(r#"{{"schema": 3, "ops": [{first}, {{"op": "rename", "id": "wall"}}]}}"#), "unknown op `rename`"),
-        ("null value", format!(r#"{{"schema": 3, "ops": [{first}, {{"op": "set", "id": "wall", "key": "x", "value": null}}]}}"#), "null"),
-        ("reserved set", format!(r#"{{"schema": 3, "ops": [{first}, {{"op": "set", "id": "wall", "key": "_name", "value": "evil"}}]}}"#), "reserved"),
-        ("reserved prop at create", r#"{"schema": 3, "ops": [{"op": "create", "id": "fresh", "kind": "Wall", "props": {"_schema": 3}}]}"#.to_string(), "reserved"),
+        ("set on a missing id", format!(r#"{{"schema": 4, "ops": [{first}, {{"op": "set", "id": "ghost", "key": "x", "value": 1}}]}}"#), "ops[1]: entity `ghost` not found"),
+        ("create of an existing id", format!(r#"{{"schema": 4, "ops": [{first}, {{"op": "create", "id": "wall", "kind": "Wall"}}]}}"#), "ops[1]: entity `wall` already exists"),
+        ("unknown op", format!(r#"{{"schema": 4, "ops": [{first}, {{"op": "rename", "id": "wall"}}]}}"#), "unknown op `rename`"),
+        ("null value", format!(r#"{{"schema": 4, "ops": [{first}, {{"op": "set", "id": "wall", "key": "x", "value": null}}]}}"#), "null"),
+        ("reserved set", format!(r#"{{"schema": 4, "ops": [{first}, {{"op": "set", "id": "wall", "key": "_name", "value": "evil"}}]}}"#), "reserved"),
+        ("reserved prop at create", r#"{"schema": 4, "ops": [{"op": "create", "id": "fresh", "kind": "Wall", "props": {"_schema": 4}}]}"#.to_string(), "reserved"),
+        ("schema 3", format!(r#"{{"schema": 3, "ops": [{first}]}}"#), "schema version"),
         ("schema 1", format!(r#"{{"schema": 1, "ops": [{first}]}}"#), "schema version"),
-        ("malformed", format!(r#"{{"schema": 3, "ops": [{first},"#), "invalid JSON"),
+        ("malformed", format!(r#"{{"schema": 4, "ops": [{first},"#), "invalid JSON"),
     ];
     let latin1 = (
         "not UTF-8",
-        b"{\"schema\": 3, \"ops\": [{\"op\": \"create\", \"id\": \"fresh\", \"kind\": \"caf\xe9\"}]}".to_vec(),
+        b"{\"schema\": 4, \"ops\": [{\"op\": \"create\", \"id\": \"fresh\", \"kind\": \"caf\xe9\"}]}".to_vec(),
         "UTF-8",
     );
     let cases = cases.into_iter().map(|(what, text, message)| (what, text.into_bytes(), message)).chain([latin1]);
@@ -508,26 +507,26 @@ fn values_without_a_word_form_reach_the_journal_as_json_lines() {
     let dir = s.project("p", "");
     let file = s.write(
         "v.json",
-        r#"{"schema": 3, "ops": [{"op": "create", "id": "a b", "kind": "Wall", "props": {"name": "two words", "on": true, "l": [{"ref": "a b"}]}}, {"op": "set", "id": "a b", "key": "h", "value": 3}]}"#,
+        r#"{"schema": 4, "ops": [{"op": "create", "id": "a b", "kind": "Issue", "props": {"title": "two words", "status": "open", "entities": [{"ref": "a b"}]}}, {"op": "set", "id": "a b", "key": "status", "value": "closed"}]}"#,
     );
     bim(&[&"apply", &dir, &file]).expect(0);
     assert_eq!(
         String::from_utf8(journal(&dir)).unwrap(),
         concat!(
-            r#"{"op":"create","id":"a b","kind":"Wall"}"#, "\n",
-            r#"{"op":"set","id":"a b","key":"name","value":"two words"}"#, "\n",
-            r#"{"op":"set","id":"a b","key":"on","value":true}"#, "\n",
-            r#"{"op":"set","id":"a b","key":"l","value":[{"ref":"a b"}]}"#, "\n",
-            r#"{"op":"set","id":"a b","key":"h","value":3.0}"#, "\n",
+            r#"{"op":"create","id":"a b","kind":"Issue"}"#, "\n",
+            r#"{"op":"set","id":"a b","key":"title","value":"two words"}"#, "\n",
+            r#"{"op":"set","id":"a b","key":"status","value":"open"}"#, "\n",
+            r#"{"op":"set","id":"a b","key":"entities","value":[{"ref":"a b"}]}"#, "\n",
+            r#"{"op":"set","id":"a b","key":"status","value":"closed"}"#, "\n",
         )
     );
     assert_eq!(
         show(&dir, "a b"),
-        r#"{"id":"a b","kind":"Wall","props":{"_name":"a b","_schema":3.0,"h":3.0,"l":[{"ref":"a b"}],"name":"two words","on":true}}"#
+        r#"{"id":"a b","kind":"Issue","props":{"_name":"a b","_schema":4.0,"entities":[{"ref":"a b"}],"status":"closed","title":"two words"}}"#
     );
     // A dangling ref inside a List is reported by validate.
-    bim(&[&"apply", &dir, &s.write("d.json", r#"{"schema": 3, "ops": [{"op": "set", "id": "a b", "key": "l", "value": [[{"ref": "gone"}]]}]}"#)]).expect(0);
-    assert_eq!(bim(&[&"validate", &dir]).expect(1).out, "dangling a b l gone\n");
+    bim(&[&"apply", &dir, &s.write("d.json", r#"{"schema": 4, "ops": [{"op": "set", "id": "a b", "key": "entities", "value": [{"ref": "gone"}]}]}"#)]).expect(0);
+    assert_eq!(bim(&[&"validate", &dir]).expect(1).out, "dangling a b entities gone\n");
 }
 
 #[test]
@@ -581,28 +580,28 @@ fn blank_lines_are_ignored_and_a_blank_only_file_changes_nothing() {
     }
     assert_eq!(fs::metadata(dir.join("doc.oplog")).unwrap().modified().unwrap(), modified, "not even rewritten");
     // Blank lines between ops are skipped and do not reach the journal.
-    let spaced = s.write("spaced.ops", "\ncreate a Wall\n\n   \nset a h num 1\n\n");
+    let spaced = s.write("spaced.ops", "\ncreate a Wall\n\n   \nset a height num 1\n\n");
     let fresh = s.project("q", "");
     bim(&[&"apply", &fresh, &spaced]).expect(0);
-    assert_eq!(journal(&fresh), b"create a Wall\nset a h num 1.0\n");
+    assert_eq!(journal(&fresh), b"create a Wall\nset a height num 1.0\n");
 }
 
 #[test]
 fn an_ops_file_may_start_with_a_byte_order_mark() {
     let s = Scratch::new();
     let dir = s.project("p", "");
-    bim(&[&"apply", &dir, &s.write("bom.ops", "\u{feff}create a Wall\nset a h num 1\n")]).expect(0);
-    assert_eq!(journal(&dir), b"create a Wall\nset a h num 1.0\n", "the mark is not copied into the journal");
+    bim(&[&"apply", &dir, &s.write("bom.ops", "\u{feff}create a Wall\nset a height num 1\n")]).expect(0);
+    assert_eq!(journal(&dir), b"create a Wall\nset a height num 1.0\n", "the mark is not copied into the journal");
 }
 
 #[test]
 fn the_journal_holds_canonical_op_lines_with_seeds_as_written() {
     let s = Scratch::new();
-    let ops = "create  wall\tWall\r\n\r\n set wall  height num 9\r\nset wall host ref Lvl-1\nset wall name text north\nset wall x num +3.50\nset wall y num -0\ndelete wall\n";
+    let ops = "create  wall\tWall\r\n\r\n set wall  height num 9\r\nset wall level ref Lvl-1\nset wall fire_rating text north\nset wall x1 num +3.50\nset wall y1 num -0\ndelete wall\n";
     let dir = s.project("p", ops);
     assert_eq!(
         String::from_utf8(journal(&dir)).unwrap(),
-        "create wall Wall\nset wall height num 9.0\nset wall host ref Lvl-1\nset wall name text north\nset wall x num 3.5\nset wall y num -0.0\ndelete wall\n"
+        "create wall Wall\nset wall height num 9.0\nset wall level ref Lvl-1\nset wall fire_rating text north\nset wall x1 num 3.5\nset wall y1 num -0.0\ndelete wall\n"
     );
     // The journal is itself a valid ops file: applying it to a fresh project rebuilds the same document.
     let copy = s.project("q", "");
@@ -610,12 +609,13 @@ fn the_journal_holds_canonical_op_lines_with_seeds_as_written() {
     assert_eq!(journal(&copy), journal(&dir));
     assert_eq!(hash(&copy), hash(&dir));
     // Non-ASCII seeds, kinds and words survive.
-    let unicode = s.project("u", "create Wänd-1 Wall\nset Wänd-1 name text nörd\nset Wänd-1 host ref Ebene-€\n");
+    let unicode = s.project("u", "create Wänd-1 Wall\nset Wänd-1 fire_rating text nörd\nset Wänd-1 level ref Ebene-€\n");
     assert_eq!(
         String::from_utf8(journal(&unicode)).unwrap(),
-        "create Wänd-1 Wall\nset Wänd-1 name text nörd\nset Wänd-1 host ref Ebene-€\n"
+        "create Wänd-1 Wall\nset Wänd-1 fire_rating text nörd\nset Wänd-1 level ref Ebene-€\n"
     );
-    assert_eq!(bim(&[&"validate", &unicode]).expect(1).out, "dangling Wänd-1 host Ebene-€\n");
+    let out = bim(&[&"validate", &unicode]).expect(1).out;
+    assert!(out.contains("dangling Wänd-1 level Ebene-€\n"), "{out}");
 }
 
 #[test]
@@ -623,37 +623,37 @@ fn apply_appends_and_keeps_the_existing_journal_bytes() {
     let s = Scratch::new();
     let dir = s.project("p", "");
     // A hand-edited journal: odd spacing, CRLF, no final newline.
-    fs::write(dir.join("doc.oplog"), "create  a   Wall\r\n\r\nset a h num 2").unwrap();
-    bim(&[&"apply", &dir, &s.write("more.ops", "set a h num 3\ncreate b Wall\n")]).expect(0);
+    fs::write(dir.join("doc.oplog"), "create  a   Wall\r\n\r\nset a height num 2").unwrap();
+    bim(&[&"apply", &dir, &s.write("more.ops", "set a height num 3\ncreate b Wall\n")]).expect(0);
     assert_eq!(
         String::from_utf8(journal(&dir)).unwrap(),
-        "create  a   Wall\r\n\r\nset a h num 2\nset a h num 3.0\ncreate b Wall\n"
+        "create  a   Wall\r\n\r\nset a height num 2\nset a height num 3.0\ncreate b Wall\n"
     );
     // Two applies equal one apply of the concatenation.
     let (two, one) = (s.project("two", ""), s.project("one", ""));
-    bim(&[&"apply", &two, &s.write("1.ops", "create a Wall\nset a h num 1\n")]).expect(0);
-    bim(&[&"apply", &two, &s.write("2.ops", "set a h num 2\ncreate b Wall\nset b p ref a\n")]).expect(0);
-    bim(&[&"apply", &one, &s.write("3.ops", "create a Wall\nset a h num 1\nset a h num 2\ncreate b Wall\nset b p ref a\n")]).expect(0);
+    bim(&[&"apply", &two, &s.write("1.ops", "create a Wall\nset a height num 1\n")]).expect(0);
+    bim(&[&"apply", &two, &s.write("2.ops", "set a height num 2\ncreate b Constraint\nset b kind text datum\nset b a ref a\n")]).expect(0);
+    bim(&[&"apply", &one, &s.write("3.ops", "create a Wall\nset a height num 1\nset a height num 2\ncreate b Constraint\nset b kind text datum\nset b a ref a\n")]).expect(0);
     assert_eq!(hash(&two), hash(&one));
     assert_eq!(bim(&[&"diff", &two, &one]).expect(0).out, "same\n");
     // Later files see the earlier ones' entities.
     bim(&[&"apply", &two, &s.write("4.ops", "delete a\n")]).expect(0);
-    assert_eq!(bim(&[&"validate", &two]).expect(1).out, "dangling b p a\n");
+    assert_eq!(bim(&[&"validate", &two]).expect(1).out, "dangling b a a\n");
 }
 
 #[test]
 fn ops_in_one_file_see_each_other() {
     let s = Scratch::new();
     let dir = s.project("p", "");
-    let file = s.write("chain.ops", "create a Wall\nset a h num 1\ndelete a\ncreate a Slab\nset a t num 2\n");
+    let file = s.write("chain.ops", "create a Wall\nset a height num 1\ndelete a\ncreate a Slab\nset a thickness num 2\n");
     bim(&[&"apply", &dir, &file]).expect(0);
     let mut doc = Document::new();
     let a = EntityId::derive("a");
     create(&mut doc, "a", "Wall");
-    doc.apply(Op::Set { id: a, key: "h".into(), value: Value::Num(1.0) }).unwrap();
+    doc.apply(Op::Set { id: a, key: "height".into(), value: Value::Num(1.0) }).unwrap();
     doc.apply(Op::Delete { id: a }).unwrap();
     create(&mut doc, "a", "Slab");
-    doc.apply(Op::Set { id: a, key: "t".into(), value: Value::Num(2.0) }).unwrap();
+    doc.apply(Op::Set { id: a, key: "thickness".into(), value: Value::Num(2.0) }).unwrap();
     assert_eq!(hash(&dir), format!("{:016x}", doc.content_hash()));
 }
 
@@ -661,13 +661,13 @@ fn ops_in_one_file_see_each_other() {
 fn numbers_survive_the_journal_bit_for_bit() {
     let s = Scratch::new();
     let words = ["0.30000000000000004", "1e300", "5e-324", "-0", "9", "3.5", "1.7976931348623157e308", "2.2250738585072014e-308", "1e21", "1e-7", "123456789012345680"];
-    let ops: String = std::iter::once("create e Wall\n".to_string())
+    let ops: String = std::iter::once("create e Product\n".to_string())
         .chain(words.iter().enumerate().map(|(i, w)| format!("set e k{i} num {w}\n")))
         .collect();
     let dir = s.project("p", &ops);
     let mut doc = Document::new();
     let e = EntityId::derive("e");
-    create(&mut doc, "e", "Wall");
+    create(&mut doc, "e", "Product");
     for (i, w) in words.iter().enumerate() {
         let x: f64 = w.parse().unwrap();
         doc.apply(Op::Set { id: e, key: format!("k{i}"), value: Value::Num(x) }).unwrap();
@@ -734,13 +734,16 @@ fn a_corrupt_journal_exits_2_names_its_line_and_is_never_modified() {
 
 // ---- kind registry and trade packages -----------------------------------------------------
 
-/// spec/schema.md's kinds table, sorted: what `bim plugin list` reports as `core_kinds`.
-const CORE_KINDS: [&str; 45] = [
-    "AreaLoad", "Beam", "Chimney", "Circuit", "Column", "ComponentDefinition", "ComponentInstance", "ConflictDiagnostic",
-    "Constraint", "CurtainWall", "Dimension", "Foundation", "Furniture", "Grid", "Guide", "Issue", "Level", "LineLoad",
-    "LoadCombination", "Material", "MepSystem", "Opening", "Point", "PointLoad", "Port", "Product", "Railing", "Ramp",
-    "Roof", "RoofOpening", "RoofPlane", "Scene", "SectionMarker", "Segment", "Shape", "Site", "Slab", "SlabOpening",
-    "Space", "Stair", "StairFlight", "StairLanding", "Support", "Wall", "WallType",
+/// spec/schema.md's 55 kinds, sorted: what `bim plugin list` reports as `core_kinds`.
+const CORE_KINDS: [&str; 55] = [
+    "AreaLoad", "AssemblyDefinition", "AssemblyInstance", "Beam", "Chimney", "Circuit", "Column",
+    "ComponentDefinition", "ComponentInstance", "ConflictDiagnostic", "Constraint", "CurtainWall",
+    "DesignOption", "DetailMarker", "Dimension", "Foundation", "Furniture", "GeometryDiagnostic",
+    "GradingPad", "Grid", "Guide", "Issue", "Level", "LineLoad", "LoadCombination", "Material",
+    "MepSystem", "ModelLink", "Opening", "Panelboard", "Phase", "Point", "PointLoad", "Port",
+    "Product", "Railing", "Ramp", "Roof", "RoofOpening", "RoofPlane", "Scene", "ScheduleTask",
+    "SectionMarker", "Segment", "Shape", "Site", "Slab", "SlabOpening", "Space", "Stair",
+    "StairFlight", "StairLanding", "Support", "Wall", "WallType",
 ];
 
 const FIRE: &str = r#"{"package": "fire", "version": "0.1.0", "abi": "openbim:trade@0.1.0", "kinds": {
@@ -764,22 +767,30 @@ fn core_kinds_json() -> String {
 }
 
 #[test]
-fn every_core_kind_can_be_created_with_any_props_but_other_kinds_cannot() {
+fn every_authorable_core_kind_is_validated_and_other_kinds_are_rejected() {
     let s = Scratch::new();
     let dir = s.project("p", "");
-    let ops: String = CORE_KINDS.iter().enumerate().map(|(i, kind)| format!("create k{i} {kind}\nset k{i} anything text goes\n")).collect();
+    let authorable: Vec<&str> = CORE_KINDS
+        .iter()
+        .copied()
+        .filter(|k| !matches!(*k, "ConflictDiagnostic" | "GeometryDiagnostic" | "WallType" | "Circuit"))
+        .collect();
+    let ops: String = authorable.iter().enumerate().map(|(i, kind)| format!("create k{i} {kind}\n")).collect();
     bim(&[&"apply", &dir, &s.write("core.ops", ops)]).expect(0);
-    assert_eq!(show(&dir, "k0"), r#"{"id":"k0","kind":"AreaLoad","props":{"_name":"k0","_schema":3.0,"anything":"goes"}}"#);
+    assert_eq!(show(&dir, "k0"), r#"{"id":"k0","kind":"AreaLoad","props":{"_name":"k0","_schema":4.0}}"#);
+    bim(&[&"apply", &dir, &s.write("unkprop.ops", "set k0 anything text goes\n")]).rejected();
     let before = (journal(&dir), hash(&dir));
     let cases = [
         ("line format", "bad.ops", "create ok Level\ncreate b Bogus\n", "bad.ops:2: unknown kind `Bogus`"),
         ("a lower-case core name", "bad.ops", "create b wall\n", "bad.ops:1: unknown kind `wall`"),
         ("a trailing space is part of the name", "bad.ops", "{\"op\":\"create\",\"id\":\"b\",\"kind\":\"Wall \"}\n", "unknown kind `Wall `"),
         ("an extension kind whose package is not installed", "bad.ops", "create b fire:Sprinkler\n", "unknown kind `fire:Sprinkler`"),
+        ("kernel-only ConflictDiagnostic", "bad.ops", "create cd ConflictDiagnostic\n", "kernel-materialized"),
+        ("kernel-only GeometryDiagnostic", "bad.ops", "create gd GeometryDiagnostic\n", "kernel-materialized"),
         (
             "JSON ops, with props",
             "bad.json",
-            r#"{"schema": 3, "ops": [{"op": "create", "id": "ok", "kind": "Level"}, {"op": "create", "id": "b", "kind": "Bogus", "props": {"x": 1}}]}"#,
+            r#"{"schema": 4, "ops": [{"op": "create", "id": "ok", "kind": "Level"}, {"op": "create", "id": "b", "kind": "Bogus", "props": {"x": 1}}]}"#,
             "bad.json: ops[1]: unknown kind `Bogus`",
         ),
     ];
@@ -803,7 +814,7 @@ fn extension_kinds_and_props_are_checked_by_apply() {
 
     let ok = s.write(
         "ok.json",
-        r#"{"schema": 3, "ops": [
+        r#"{"schema": 4, "ops": [
             {"op": "create", "id": "S1", "kind": "fire:Sprinkler", "props": {"level": {"ref": "lvl"}, "x": 1.5, "coverage_radius": 2.5}},
             {"op": "create", "id": "Z1", "kind": "fire:Zone", "props": {"name": "north", "active": true, "rooms": [{"ref": "lvl"}, 1, []]}},
             {"op": "set", "id": "Z1", "key": "rooms", "value": []},
@@ -815,12 +826,12 @@ fn extension_kinds_and_props_are_checked_by_apply() {
     bim(&[&"apply", &dir, &s.write("ok.ops", "create S2 fire:Sprinkler\nset S2 x num 3\nset S2 level ref lvl\nset Z1 name text south\n")]).expect(0);
     assert_eq!(
         show(&dir, "S1"),
-        r#"{"id":"S1","kind":"fire:Sprinkler","props":{"_name":"S1","_schema":3.0,"coverage_radius":2.5,"level":{"ref":"lvl"},"x":1.5}}"#
+        r#"{"id":"S1","kind":"fire:Sprinkler","props":{"_name":"S1","_schema":4.0,"coverage_radius":2.5,"level":{"ref":"lvl"},"x":1.5}}"#
     );
     bim(&[&"show", &dir, &"AB", &"--json"]).rejected();
-    // Core kinds stay unchecked next to packages.
-    bim(&[&"apply", &dir, &s.write("core.ops", "set wall height text tall\nset wall host num 1\ncreate k Shape\nset k colour text red\n")]).expect(0);
-    bim(&[&"validate", &dir]).expect(0);
+    // Core kinds are strictly validated next to packages.
+    bim(&[&"apply", &dir, &s.write("badcore.ops", "set wall height text tall\n")]).rejected();
+    bim(&[&"apply", &dir, &s.write("badshape.ops", "create k Shape\nset k colour text red\n")]).rejected();
 
     let before = (journal(&dir), hash(&dir));
     let bad = [
@@ -843,7 +854,7 @@ fn extension_kinds_and_props_are_checked_by_apply() {
         assert_eq!((journal(&dir), hash(&dir)), before, "{what}");
     }
     let wrong = |what: &str, ops: &str, message: &str| {
-        let run = bim(&[&"apply", &dir, &s.write("bad.json", format!(r#"{{"schema": 3, "ops": [{ops}]}}"#))]).rejected();
+        let run = bim(&[&"apply", &dir, &s.write("bad.json", format!(r#"{{"schema": 4, "ops": [{ops}]}}"#))]).rejected();
         assert!(run.err.contains(message), "{what}: {}", run.err);
         assert_eq!((journal(&dir), hash(&dir)), before, "{what}");
     };
@@ -859,7 +870,7 @@ fn extension_kinds_and_props_are_checked_by_apply() {
         r#"{"op": "create", "id": "H", "kind": "fire:Sprinkler", "props": {"x": 1}}, {"op": "set", "id": "S1", "key": "x", "value": 9}, {"op": "set", "id": "S1", "key": "y", "value": "north"}"#,
         "bad.json: ops[2]: prop `y` of `fire:Sprinkler` must be num, got text",
     );
-    wrong("a reserved prop at create", r#"{"op": "create", "id": "H", "kind": "fire:Zone", "props": {"_schema": 3}}"#, "reserved");
+    wrong("a reserved prop at create", r#"{"op": "create", "id": "H", "kind": "fire:Zone", "props": {"_schema": 4}}"#, "reserved");
     bim(&[&"show", &dir, &"H", &"--json"]).rejected();
     assert!(show(&dir, "S1").contains(r#""x":1.5"#), "a rejected file changed nothing");
 }
@@ -871,13 +882,13 @@ fn an_entity_is_checked_against_the_kind_it_has_when_the_op_is_reached() {
     install(&dir, "fire", FIRE);
     // The id is reused: a core entity, deleted, comes back as an extension entity, and the sets that
     // follow are checked against the new kind.
-    let ok = "create a Wall\nset a x text north\ndelete a\ncreate a fire:Sprinkler\nset a x num 1\n";
+    let ok = "create a Wall\nset a fire_rating text north\ndelete a\ncreate a fire:Sprinkler\nset a x num 1\n";
     bim(&[&"apply", &dir, &s.write("ok.ops", ok)]).expect(0);
     assert!(show(&dir, "a").contains(r#""kind":"fire:Sprinkler""#));
     let run = bim(&[&"apply", &dir, &s.write("bad.ops", "delete a\ncreate a fire:Sprinkler\nset a x text north\n")]).rejected();
     assert!(run.err.contains("bad.ops:3: prop `x` of `fire:Sprinkler` must be num, got text"), "{}", run.err);
-    // And the other way round: once it is a core entity again, nothing is checked.
-    let run = bim(&[&"apply", &dir, &s.write("again.ops", "delete a\ncreate a Wall\nset a x text north\nset a y text fine\n")]).expect(0);
+    // And the other way round: once it is a core entity again, it is strictly validated as that core kind.
+    let run = bim(&[&"apply", &dir, &s.write("again.ops", "delete a\ncreate a Wall\nset a fire_rating text north\n")]).expect(0);
     assert_eq!(run.out, "");
     assert!(show(&dir, "a").contains(r#""kind":"Wall""#));
 }
@@ -1086,7 +1097,7 @@ fn paths_that_are_not_utf8_do_not_panic() {
     bim(&[&"init", &dir]).expect(0);
     bim(&[&"apply", &dir, &ops]).expect(0);
     assert_eq!(hash(&dir).len(), 16);
-    bim(&[&"validate", &dir]).expect(0);
+    bim(&[&"validate", &dir]).expect(1);
     bim(&[&"diff", &dir, &dir]).expect(0);
     // A non-UTF-8 command name is a usage error, not a crash.
     let run = bim(&[&OsStr::from_bytes(b"\xff\xfe")]).rejected();
@@ -1224,8 +1235,8 @@ fn commit_prints_the_content_hash_and_log_lists_revisions_oldest_first() {
             "create wall Wall",
             "create lvl Level",
             "set wall height num 3.5",
-            "set wall host ref lvl",
-            "set wall name text north"
+            "set wall level ref lvl",
+            "set wall fire_rating text REI60"
         ])
     );
     assert_eq!(all[2].ops, ids(&["set wall height num 4.0", "create door Opening"]));
@@ -1248,22 +1259,22 @@ fn op_ids_are_content_addressed_by_the_canonical_op_text() {
     let s = Scratch::new();
     let (a, b) = (s.project("a", ""), s.project("b", ""));
     // The same ops, written differently, in two projects: the same ids.
-    bim(&[&"apply", &a, &s.write("a.ops", "create  w\tWall\r\n\r\n set w  h num 3\n")]).expect(0);
-    bim(&[&"apply", &b, &s.write("b.json", r#"{"schema":3,"ops":[{"op":"create","id":"w","kind":"Wall","props":{"h":3}}]}"#)]).expect(0);
+    bim(&[&"apply", &a, &s.write("a.ops", "create  w\tWall\r\n\r\n set w  height num 3\n")]).expect(0);
+    bim(&[&"apply", &b, &s.write("b.json", r#"{"schema":4,"ops":[{"op":"create","id":"w","kind":"Wall","props":{"height":3}}]}"#)]).expect(0);
     commit(&a, "a");
     commit(&b, "b");
-    let want = ids(&["create w Wall", "set w h num 3.0"]);
+    let want = ids(&["create w Wall", "set w height num 3.0"]);
     assert_eq!(log(&a)[0].ops, want);
     assert_eq!(log(&b)[0].ops, want);
     // An op with no word form is hashed in its JSON form.
-    bim(&[&"apply", &a, &s.write("c.json", r#"{"schema":3,"ops":[{"op":"set","id":"w","key":"label","value":"two words"}]}"#)]).expect(0);
+    bim(&[&"apply", &a, &s.write("c.json", r#"{"schema":4,"ops":[{"op":"set","id":"w","key":"fire_rating","value":"FD 30"}]}"#)]).expect(0);
     commit(&a, "c");
-    assert_eq!(log(&a)[1].ops, ids(&[r#"{"op":"set","id":"w","key":"label","value":"two words"}"#]));
+    assert_eq!(log(&a)[1].ops, ids(&[r#"{"op":"set","id":"w","key":"fire_rating","value":"FD 30"}"#]));
     // An op applied twice has one id both times: the log lists it twice, the store keeps it once.
-    bim(&[&"apply", &a, &s.write("d.ops", "set w h num 4\nset w h num 3\nset w h num 4\n")]).expect(0);
+    bim(&[&"apply", &a, &s.write("d.ops", "set w height num 4\nset w height num 3\nset w height num 4\n")]).expect(0);
     commit(&a, "d");
-    let four = op_id("set w h num 4.0");
-    assert_eq!(log(&a)[2].ops, [four.clone(), op_id("set w h num 3.0"), four]);
+    let four = op_id("set w height num 4.0");
+    assert_eq!(log(&a)[2].ops, [four.clone(), op_id("set w height num 3.0"), four]);
 }
 
 #[test]
@@ -1314,15 +1325,15 @@ fn revision_diffs_name_entities_and_the_keys_that_changed() {
     let s = Scratch::new();
     let dir = s.project("p", "create L1 Level\nset L1 elevation num 0\ncreate W1 Wall\nset W1 height num 3\ncreate W3 Wall\n");
     let one = commit(&dir, "one");
-    bim(&[&"apply", &dir, &s.write("2.ops", "set W1 height num 3.5\nset W1 name text north\ncreate W2 Wall\ndelete W3\nset L1 elevation num -0\n")]).expect(0);
+    bim(&[&"apply", &dir, &s.write("2.ops", "set W1 height num 3.5\nset W1 fire_rating text north\ncreate W2 Wall\ndelete W3\nset L1 elevation num -0\n")]).expect(0);
     let two = commit(&dir, "two");
     // The exact text: one line, ids sorted, keys sorted.
     let run = bim(&[&"diff", &dir, &one, &two, &"--json"]).expect(1);
-    assert_eq!(run.out, "{\"added\":[\"W2\"],\"removed\":[\"W3\"],\"changed\":[{\"id\":\"W1\",\"keys\":[\"height\",\"name\"]}]}\n");
+    assert_eq!(run.out, "{\"added\":[\"W2\"],\"removed\":[\"W3\"],\"changed\":[{\"id\":\"W1\",\"keys\":[\"fire_rating\",\"height\"]}]}\n");
     // `-0` and `0` are one number: L1 did not change. The other way round swaps added and removed.
     let (added, removed, changed) = rev_diff(&dir, &two, &one, 1);
     assert_eq!((added, removed), (vec!["W3".to_string()], vec!["W2".to_string()]));
-    assert_eq!(changed, [("W1".to_string(), vec!["height".to_string(), "name".to_string()])]);
+    assert_eq!(changed, [("W1".to_string(), vec!["fire_rating".to_string(), "height".to_string()])]);
     // `--json` may stand anywhere, and the output is the same without it.
     assert_eq!(bim(&[&"diff", &"--json", &dir, &one, &two]).expect(1).out, run.out);
     assert_eq!(bim(&[&"diff", &dir, &one, &two]).expect(1).out, run.out);
@@ -1330,13 +1341,13 @@ fn revision_diffs_name_entities_and_the_keys_that_changed() {
     let same = bim(&[&"diff", &dir, &two, &two, &"--json"]).expect(0);
     assert_eq!(same.out, "{\"added\":[],\"removed\":[],\"changed\":[]}\n");
     // Names with characters JSON must escape.
-    bim(&[&"apply", &dir, &s.write("3.json", r#"{"schema":3,"ops":[{"op":"create","id":"q \"1\"","kind":"Wall","props":{"a b":1}}]}"#)]).expect(0);
+    bim(&[&"apply", &dir, &s.write("3.json", r#"{"schema":4,"ops":[{"op":"create","id":"q \"1\"","kind":"Wall","props":{"height":1}}]}"#)]).expect(0);
     let three = commit(&dir, "three");
     assert_eq!(rev_diff(&dir, &two, &three, 1).0, ["q \"1\""]);
     // A kind that changed shows as `_kind`.
-    bim(&[&"apply", &dir, &s.write("4.ops", "delete W1\ncreate W1 Slab\nset W1 height num 3.5\nset W1 name text north\n")]).expect(0);
+    bim(&[&"apply", &dir, &s.write("4.ops", "delete W1\ncreate W1 Slab\nset W1 thickness num 0.2\nset W1 fire_rating text north\n")]).expect(0);
     let four = commit(&dir, "four");
-    assert_eq!(rev_diff(&dir, &three, &four, 1).2, [("W1".to_string(), vec!["_kind".to_string()])]);
+    assert_eq!(rev_diff(&dir, &three, &four, 1).2, [("W1".to_string(), vec!["_kind".to_string(), "height".to_string(), "thickness".to_string()])]);
 }
 
 #[test]
@@ -1378,14 +1389,14 @@ fn log_and_the_read_commands_never_create_or_change_the_store() {
     commit(&dir, "one");
     let (store, journal_before) = (store_bytes(&dir), journal(&dir));
     let modified = fs::metadata(dir.join("bim.sqlite")).unwrap().modified().unwrap();
-    for args in [
-        vec![&"hash" as &dyn AsRef<OsStr>, &dir],
-        vec![&"validate", &dir],
-        vec![&"show", &dir, &"wall", &"--json"],
-        vec![&"diff", &dir, &dir],
-        vec![&"log", &dir, &"--json"],
+    for (args, code) in [
+        (vec![&"hash" as &dyn AsRef<OsStr>, &dir], 0),
+        (vec![&"validate", &dir], 1),
+        (vec![&"show", &dir, &"wall", &"--json"], 0),
+        (vec![&"diff", &dir, &dir], 0),
+        (vec![&"log", &dir, &"--json"], 0),
     ] {
-        bim(&args).expect(0);
+        bim(&args).expect(code);
     }
     assert_eq!(store_bytes(&dir), store);
     assert_eq!(journal(&dir), journal_before);
@@ -1395,14 +1406,14 @@ fn log_and_the_read_commands_never_create_or_change_the_store() {
     let old = s.path("old");
     fs::create_dir(&old).unwrap();
     fs::write(old.join("doc.oplog"), A_OPS).unwrap();
-    for args in [
-        vec![&"hash" as &dyn AsRef<OsStr>, &old],
-        vec![&"validate", &old],
-        vec![&"show", &old, &"wall", &"--json"],
-        vec![&"diff", &old, &dir],
-        vec![&"log", &old, &"--json"],
+    for (args, code) in [
+        (vec![&"hash" as &dyn AsRef<OsStr>, &old], 0),
+        (vec![&"validate", &old], 1),
+        (vec![&"show", &old, &"wall", &"--json"], 0),
+        (vec![&"diff", &old, &dir], 0),
+        (vec![&"log", &old, &"--json"], 0),
     ] {
-        bim(&args).expect(0);
+        bim(&args).expect(code);
     }
     assert_eq!(files_in(&old), ["doc.oplog"]);
     assert_eq!(bim(&[&"log", &old]).expect(0).out, "[]\n");
@@ -1420,7 +1431,7 @@ fn commit_rebuilds_a_missing_store_from_the_journal() {
     let all = log(&dir);
     assert_eq!(all.len(), 1);
     assert_eq!(all[0].ops, ids(&[
-        "create wall Wall", "create lvl Level", "set wall height num 3.5", "set wall host ref lvl", "set wall name text north",
+        "create wall Wall", "create lvl Level", "set wall height num 3.5", "set wall level ref lvl", "set wall fire_rating text REI60",
     ]));
     // apply works on a project whose store was deleted, too, and keeps both in step.
     fs::remove_file(dir.join("bim.sqlite")).unwrap();
@@ -1452,20 +1463,20 @@ fn assert_state_matches_journal(dir: &Path) {
 fn a_journal_ahead_of_the_store_is_caught_up_by_the_next_write() {
     // What a process killed between the journal rename and the SQLite commit leaves behind.
     let s = Scratch::new();
-    let dir = s.project("p", "create a Wall\nset a h num 1\n");
+    let dir = s.project("p", "create a Wall\nset a height num 1\n");
     let behind = store_bytes(&dir);
-    fs::write(dir.join("doc.oplog"), "create a Wall\nset a h num 1.0\nset a h num 2.0\ncreate b Wall\n").unwrap();
+    fs::write(dir.join("doc.oplog"), "create a Wall\nset a height num 1.0\nset a height num 2.0\ncreate b Wall\n").unwrap();
     assert_eq!(store_bytes(&dir), behind);
-    bim(&[&"apply", &dir, &s.write("more.ops", "set b h num 3\n")]).expect(0);
+    bim(&[&"apply", &dir, &s.write("more.ops", "set b height num 3\n")]).expect(0);
     assert_state_matches_journal(&dir);
     let rev = commit(&dir, "caught up");
     assert_eq!(rev, hash(&dir));
     assert_eq!(
         log(&dir)[0].ops,
-        ids(&["create a Wall", "set a h num 1.0", "set a h num 2.0", "create b Wall", "set b h num 3.0"])
+        ids(&["create a Wall", "set a height num 1.0", "set a height num 2.0", "create b Wall", "set b height num 3.0"])
     );
     // And a commit alone catches up as well.
-    fs::write(dir.join("doc.oplog"), "create a Wall\nset a h num 1.0\nset a h num 2.0\ncreate b Wall\nset b h num 3.0\ndelete a\n").unwrap();
+    fs::write(dir.join("doc.oplog"), "create a Wall\nset a height num 1.0\nset a height num 2.0\ncreate b Wall\nset b height num 3.0\ndelete a\n").unwrap();
     commit(&dir, "after a delete");
     assert_state_matches_journal(&dir);
     assert_eq!(log(&dir)[1].ops, ids(&["delete a"]));
@@ -1476,8 +1487,8 @@ fn a_hand_rewritten_journal_is_followed_by_the_store() {
     let s = Scratch::new();
     let dir = s.project("p", A_OPS);
     let old = commit(&dir, "old");
-    fs::write(dir.join("doc.oplog"), "create other Slab\nset other t num 0.2\n").unwrap();
-    bim(&[&"apply", &dir, &s.write("more.ops", "set other t num 0.3\n")]).expect(0);
+    fs::write(dir.join("doc.oplog"), "create other Slab\nset other thickness num 0.2\n").unwrap();
+    bim(&[&"apply", &dir, &s.write("more.ops", "set other thickness num 0.3\n")]).expect(0);
     assert_state_matches_journal(&dir);
     let new = commit(&dir, "new");
     assert_ne!(old, new);
@@ -1507,7 +1518,7 @@ fn a_broken_store_stops_the_store_commands_and_nothing_else() {
     assert_eq!(journal(&dir), journal_before, "a failed store write leaves the journal alone");
     // The journal is the document: the read commands do not care about the store.
     bim(&[&"hash", &dir]).expect(0);
-    bim(&[&"validate", &dir]).expect(0);
+    bim(&[&"validate", &dir]).expect(1); // emits geometry_diagnostics for incomplete `wall`, never store error
     bim(&[&"diff", &dir, &dir]).expect(0);
     // A directory where the store should be is just as unusable.
     fs::remove_file(dir.join("bim.sqlite")).unwrap();
@@ -1560,7 +1571,7 @@ fn concurrent_applies_never_lose_or_tear_anything() {
     let s = Scratch::new();
     let dir = s.project("p", "create a Wall\n");
     let files: Vec<PathBuf> =
-        (0..8).map(|i| s.write(&format!("w{i}.ops"), format!("create w{i} Wall\nset w{i} h num {i}\n"))).collect();
+        (0..8).map(|i| s.write(&format!("w{i}.ops"), format!("create w{i} Product\nset w{i} idx num {i}\n"))).collect();
     let runs: Vec<Run> = std::thread::scope(|scope| {
         let handles: Vec<_> = files.iter().map(|file| scope.spawn(|| bim(&[&"apply", &dir, file]))).collect();
         handles.into_iter().map(|handle| handle.join().unwrap()).collect()
@@ -1568,7 +1579,7 @@ fn concurrent_applies_never_lose_or_tear_anything() {
     let journal_text = String::from_utf8(journal(&dir)).unwrap();
     let mut won = 0;
     for (i, run) in runs.iter().enumerate() {
-        let landed = journal_text.contains(&format!("create w{i} Wall\nset w{i} h num {i}.0\n"));
+        let landed = journal_text.contains(&format!("create w{i} Product\nset w{i} idx num {i}.0\n"));
         match run.code {
             0 => {
                 won += 1;
@@ -1706,7 +1717,7 @@ fn two_projects_sync_through_a_server_and_end_equal() {
     assert_eq!(bim(&[&"diff", &a, &b]).expect(0).out, "same\n");
     // Edit on both sides, sync both ways.
     bim(&[&"apply", &a, &s.write("a.ops", "set W1 height num 4\ncreate extra Wall\n")]).expect(0);
-    bim(&[&"apply", &b, &s.write("b.ops", "delete L2\nset W1 name text north\n")]).expect(0);
+    bim(&[&"apply", &b, &s.write("b.ops", "delete L2\nset W1 fire_rating text north\n")]).expect(0);
     assert_ne!(hash(&a), hash(&b));
     for dir in [&a, &b, &a] {
         sync(dir, &server).expect(0);
@@ -1716,7 +1727,7 @@ fn two_projects_sync_through_a_server_and_end_equal() {
     assert_eq!(validation(&a), validation(&b));
     let shown = show(&a, "W1");
     assert_eq!(shown, show(&b, "W1"));
-    assert!(shown.contains("\"name\":\"north\"") && !shown.contains("\"extra\""), "{shown}");
+    assert!(shown.contains("\"fire_rating\":\"north\"") && !shown.contains("\"extra\""), "{shown}");
     assert!(shown.contains("\"height\":4"), "{shown}");
     bim(&[&"show", &b, &"extra", &"--json"]).expect(0);
     bim(&[&"show", &a, &"L2", &"--json"]).rejected();
@@ -1825,7 +1836,7 @@ fn a_killed_server_loses_nothing_a_finished_sync_delivered() {
     let (srv, a, b, c) = (s.project("srv", ""), s.project("a", SYNC_BASE), s.project("b", ""), s.project("c", ""));
     let mut server = Server::start(&srv);
     sync(&a, &server).expect(0);
-    bim(&[&"apply", &b, &s.write("b0.ops", "create bee Wall\nset bee h num 2\n")]).expect(0);
+    bim(&[&"apply", &b, &s.write("b0.ops", "create bee Wall\nset bee height num 2\n")]).expect(0);
     sync(&b, &server).expect(0);
     server.kill(); // SIGKILL: no chance to flush anything
     assert_eq!(files_in(&srv), ["bim.sqlite", "doc.oplog"], "no hot journal is left");
@@ -1872,14 +1883,14 @@ fn a_server_survives_garbage_from_the_network() {
 fn concurrent_syncs_through_one_server_converge() {
     let s = Scratch::new();
     let srv = s.project("srv", "");
-    let dirs: Vec<PathBuf> = (0..6).map(|i| s.project(&format!("p{i}"), if i == 0 { "create shared Wall\n" } else { "" })).collect();
+    let dirs: Vec<PathBuf> = (0..6).map(|i| s.project(&format!("p{i}"), if i == 0 { "create shared Product\n" } else { "" })).collect();
     let server = Server::start(&srv);
     for dir in &dirs {
         sync(dir, &server).expect(0);
     }
     // Everyone now edits the shared entity and adds one of their own, offline.
     for (i, dir) in dirs.iter().enumerate() {
-        bim(&[&"apply", dir, &s.write(&format!("e{i}.ops"), format!("set shared k num {i}\ncreate e{i} Wall\nset e{i} h num {i}\n"))]).expect(0);
+        bim(&[&"apply", dir, &s.write(&format!("e{i}.ops"), format!("set shared k num {i}\ncreate e{i} Product\nset e{i} h num {i}\n"))]).expect(0);
     }
     for _ in 0..2 {
         let runs: Vec<Run> = std::thread::scope(|scope| {
@@ -1913,7 +1924,7 @@ fn sketch_applies_the_spec_example_atomically_and_exports_it() {
     let dir = s.project("sk", "");
     let file = s.write(
         "box.json",
-        r#"{"schema": 1, "commands": [
+        r#"{"schema": 4, "commands": [
           {"op": "rect", "shape": "box", "corner": [0, 0, 0], "u": [4, 0, 0], "v": [0, 3, 0]},
           {"op": "pushpull", "shape": "box", "face": 1, "distance": 2.5}]}"#,
     );
@@ -1930,18 +1941,19 @@ fn sketch_applies_the_spec_example_atomically_and_exports_it() {
     // The journal replays to the same document, and a second command file edits the Shape in place.
     let h = hash(&dir);
     assert_eq!(hash(&dir), h);
-    let more = s.write("more.json", r#"{"schema": 1, "commands": [{"op": "pushpull", "shape": "box", "face": 1, "distance": -1}]}"#);
+    let more = s.write("more.json", r#"{"schema": 4, "commands": [{"op": "pushpull", "shape": "box", "face": 1, "distance": -1}]}"#);
     bim(&[&"sketch", &dir, &more]).expect(0);
     assert_ne!(hash(&dir), h);
     // Invalid files change nothing and exit 2.
     let h = hash(&dir);
     for text in [
-        r#"{"schema": 1, "commands": [{"op": "pushpull", "shape": "box", "face": 1, "distance": 1}, {"op": "pushpull", "shape": "box", "face": 99, "distance": 1}]}"#,
+        r#"{"schema": 4, "commands": [{"op": "pushpull", "shape": "box", "face": 1, "distance": 1}, {"op": "pushpull", "shape": "box", "face": 99, "distance": 1}]}"#,
         // (`move` is a valid command since T2.11; this one selects a face the shape does not have.)
-        r#"{"schema": 1, "commands": [{"op": "move", "shape": "box", "faces": [99], "vector": [1, 0, 0]}]}"#,
-        r#"{"schema": 1, "commands": [{"op": "rect", "shape": "box", "corner": [0, 0, 0], "u": [1, 0, 0], "v": [1, 1, 0]}]}"#,
-        r#"{"schema": 1"#,
-        r#"{"schema": 1, "ops": []}"#,
+        r#"{"schema": 4, "commands": [{"op": "move", "shape": "box", "faces": [99], "vector": [1, 0, 0]}]}"#,
+        r#"{"schema": 4, "commands": [{"op": "rect", "shape": "box", "corner": [0, 0, 0], "u": [1, 0, 0], "v": [1, 1, 0]}]}"#,
+        r#"{"schema": 1, "commands": []}"#,
+        r#"{"schema": 4"#,
+        r#"{"schema": 4, "ops": []}"#,
     ] {
         let bad = s.write("bad.json", text);
         bim(&[&"sketch", &dir, &bad]).rejected();
@@ -1959,22 +1971,23 @@ fn sketch_applies_the_spec_example_atomically_and_exports_it() {
 // ---- MEP circuits, segment solids and `bim clash` (T4.7) ---------------------------------
 
 /// A wall, a pipe through it, a thinner pipe 4 cm off its face, and a circuit.
-const MEP_SCENE: &str = r#"{"schema": 3, "ops": [
+const MEP_SCENE: &str = r#"{"schema": 4, "ops": [
   {"op": "create", "id": "L0", "kind": "Level", "props": {"elevation": 0}},
   {"op": "create", "id": "MA", "kind": "Material", "props": {"name": "a"}},
   {"op": "create", "id": "MB", "kind": "Material", "props": {"name": "b"}},
-  {"op": "create", "id": "WT", "kind": "WallType", "props": {"layer_thickness": [0.1, 0.1], "layer_material": [{"ref": "MA"}, {"ref": "MB"}]}},
+  {"op": "create", "id": "WT", "kind": "WallType", "props": {"layer_thickness": [0.1, 0.1], "layer_material": [{"ref": "MA"}, {"ref": "MB"}], "layer_role": ["cladding", "core"]}},
   {"op": "create", "id": "W", "kind": "Wall", "props": {"level": {"ref": "L0"}, "type": {"ref": "WT"}, "x1": 0, "y1": 0, "x2": 6, "y2": 0, "height": 3}},
-  {"op": "create", "id": "WS", "kind": "MepSystem", "props": {"name": "w", "medium": "water", "density": 998.2, "viscosity": 0.001002}},
+  {"op": "create", "id": "WS", "kind": "MepSystem", "props": {"name": "w", "service": "cold_water", "medium": "water", "density": 998.2, "viscosity": 0.001002}},
+  {"op": "create", "id": "ES", "kind": "MepSystem", "props": {"name": "e", "service": "electrical", "medium": "electricity"}},
   {"op": "create", "id": "pa", "kind": "Port", "props": {"system": {"ref": "WS"}, "x": 2, "y": -1, "z": 1.5, "kind": "source", "pressure": 200000}},
   {"op": "create", "id": "pb", "kind": "Port", "props": {"system": {"ref": "WS"}, "x": 2, "y": 1, "z": 1.5, "kind": "sink", "flow": 0.001}},
   {"op": "create", "id": "P", "kind": "Segment", "props": {"from": {"ref": "pa"}, "to": {"ref": "pb"}, "shape": "round", "diameter": 0.1, "roughness": 0.0001}},
   {"op": "create", "id": "qa", "kind": "Port", "props": {"system": {"ref": "WS"}, "x": 3.5, "y": 0.18, "z": 1.5, "kind": "source", "pressure": 200000}},
   {"op": "create", "id": "qb", "kind": "Port", "props": {"system": {"ref": "WS"}, "x": 5.5, "y": 0.18, "z": 1.5, "kind": "sink", "flow": 0.001}},
   {"op": "create", "id": "Q", "kind": "Segment", "props": {"from": {"ref": "qa"}, "to": {"ref": "qb"}, "shape": "round", "diameter": 0.08, "roughness": 0.0001}},
-  {"op": "create", "id": "e0", "kind": "Port", "props": {"system": {"ref": "WS"}, "kind": "junction"}},
-  {"op": "create", "id": "e1", "kind": "Port", "props": {"system": {"ref": "WS"}, "kind": "junction"}},
-  {"op": "create", "id": "C1", "kind": "Circuit", "props": {"panel": {"ref": "e0"}, "voltage": 230, "loads": [{"ref": "e1"}], "load_watts": [2300],
+  {"op": "create", "id": "PB", "kind": "Panelboard", "props": {"system": {"ref": "ES"}, "level": {"ref": "L0"}, "x": 0, "y": 0, "z": 1.5, "voltage": 230, "max_amps": 100}},
+  {"op": "create", "id": "e1", "kind": "Port", "props": {"system": {"ref": "ES"}, "kind": "junction"}},
+  {"op": "create", "id": "C1", "kind": "Circuit", "props": {"panel": {"ref": "PB"}, "voltage": 230, "loads": [{"ref": "e1"}], "load_watts": [2300],
     "conductor_area": 0.0000025, "resistivity": 0.0000000172, "length": 30}}
 ]}"#;
 

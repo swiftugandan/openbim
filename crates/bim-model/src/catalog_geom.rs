@@ -604,7 +604,7 @@ mod tests {
                 ("slope", n(slope)),
                 ("angle", n(0.6)),
                 ("thickness", n(thick)),
-                ("base", n(0.4)),
+                ("eave_elevation", n(0.4)),
             ],
         );
         let mut s = Session::new();
@@ -619,7 +619,7 @@ mod tests {
         assert!((m.volume() - rg.volume).abs() < 1e-9);
         assert!((rg.area - plan_area * (1.0 + slope * slope).sqrt()).abs() < 1e-9);
         let (lo, _) = m.bounds().unwrap();
-        assert!((lo.z - 3.4).abs() < 1e-9, "first vertex sits at level + base = 3.4, got {}", lo.z);
+        assert!((lo.z - 3.4).abs() < 1e-9, "first vertex sits at level + eave_elevation = 3.4, got {}", lo.z);
     }
 
     #[test]

@@ -933,7 +933,7 @@ impl<'a> Exporter<'a> {
                         rp_props.push(pid);
                     }
                 }
-                for key in ["slope", "angle", "thickness", "base"] {
+                for key in ["slope", "angle", "thickness", "eave_elevation"] {
                     if let Some(v) = num(doc, rp, key) {
                         rp_props.push(self.add("IfcPropertySingleValue", &[("Name", Param::string(key)), ("NominalValue", Param::typed("IfcReal", Param::Real(v)))]));
                     }
@@ -1754,7 +1754,7 @@ impl<'a> Exporter<'a> {
             let mut related_ports: Vec<u64> = Vec::new();
             let mut seen_ports: HashSet<u64> = HashSet::new();
             let mut cprops = Vec::new();
-            if let Some(panel) = target(doc, cir, "panel", "Port") {
+            if let Some(panel) = target(doc, cir, "panel", "Panelboard") {
                 cprops.push(self.add(
                     "IfcPropertySingleValue",
                     &[("Name", Param::string("panel_guid")), ("NominalValue", Param::typed("IfcIdentifier", Param::string(entity_guid(panel.id))))],
@@ -3176,7 +3176,7 @@ mod tests {
             doc.apply(Op::Set { id, key: "name".into(), value: t(colour) }).unwrap();
             doc.apply(Op::Set { id, key: "colour".into(), value: t(colour) }).unwrap();
         }
-        let cmds = r#"{"schema": 1, "commands": [
+        let cmds = r#"{"schema": 4, "commands": [
             {"op": "rect", "shape": "BOX", "corner": [0, 0, 0], "u": [2, 0, 0], "v": [0, 1, 0]},
             {"op": "pushpull", "shape": "BOX", "face": 1, "distance": 1},
             {"op": "rect", "shape": "CSH", "corner": [0, 0, 0], "u": [1, 0, 0], "v": [0, 1, 0]},
@@ -3186,7 +3186,7 @@ mod tests {
         for op in bim_sketch::run(&doc, cmds).unwrap() {
             doc.apply(op).unwrap();
         }
-        let sketch2 = r#"{"schema": 1, "commands": [
+        let sketch2 = r#"{"schema": 4, "commands": [
             {"op": "paint", "shape": "BOX", "faces": [1], "product": "p:red"},
             {"op": "paint", "shape": "BOX", "faces": [2], "product": "p:hex"},
             {"op": "make_component", "shape": "CSH", "definition": "D1", "instance": "I1", "name": "Chair"}
@@ -3206,7 +3206,7 @@ mod tests {
         doc.apply(Op::Set { id: d2, key: "_name".into(), value: t("D2") }).unwrap();
         doc.apply(Op::Set { id: d2, key: "name".into(), value: t("Panel") }).unwrap();
         let open_def = EntityId::derive("OS");
-        for op in bim_sketch::run(&doc, r#"{"schema":1,"commands":[{"op":"rect","shape":"OS","corner":[0,0,0],"u":[1,0,0],"v":[0,1,0]}]}"#).unwrap() {
+        for op in bim_sketch::run(&doc, r#"{"schema":4,"commands":[{"op":"rect","shape":"OS","corner":[0,0,0],"u":[1,0,0],"v":[0,1,0]}]}"#).unwrap() {
             doc.apply(op).unwrap();
         }
         doc.apply(Op::Set { id: d2, key: "shape".into(), value: Value::Ref(open_def) }).unwrap();

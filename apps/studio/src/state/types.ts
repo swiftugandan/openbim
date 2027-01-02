@@ -8,7 +8,7 @@ export type DocOp =
   | { readonly op: "delete"; readonly id: string };
 
 export interface JsonOpsDoc {
-  readonly schema: 3;
+  readonly schema: 4;
   readonly ops: readonly DocOp[];
 }
 
@@ -116,7 +116,7 @@ export interface HistoryEntry {
 }
 
 export interface PersistedState {
-  readonly schema: 3;
+  readonly schema: 4;
   readonly baseOps: readonly DocOp[];
   readonly entities: readonly Entity[];
   readonly history: readonly HistoryEntry[];

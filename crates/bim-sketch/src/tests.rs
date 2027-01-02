@@ -14,7 +14,7 @@ impl Bench {
     }
 
     fn sketch(&mut self, commands: &str) -> Result<(), SketchError> {
-        let ops = run(&self.doc, &format!(r#"{{"schema": 1, "commands": [{commands}]}}"#))?;
+        let ops = run(&self.doc, &format!(r#"{{"schema": 4, "commands": [{commands}]}}"#))?;
         for op in ops {
             self.doc.apply(op).unwrap();
         }
@@ -544,7 +544,7 @@ fn invalid_commands_change_nothing() {
 
 #[test]
 fn ops_name_created_shapes() {
-    let out = apply(&Document::new(), &format!(r#"{{"schema": 1, "commands": [{RECT}]}}"#)).unwrap();
+    let out = apply(&Document::new(), &format!(r#"{{"schema": 4, "commands": [{RECT}]}}"#)).unwrap();
     let id = EntityId::parse("box");
     assert_eq!(out.ops[0], Op::Create { id, kind: "Shape".into() });
     assert_eq!(out.ops[1], Op::Set { id, key: "_name".into(), value: Value::Text("box".into()) });
@@ -1225,7 +1225,7 @@ fn make_component_moves_the_transform_to_the_instance() {
     let shape = EntityId::parse("box");
     let t: Vec<Value> = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 10.0, 0.0, 0.0, 1.0].iter().map(|&x| Value::Num(x)).collect();
     b.doc.apply(Op::Set { id: shape, key: "transform".into(), value: Value::List(t.clone()) }).unwrap();
-    let out = apply(&b.doc, r#"{"schema": 1, "commands": [{"op": "make_component", "shape": "box", "definition": "D", "instance": "I", "name": "Crate"}]}"#).unwrap();
+    let out = apply(&b.doc, r#"{"schema": 4, "commands": [{"op": "make_component", "shape": "box", "definition": "D", "instance": "I", "name": "Crate"}]}"#).unwrap();
     for op in out.ops.clone() {
         b.doc.apply(op).unwrap();
     }

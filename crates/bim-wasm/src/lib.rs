@@ -351,11 +351,45 @@ impl Model {
             conflicts.push(serde_json::Value::Object(obj));
         }
 
+        let model = self.session.model();
+        let geometry_diagnostics: Vec<serde_json::Value> = model
+            .diagnostics
+            .iter()
+            .map(|d| {
+                serde_json::json!({
+                    "entity": d.entity,
+                    "code": d.code,
+                    "prop": d.prop,
+                    "message": d.message,
+                })
+            })
+            .collect();
+
         let out = serde_json::json!({
             "violations": violation_json,
             "dangling": dangling,
             "conflicts": conflicts,
+            "geometry_diagnostics": geometry_diagnostics,
         });
+        serde_json::to_string(&out).map_err(|e| js_err(format!("JSON serialization failed: {e}")))
+    }
+
+    /// Returns JSON `{"diagnostics":[{"entity","code","prop","message"}]}` matching `bim diagnostics --json`.
+    pub fn diagnostics(&self) -> Result<String, JsValue> {
+        let model = self.session.model();
+        let diagnostics: Vec<serde_json::Value> = model
+            .diagnostics
+            .iter()
+            .map(|d| {
+                serde_json::json!({
+                    "entity": d.entity,
+                    "code": d.code,
+                    "prop": d.prop,
+                    "message": d.message,
+                })
+            })
+            .collect();
+        let out = serde_json::json!({ "diagnostics": diagnostics });
         serde_json::to_string(&out).map_err(|e| js_err(format!("JSON serialization failed: {e}")))
     }
 
@@ -716,7 +750,7 @@ impl Model {
             }
         }
         let doc = serde_json::json!({
-            "schema": 3,
+            "schema": Document::SCHEMA_VERSION,
             "ops": out_ops,
         });
         serde_json::to_string(&doc).map_err(|e| js_err(format!("JSON serialization failed: {e}")))
@@ -991,12 +1025,12 @@ mod tests {
             infer_scene: None,
         };
         let ops_json = r##"{
-            "schema": 3,
+            "schema": 4,
             "ops": [
                 {"op": "create", "id": "L0", "kind": "Level", "props": {"elevation": 0.0}},
                 {"op": "create", "id": "M_BRICK", "kind": "Material", "props": {"name": "brick", "base_color": "#a84632", "roughness": 0.85, "texture": "brick", "texture_scale": 0.85}},
                 {"op": "create", "id": "M_GRASS", "kind": "Material", "props": {"name": "lawn", "base_color": "#4f7d32", "roughness": 0.95, "texture": "grass", "texture_scale": 2.5}},
-                {"op": "create", "id": "WT", "kind": "WallType", "props": {"layer_thickness": [0.2], "layer_material": [{"ref": "M_BRICK"}]}},
+                {"op": "create", "id": "WT", "kind": "WallType", "props": {"layer_thickness": [0.2], "layer_material": [{"ref": "M_BRICK"}], "layer_role": ["cladding"]}},
                 {"op": "create", "id": "W1", "kind": "Wall", "props": {"level": {"ref": "L0"}, "x1": 0, "y1": 0, "x2": 3, "y2": 0, "height": 2.8, "type": {"ref": "WT"}}},
                 {"op": "create", "id": "S1", "kind": "Site", "props": {"ground_elevation": 0.0, "earth_depth": 0.0, "terrain_vertices": [-10,-10,0, 10,-10,0, 10,10,0, -10,10,0], "terrain_triangles": [0,1,2,0,2,3], "material": {"ref": "M_GRASS"}}}
             ]
@@ -1053,11 +1087,11 @@ mod tests {
     fn compose_sheet_export_model_and_route_system_core() {
         let mut session = Session::new();
         let ops_json = r##"{
-            "schema": 3,
+            "schema": 4,
             "ops": [
                 {"op": "create", "id": "L0", "kind": "Level", "props": {"elevation": 0.0, "name": "Ground Floor"}},
                 {"op": "create", "id": "M1", "kind": "Material", "props": {"name": "brick", "base_color": "#a84632"}},
-                {"op": "create", "id": "WT", "kind": "WallType", "props": {"layer_thickness": [0.2], "layer_material": [{"ref": "M1"}]}},
+                {"op": "create", "id": "WT", "kind": "WallType", "props": {"layer_thickness": [0.2], "layer_material": [{"ref": "M1"}], "layer_role": ["cladding"]}},
                 {"op": "create", "id": "W1", "kind": "Wall", "props": {"level": {"ref": "L0"}, "x1": 0, "y1": 0, "x2": 5, "y2": 0, "height": 2.8, "type": {"ref": "WT"}}},
                 {"op": "create", "id": "SYS", "kind": "MepSystem", "props": {"name": "CW", "service": "cold_water", "medium": "water", "density": 998.2, "viscosity": 0.001}},
                 {"op": "create", "id": "P1", "kind": "Port", "props": {"system": {"ref": "SYS"}, "x": 0.5, "y": 1.0, "z": 1.0, "kind": "source", "pressure": 300000.0}},

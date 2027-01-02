@@ -433,3 +433,69 @@ fn a_repeated_revision_id_shares_the_first_snapshot() {
     assert_eq!(d.added, ["W"]);
     assert_eq!(integrity(&store), ["ok"]);
 }
+
+#[test]
+fn tx_id_groups_ops_and_migrates_v1_stores() {
+    let tmp = TempDir::new();
+    {
+        let mut store = Store::open_or_create(tmp.path()).unwrap();
+        assert_eq!(store.latest_tx_id().unwrap(), None);
+        let txn = store.transaction().unwrap();
+        let tx1 = txn.append_tx_ops(["create a Wall", "set a height num 3.0"], "apply", None).unwrap();
+        assert_eq!(tx1, Some(1));
+        assert_eq!(txn.append_tx_ops(std::iter::empty::<&str>(), "apply", None).unwrap(), None);
+        let tx2 = txn.append_tx_ops(["set a height num 4.0"], "apply", None).unwrap();
+        assert_eq!(tx2, Some(2));
+        txn.append_ops(["set a height num 5.0"]).unwrap();
+        let tx3 = txn.append_tx_ops(["set a height num 4.0"], "undo", tx2).unwrap();
+        assert_eq!(tx3, Some(3));
+        txn.commit().unwrap();
+
+        assert_eq!(store.latest_tx_id().unwrap(), Some(3));
+        let ops1 = store.tx_ops(1).unwrap();
+        assert_eq!(ops1.len(), 2);
+        assert_eq!(ops1[0].1, "create a Wall");
+        assert_eq!(ops1[1].1, "set a height num 3.0");
+        let groups = store.transactions().unwrap();
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[2].kind, "undo");
+        assert_eq!(groups[2].target_tx_id, Some(2));
+        assert_eq!(groups[2].ops.len(), 1);
+        assert_eq!(integrity(&store), ["ok"]);
+    }
+
+    // Build a genuine v1 SQLite database (no tx_id column, no tx_groups table) and verify migration.
+    let v1 = TempDir::new();
+    {
+        let conn = Connection::open(v1.path().join(STORE_FILE)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+             CREATE TABLE ops(id TEXT PRIMARY KEY, line TEXT NOT NULL) WITHOUT ROWID;
+             CREATE TABLE oplog(seq INTEGER PRIMARY KEY, op_id TEXT NOT NULL);
+             CREATE TABLE state_entities(entity TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL) WITHOUT ROWID;
+             CREATE TABLE state_props(entity TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(entity, key)) WITHOUT ROWID;
+             CREATE TABLE revisions(seq INTEGER PRIMARY KEY, rev TEXT NOT NULL, message TEXT NOT NULL, last_seq INTEGER NOT NULL);
+             CREATE TABLE snap_entities(rev TEXT NOT NULL, entity TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, PRIMARY KEY(rev, entity)) WITHOUT ROWID;
+             CREATE TABLE snap_props(rev TEXT NOT NULL, entity TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(rev, entity, key)) WITHOUT ROWID;",
+        )
+        .unwrap();
+        let empty = format!("{:016x}", bytes_hash(b""));
+        conn.execute("INSERT INTO meta(key, value) VALUES('schema', '1')", []).unwrap();
+        conn.execute("INSERT INTO meta(key, value) VALUES('journal_len', '0')", []).unwrap();
+        conn.execute("INSERT INTO meta(key, value) VALUES('journal_hash', ?1)", [empty]).unwrap();
+        conn.execute("INSERT INTO meta(key, value) VALUES('journal_ops', '0')", []).unwrap();
+        let id = op_id("create w Wall");
+        conn.execute("INSERT INTO ops(id, line) VALUES(?1, 'create w Wall')", [&id]).unwrap();
+        conn.execute("INSERT INTO oplog(op_id) VALUES(?1)", [&id]).unwrap();
+    }
+    let mut migrated = Store::open_existing(v1.path()).unwrap().unwrap();
+    let ver: String = migrated.conn.query_row("SELECT value FROM meta WHERE key = 'schema'", [], |r| r.get(0)).unwrap();
+    assert_eq!(ver, SCHEMA_VERSION);
+    let txn = migrated.transaction().unwrap();
+    let tx_id = txn.append_tx_ops(["set w height num 2.5"], "apply", None).unwrap().unwrap();
+    txn.commit().unwrap();
+    assert_eq!(migrated.tx_ops(tx_id).unwrap().len(), 1);
+    assert_eq!(count(&migrated, "oplog"), 2);
+    assert_eq!(integrity(&migrated), ["ok"]);
+}
+
