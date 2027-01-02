@@ -16,15 +16,24 @@ path = "src/main.rs"
 
 [dependencies]
 bim-arch = { path = "../engines/arch" }
+bim-bcf = { path = "../standards/bcf" }
+bim-carbon = { path = "../engines/carbon" }
+bim-catalog = { path = "../bim-catalog" }
 bim-cli = { path = "../bim-cli" }
 bim-codes = { path = "../standards/codes" }
+bim-cost-schedule = { path = "../engines/cost_schedule" }
 bim-doc = { path = "../bim-doc" }
 bim-draw = { path = "../bim-draw" }
+bim-energy = { path = "../engines/energy" }
+bim-ifc = { path = "../standards/ifc" }
 bim-mep = { path = "../engines/mep" }
 bim-model = { path = "../bim-model" }
 bim-plugin = { path = "../bim-plugin" }
 bim-query = { path = "../bim-query" }
+bim-render = { path = "../bim-render" }
 bim-schema = { path = "../bim-schema" }
+bim-sketch = { path = "../bim-sketch" }
 bim-solver = { path = "../bim-solver" }
+bim-spatial = { path = "../bim-spatial" }
 bim-struct = { path = "../engines/structural", features = ["engine"] }
 serde_json = { version = "=1.0.140", features = ["preserve_order"] }

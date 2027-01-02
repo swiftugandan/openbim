@@ -7,10 +7,12 @@
 #![forbid(unsafe_code)]
 
 pub mod project;
+mod render_png;
 pub mod resources;
 pub mod rpc;
 pub mod server;
 pub mod tools;
+mod tools_ext;
 pub mod tx;
 
 use std::io;

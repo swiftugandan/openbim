@@ -28,7 +28,7 @@ use std::collections::{BTreeSet, HashMap};
 use bim_arch::arrangement::{bounded_faces, Segment as ArchSeg};
 use bim_arch::rooms;
 use bim_doc::{Entity, EntityId, Value};
-use bim_model::JOIN_TOL;
+use bim_model::{Model, JOIN_TOL};
 use bim_plugin::{EngineContext, TradeEngine};
 
 use crate::tributary::{self, Segment as TribSeg};
@@ -40,6 +40,7 @@ const TOL: f64 = 1e-6;
 /// The built-in relations of the document in an [`EngineContext`], each derived on first use.
 pub struct DocumentEdb<'c, 'a> {
     ctx: &'c EngineContext<'a>,
+    model: Option<&'c Model>,
     rooms: OnceCell<RoomRelations>,
 }
 
@@ -53,7 +54,17 @@ struct RoomRelations {
 impl<'c, 'a> DocumentEdb<'c, 'a> {
     /// The relations of the document in `ctx`.
     pub fn new(ctx: &'c EngineContext<'a>) -> Self {
-        DocumentEdb { ctx, rooms: OnceCell::new() }
+        DocumentEdb { ctx, model: None, rooms: OnceCell::new() }
+    }
+
+    /// The relations of the document in `ctx` backed by an externally compiled `model`
+    /// (for example one with mounted `ModelLink` submodels).
+    pub fn with_model(ctx: &'c EngineContext<'a>, model: &'c Model) -> Self {
+        DocumentEdb { ctx, model: Some(model), rooms: OnceCell::new() }
+    }
+
+    fn model(&self) -> &Model {
+        self.model.unwrap_or_else(|| self.ctx.model())
     }
 
     fn name(&self, id: EntityId) -> Val {
@@ -61,7 +72,7 @@ impl<'c, 'a> DocumentEdb<'c, 'a> {
     }
 
     fn rooms(&self) -> &RoomRelations {
-        self.rooms.get_or_init(|| room_relations(self.ctx))
+        self.rooms.get_or_init(|| room_relations(self.ctx, self.model()))
     }
 }
 
@@ -126,6 +137,24 @@ impl Edb for DocumentEdb<'_, '_> {
                     vec![Val::str(&name), Val::str(&label)]
                 })
                 .collect(),
+            "diagnostic" => self
+                .model()
+                .diagnostics
+                .iter()
+                .map(|d| vec![Val::str(&d.entity), Val::str(&d.code)])
+                .collect(),
+            "penetrates" => self
+                .model()
+                .host_interface_graph
+                .penetrations
+                .iter()
+                .map(|&(penetrator, host)| vec![self.name(penetrator), self.name(host)])
+                .collect(),
+            "phase" => phases(self.ctx, self.model()),
+            "linked_entity" => linked_entities(self.ctx, self.model()),
+            "assembly" => assemblies(self.ctx),
+            "panel_feeds" => panel_feeds(self.ctx),
+            "schedule_task" => schedule_tasks(self.ctx),
             _ => Vec::new(),
         })
     }
@@ -178,8 +207,7 @@ struct Room {
     edges: Vec<([u64; 2], [u64; 2])>,
 }
 
-fn room_relations(ctx: &EngineContext<'_>) -> RoomRelations {
-    let model = ctx.model();
+fn room_relations(ctx: &EngineContext<'_>, model: &Model) -> RoomRelations {
     let ents = ctx.entities(); // by name, as the arch engine visits them
     let mut levels: Vec<(EntityId, String, f64)> = ents
         .iter()
@@ -495,4 +523,84 @@ fn feeds(ctx: &EngineContext<'_>) -> Result<Vec<Row>, QueryError> {
         }
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------- v4 semantic relations
+
+/// `phase(Entity, Created, Demolished)`: entity phase lifecycle (`""` when unset).
+fn phases(ctx: &EngineContext<'_>, model: &Model) -> Vec<Row> {
+    let mut out = Vec::new();
+    for (name, e) in ctx.entities() {
+        let Some(lc) = model.lifecycle.elements.get(&e.id) else { continue };
+        if lc.phase_created.is_none() && lc.phase_demolished.is_none() {
+            continue;
+        }
+        let created = lc.phase_created.map_or_else(|| Val::str(""), |id| Val::str(&ctx.name(id)));
+        let demolished = lc.phase_demolished.map_or_else(|| Val::str(""), |id| Val::str(&ctx.name(id)));
+        out.push(vec![Val::str(&name), created, demolished]);
+    }
+    out
+}
+
+/// `linked_entity(Link, Entity, Kind)`: entity mounted read-only from an active `ModelLink`.
+fn linked_entities(ctx: &EngineContext<'_>, model: &Model) -> Vec<Row> {
+    let doc = ctx.document();
+    let mut out = Vec::new();
+    for el in &model.elements {
+        let Some(&origin_id) = model.element_origins.get(&el.id) else { continue };
+        if doc.get(origin_id).is_some_and(|e| {
+            e.kind == "ModelLink" && !matches!(e.props.get("active"), Some(Value::Bool(false)))
+        }) {
+            out.push(vec![Val::str(&ctx.name(origin_id)), Val::str(&el.name), Val::str(&el.kind)]);
+        }
+    }
+    out
+}
+
+/// `assembly(Instance, Definition)`: `AssemblyInstance` bound to its `AssemblyDefinition`.
+fn assemblies(ctx: &EngineContext<'_>) -> Vec<Row> {
+    let doc = ctx.document();
+    let mut out = Vec::new();
+    for (name, e) in ctx.entities() {
+        if e.kind != "AssemblyInstance" {
+            continue;
+        }
+        if let Some(def_id) = reference(e, "definition") {
+            if doc.get(def_id).is_some_and(|d| d.kind == "AssemblyDefinition") {
+                out.push(vec![Val::str(&name), Val::str(&ctx.name(def_id))]);
+            }
+        }
+    }
+    out
+}
+
+/// `panel_feeds(Panel, Circuit)`: `Panelboard` feeding an electrical `Circuit`.
+fn panel_feeds(ctx: &EngineContext<'_>) -> Vec<Row> {
+    let doc = ctx.document();
+    let mut out = Vec::new();
+    for (name, e) in ctx.entities() {
+        if e.kind != "Circuit" {
+            continue;
+        }
+        if let Some(panel_id) = reference(e, "panel") {
+            if doc.get(panel_id).is_some_and(|p| p.kind == "Panelboard") {
+                out.push(vec![Val::str(&ctx.name(panel_id)), Val::str(&name)]);
+            }
+        }
+    }
+    out
+}
+
+/// `schedule_task(Entity, Task)`: physical entity bound to a 4D `ScheduleTask` via `wbs_task`.
+fn schedule_tasks(ctx: &EngineContext<'_>) -> Vec<Row> {
+    let doc = ctx.document();
+    let mut out = Vec::new();
+    for (name, e) in ctx.entities() {
+        if let Some(task_id) = reference(e, "wbs_task") {
+            if doc.get(task_id).is_some_and(|t| t.kind == "ScheduleTask") {
+                out.push(vec![Val::str(&name), Val::str(&ctx.name(task_id))]);
+            }
+        }
+    }
+    out
 }

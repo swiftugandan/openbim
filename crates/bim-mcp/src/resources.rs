@@ -4,7 +4,6 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 
 use bim_model::clash::{clash, DEFAULT_CLEARANCE};
-use bim_model::Model;
 use serde_json::{json, Value};
 
 use crate::project;
@@ -92,7 +91,7 @@ fn read_inner(dir: &Path, uri: &str) -> Result<Value, RpcError> {
         }
         CLASH_URI => {
             let project = project::open(dir).map_err(RpcError::internal)?;
-            let model = Model::compile(&project.doc);
+            let model = project::compile_with_links(&project).map_err(RpcError::internal)?;
             let report = clash(&project.doc, &model, DEFAULT_CLEARANCE);
             let text = serde_json::to_string(&project::clash_report_json(&report))
                 .map_err(|e| RpcError::internal(e.to_string()))?;
@@ -100,19 +99,8 @@ fn read_inner(dir: &Path, uri: &str) -> Result<Value, RpcError> {
         }
         DIAGNOSTICS_URI => {
             let project = project::open(dir).map_err(RpcError::internal)?;
-            let model = Model::compile_with_kinds(&project.doc, &project.kinds);
-            let diagnostics: Vec<Value> = model
-                .diagnostics
-                .iter()
-                .map(|d| {
-                    json!({
-                        "entity": d.entity,
-                        "code": d.code,
-                        "prop": d.prop,
-                        "message": d.message,
-                    })
-                })
-                .collect();
+            let model = project::compile_with_links(&project).map_err(RpcError::internal)?;
+            let diagnostics = project::diagnostics_json(&model.diagnostics);
             let text = serde_json::to_string(&json!({ "diagnostics": diagnostics }))
                 .map_err(|e| RpcError::internal(e.to_string()))?;
             Ok(resource_content(uri, "application/json", text))

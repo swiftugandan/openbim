@@ -233,7 +233,7 @@ fn invalid_ops_and_extension_kind_checks_return_valid_false() {
         .map(String::as_str)
         .collect();
     trade_keys.sort();
-    assert_eq!(trade_keys, vec!["arch", "mep", "struct"]);
+    assert_eq!(trade_keys, vec!["arch", "carbon", "cost_schedule", "energy", "mep", "struct"]);
 
     // Malformed tool arguments return isError: true and server stays usable.
     for (name, args) in [
