@@ -120,6 +120,26 @@ pub fn list_tools() -> Value {
                 }
             },
             {
+                "name": "compose_sheet",
+                "description": "Compose a multi-viewport ISO 19650 sheet (conditional North arrow, ISO 5455 scales, resolved title block, and embedded schedule tables) matching `bim sheet`.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "spec": {
+                            "type": "object",
+                            "description": "Sheet specification object matching `sheet.json` (size, viewports, optional title and tables)."
+                        },
+                        "format": {
+                            "type": "string",
+                            "enum": ["svg", "pdf", "dxf"],
+                            "description": "Output format (\"svg\", \"pdf\", or \"dxf\")."
+                        }
+                    },
+                    "required": ["spec", "format"],
+                    "additionalProperties": false
+                }
+            },
+            {
                 "name": "route_mep",
                 "description": "Synthesize a trunk-and-branch Segment tree if source/sink Ports lack Segments, and compute collision-free orthogonal 3D waypoints matching `bim route --json`.",
                 "inputSchema": {
@@ -189,6 +209,7 @@ pub fn call_tool(dir: &Path, tx_store: &mut TxStore, name: &str, args: &Value) -
         "propose_transaction" => run_guarded(|| tool_propose_transaction(dir, tx_store, args)),
         "commit_transaction" => run_guarded(|| tool_commit_transaction(dir, tx_store, args)),
         "render_view" => run_guarded(|| tool_render_view(dir, args)),
+        "compose_sheet" => run_guarded(|| tool_compose_sheet(dir, args)),
         "route_mep" => run_guarded(|| tool_route_mep(dir, args)),
         "clash_matrix" => run_guarded(|| tool_clash_matrix(dir, args)),
         "structural_utilization" => run_guarded(|| tool_structural_utilization(dir, args)),
@@ -440,6 +461,30 @@ fn tool_render_view(dir: &Path, args: &Value) -> Result<Value, String> {
             Ok(json!({ "png_base64": b64, "width": w, "height": h }))
         }
         other => Err(format!("unsupported format `{other}` (expected \"svg\" or \"png\")")),
+    }
+}
+
+fn tool_compose_sheet(dir: &Path, args: &Value) -> Result<Value, String> {
+    let obj = expect_object(args, &["spec", "format"])?;
+    let spec_val = obj
+        .get("spec")
+        .ok_or_else(|| "missing required argument `spec`".to_string())?;
+    let format = require_string(obj, "format")?;
+    if !matches!(format, "svg" | "pdf" | "dxf") {
+        return Err(format!("unsupported format `{format}` (expected \"svg\", \"pdf\", or \"dxf\")"));
+    }
+    let spec = bim_draw::sheet::parse_sheet_spec_value(spec_val)?;
+    let project = project::open(dir)?;
+    let model = Model::compile_with_kinds(&project.doc, &project.kinds);
+    let composed = bim_draw::sheet::compose_sheet(&project.doc, &model, &spec).map_err(|e| e.to_string())?;
+    match format {
+        "svg" => Ok(json!({ "svg": bim_draw::sheet::to_svg(&composed) })),
+        "dxf" => Ok(json!({ "dxf": bim_draw::sheet::to_dxf(&composed) })),
+        "pdf" => {
+            let bytes = bim_draw::sheet::to_pdf(&composed);
+            Ok(json!({ "pdf_base64": encode_base64(&bytes) }))
+        }
+        _ => unreachable!(),
     }
 }
 

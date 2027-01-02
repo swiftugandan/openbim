@@ -222,10 +222,15 @@ version = "0.1.0"
 name = "bim-draw"
 version = "0.1.0"
 dependencies = [
+ "bim-arch",
  "bim-doc",
  "bim-geom",
  "bim-incr",
+ "bim-mep",
  "bim-model",
+ "bim-plugin",
+ "bim-struct",
+ "serde_json",
 ]
 
 [[package]]

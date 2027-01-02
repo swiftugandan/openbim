@@ -5,13 +5,18 @@
 //!
 //! All sheet coordinates are millimetres from the sheet's lower-left corner, `y` up.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
 
+use bim_arch::ArchEngine;
 use bim_doc::{Document, Entity, EntityId, Value};
 use bim_geom::{section, Plane3, Point3, Polygon3, Vec3};
+use bim_mep::MepEngine;
 use bim_model::mesh::{clip_half_plane, cut_prism, Mesh, Slot};
 use bim_model::{entity_name, Model, JOIN_TOL};
+use bim_plugin::{EngineContext, TradeEngine};
+use bim_struct::StructEngine;
+use serde_json::Value as Json;
 
 use crate::dxf::{
     arc, build_dxf, circle, closed_polyline, entity_head, entity_head_lt, line, line_plain, mtext,
@@ -68,6 +73,18 @@ impl SheetSize {
             SheetSize::Custom(_, _) => "Custom",
         }
     }
+
+    /// Human-readable paper label for title blocks (e.g. `"A3"` or `"500x350"`).
+    pub fn paper_label(self) -> String {
+        match self {
+            SheetSize::A0 => "A0".into(),
+            SheetSize::A1 => "A1".into(),
+            SheetSize::A2 => "A2".into(),
+            SheetSize::A3 => "A3".into(),
+            SheetSize::A4 => "A4".into(),
+            SheetSize::Custom(w, h) => format!("{}x{}", format_scale_denom(w), format_scale_denom(h)),
+        }
+    }
 }
 
 /// Scale specification for a viewport in `sheet.json`.
@@ -84,7 +101,7 @@ pub enum ViewportScale {
 pub enum SheetError {
     /// Invalid view specification.
     View(ViewError),
-    /// Viewport collision with another viewport, the title block, or sheet bounds.
+    /// Viewport or table collision with another viewport, table, the title block, or sheet bounds.
     Overlap(String),
 }
 
@@ -123,12 +140,79 @@ pub struct ViewportSpec {
     pub h: f64,
 }
 
+/// Embedded schedule table source (`spec/cli.md` `SheetSpec.tables[]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableSource {
+    Rooms,
+    Openings,
+    Boq,
+    Struct,
+    Mep,
+    Keynotes,
+}
+
+impl TableSource {
+    pub fn from_name(name: &str) -> Option<TableSource> {
+        match name.to_ascii_lowercase().as_str() {
+            "rooms" => Some(TableSource::Rooms),
+            "openings" => Some(TableSource::Openings),
+            "boq" => Some(TableSource::Boq),
+            "struct" => Some(TableSource::Struct),
+            "mep" => Some(TableSource::Mep),
+            "keynotes" => Some(TableSource::Keynotes),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TableSource::Rooms => "rooms",
+            TableSource::Openings => "openings",
+            TableSource::Boq => "boq",
+            TableSource::Struct => "struct",
+            TableSource::Mep => "mep",
+            TableSource::Keynotes => "keynotes",
+        }
+    }
+
+    pub fn default_title(self) -> &'static str {
+        match self {
+            TableSource::Rooms => "ROOM SCHEDULE",
+            TableSource::Openings => "OPENING SCHEDULE",
+            TableSource::Boq => "BILL OF QUANTITIES",
+            TableSource::Struct => "STRUCTURAL SCHEDULE",
+            TableSource::Mep => "MEP SCHEDULE",
+            TableSource::Keynotes => "KEYNOTES",
+        }
+    }
+}
+
+/// One embedded schedule table entry from `sheet.json`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableSpec {
+    pub source: TableSource,
+    pub title: Option<String>,
+    /// Lower-left corner x in sheet mm.
+    pub x: f64,
+    /// Lower-left corner y in sheet mm (y up).
+    pub y: f64,
+    /// Table width in sheet mm.
+    pub w: f64,
+    /// Table height in sheet mm.
+    pub h: f64,
+    /// Optional header column overrides (or keynote column headers).
+    pub columns: Option<Vec<String>>,
+    /// Explicit row content (used directly for `keynotes`, or as override for trade sources).
+    pub rows: Option<Vec<Vec<String>>>,
+}
+
 /// Full specification parsed from `sheet.json`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SheetSpec {
     pub size: SheetSize,
     pub viewports: Vec<ViewportSpec>,
     pub title: Vec<(String, String)>,
+    pub tables: Vec<TableSpec>,
 }
 
 /// Standard hatch patterns mapped from layer or entity material names.
@@ -261,6 +345,20 @@ pub struct ComposedViewport {
     pub annotation_prims: Vec<ClippedPrim>,
 }
 
+/// A resolved embedded schedule table ready for SVG, PDF, or DXF rendering.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComposedTable {
+    pub index: usize,
+    pub source: TableSource,
+    pub title: String,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+}
+
 /// A composed multi-viewport sheet ready for SVG, PDF, or DXF serialization.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sheet {
@@ -268,26 +366,77 @@ pub struct Sheet {
     pub height: f64,
     pub paper_name: &'static str,
     pub viewports: Vec<ComposedViewport>,
+    pub tables: Vec<ComposedTable>,
     pub title: Vec<(String, String)>,
     /// True North angle in radians CCW from +y (from `Site.true_north_angle`, default 0).
     pub true_north_angle: f64,
 }
 
-const STANDARD_SCALES: &[f64] = &[
-    1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 75.0, 100.0, 125.0, 150.0, 200.0, 250.0, 500.0, 1000.0, 1250.0, 2000.0,
-    2500.0, 5000.0, 10000.0,
+/// ISO 5455 preferred reduction scale denominators (`1:n`; no non-standard `1:150`, `1:75`, `1:125`, `1:1250`).
+pub const STANDARD_SCALES: &[f64] = &[
+    1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0, 1000.0, 2000.0, 2500.0, 5000.0, 10000.0,
 ];
 
-fn title_block_rect(width: f64, height: f64, title_len: usize) -> Option<[f64; 4]> {
-    if title_len == 0 {
+/// ISO 19650 title block grid rows: each entry is `(key, label, width_weight)`.
+const ISO_TITLE_ROWS: &[&[(&str, &str, f64)]] = &[
+    &[("project", "PROJECT", 0.70), ("project_no", "PROJECT NO", 0.30)],
+    &[("client", "CLIENT", 1.0)],
+    &[("drawing", "DRAWING", 1.0)],
+    &[("number", "NUMBER", 0.45), ("revision", "REVISION", 0.20), ("status", "STATUS", 0.35)],
+    &[("scale", "SCALE", 0.45), ("paper", "PAPER", 0.20), ("date", "DATE", 0.35)],
+    &[("drawn_by", "DRAWN BY", 0.50), ("checked_by", "CHECKED BY", 0.50)],
+];
+
+fn is_iso_title_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    ISO_TITLE_ROWS.iter().any(|row| row.iter().any(|&(k, _, _)| k == lower))
+}
+
+fn title_grid_rows(title: &[(String, String)]) -> Vec<Vec<(String, String, f64)>> {
+    if title.is_empty() {
+        return Vec::new();
+    }
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    let mut extras: Vec<(String, String)> = Vec::new();
+    for (k, v) in title {
+        let lower = k.to_ascii_lowercase();
+        if is_iso_title_key(&lower) {
+            map.insert(lower, v.clone());
+        } else {
+            extras.push((k.clone(), v.clone()));
+        }
+    }
+    // Always ensure a `scale` slot exists when a title block is present so "AUTO" / omitted scale resolves cleanly.
+    map.entry("scale".to_string()).or_default();
+
+    let mut rows: Vec<Vec<(String, String, f64)>> = Vec::new();
+    for template in ISO_TITLE_ROWS {
+        let cells: Vec<(String, String, f64)> = template
+            .iter()
+            .filter_map(|&(k, label, w)| map.get(k).map(|val| (label.to_string(), val.clone(), w)))
+            .collect();
+        if !cells.is_empty() {
+            rows.push(cells);
+        }
+    }
+    for (k, v) in extras {
+        let label = k.replace('_', " ").to_ascii_uppercase();
+        rows.push(vec![(label, v, 1.0)]);
+    }
+    rows
+}
+
+fn title_block_rect(width: f64, height: f64, title: &[(String, String)]) -> Option<[f64; 4]> {
+    let row_count = title_grid_rows(title).len();
+    if row_count == 0 {
         return None;
     }
     let m = if width > 30.0 && height > 30.0 { 10.0 } else { 0.0 };
     let inner_w = width - 2.0 * m;
     let inner_h = height - 2.0 * m;
     let tb_w = 160.0_f64.min(inner_w);
-    let row_h = 8.0_f64.min(inner_h / title_len as f64);
-    let tb_h = row_h * title_len as f64;
+    let row_h = 8.0_f64.min(inner_h / row_count as f64);
+    let tb_h = row_h * row_count as f64;
     let x0 = width - m - tb_w;
     let y0 = m;
     Some([x0, y0, x0 + tb_w, y0 + tb_h])
@@ -300,11 +449,20 @@ fn rects_overlap(a: [f64; 4], b: [f64; 4]) -> bool {
 
 fn validate_layout(width: f64, height: f64, spec: &SheetSpec) -> Result<(), SheetError> {
     const EPS: f64 = 1e-6;
+    let tb = title_block_rect(width, height, &spec.title);
     for (i, vp) in spec.viewports.iter().enumerate() {
         if vp.x < -EPS || vp.y < -EPS || vp.x + vp.w > width + EPS || vp.y + vp.h > height + EPS {
             return Err(SheetError::Overlap(format!(
                 "viewport {i} ({}) extends outside sheet bounds ({width:.1} x {height:.1} mm)",
                 vp.view
+            )));
+        }
+    }
+    for (i, tbl) in spec.tables.iter().enumerate() {
+        if tbl.x < -EPS || tbl.y < -EPS || tbl.x + tbl.w > width + EPS || tbl.y + tbl.h > height + EPS {
+            return Err(SheetError::Overlap(format!(
+                "table {i} ({}) extends outside sheet bounds ({width:.1} x {height:.1} mm)",
+                tbl.source.as_str()
             )));
         }
     }
@@ -321,11 +479,46 @@ fn validate_layout(width: f64, height: f64, spec: &SheetSpec) -> Result<(), Shee
                 )));
             }
         }
-        if let Some(tb) = title_block_rect(width, height, spec.title.len()) {
+        if let Some(tb) = tb {
             if rects_overlap(ra, tb) {
                 return Err(SheetError::Overlap(format!(
                     "viewport {i} ({}) overlaps title block [{:.1}, {:.1}, {:.1}, {:.1}]",
                     a.view, tb[0], tb[1], tb[2], tb[3]
+                )));
+            }
+        }
+    }
+    for (i, tbl) in spec.tables.iter().enumerate() {
+        let rt = [tbl.x, tbl.y, tbl.x + tbl.w, tbl.y + tbl.h];
+        for (j, other) in spec.tables.iter().enumerate().skip(i + 1) {
+            let ro = [other.x, other.y, other.x + other.w, other.y + other.h];
+            if rects_overlap(rt, ro) {
+                return Err(SheetError::Overlap(format!(
+                    "table {i} ({}) overlaps table {j} ({})",
+                    tbl.source.as_str(),
+                    other.source.as_str()
+                )));
+            }
+        }
+        for (j, vp) in spec.viewports.iter().enumerate() {
+            let rv = [vp.x, vp.y, vp.x + vp.w, vp.y + vp.h];
+            if rects_overlap(rt, rv) {
+                return Err(SheetError::Overlap(format!(
+                    "table {i} ({}) overlaps viewport {j} ({})",
+                    tbl.source.as_str(),
+                    vp.view
+                )));
+            }
+        }
+        if let Some(tb) = tb {
+            if rects_overlap(rt, tb) {
+                return Err(SheetError::Overlap(format!(
+                    "table {i} ({}) overlaps title block [{:.1}, {:.1}, {:.1}, {:.1}]",
+                    tbl.source.as_str(),
+                    tb[0],
+                    tb[1],
+                    tb[2],
+                    tb[3]
                 )));
             }
         }
@@ -568,7 +761,467 @@ pub fn compose_sheet(doc: &Document, model: &Model, spec: &SheetSpec) -> Result<
         });
     }
 
-    Ok(Sheet { width, height, paper_name: spec.size.dxf_name(), viewports, title: spec.title.clone(), true_north_angle })
+    let title = resolve_title_fields(&spec.title, &viewports, spec.size);
+    let tables = resolve_tables(doc, &spec.tables);
+
+    Ok(Sheet {
+        width,
+        height,
+        paper_name: spec.size.dxf_name(),
+        viewports,
+        tables,
+        title,
+        true_north_angle,
+    })
+}
+
+/// Resolves `"AUTO"` (or empty/omitted) `scale` to `"1:<n> @ <paper>"` (single shared scale) or
+/// `"As Shown @ <paper>"` (mixed scales), and resolves `"AUTO"`/empty `paper` to the sheet label.
+fn resolve_title_fields(raw_title: &[(String, String)], viewports: &[ComposedViewport], size: SheetSize) -> Vec<(String, String)> {
+    if raw_title.is_empty() {
+        return Vec::new();
+    }
+    let paper = size.paper_label();
+    let unique_scales: BTreeSet<String> = viewports.iter().map(|vp| format_scale_denom(vp.scale)).collect();
+    let resolved_scale = if unique_scales.len() == 1 {
+        let denom = unique_scales.iter().next().unwrap();
+        format!("1:{denom} @ {paper}")
+    } else {
+        format!("As Shown @ {paper}")
+    };
+
+    let mut has_scale = false;
+    let mut out = Vec::with_capacity(raw_title.len() + 1);
+    for (k, v) in raw_title {
+        let lower = k.to_ascii_lowercase();
+        if lower == "scale" {
+            has_scale = true;
+            let trimmed = v.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                out.push((k.clone(), resolved_scale.clone()));
+            } else {
+                out.push((k.clone(), v.clone()));
+            }
+        } else if lower == "paper" {
+            let trimmed = v.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                out.push((k.clone(), paper.clone()));
+            } else {
+                out.push((k.clone(), v.clone()));
+            }
+        } else {
+            out.push((k.clone(), v.clone()));
+        }
+    }
+    if !has_scale {
+        out.push(("scale".to_string(), resolved_scale));
+    }
+    out
+}
+
+fn fmt_json_num(v: Option<&Json>, decimals: usize) -> String {
+    match v.and_then(Json::as_f64).filter(|x| x.is_finite()) {
+        Some(x) => format!("{x:.decimals$}"),
+        None => "-".to_string(),
+    }
+}
+
+fn json_str_or(v: Option<&Json>, fallback: &str) -> String {
+    match v.and_then(Json::as_str) {
+        Some(s) if !s.is_empty() => s.to_string(),
+        _ => fallback.to_string(),
+    }
+}
+
+fn default_table_columns(source: TableSource) -> Vec<String> {
+    match source {
+        TableSource::Rooms => vec!["ID", "Room", "Level", "Area (m²)", "Vol (m³)", "Glaz %"],
+        TableSource::Openings => vec!["Tag", "ID", "Type", "Host", "W×H (m)", "Area (m²)", "U"],
+        TableSource::Boq => vec!["Category", "Material", "Unit", "Quantity"],
+        TableSource::Struct => vec!["Type", "Element", "Demand / Info", "Util %"],
+        TableSource::Mep => vec!["Type", "ID", "Service / Size", "Flow / I", "Loss / Vd"],
+        TableSource::Keynotes => vec!["Key", "Note"],
+    }
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+fn resolve_tables(doc: &Document, specs: &[TableSpec]) -> Vec<ComposedTable> {
+    if specs.is_empty() {
+        return Vec::new();
+    }
+    let ctx = EngineContext::new(doc);
+    let arch_cache: std::cell::OnceCell<Option<Json>> = std::cell::OnceCell::new();
+    let struct_cache: std::cell::OnceCell<Option<Json>> = std::cell::OnceCell::new();
+    let mep_cache: std::cell::OnceCell<Option<Json>> = std::cell::OnceCell::new();
+
+    let get_arch = || -> Option<&Json> {
+        arch_cache.get_or_init(|| ArchEngine::new().solve(&ctx).ok()).as_ref()
+    };
+    let get_struct = || -> Option<&Json> {
+        struct_cache.get_or_init(|| StructEngine::new().solve(&ctx).ok()).as_ref()
+    };
+    let get_mep = || -> Option<&Json> {
+        mep_cache.get_or_init(|| MepEngine::new().solve(&ctx).ok()).as_ref()
+    };
+
+    let mut out = Vec::with_capacity(specs.len());
+    for (index, ts) in specs.iter().enumerate() {
+        let title = ts.title.clone().unwrap_or_else(|| ts.source.default_title().to_string());
+        let columns = ts.columns.clone().unwrap_or_else(|| default_table_columns(ts.source));
+        let rows = if let Some(explicit) = &ts.rows {
+            explicit.clone()
+        } else {
+            match ts.source {
+                TableSource::Rooms => get_arch()
+                    .and_then(|j| j.get("rooms"))
+                    .and_then(Json::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|r| {
+                                let id = json_str_or(r.get("id"), "-");
+                                let room = r
+                                    .get("space_name")
+                                    .and_then(Json::as_str)
+                                    .filter(|s| !s.is_empty())
+                                    .or_else(|| r.get("space").and_then(Json::as_str).filter(|s| !s.is_empty()))
+                                    .unwrap_or(&id)
+                                    .to_string();
+                                let level = json_str_or(r.get("level"), "-");
+                                let area = fmt_json_num(r.get("area"), 2);
+                                let vol = fmt_json_num(r.get("volume"), 2);
+                                let glaz = r
+                                    .get("glazing_ratio")
+                                    .and_then(Json::as_f64)
+                                    .filter(|x| x.is_finite())
+                                    .map(|x| format!("{:.1}%", x * 100.0))
+                                    .unwrap_or_else(|| "-".to_string());
+                                vec![id, room, level, area, vol, glaz]
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                TableSource::Openings => get_arch()
+                    .and_then(|j| j.get("openings"))
+                    .and_then(Json::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|o| {
+                                let tag = json_str_or(o.get("tag"), "-");
+                                let id = json_str_or(o.get("id"), "-");
+                                let kind = json_str_or(o.get("kind"), "-");
+                                let host = json_str_or(o.get("host"), "-");
+                                let w = o.get("width").and_then(Json::as_f64).unwrap_or(0.0);
+                                let h = o.get("height").and_then(Json::as_f64).unwrap_or(0.0);
+                                let wh = format!("{w:.2}x{h:.2}");
+                                let area = fmt_json_num(o.get("area"), 2);
+                                let u = fmt_json_num(o.get("u_value"), 2);
+                                vec![tag, id, kind, host, wh, area, u]
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                TableSource::Boq => get_arch()
+                    .and_then(|j| j.get("boq"))
+                    .and_then(Json::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|b| {
+                                let cat = json_str_or(b.get("category"), "-");
+                                let mat = json_str_or(b.get("material"), "-");
+                                let unit = json_str_or(b.get("unit"), "-");
+                                let qty = fmt_json_num(b.get("quantity"), 2);
+                                vec![cat, mat, unit, qty]
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                TableSource::Struct => {
+                    let mut rows = Vec::new();
+                    if let Some(j) = get_struct() {
+                        if let Some(arr) = j.get("members").and_then(Json::as_array) {
+                            for m in arr {
+                                let id = json_str_or(m.get("id"), "-");
+                                let defl = fmt_json_num(m.get("deflection"), 4);
+                                let util = m
+                                    .get("utilization")
+                                    .and_then(Json::as_f64)
+                                    .filter(|x| x.is_finite())
+                                    .map(|x| format!("{:.1}%", x * 100.0))
+                                    .unwrap_or_else(|| "-".to_string());
+                                rows.push(vec!["Member".into(), id, format!("defl {defl} m"), util]);
+                            }
+                        }
+                        if let Some(arr) = j.get("lintels").and_then(Json::as_array) {
+                            for l in arr {
+                                let id = json_str_or(l.get("opening"), "-");
+                                let span = l.get("span").and_then(Json::as_f64).unwrap_or(0.0);
+                                let moment = l.get("moment").and_then(Json::as_f64).unwrap_or(0.0) / 1000.0;
+                                let util = l
+                                    .get("utilization")
+                                    .and_then(Json::as_f64)
+                                    .filter(|x| x.is_finite())
+                                    .map(|x| format!("{:.1}%", x * 100.0))
+                                    .unwrap_or_else(|| "-".to_string());
+                                rows.push(vec!["Lintel".into(), id, format!("L={span:.2}m M={moment:.1}kNm"), util]);
+                            }
+                        }
+                        if let Some(arr) = j.get("walls").and_then(Json::as_array) {
+                            for w in arr {
+                                let id = json_str_or(w.get("id"), "-");
+                                let axial = w.get("axial_per_m").and_then(Json::as_f64).unwrap_or(0.0) / 1000.0;
+                                let slend = w.get("slenderness").and_then(Json::as_f64).unwrap_or(0.0);
+                                let util = w
+                                    .get("utilization")
+                                    .and_then(Json::as_f64)
+                                    .filter(|x| x.is_finite())
+                                    .map(|x| format!("{:.1}%", x * 100.0))
+                                    .unwrap_or_else(|| "-".to_string());
+                                rows.push(vec!["Wall".into(), id, format!("N={axial:.1}kN/m sl={slend:.1}"), util]);
+                            }
+                        }
+                        if let Some(arr) = j.get("foundations").and_then(Json::as_array) {
+                            for f in arr {
+                                let id = json_str_or(f.get("id"), "-");
+                                let q = f.get("bearing_pressure_pa").and_then(Json::as_f64).unwrap_or(0.0) / 1000.0;
+                                let allow = f.get("allowable_pa").and_then(Json::as_f64).unwrap_or(0.0) / 1000.0;
+                                let util = f
+                                    .get("utilization")
+                                    .and_then(Json::as_f64)
+                                    .filter(|x| x.is_finite())
+                                    .map(|x| format!("{:.1}%", x * 100.0))
+                                    .unwrap_or_else(|| "-".to_string());
+                                rows.push(vec!["Foundation".into(), id, format!("q={q:.1}/{allow:.1}kPa"), util]);
+                            }
+                        }
+                    }
+                    rows
+                }
+                TableSource::Mep => {
+                    let mut rows = Vec::new();
+                    if let Some(j) = get_mep() {
+                        if let Some(arr) = j.get("segments").and_then(Json::as_array) {
+                            for s in arr {
+                                let id = json_str_or(s.get("id"), "-");
+                                let svc = json_str_or(s.get("service"), "-");
+                                let size = json_str_or(s.get("size"), "-");
+                                let flow = fmt_json_num(s.get("flow"), 4);
+                                let dp = fmt_json_num(s.get("dp"), 1);
+                                rows.push(vec!["Segment".into(), id, format!("{svc} {size}"), format!("{flow} m³/s"), format!("{dp} Pa")]);
+                            }
+                        }
+                        if let Some(arr) = j.get("circuits").and_then(Json::as_array) {
+                            for c in arr {
+                                let id = json_str_or(c.get("id"), "-");
+                                let curr = fmt_json_num(c.get("current"), 2);
+                                let vd = fmt_json_num(c.get("voltage_drop"), 2);
+                                let vdp = fmt_json_num(c.get("voltage_drop_pct"), 1);
+                                rows.push(vec!["Circuit".into(), id, "electrical".into(), format!("{curr} A"), format!("{vd} V ({vdp}%)")]);
+                            }
+                        }
+                    }
+                    rows
+                }
+                TableSource::Keynotes => Vec::new(),
+            }
+        };
+        out.push(ComposedTable {
+            index,
+            source: ts.source,
+            title,
+            x: ts.x,
+            y: ts.y,
+            w: ts.w,
+            h: ts.h,
+            columns,
+            rows,
+        });
+    }
+    out
+}
+
+/// Parses a `sheet.json` string into a [`SheetSpec`].
+pub fn parse_sheet_spec(raw: &str) -> Result<SheetSpec, String> {
+    let root: Json = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    parse_sheet_spec_value(&root)
+}
+
+/// Parses a decoded JSON [`serde_json::Value`] into a [`SheetSpec`].
+pub fn parse_sheet_spec_value(root: &Json) -> Result<SheetSpec, String> {
+    let obj = root
+        .as_object()
+        .ok_or_else(|| format!("expected a JSON object, got {}", json_type_name(root)))?;
+
+    let size_val = obj.get("size").ok_or("missing `size`")?;
+    let size = parse_size_json(size_val)?;
+
+    let vps_val = obj.get("viewports").ok_or("missing `viewports`")?;
+    let vp_items = vps_val
+        .as_array()
+        .ok_or_else(|| format!("`viewports` must be an array, got {}", json_type_name(vps_val)))?;
+    let mut viewports = Vec::with_capacity(vp_items.len());
+    for (i, item) in vp_items.iter().enumerate() {
+        viewports.push(parse_viewport_json(item).map_err(|e| format!("viewports[{i}]: {e}"))?);
+    }
+
+    let title = match obj.get("title") {
+        None => Vec::new(),
+        Some(Json::Object(fields)) => {
+            let mut out = Vec::with_capacity(fields.len());
+            for (k, v) in fields {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| format!("title.{k} must be a string, got {}", json_type_name(v)))?;
+                out.push((k.clone(), s.to_string()));
+            }
+            out
+        }
+        Some(other) => return Err(format!("`title` must be an object, got {}", json_type_name(other))),
+    };
+
+    let tables = match obj.get("tables") {
+        None => Vec::new(),
+        Some(Json::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (i, item) in items.iter().enumerate() {
+                out.push(parse_table_json(item).map_err(|e| format!("tables[{i}]: {e}"))?);
+            }
+            out
+        }
+        Some(other) => return Err(format!("`tables` must be an array, got {}", json_type_name(other))),
+    };
+
+    Ok(SheetSpec { size, viewports, title, tables })
+}
+
+fn json_type_name(v: &Json) -> &'static str {
+    match v {
+        Json::Null => "null",
+        Json::Bool(_) => "boolean",
+        Json::Number(_) => "number",
+        Json::String(_) => "string",
+        Json::Array(_) => "array",
+        Json::Object(_) => "object",
+    }
+}
+
+fn parse_size_json(v: &Json) -> Result<SheetSize, String> {
+    match v {
+        Json::String(name) => SheetSize::from_name(name)
+            .ok_or_else(|| format!("unknown sheet size `{name}` (known: A0, A1, A2, A3, A4, or [w, h])")),
+        Json::Array(arr) if arr.len() == 2 => {
+            let w = as_positive_num_json(&arr[0], "size[0]")?;
+            let h = as_positive_num_json(&arr[1], "size[1]")?;
+            Ok(SheetSize::Custom(w, h))
+        }
+        Json::Array(arr) => Err(format!("`size` array must have 2 elements, got {}", arr.len())),
+        other => Err(format!("`size` must be a string or [w, h], got {}", json_type_name(other))),
+    }
+}
+
+fn parse_viewport_json(v: &Json) -> Result<ViewportSpec, String> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| format!("expected an object, got {}", json_type_name(v)))?;
+    let view = match obj.get("view").ok_or("missing `view`")? {
+        Json::String(s) => s.clone(),
+        other => return Err(format!("`view` must be a string, got {}", json_type_name(other))),
+    };
+    let scale = match obj.get("scale").ok_or("missing `scale`")? {
+        Json::String(s) if s.eq_ignore_ascii_case("auto") => ViewportScale::Auto,
+        Json::String(s) => {
+            return Err(format!("unknown `scale` string `{s}` (expected positive number or \"auto\")"))
+        }
+        other => ViewportScale::Fixed(as_positive_num_json(other, "scale")?),
+    };
+    let title = match obj.get("title") {
+        None => None,
+        Some(Json::String(s)) => Some(s.clone()),
+        Some(other) => return Err(format!("`title` must be a string, got {}", json_type_name(other))),
+    };
+    let x = as_num_json(obj.get("x").ok_or("missing `x`")?, "x")?;
+    let y = as_num_json(obj.get("y").ok_or("missing `y`")?, "y")?;
+    let w = as_positive_num_json(obj.get("w").ok_or("missing `w`")?, "w")?;
+    let h = as_positive_num_json(obj.get("h").ok_or("missing `h`")?, "h")?;
+    Ok(ViewportSpec { view, scale, title, x, y, w, h })
+}
+
+fn parse_table_json(v: &Json) -> Result<TableSpec, String> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| format!("expected an object, got {}", json_type_name(v)))?;
+    let src_name = match obj.get("source").ok_or("missing `source`")? {
+        Json::String(s) => s.as_str(),
+        other => return Err(format!("`source` must be a string, got {}", json_type_name(other))),
+    };
+    let source = TableSource::from_name(src_name).ok_or_else(|| {
+        format!("unknown table source `{src_name}` (known: rooms, openings, boq, struct, mep, keynotes)")
+    })?;
+    let title = match obj.get("title") {
+        None => None,
+        Some(Json::String(s)) => Some(s.clone()),
+        Some(other) => return Err(format!("`title` must be a string, got {}", json_type_name(other))),
+    };
+    let x = as_num_json(obj.get("x").ok_or("missing `x`")?, "x")?;
+    let y = as_num_json(obj.get("y").ok_or("missing `y`")?, "y")?;
+    let w = as_positive_num_json(obj.get("w").ok_or("missing `w`")?, "w")?;
+    let h = as_positive_num_json(obj.get("h").ok_or("missing `h`")?, "h")?;
+    let columns = match obj.get("columns") {
+        None => None,
+        Some(Json::Array(arr)) => {
+            let mut cols = Vec::with_capacity(arr.len());
+            for (i, c) in arr.iter().enumerate() {
+                cols.push(cell_to_string(c).map_err(|e| format!("columns[{i}]: {e}"))?);
+            }
+            Some(cols)
+        }
+        Some(other) => return Err(format!("`columns` must be an array, got {}", json_type_name(other))),
+    };
+    let rows = match obj.get("rows") {
+        None => None,
+        Some(Json::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for (i, row) in arr.iter().enumerate() {
+                let r_arr = row
+                    .as_array()
+                    .ok_or_else(|| format!("rows[{i}] must be an array, got {}", json_type_name(row)))?;
+                let mut cells = Vec::with_capacity(r_arr.len());
+                for (j, cell) in r_arr.iter().enumerate() {
+                    cells.push(cell_to_string(cell).map_err(|e| format!("rows[{i}][{j}]: {e}"))?);
+                }
+                out.push(cells);
+            }
+            Some(out)
+        }
+        Some(other) => return Err(format!("`rows` must be an array, got {}", json_type_name(other))),
+    };
+    Ok(TableSpec { source, title, x, y, w, h, columns, rows })
+}
+
+fn cell_to_string(v: &Json) -> Result<String, String> {
+    match v {
+        Json::String(s) => Ok(s.clone()),
+        Json::Number(n) => Ok(n.to_string()),
+        Json::Bool(b) => Ok(b.to_string()),
+        Json::Null => Ok(String::new()),
+        other => Err(format!("cell must be string, number, bool, or null, got {}", json_type_name(other))),
+    }
+}
+
+fn as_num_json(v: &Json, field: &str) -> Result<f64, String> {
+    v.as_f64()
+        .filter(|x| x.is_finite())
+        .ok_or_else(|| format!("`{field}` must be a finite number, got {}", json_type_name(v)))
+}
+
+fn as_positive_num_json(v: &Json, field: &str) -> Result<f64, String> {
+    let x = as_num_json(v, field)?;
+    if x > 0.0 {
+        Ok(x)
+    } else {
+        Err(format!("`{field}` must be positive, got {x}"))
+    }
 }
 
 fn push_clipped_shape(
@@ -1450,13 +2103,14 @@ fn title_layout(sheet: &Sheet) -> TitleLayout {
     let mut lines = Vec::new();
     let mut labels = Vec::new();
     let mut values = Vec::new();
-    if !sheet.title.is_empty() {
+    let rows = title_grid_rows(&sheet.title);
+    if !rows.is_empty() {
         let inner_w = sheet.width - 2.0 * m;
         let inner_h = sheet.height - 2.0 * m;
-        let n = sheet.title.len();
+        let row_count = rows.len();
         let tb_w = 160.0_f64.min(inner_w);
-        let row_h = 8.0_f64.min(inner_h / n as f64);
-        let tb_h = row_h * n as f64;
+        let row_h = 8.0_f64.min(inner_h / row_count as f64);
+        let tb_h = row_h * row_count as f64;
         let x0 = sheet.width - m - tb_w;
         let y0 = m;
         let x1 = x0 + tb_w;
@@ -1465,17 +2119,34 @@ fn title_layout(sheet: &Sheet) -> TitleLayout {
         lines.push([[x1, y0], [x1, y1]]);
         lines.push([[x1, y1], [x0, y1]]);
         lines.push([[x0, y1], [x0, y0]]);
-        let key_fs = 1.6_f64.min(row_h * 0.25);
-        let val_fs = TEXT.min(row_h * 0.42);
-        let pad = 2.0_f64.min(tb_w * 0.05);
-        for (i, (k, v)) in sheet.title.iter().enumerate() {
+        let key_fs = 1.45_f64.min(row_h * 0.22);
+        let base_val_fs = TEXT.min(row_h * 0.40);
+        let pad = 2.0_f64.min(tb_w * 0.04);
+        for (i, row_cells) in rows.iter().enumerate() {
             let ry0 = y0 + tb_h - (i + 1) as f64 * row_h;
             let ry1 = ry0 + row_h;
             if i > 0 {
                 lines.push([[x0, ry1], [x1, ry1]]);
             }
-            labels.push(([x0 + pad, ry1 - key_fs * 1.15], key_fs, k.to_ascii_uppercase()));
-            values.push(([x0 + pad, ry0 + (row_h - val_fs) * 0.35], val_fs, v.clone()));
+            let total_w: f64 = row_cells.iter().map(|(_, _, w)| *w).sum();
+            let mut cx = x0;
+            for (ci, (label, val, weight)) in row_cells.iter().enumerate() {
+                let cw = if ci + 1 == row_cells.len() {
+                    x1 - cx
+                } else {
+                    tb_w * (*weight / total_w)
+                };
+                if ci > 0 {
+                    lines.push([[cx, ry0], [cx, ry1]]);
+                }
+                let avail_w = (cw - 2.0 * pad).max(1.0);
+                let est_chars = val.chars().count().max(1) as f64;
+                let max_fit_fs = avail_w / (est_chars * 0.56);
+                let val_fs = base_val_fs.min(max_fit_fs).max(1.2_f64.min(base_val_fs));
+                labels.push(([cx + pad, ry1 - key_fs * 1.15], key_fs, label.clone()));
+                values.push(([cx + pad, ry0 + (row_h - val_fs) * 0.32], val_fs, val.clone()));
+                cx += cw;
+            }
         }
     }
     TitleLayout { border, lines, labels, values }
@@ -1576,13 +2247,20 @@ struct NorthArrow {
     label_fs: f64,
 }
 
+fn has_plan_viewport(sheet: &Sheet) -> bool {
+    sheet.viewports.iter().any(|vp| {
+        let v = vp.view.trim_start();
+        v.len() >= 5 && v[..5].eq_ignore_ascii_case("plan:")
+    })
+}
+
 fn north_arrow(sheet: &Sheet) -> Option<NorthArrow> {
-    if sheet.width < 60.0 || sheet.height < 60.0 {
+    if !has_plan_viewport(sheet) || sheet.width < 60.0 || sheet.height < 60.0 {
         return None;
     }
     let m = if sheet.width > 30.0 && sheet.height > 30.0 { 10.0 } else { 0.0 };
     let r = 7.5_f64;
-    let tb_top = title_block_rect(sheet.width, sheet.height, sheet.title.len()).map(|tb| tb[3]).unwrap_or(m);
+    let tb_top = title_block_rect(sheet.width, sheet.height, &sheet.title).map(|tb| tb[3]).unwrap_or(m);
     let cx = sheet.width - m - r - 4.0;
     let cy = tb_top + r + 8.0;
     if cy + r + 5.0 > sheet.height - m {
@@ -1607,6 +2285,212 @@ fn north_arrow(sheet: &Sheet) -> Option<NorthArrow> {
         label_pos,
         label_fs: 2.6,
     })
+}
+
+// ------------------------------------------------------------------ schedule table layout
+
+struct TableCell {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    text: String,
+    fs: f64,
+    align_right: bool,
+    is_header: bool,
+}
+
+struct TableLayout {
+    /// `(rect [x, y, w, h], gray_0_to_1)` background fills drawn before strokes/text.
+    fills: Vec<([f64; 4], f64)>,
+    /// Border and grid line segments in sheet mm (y up).
+    lines: Vec<[P2; 2]>,
+    /// Title bar text `(pos, fs, text)`.
+    title: (P2, f64, String),
+    /// Header and data cell texts.
+    cells: Vec<TableCell>,
+}
+
+fn is_numeric_cell(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || t == "-" {
+        return false;
+    }
+    let first = t.chars().next().unwrap();
+    (first.is_ascii_digit() || first == '-' || first == '+') && t.chars().any(|c| c.is_ascii_digit())
+}
+
+fn truncate_to_fit(text: &str, max_w: f64, fs: f64) -> String {
+    let char_w = (fs * 0.55).max(0.2);
+    let max_chars = (max_w / char_w).floor() as usize;
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    if max_chars <= 2 {
+        return text.chars().take(max_chars.max(1)).collect();
+    }
+    let mut s: String = text.chars().take(max_chars - 1).collect();
+    s.push('…');
+    s
+}
+
+fn build_table_layout(tbl: &ComposedTable) -> TableLayout {
+    let (x0, y0, w, h) = (tbl.x, tbl.y, tbl.w, tbl.h);
+    let (x1, y1) = (x0 + w, y0 + h);
+    let title_h = 6.2_f64.min(h * 0.35);
+    let hdr_h = 5.2_f64.min((h - title_h).max(0.0) * 0.45);
+    let body_h = (h - title_h - hdr_h).max(0.0);
+
+    let mut fills = Vec::new();
+    let mut lines = Vec::new();
+    let mut cells = Vec::new();
+
+    // Title & header shading.
+    fills.push(([x0, y1 - title_h, w, title_h], 0.90));
+    if hdr_h > 0.5 {
+        fills.push(([x0, y1 - title_h - hdr_h, w, hdr_h], 0.95));
+    }
+
+    // Determine column count and proportional widths.
+    let n_cols = tbl
+        .columns
+        .len()
+        .max(tbl.rows.iter().map(Vec::len).max().unwrap_or(0))
+        .max(1);
+    let headers: Vec<String> = (0..n_cols)
+        .map(|ci| tbl.columns.get(ci).cloned().unwrap_or_default())
+        .collect();
+
+    let mut col_weights = vec![4.0_f64; n_cols];
+    for (ci, hdr) in headers.iter().enumerate() {
+        col_weights[ci] = col_weights[ci].max(hdr.chars().count() as f64 * 1.1 + 2.0);
+    }
+    for row in &tbl.rows {
+        for (ci, val) in row.iter().enumerate().take(n_cols) {
+            col_weights[ci] = col_weights[ci].max(val.chars().count().min(28) as f64 + 2.0);
+        }
+    }
+    let total_weight: f64 = col_weights.iter().sum::<f64>().max(1.0);
+    let col_widths: Vec<f64> = col_weights.iter().map(|cw| w * (cw / total_weight)).collect();
+    let mut col_xs = Vec::with_capacity(n_cols + 1);
+    let mut acc = x0;
+    for cw in &col_widths {
+        col_xs.push(acc);
+        acc += cw;
+    }
+    col_xs.push(x1);
+
+    // Determine numeric (right-aligned) columns.
+    let col_right: Vec<bool> = (0..n_cols)
+        .map(|ci| {
+            let mut saw_value = false;
+            for row in &tbl.rows {
+                if let Some(v) = row.get(ci) {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() && trimmed != "-" {
+                        saw_value = true;
+                        if !is_numeric_cell(trimmed) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            saw_value
+        })
+        .collect();
+
+    let pad = 1.4_f64.min(w * 0.02);
+    let title_fs = 2.4_f64.min(title_h * 0.45);
+    let title_text = truncate_to_fit(&tbl.title, (w - 2.0 * pad).max(1.0), title_fs);
+    let title = ([x0 + pad, y1 - title_h + (title_h - title_fs) * 0.35], title_fs, title_text);
+
+    // Header cells.
+    let hdr_y0 = y1 - title_h - hdr_h;
+    if hdr_h > 0.5 {
+        let base_hdr_fs = 1.85_f64.min(hdr_h * 0.40);
+        for ci in 0..n_cols {
+            let cx = col_xs[ci];
+            let cw = col_xs[ci + 1] - cx;
+            let avail = (cw - 2.0 * pad).max(1.0);
+            let raw = &headers[ci];
+            let fit = if raw.is_empty() {
+                base_hdr_fs
+            } else {
+                base_hdr_fs.min(avail / (raw.chars().count() as f64 * 0.56)).max(1.1_f64.min(base_hdr_fs))
+            };
+            cells.push(TableCell {
+                x: cx,
+                y: hdr_y0,
+                w: cw,
+                h: hdr_h,
+                text: truncate_to_fit(raw, avail, fit),
+                fs: fit,
+                align_right: col_right[ci],
+                is_header: true,
+            });
+        }
+    }
+
+    // Body rows.
+    let row_count = tbl.rows.len();
+    let max_fit_rows = if body_h > 0.5 { (body_h / 2.8).floor().max(1.0) as usize } else { 0 };
+    let draw_rows = row_count.min(max_fit_rows);
+    let row_h = if draw_rows > 0 {
+        4.6_f64.min(body_h / draw_rows as f64)
+    } else {
+        0.0
+    };
+    let grid_bottom = if draw_rows > 0 {
+        (hdr_y0 - draw_rows as f64 * row_h).max(y0)
+    } else {
+        y0
+    };
+    for ri in 0..draw_rows {
+        let ry1 = hdr_y0 - ri as f64 * row_h;
+        let ry0 = ry1 - row_h;
+        if ri % 2 == 1 {
+            fills.push(([x0, ry0, w, row_h], 0.98));
+        }
+        let base_fs = 1.75_f64.min(row_h * 0.42);
+        let row = &tbl.rows[ri];
+        for ci in 0..n_cols {
+            let cx = col_xs[ci];
+            let cw = col_xs[ci + 1] - cx;
+            let avail = (cw - 2.0 * pad).max(1.0);
+            let raw = row.get(ci).map(String::as_str).unwrap_or("");
+            let fit = if raw.is_empty() {
+                base_fs
+            } else {
+                base_fs.min(avail / (raw.chars().count() as f64 * 0.55)).max(1.1_f64.min(base_fs))
+            };
+            cells.push(TableCell {
+                x: cx,
+                y: ry0,
+                w: cw,
+                h: row_h,
+                text: truncate_to_fit(raw, avail, fit),
+                fs: fit,
+                align_right: col_right[ci],
+                is_header: false,
+            });
+        }
+        lines.push([[x0, ry0], [x1, ry0]]);
+    }
+
+    // Outer frame and internal borders.
+    lines.push([[x0, y0], [x1, y0]]);
+    lines.push([[x1, y0], [x1, y1]]);
+    lines.push([[x1, y1], [x0, y1]]);
+    lines.push([[x0, y1], [x0, y0]]);
+    lines.push([[x0, y1 - title_h], [x1, y1 - title_h]]);
+    if hdr_h > 0.5 {
+        lines.push([[x0, hdr_y0], [x1, hdr_y0]]);
+    }
+    for ci in 1..n_cols {
+        lines.push([[col_xs[ci], y1 - title_h], [col_xs[ci], grid_bottom]]);
+    }
+
+    TableLayout { fills, lines, title, cells }
 }
 
 // ------------------------------------------------------------------ SVG output
@@ -1843,6 +2727,60 @@ pub fn to_svg(sheet: &Sheet) -> String {
             num(*fs),
             escape_xml(txt),
         );
+    }
+    for tbl in &sheet.tables {
+        let lay = build_table_layout(tbl);
+        let pad = 1.4_f64.min(tbl.w * 0.02);
+        let _ = writeln!(
+            s,
+            "<g id=\"table-{}\" data-table-source=\"{}\">",
+            tbl.index,
+            tbl.source.as_str()
+        );
+        for ([rx, ry, rw, rh], gray) in &lay.fills {
+            let byte = (gray.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let _ = writeln!(
+                s,
+                "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"#{byte:02x}{byte:02x}{byte:02x}\" stroke=\"none\"/>",
+                num(*rx),
+                num(h - (*ry + *rh)),
+                num(*rw),
+                num(*rh),
+            );
+        }
+        if !lay.lines.is_empty() {
+            let _ = writeln!(s, "<path stroke-width=\"{ann_sw}\" d=\"{}\"/>", svg_segs(&lay.lines, h));
+        }
+        let (tp, tfs, ttxt) = &lay.title;
+        let _ = writeln!(
+            s,
+            "<text x=\"{}\" y=\"{}\" font-size=\"{}\" font-family=\"sans-serif\" font-weight=\"bold\" fill=\"#000\" stroke=\"none\">{}</text>",
+            num(tp[0]),
+            num(h - tp[1]),
+            num(*tfs),
+            escape_xml(ttxt),
+        );
+        for cell in &lay.cells {
+            if cell.text.is_empty() {
+                continue;
+            }
+            let (tx, anchor) = if cell.align_right {
+                (cell.x + cell.w - pad, "end")
+            } else {
+                (cell.x + pad, "start")
+            };
+            let ty = cell.y + (cell.h - cell.fs) * 0.35;
+            let weight = if cell.is_header { " font-weight=\"bold\"" } else { "" };
+            let _ = writeln!(
+                s,
+                "<text x=\"{}\" y=\"{}\" font-size=\"{}\" font-family=\"sans-serif\" text-anchor=\"{anchor}\"{weight} fill=\"#000\" stroke=\"none\">{}</text>",
+                num(tx),
+                num(h - ty),
+                num(cell.fs),
+                escape_xml(&cell.text),
+            );
+        }
+        s.push_str("</g>\n");
     }
     s.push_str("</g>\n");
     if let Some(na) = north_arrow(sheet) {
@@ -2176,6 +3114,44 @@ pub fn to_pdf(sheet: &Sheet) -> Vec<u8> {
     for (p, fs, txt) in &tl.values {
         let _ = writeln!(c, "BT /F1 {} Tf {} {} Td ({}) Tj ET", num(*fs * PT), num(p[0] * PT), num(p[1] * PT), pdf_string(txt));
     }
+    for tbl in &sheet.tables {
+        let lay = build_table_layout(tbl);
+        let pad = 1.4_f64.min(tbl.w * 0.02);
+        for ([rx, ry, rw, rh], gray) in &lay.fills {
+            let _ = writeln!(
+                c,
+                "q {} g {} {} {} {} re f Q",
+                num(*gray),
+                num(*rx * PT),
+                num(*ry * PT),
+                num(*rw * PT),
+                num(*rh * PT),
+            );
+        }
+        pdf_segs(&mut c, &lay.lines);
+        let (tp, tfs, ttxt) = &lay.title;
+        let _ = writeln!(
+            c,
+            "BT /F1 {} Tf {} {} Td ({}) Tj ET",
+            num(*tfs * PT),
+            num(tp[0] * PT),
+            num(tp[1] * PT),
+            pdf_string(ttxt),
+        );
+        for cell in &lay.cells {
+            if cell.text.is_empty() {
+                continue;
+            }
+            let sz = cell.fs * PT;
+            let x = if cell.align_right {
+                (cell.x + cell.w - pad) * PT - text_width(&cell.text) * sz
+            } else {
+                (cell.x + pad) * PT
+            };
+            let y = (cell.y + (cell.h - cell.fs) * 0.35) * PT;
+            let _ = writeln!(c, "BT /F1 {} Tf {} {} Td ({}) Tj ET", num(sz), num(x), num(y), pdf_string(&cell.text));
+        }
+    }
     c.push_str("Q\nEMC\n");
 
     if let Some(na) = north_arrow(sheet) {
@@ -2394,6 +3370,40 @@ pub fn to_dxf(sheet: &Sheet) -> String {
             body.g(72, 1);
             body.g(1, mtext(txt));
             body.g(7, "Standard");
+        }
+        for tbl in &sheet.tables {
+            let lay = build_table_layout(tbl);
+            let pad = 1.4_f64.min(tbl.w * 0.02);
+            for [a, b] in &lay.lines {
+                line_plain(body, fx, Layer::Annotation, *a, *b);
+            }
+            let (tp, tfs, ttxt) = &lay.title;
+            entity_head(body, fx, "MTEXT", Layer::Annotation, "AcDbMText");
+            body.point(10, *tp);
+            body.f(40, *tfs);
+            body.f(41, 0.0);
+            body.g(71, 7); // bottom left
+            body.g(72, 1);
+            body.g(1, mtext(ttxt));
+            body.g(7, "Standard");
+            for cell in &lay.cells {
+                if cell.text.is_empty() {
+                    continue;
+                }
+                let (pos, attach) = if cell.align_right {
+                    ([cell.x + cell.w - pad, cell.y + (cell.h - cell.fs) * 0.35], 9) // bottom right
+                } else {
+                    ([cell.x + pad, cell.y + (cell.h - cell.fs) * 0.35], 7) // bottom left
+                };
+                entity_head(body, fx, "MTEXT", Layer::Annotation, "AcDbMText");
+                body.point(10, pos);
+                body.f(40, cell.fs);
+                body.f(41, 0.0);
+                body.g(71, attach);
+                body.g(72, 1);
+                body.g(1, mtext(&cell.text));
+                body.g(7, "Standard");
+            }
         }
         if let Some(na) = north_arrow(sheet) {
             entity_head(body, fx, "CIRCLE", Layer::Symbol, "AcDbCircle");
@@ -2615,6 +3625,7 @@ mod tests {
                 },
             ],
             title: vec![("project".into(), "Test <A&B>".into())],
+            tables: Vec::new(),
         };
         let sheet = compose_sheet(&doc, &model, &spec).unwrap();
         assert_eq!(sheet.viewports[0].hatches.len(), 2);
@@ -2622,7 +3633,7 @@ mod tests {
         assert!(svg.contains("width=\"420mm\" height=\"297mm\""));
         assert!(svg.contains("id=\"vp0-CUT\"") && svg.contains("id=\"vp1-PROJECTION\""));
         assert!(svg.contains("Test &lt;A&amp;B&gt;"));
-        assert!(svg.contains("1:100") && svg.contains("1:50") && svg.contains("id=\"sheet-SYMBOL\""));
+        assert!(svg.contains("1:100") && svg.contains("1:50") && svg.contains("As Shown @ A3") && svg.contains("id=\"sheet-SYMBOL\""));
         let pdf = String::from_utf8_lossy(&to_pdf(&sheet)).into_owned();
         assert!(pdf.contains("/OC /CUT BDC") && pdf.contains("Test <A&B>") && pdf.contains("/OC /SYMBOL BDC"));
         let dxf = to_dxf(&sheet);
@@ -2648,7 +3659,7 @@ mod tests {
         }
         let model = Model::compile(&doc);
 
-        // Auto-scale picks a standard scale that fits content inside the viewport.
+        // Auto-scale picks an ISO 5455 standard scale (never 1:150).
         let spec = SheetSpec {
             size: SheetSize::A3,
             viewports: vec![ViewportSpec {
@@ -2661,9 +3672,11 @@ mod tests {
                 h: 130.0,
             }],
             title: vec![("project".into(), "Demo".into())],
+            tables: Vec::new(),
         };
         let s0 = compose_sheet(&doc, &model, &spec).unwrap();
         assert!(STANDARD_SCALES.contains(&s0.viewports[0].scale));
+        assert!(!STANDARD_SCALES.contains(&150.0));
         assert!(s0.viewports[0].scale <= 100.0);
         let svg0 = to_svg(&s0);
 
@@ -2681,6 +3694,7 @@ mod tests {
                 ViewportSpec { view: "elevation:s".into(), scale: ViewportScale::Fixed(100.0), title: None, x: 50.0, y: 30.0, w: 150.0, h: 120.0 },
             ],
             title: vec![],
+            tables: Vec::new(),
         };
         assert!(matches!(compose_sheet(&doc, &model, &vp_overlap), Err(SheetError::Overlap(m)) if m.contains("overlaps viewport")));
 
@@ -2697,6 +3711,7 @@ mod tests {
                 h: 100.0,
             }],
             title: vec![("project".into(), "Demo".into())],
+            tables: Vec::new(),
         };
         assert!(matches!(compose_sheet(&doc, &model, &tb_overlap), Err(SheetError::Overlap(m)) if m.contains("title block")));
 
@@ -2713,6 +3728,7 @@ mod tests {
                 h: 80.0,
             }],
             title: vec![],
+            tables: Vec::new(),
         };
         assert!(matches!(compose_sheet(&doc, &model, &oob), Err(SheetError::Overlap(m)) if m.contains("outside sheet bounds")));
     }
@@ -2761,6 +3777,7 @@ mod tests {
                 h: 220.0,
             }],
             title: vec![("project".into(), "V2 Sheet".into())],
+            tables: Vec::new(),
         };
         let sheet = compose_sheet(&doc, &model, &spec).unwrap();
         assert!(!sheet.viewports[0].grid_prims.is_empty());
@@ -2776,5 +3793,122 @@ mod tests {
 
         let dxf = to_dxf(&sheet);
         assert!(dxf.contains("\nGRID\n") && dxf.contains("\nSYMBOL\n") && dxf.contains("\nARC\n") && dxf.contains("Living Room"));
+    }
+
+    #[test]
+    fn iso_19650_north_arrow_scales_title_and_tables() {
+        assert!(!STANDARD_SCALES.contains(&150.0));
+        assert!(!STANDARD_SCALES.contains(&75.0));
+        assert!(!STANDARD_SCALES.contains(&125.0));
+        assert!(!STANDARD_SCALES.contains(&1250.0));
+        for req in [1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0, 1000.0] {
+            assert!(STANDARD_SCALES.contains(&req), "missing ISO 5455 scale {req}");
+        }
+
+        let mut ops = Vec::new();
+        create(&mut ops, "S0", "Site", &[("name", Value::Text("Oakridge".into()))]);
+        create(&mut ops, "L1", "Level", &[("elevation", n(0.0)), ("name", Value::Text("Ground Floor".into()))]);
+        create(&mut ops, "M_CONC", "Material", &[("name", Value::Text("concrete".into()))]);
+        create(&mut ops, "WT", "WallType", &[("layer_thickness", Value::List(vec![n(0.2)])), ("layer_material", Value::List(vec![r("M_CONC")]))]);
+        create(&mut ops, "W_S", "Wall", &[("level", r("L1")), ("x1", n(0.0)), ("y1", n(0.0)), ("x2", n(6.0)), ("y2", n(0.0)), ("height", n(3.0)), ("type", r("WT"))]);
+        create(&mut ops, "W_E", "Wall", &[("level", r("L1")), ("x1", n(6.0)), ("y1", n(0.0)), ("x2", n(6.0)), ("y2", n(4.0)), ("height", n(3.0)), ("type", r("WT"))]);
+        create(&mut ops, "W_N", "Wall", &[("level", r("L1")), ("x1", n(6.0)), ("y1", n(4.0)), ("x2", n(0.0)), ("y2", n(4.0)), ("height", n(3.0)), ("type", r("WT"))]);
+        create(&mut ops, "W_W", "Wall", &[("level", r("L1")), ("x1", n(0.0)), ("y1", n(4.0)), ("x2", n(0.0)), ("y2", n(0.0)), ("height", n(3.0)), ("type", r("WT"))]);
+        create(
+            &mut ops,
+            "D1",
+            "Opening",
+            &[("host", r("W_S")), ("kind", Value::Text("door".into())), ("offset", n(1.0)), ("sill", n(0.0)), ("width", n(0.9)), ("height", n(2.1))],
+        );
+        create(&mut ops, "SP1", "Space", &[("level", r("L1")), ("x", n(3.0)), ("y", n(2.0)), ("name", Value::Text("Kitchen".into())), ("use", Value::Text("kitchen".into()))]);
+        let mut doc = Document::new();
+        for op in ops {
+            doc.apply(op).unwrap();
+        }
+        let model = Model::compile(&doc);
+
+        // Elevation-only sheet A201: North arrow MUST be absent.
+        let elev_spec = parse_sheet_spec(
+            r#"{
+                "size": "A3",
+                "viewports": [{"view": "elevation:s", "scale": 100, "x": 15, "y": 110, "w": 180, "h": 120}],
+                "title": {
+                    "project": "Oakridge",
+                    "project_no": "PRJ-042",
+                    "client": "Acme Homes",
+                    "drawing": "South Elevation",
+                    "number": "A201",
+                    "revision": "P02",
+                    "status": "S2",
+                    "date": "2027-01-02",
+                    "drawn_by": "AL",
+                    "checked_by": "BK",
+                    "scale": "AUTO",
+                    "paper": "A3"
+                }
+            }"#,
+        )
+        .unwrap();
+        let elev_sheet = compose_sheet(&doc, &model, &elev_spec).unwrap();
+        let elev_svg = to_svg(&elev_sheet);
+        let elev_pdf = String::from_utf8_lossy(&to_pdf(&elev_sheet)).into_owned();
+        let elev_dxf = to_dxf(&elev_sheet);
+        assert!(!elev_svg.contains("id=\"sheet-SYMBOL\""), "elevation-only sheet must omit North arrow in SVG");
+        assert!(!elev_pdf.contains("data-north-angle"), "unexpected north marker");
+        assert!(!elev_dxf.contains("data-north-angle"), "unexpected north marker");
+        for field in ["Oakridge", "PRJ-042", "Acme Homes", "South Elevation", "A201", "P02", "S2", "2027-01-02", "AL", "BK", "1:100 @ A3", "A3"] {
+            assert!(elev_svg.contains(field), "SVG missing ISO 19650 field {field}");
+            assert!(elev_pdf.contains(field), "PDF missing ISO 19650 field {field}");
+            assert!(elev_dxf.contains(field), "DXF missing ISO 19650 field {field}");
+        }
+
+        // Plan sheet A101 with auto_dims=on and live rooms/openings/boq/keynotes tables: North arrow PRESENT.
+        let plan_spec = parse_sheet_spec(
+            r#"{
+                "size": "A3",
+                "viewports": [{"view": "plan:L1@1.2,auto_dims=on", "scale": 100, "x": 15, "y": 140, "w": 180, "h": 140}],
+                "tables": [
+                    {"source": "rooms", "x": 205, "y": 210, "w": 195, "h": 70},
+                    {"source": "openings", "x": 205, "y": 135, "w": 195, "h": 65},
+                    {"source": "boq", "x": 15, "y": 75, "w": 180, "h": 55},
+                    {"source": "keynotes", "title": "NOTES", "x": 15, "y": 15, "w": 180, "h": 50, "columns": ["ID", "Note"], "rows": [["KN1", "Brick cavity wall"]]}
+                ],
+                "title": {"project": "Oakridge", "number": "A101", "scale": "AUTO"}
+            }"#,
+        )
+        .unwrap();
+        let plan_sheet = compose_sheet(&doc, &model, &plan_spec).unwrap();
+        assert_eq!(plan_sheet.tables.len(), 4);
+        assert!(!plan_sheet.tables[0].rows.is_empty());
+        assert!(!plan_sheet.tables[1].rows.is_empty());
+        assert!(!plan_sheet.tables[2].rows.is_empty());
+        assert!(!plan_sheet.viewports[0].dimensions.is_empty(), "auto_dims=on should flow through");
+        let plan_svg = to_svg(&plan_sheet);
+        assert!(plan_svg.contains("id=\"sheet-SYMBOL\""));
+        assert!(plan_svg.contains("Kitchen") && plan_svg.contains("D01") && plan_svg.contains("Brick cavity wall"));
+        assert!(plan_svg.contains("1:100 @ A3"));
+
+        // Table-on-viewport overlap MUST fail with SheetError::Overlap.
+        let bad_spec = parse_sheet_spec(
+            r#"{
+                "size": "A3",
+                "viewports": [{"view": "plan:L1@1.2", "scale": 100, "x": 15, "y": 140, "w": 180, "h": 140}],
+                "tables": [{"source": "rooms", "x": 100, "y": 160, "w": 120, "h": 60}]
+            }"#,
+        )
+        .unwrap();
+        assert!(matches!(compose_sheet(&doc, &model, &bad_spec), Err(SheetError::Overlap(m)) if m.contains("table 0")));
+
+        // Custom paper size resolves cleanly in AUTO scale.
+        let custom_spec = parse_sheet_spec(
+            r#"{
+                "size": [500, 350],
+                "viewports": [{"view": "elevation:s", "scale": 50, "x": 20, "y": 100, "w": 250, "h": 180}],
+                "title": {"project": "Custom", "scale": "AUTO"}
+            }"#,
+        )
+        .unwrap();
+        let custom_sheet = compose_sheet(&doc, &model, &custom_spec).unwrap();
+        assert!(to_svg(&custom_sheet).contains("1:50 @ 500x350"));
     }
 }
