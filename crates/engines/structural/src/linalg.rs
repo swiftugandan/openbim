@@ -398,9 +398,9 @@ mod tests {
 
         // Singular banded matrix.
         let mut sband = vec![0.0; 2 * 2];
-        sband[0 * 2 + 1] = 1.0;
-        sband[1 * 2 + 0] = 1.0;
-        sband[1 * 2 + 1] = 1.0;
+        sband[1] = 1.0;
+        sband[2] = 1.0;
+        sband[3] = 1.0;
         assert!(matches!(BandedCholesky::factor(sband, 2, 1), Err(SolveError::Singular { index: 1, .. })));
     }
 }
