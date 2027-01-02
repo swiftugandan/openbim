@@ -1,9 +1,9 @@
 //! `bim-wasm`: WebAssembly bindings implementing the `Model` contract of `spec/web.md`.
 //!
-//! Geometry buffers (`positions`, `normals`, `indices`, `triangleEntity`, `instances`,
-//! `instanceMesh`) are exposed as zero-copy typed-array views directly over WebAssembly linear
-//! memory. Views remain valid until the next successful `apply`; callers re-fetch after
-//! `generation()` changes.
+//! Geometry buffers (`positions`, `normals`, `indices`, `triangleEntity`, `triangleMaterial`,
+//! `materials`, `entityFlags`, `instances`, `instanceMesh`) are exposed as zero-copy typed-array
+//! views directly over WebAssembly linear memory. Views remain valid until the next successful
+//! `apply` or `setVisibility`; callers re-fetch after `generation()` changes.
 
 mod infer;
 mod ops;
@@ -147,6 +147,7 @@ pub struct Model {
     triangle_material: Vec<u32>,
     materials: Vec<f32>,
     entity_names: Vec<String>,
+    entity_flags: Vec<u32>,
     instances: Vec<f32>,
     instance_mesh: Vec<u32>,
     infer_scene: Option<InferScene>,
@@ -169,6 +170,7 @@ impl Model {
             triangle_material: Vec::new(),
             materials: Vec::new(),
             entity_names: Vec::new(),
+            entity_flags: Vec::new(),
             instances: Vec::new(),
             instance_mesh: Vec::new(),
             infer_scene: None,
@@ -227,11 +229,18 @@ impl Model {
         unsafe { Uint32Array::view(&self.triangle_material) }
     }
 
-    /// Zero-copy view of the packed PBR material table (`8` floats per material: `base_color` RGBA,
-    /// `roughness`, `metallic`, `transmission`, `hatch`).
+    /// Zero-copy view of the packed PBR material table (`12` floats, `3 × vec4<f32>`, 48 B per
+    /// material: `[r, g, b, a, roughness, metallic, transmission, hatch, texture_id, texture_scale, 0, 0]`).
     pub fn materials(&self) -> Float32Array {
         // SAFETY: the caller must re-fetch views after `apply`/`setVisibility`; no allocations occur before returning.
         unsafe { Float32Array::view(&self.materials) }
+    }
+
+    /// Zero-copy view of per-entity render flags (bit 0 = `Site` terrain entity for horizon fade).
+    #[wasm_bindgen(js_name = entityFlags)]
+    pub fn entity_flags(&self) -> Uint32Array {
+        // SAFETY: the caller must re-fetch views after `apply`/`setVisibility`; no allocations occur before returning.
+        unsafe { Uint32Array::view(&self.entity_flags) }
     }
 
     /// Applies a JSON visibility filter (`{disciplines?, hideKinds?, hideLevels?}`), refreshing views.
@@ -694,6 +703,7 @@ impl Model {
         self.triangle_material.clear();
         self.materials.clear();
         self.entity_names.clear();
+        self.entity_flags.clear();
         self.instances.clear();
         self.instance_mesh.clear();
 
@@ -705,8 +715,14 @@ impl Model {
         } else {
             &model.materials
         };
-        self.materials.reserve(mat_slice.len() * 8);
+        self.materials.reserve(mat_slice.len() * 12);
         for m in mat_slice {
+            let tex_id = m.texture.id() as f32;
+            let tex_scale = if m.texture_scale.is_finite() && m.texture_scale > 0.0 {
+                m.texture_scale as f32
+            } else {
+                1.0
+            };
             self.materials.extend_from_slice(&[
                 m.base_color[0].clamp(0.0, 1.0),
                 m.base_color[1].clamp(0.0, 1.0),
@@ -716,6 +732,10 @@ impl Model {
                 m.metallic.clamp(0.0, 1.0),
                 m.transmission.clamp(0.0, 1.0),
                 hatch_id(&m.hatch_pattern),
+                tex_id,
+                tex_scale,
+                0.0,
+                0.0,
             ]);
         }
         let n_mats = mat_slice.len() as u32;
@@ -728,6 +748,7 @@ impl Model {
         self.triangle_entity.reserve(total_tris);
         self.triangle_material.reserve(total_tris);
         self.entity_names.reserve(model.elements.len());
+        self.entity_flags.reserve(model.elements.len());
         self.instances.reserve(model.elements.len() * 16);
         self.instance_mesh.reserve(model.elements.len());
 
@@ -740,6 +761,7 @@ impl Model {
             }
             let ent_idx = self.entity_names.len() as u32;
             self.entity_names.push(el.name.clone());
+            self.entity_flags.push(if el.kind == "Site" { 1 } else { 0 });
 
             self.instances.extend_from_slice(&[
                 1.0, 0.0, 0.0, 0.0,
@@ -797,5 +819,65 @@ mod tests {
         assert!(VisibilityMask::parse("{not json").is_err());
         assert!(VisibilityMask::parse("[]").is_err());
         assert!(VisibilityMask::parse(r#"{"hideKinds":123}"#).is_err());
+    }
+
+    #[test]
+    fn materials_twelve_float_packing_and_entity_flags() {
+        let mut model = Model {
+            session: Session::new(),
+            names: HashMap::new(),
+            generation: 0,
+            visibility: VisibilityMask::default(),
+            positions: Vec::new(),
+            normals: Vec::new(),
+            indices: Vec::new(),
+            triangle_entity: Vec::new(),
+            triangle_material: Vec::new(),
+            materials: Vec::new(),
+            entity_names: Vec::new(),
+            entity_flags: Vec::new(),
+            instances: Vec::new(),
+            instance_mesh: Vec::new(),
+            infer_scene: None,
+        };
+        let ops_json = r##"{
+            "schema": 3,
+            "ops": [
+                {"op": "create", "id": "L0", "kind": "Level", "props": {"elevation": 0.0}},
+                {"op": "create", "id": "M_BRICK", "kind": "Material", "props": {"name": "brick", "base_color": "#a84632", "roughness": 0.85, "texture": "brick", "texture_scale": 0.85}},
+                {"op": "create", "id": "M_GRASS", "kind": "Material", "props": {"name": "lawn", "base_color": "#4f7d32", "roughness": 0.95, "texture": "grass", "texture_scale": 2.5}},
+                {"op": "create", "id": "WT", "kind": "WallType", "props": {"layer_thickness": [0.2], "layer_material": [{"ref": "M_BRICK"}]}},
+                {"op": "create", "id": "W1", "kind": "Wall", "props": {"level": {"ref": "L0"}, "x1": 0, "y1": 0, "x2": 3, "y2": 0, "height": 2.8, "type": {"ref": "WT"}}},
+                {"op": "create", "id": "S1", "kind": "Site", "props": {"ground_elevation": 0.0, "earth_depth": 0.0, "terrain_vertices": [-10,-10,0, 10,-10,0, 10,10,0, -10,10,0], "terrain_triangles": [0,1,2,0,2,3], "material": {"ref": "M_GRASS"}}}
+            ]
+        }"##;
+        let (doc_ops, names) = ops::validate_and_prepare(model.session.document(), ops_json).unwrap();
+        model.commit(doc_ops, names, false);
+
+        assert_eq!(model.materials.len() % 12, 0);
+        let mut found_brick = false;
+        let mut found_grass = false;
+        for chunk in model.materials.chunks_exact(12) {
+            assert_eq!(chunk[10], 0.0);
+            assert_eq!(chunk[11], 0.0);
+            if chunk[8] == 1.0 {
+                found_brick = true;
+                assert!((chunk[9] - 0.85).abs() < 1e-5);
+            }
+            if chunk[8] == 6.0 {
+                found_grass = true;
+                assert!((chunk[9] - 2.5).abs() < 1e-5);
+            }
+        }
+        assert!(found_brick && found_grass, "expected brick(1, 0.85) and grass(6, 2.5) in 12-float table");
+
+        assert_eq!(model.entity_flags.len(), model.entity_names.len());
+        for (name, flag) in model.entity_names.iter().zip(&model.entity_flags) {
+            if name == "S1" {
+                assert_eq!(*flag & 1, 1);
+            } else {
+                assert_eq!(*flag & 1, 0);
+            }
+        }
     }
 }

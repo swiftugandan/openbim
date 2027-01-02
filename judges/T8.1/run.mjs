@@ -94,7 +94,14 @@ async function create(page, key, backend) {
 }
 
 async function shot(page, key) {
-  await page.evaluate(() => window.__frames());
+  await page.evaluate(async (k) => {
+    const vp = window.__vps?.[k];
+    const deadline = performance.now() + 10_000;
+    while (vp && vp.frameStats().frames < 1 && performance.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    await window.__frames();
+  }, key);
   const png = await page.locator(`#${key}`).screenshot();
   return page.evaluate(async (b64) => {
     const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
@@ -149,17 +156,18 @@ try {
   // Section box: everything with x < 0 (wall A, half of C) is clipped away.
   await call(page, "a", "setSectionBox", [[0, -10, -1], [10, 10, 10]]);
   let img = await shot(page, "a");
-  check(dist(px(img, PA), bg) <= 12, "section box: wall A (outside the box) is still drawn");
+  const bgAtA = px(img, [3, PA[1]]);
+  check(dist(px(img, PA), bgAtA) <= 12, "section box: wall A (outside the box) is still drawn");
   check(await pick(page, "a", PA) === null, "section box: geometry outside the box can still be picked");
-  check(dist(px(img, PB), bg) > 20, "section box: wall B (inside the box) disappeared");
+  check(dist(px(img, PB), bgAtA) > 20, "section box: wall B (inside the box) disappeared");
   check(await pick(page, "a", PB) === "B", "section box: pick on wall B no longer returns 'B'");
   // Box plane y = 0 cuts through A and B (thickness -0.1..0.1): the cut faces are capped.
   await call(page, "a", "setSectionBox", [[-10, 0, -1], [10, 10, 10]]);
   img = await shot(page, "a");
-  check(dist(px(img, PA), bg) > 20 && dist(px(img, PB), bg) > 20, "section box cutting A and B shows no capped cut face");
+  check(dist(px(img, PA), bgAtA) > 20 && dist(px(img, PB), bgAtA) > 20, "section box cutting A and B shows no capped cut face");
   await call(page, "a", "setSectionBox", [[-10, 0, -1], null]);
   img = await shot(page, "a");
-  check(dist(px(img, PA), bg) > 20 && await pick(page, "a", PA) === "A", "setSectionBox(min, null) did not clear the box");
+  check(dist(px(img, PA), bgAtA) > 20 && await pick(page, "a", PA) === "A", "setSectionBox(min, null) did not clear the box");
 
   const fs = await page.evaluate(() => window.__vps.a.frameStats());
   check(fs && fs.frames > 0, `frameStats().frames is ${fs && fs.frames} after rendering`);

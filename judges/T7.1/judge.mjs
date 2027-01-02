@@ -142,10 +142,13 @@ function wasmSummaries(model, label) {
 }
 function zeroCopy(model, memory, label) {
   if (!(memory instanceof WebAssembly.Memory)) fail(`${label}: exported memory is not a WebAssembly.Memory`);
-  for (const f of ["positions", "normals", "indices", "triangleEntity", "instances", "instanceMesh"]) {
+  for (const f of ["positions", "normals", "indices", "triangleEntity", "triangleMaterial", "materials", "entityFlags", "instances", "instanceMesh"]) {
     const v = model[f]();
     if (!ArrayBuffer.isView(v)) fail(`${label}: ${f}() is not a typed array`);
     if (v.buffer !== memory.buffer) fail(`${label}: ${f}().buffer !== memory.buffer (copied, not a view)`);
+  }
+  if (!(model.materials() instanceof Float32Array) || model.materials().length % 12 !== 0 || model.materials().length < 12) {
+    fail(`${label}: materials() must be a non-empty Float32Array with length divisible by 12 (got ${model.materials().length})`);
   }
   if (!(model.instances() instanceof Float32Array) || !(model.instanceMesh() instanceof Uint32Array)) fail(`${label}: instances/instanceMesh types`);
   if (model.instances().length !== 16 * model.instanceMesh().length) fail(`${label}: instances().length != 16 * instanceMesh().length`);
