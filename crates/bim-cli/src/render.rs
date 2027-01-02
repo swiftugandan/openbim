@@ -248,6 +248,7 @@ pub(crate) fn render(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliEr
         &vis_filter,
         section_box,
         phase_id,
+        None,
     );
 
     let mut camera = Camera::new(eye, target);
@@ -387,7 +388,7 @@ pub fn render_png(project: &Project, params: PngRenderParams) -> Result<(Vec<u8>
         hide_levels: BTreeSet::new(),
     };
     let (scene, has_site_terrain) =
-        build_render_scene_from_session(project, &session, &model, &vis_filter, params.section_box, None);
+        build_render_scene_from_session(project, &session, &model, &vis_filter, params.section_box, None, None);
 
     let mut camera = Camera::new(eye, target);
     if let Some(deg) = params.fov {
@@ -411,6 +412,51 @@ pub fn render_png(project: &Project, params: PngRenderParams) -> Result<(Vec<u8>
     Ok((png, rendered.width, rendered.height))
 }
 
+/// Renders a BCF 3.0 viewpoint snapshot using `bim-render` (`GpuRenderer`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_viewpoint_png(
+    project: &Project,
+    eye: [f64; 3],
+    target: [f64; 3],
+    up: [f64; 3],
+    fovy_deg: f64,
+    ortho_height: Option<f64>,
+    width: u32,
+    height: u32,
+    section_box: Option<[f64; 6]>,
+    hidden_entities: Option<&std::collections::HashSet<EntityId>>,
+) -> Result<Vec<u8>, String> {
+    let session = Session::from_document_with_kinds(&project.doc, &project.kinds);
+    let model = session.model();
+    let vis_filter = VisibilityFilter::default();
+    let (scene, has_site_terrain) = build_render_scene_from_session(
+        project,
+        &session,
+        &model,
+        &vis_filter,
+        section_box,
+        None,
+        hidden_entities,
+    );
+    let mut camera = Camera::new(eye, target);
+    camera.up = up;
+    camera.fovy_deg = fovy_deg.clamp(1.0, 179.0);
+    camera.ortho_height = ortho_height;
+    let opts = RenderOptions {
+        width: width.clamp(64, 1280),
+        height: height.clamp(64, 1280),
+        camera,
+        section_box,
+        ssao: false,
+        sun: [35.0, 45.0],
+        style: RenderStyle::Realistic,
+        quality: RenderQuality::Interactive,
+        has_site_terrain,
+    };
+    let rendered = render_scene(&scene, &opts).map_err(|e| e.to_string())?;
+    encode_rgb_png(rendered.width, rendered.height, &rendered.color_rgb).map_err(|e| e.to_string())
+}
+
 fn build_render_scene_from_session(
     project: &Project,
     session: &Session,
@@ -418,6 +464,7 @@ fn build_render_scene_from_session(
     vis_filter: &VisibilityFilter,
     section_box: Option<[f64; 6]>,
     phase_id: Option<EntityId>,
+    hidden_entities: Option<&std::collections::HashSet<EntityId>>,
 ) -> (RenderScene, bool) {
     let mut mats: Vec<bim_model::MaterialDef> = model.materials.clone();
     let mut scene = RenderScene::new();
@@ -436,6 +483,10 @@ fn build_render_scene_from_session(
     let mut has_site_terrain = false;
     for el in &model.elements {
         if el.mesh.triangles.is_empty() {
+            continue;
+        }
+        let origin_id = model.element_origins.get(&el.id).copied().unwrap_or(el.id);
+        if hidden_entities.is_some_and(|h| h.contains(&el.id) || h.contains(&origin_id)) {
             continue;
         }
         if el.kind == "Site" {

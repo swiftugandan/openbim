@@ -17,6 +17,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod gbxml;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
 

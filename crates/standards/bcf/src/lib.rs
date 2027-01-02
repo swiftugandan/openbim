@@ -43,7 +43,7 @@ pub mod zip;
 use std::fmt;
 
 pub use archive::{read_bcfzip, write_bcfzip};
-pub use model::{Camera, Comment, Projection, Topic, Viewpoint};
+pub use model::{Camera, ClippingPlane, Comment, Projection, Topic, Viewpoint, Visibility};
 
 /// Why a `.bcfzip` could not be read or written: a human-readable message.
 #[derive(Debug, Clone, PartialEq, Eq)]

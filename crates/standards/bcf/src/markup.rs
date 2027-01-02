@@ -13,7 +13,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use crate::datetime::is_xs_datetime;
 use crate::guid::normalize_guid;
-use crate::model::{Camera, Comment, Projection, Topic, Viewpoint};
+use crate::model::{Camera, ClippingPlane, Comment, Projection, Topic, Viewpoint, Visibility};
 use crate::xml::{is_blank, Element, Writer};
 use crate::BcfError;
 
@@ -23,6 +23,18 @@ pub const VERSION: &str = "3.0";
 /// The file name, inside the topic folder, that holds the viewpoint `guid`.
 pub fn viewpoint_file(guid: &str) -> String {
     format!("{guid}.bcfv")
+}
+
+/// The archive file name for a viewpoint snapshot inside the topic folder.
+pub fn snapshot_file(index: usize, viewpoint: &Viewpoint) -> String {
+    if let Some(name) = viewpoint.snapshot_name.as_deref().filter(|n| !is_blank(n) && !n.contains('/') && !n.contains('\\')) {
+        return name.trim().to_string();
+    }
+    if index == 0 {
+        "snapshot.png".to_string()
+    } else {
+        format!("snapshot_{}.png", index + 1)
+    }
 }
 
 /// `bcf.version`.
@@ -71,9 +83,12 @@ pub fn write_markup(topic: &Topic) -> String {
     }
     if !topic.viewpoints.is_empty() {
         w.open("Viewpoints", &[]);
-        for viewpoint in &topic.viewpoints {
+        for (idx, viewpoint) in topic.viewpoints.iter().enumerate() {
             w.open("ViewPoint", &[("Guid", &viewpoint.guid)]);
             w.leaf("Viewpoint", &viewpoint_file(&viewpoint.guid));
+            if viewpoint.snapshot.is_some() {
+                w.leaf("Snapshot", &snapshot_file(idx, viewpoint));
+            }
             w.close();
         }
         w.close();
@@ -89,19 +104,35 @@ fn write_vector(w: &mut Writer, name: &str, v: [f64; 3]) {
     w.close();
 }
 
-/// A `.bcfv` file: the selected components and the camera. The schema requires a camera, so a
-/// viewpoint without a valid one gets [`Camera::default_view`].
+/// A `.bcfv` file: the components (selection & visibility), camera, and clipping planes. The
+/// schema requires a camera, so a viewpoint without a valid one gets [`Camera::default_view`].
 pub fn write_visinfo(viewpoint: &Viewpoint) -> String {
     let camera = viewpoint.camera.filter(Camera::is_valid).unwrap_or_else(Camera::default_view);
     let mut w = Writer::new();
     w.open("VisualizationInfo", &[("Guid", &viewpoint.guid)]);
-    if !viewpoint.components.is_empty() {
+    if !viewpoint.components.is_empty() || viewpoint.visibility.is_some() {
         w.open("Components", &[]);
-        w.open("Selection", &[]);
-        for ifc_guid in &viewpoint.components {
-            w.empty("Component", &[("IfcGuid", ifc_guid)]);
+        if !viewpoint.components.is_empty() {
+            w.open("Selection", &[]);
+            for ifc_guid in &viewpoint.components {
+                w.empty("Component", &[("IfcGuid", ifc_guid)]);
+            }
+            w.close();
         }
-        w.close();
+        if let Some(vis) = &viewpoint.visibility {
+            let default_attr = if vis.default_visibility { "true" } else { "false" };
+            if vis.exceptions.is_empty() {
+                w.empty("Visibility", &[("DefaultVisibility", default_attr)]);
+            } else {
+                w.open("Visibility", &[("DefaultVisibility", default_attr)]);
+                w.open("Exceptions", &[]);
+                for ifc_guid in &vis.exceptions {
+                    w.empty("Component", &[("IfcGuid", ifc_guid)]);
+                }
+                w.close();
+                w.close();
+            }
+        }
         w.close();
     }
     let element = match camera.projection {
@@ -118,6 +149,17 @@ pub fn write_visinfo(viewpoint: &Viewpoint) -> String {
     }
     w.number("AspectRatio", camera.aspect_ratio);
     w.close();
+    let valid_planes: Vec<&ClippingPlane> = viewpoint.clipping_planes.iter().filter(|p| p.is_valid()).collect();
+    if !valid_planes.is_empty() {
+        w.open("ClippingPlanes", &[]);
+        for plane in valid_planes {
+            w.open("ClippingPlane", &[]);
+            write_vector(&mut w, "Location", plane.location);
+            write_vector(&mut w, "Direction", plane.direction);
+            w.close();
+        }
+        w.close();
+    }
     w.finish()
 }
 
@@ -150,13 +192,21 @@ pub fn write_extensions(topics: &[Topic]) -> Option<String> {
     any.then(|| w.finish())
 }
 
+/// A parsed viewpoint entry from `markup.bcf`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ParsedViewpointRef {
+    pub guid: String,
+    pub file: Option<String>,
+    pub snapshot: Option<String>,
+}
+
 /// A topic read from `markup.bcf`, before its viewpoint files are read.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ParsedMarkup {
     /// The topic with `viewpoints` empty.
     pub topic: Topic,
-    /// Each `ViewPoint`: its Guid and the file name its `Viewpoint` child gives, if it has one.
-    pub viewpoint_files: Vec<(String, Option<String>)>,
+    /// Each `ViewPoint`: its Guid, `.bcfv` file name, and optional snapshot file name.
+    pub viewpoint_files: Vec<ParsedViewpointRef>,
 }
 
 fn fail<T>(guid: &str, what: impl std::fmt::Display) -> Result<T, BcfError> {
@@ -218,7 +268,7 @@ pub(crate) fn parse_markup(root: &Element) -> Result<ParsedMarkup, BcfError> {
         .map(|labels| labels.children_named("Label").map(Element::text).filter(|text| !is_blank(text)).collect())
         .unwrap_or_default();
 
-    let mut viewpoint_files: Vec<(String, Option<String>)> = Vec::new();
+    let mut viewpoint_files: Vec<ParsedViewpointRef> = Vec::new();
     let mut viewpoint_guids: HashSet<String> = HashSet::new();
     for viewpoint in element.child("Viewpoints").into_iter().flat_map(|v| v.children_named("ViewPoint")) {
         let vp_guid = guid_attr(viewpoint, "a ViewPoint", &guid)?;
@@ -226,7 +276,8 @@ pub(crate) fn parse_markup(root: &Element) -> Result<ParsedMarkup, BcfError> {
             return fail(&guid, format!("viewpoint {vp_guid} is listed twice"));
         }
         let file = viewpoint.child("Viewpoint").map(|f| f.text().trim().to_string()).filter(|f| !f.is_empty());
-        viewpoint_files.push((vp_guid, file));
+        let snapshot = viewpoint.child("Snapshot").map(|f| f.text().trim().to_string()).filter(|f| !f.is_empty());
+        viewpoint_files.push(ParsedViewpointRef { guid: vp_guid, file, snapshot });
     }
 
     let mut comments: Vec<Comment> = Vec::new();
@@ -292,14 +343,23 @@ fn camera(element: &Element, perspective: bool) -> Option<Camera> {
     camera.is_valid().then_some(camera)
 }
 
-/// Reads a `.bcfv` file (its root element): the `IfcGuid` of every selected component (components
-/// without one are skipped) and the first camera, if it is complete and valid.
-pub(crate) fn parse_visinfo(root: &Element) -> Result<(Vec<String>, Option<Camera>), BcfError> {
+/// Parsed contents of a `.bcfv` file.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct ParsedVisinfo {
+    pub components: Vec<String>,
+    pub camera: Option<Camera>,
+    pub clipping_planes: Vec<ClippingPlane>,
+    pub visibility: Option<Visibility>,
+}
+
+/// Reads a `.bcfv` file (its root element): selected components, visibility rules, first valid
+/// camera, and valid clipping planes.
+pub(crate) fn parse_visinfo(root: &Element) -> Result<ParsedVisinfo, BcfError> {
     if root.name != "VisualizationInfo" {
         return Err(BcfError::new(format!("expected <VisualizationInfo>, found <{}>", root.name)));
     }
-    let components = root
-        .child("Components")
+    let comps_el = root.child("Components");
+    let components = comps_el
         .and_then(|components| components.child("Selection"))
         .map(|selection| {
             selection
@@ -310,11 +370,39 @@ pub(crate) fn parse_visinfo(root: &Element) -> Result<(Vec<String>, Option<Camer
                 .collect()
         })
         .unwrap_or_default();
+    let visibility = comps_el.and_then(|c| c.child("Visibility")).map(|vis| {
+        let default_visibility = matches!(vis.attr("DefaultVisibility").map(str::trim), Some("true" | "1"));
+        let exceptions = vis
+            .child("Exceptions")
+            .map(|ex| {
+                ex.children_named("Component")
+                    .filter_map(|component| component.attr("IfcGuid"))
+                    .map(|ifc_guid| ifc_guid.trim().to_string())
+                    .filter(|ifc_guid| !ifc_guid.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        Visibility { default_visibility, exceptions }
+    });
     let camera = root
         .elements()
         .find(|e| e.name == "PerspectiveCamera" || e.name == "OrthogonalCamera")
         .and_then(|e| camera(e, e.name == "PerspectiveCamera"));
-    Ok((components, camera))
+    let clipping_planes = root
+        .child("ClippingPlanes")
+        .map(|cp| {
+            cp.children_named("ClippingPlane")
+                .filter_map(|p| {
+                    let plane = ClippingPlane {
+                        location: vector(p, "Location")?,
+                        direction: vector(p, "Direction")?,
+                    };
+                    plane.is_valid().then_some(plane)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(ParsedVisinfo { components, camera, clipping_planes, visibility })
 }
 
 #[cfg(test)]
@@ -353,7 +441,7 @@ mod tests {
                     viewpoint: None,
                 },
             ],
-            viewpoints: vec![Viewpoint { guid: G2.to_string(), components: vec!["0aaaaaaaaaaaaaaaaaaaaa".to_string()], camera: None }],
+            viewpoints: vec![Viewpoint::simple(G2.to_string(), vec!["0aaaaaaaaaaaaaaaaaaaaa".to_string()], None)],
         }
     }
 
@@ -362,7 +450,7 @@ mod tests {
         let topic = topic();
         let xml = write_markup(&topic);
         let parsed = parse_markup(&parse(xml.as_bytes()).unwrap()).unwrap();
-        assert_eq!(parsed.viewpoint_files, vec![(G2.to_string(), Some(format!("{G2}.bcfv")))]);
+        assert_eq!(parsed.viewpoint_files, vec![ParsedViewpointRef { guid: G2.to_string(), file: Some(format!("{G2}.bcfv")), snapshot: None }]);
         let mut expected = topic;
         expected.viewpoints.clear();
         assert_eq!(parsed.topic, expected);
@@ -410,11 +498,21 @@ mod tests {
             Some(Camera { view_point: [1e-7, -0.0, 1e21], ..base }),
         ];
         for camera in cameras {
-            let viewpoint = Viewpoint { guid: G2.to_string(), components: vec!["0aaaaaaaaaaaaaaaaaaaaa".to_string(), "0aaaaaaaaaaaaaaaaaaaaa".to_string(), "3$_zZ9aaaaaaaaaaaaaaaa".to_string()], camera };
+            let viewpoint = Viewpoint {
+                guid: G2.to_string(),
+                components: vec!["0aaaaaaaaaaaaaaaaaaaaa".to_string(), "0aaaaaaaaaaaaaaaaaaaaa".to_string(), "3$_zZ9aaaaaaaaaaaaaaaa".to_string()],
+                camera,
+                clipping_planes: ClippingPlane::from_section_box([0.0, 0.0, 0.0, 5.0, 4.0, 3.0]),
+                visibility: Some(Visibility { default_visibility: false, exceptions: vec!["0aaaaaaaaaaaaaaaaaaaaa".to_string()] }),
+                snapshot: None,
+                snapshot_name: None,
+            };
             let xml = write_visinfo(&viewpoint);
-            let (components, read) = parse_visinfo(&parse(xml.as_bytes()).unwrap()).unwrap();
-            assert_eq!(components, viewpoint.components);
-            assert_eq!(read, camera);
+            let parsed = parse_visinfo(&parse(xml.as_bytes()).unwrap()).unwrap();
+            assert_eq!(parsed.components, viewpoint.components);
+            assert_eq!(parsed.camera, camera);
+            assert_eq!(parsed.clipping_planes, viewpoint.clipping_planes);
+            assert_eq!(parsed.visibility, viewpoint.visibility);
         }
     }
 
@@ -422,12 +520,12 @@ mod tests {
     fn a_viewpoint_without_a_usable_camera_gets_the_default_one() {
         let bad = Camera { aspect_ratio: f64::NAN, ..Camera::default_view() };
         for camera in [None, Some(bad)] {
-            let xml = write_visinfo(&Viewpoint { guid: G2.to_string(), components: Vec::new(), camera });
+            let xml = write_visinfo(&Viewpoint::simple(G2.to_string(), Vec::new(), camera));
             assert!(!xml.contains("<Components>"), "{xml}");
             assert!(!xml.contains("NaN") && !xml.contains("inf"), "{xml}");
-            let (components, read) = parse_visinfo(&parse(xml.as_bytes()).unwrap()).unwrap();
-            assert!(components.is_empty());
-            assert_eq!(read, Some(Camera::default_view()));
+            let parsed = parse_visinfo(&parse(xml.as_bytes()).unwrap()).unwrap();
+            assert!(parsed.components.is_empty());
+            assert_eq!(parsed.camera, Some(Camera::default_view()));
         }
     }
 
@@ -439,13 +537,13 @@ mod tests {
             format!("<PerspectiveCamera>{}{}{}<FieldOfView>{fov}</FieldOfView><AspectRatio>{aspect}</AspectRatio>{extra}</PerspectiveCamera>", point("CameraViewPoint", x), point("CameraDirection", "0"), point("CameraUpVector", "0"))
         };
         let read = |xml: String| parse_visinfo(&parse(xml.as_bytes()).unwrap()).unwrap();
-        let (components, good) = read(doc(&camera("", "60", "1.5", "2")));
-        assert_eq!(components, vec!["0aaaaaaaaaaaaaaaaaaaaa".to_string()], "trimmed, and components without a guid skipped");
-        assert!(good.is_some());
+        let parsed = read(doc(&camera("", "60", "1.5", "2")));
+        assert_eq!(parsed.components, vec!["0aaaaaaaaaaaaaaaaaaaaa".to_string()], "trimmed, and components without a guid skipped");
+        assert!(parsed.camera.is_some());
         for (fov, aspect, x) in [("0", "1", "0"), ("180", "1", "0"), ("60", "0", "0"), ("60", "-1", "0"), ("INF", "1", "0"), ("60", "NaN", "0"), ("60", "1", "inf"), ("60", "1", "abc"), ("", "1", "0")] {
-            assert_eq!(read(doc(&camera("", fov, aspect, x))).1, None, "{fov} {aspect} {x}");
+            assert_eq!(read(doc(&camera("", fov, aspect, x))).camera, None, "{fov} {aspect} {x}");
         }
-        assert_eq!(read(doc("")).1, None, "no camera element");
+        assert_eq!(read(doc("")).camera, None, "no camera element");
         assert!(parse_visinfo(&parse(b"<Other/>").unwrap()).is_err());
     }
 

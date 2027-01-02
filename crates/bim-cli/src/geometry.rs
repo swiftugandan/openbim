@@ -96,8 +96,8 @@ pub(crate) fn export(args: &[OsString], _out: &mut dyn Write, err: &mut dyn Writ
     }
     let format = p.value("--format").ok_or_else(|| CliError::Usage(format!("`bim {form}`: `--format` is required")))?;
     let file = p.value("--out").ok_or_else(|| CliError::Usage(format!("`bim {form}`: `--out` is required")))?;
-    let Some(format) = format.to_str().filter(|f| ["gltf", "glb", "ifc", "ifcjson", "svg", "dxf", "pdf"].contains(f)) else {
-        return Err(CliError::Usage(format!("unknown export format `{}` (known: gltf, glb, ifc, ifcjson, svg, dxf, pdf)", format.to_string_lossy())));
+    let Some(format) = format.to_str().filter(|f| ["gltf", "glb", "ifc", "ifcjson", "gbxml", "svg", "dxf", "pdf"].contains(f)) else {
+        return Err(CliError::Usage(format!("unknown export format `{}` (known: gltf, glb, ifc, ifcjson, gbxml, svg, dxf, pdf)", format.to_string_lossy())));
     };
     let drawing_format = matches!(format, "svg" | "dxf" | "pdf");
     let view = p.value("--view");
@@ -177,6 +177,18 @@ pub(crate) fn export(args: &[OsString], _out: &mut dyn Write, err: &mut dyn Writ
         bim_ifc::ifcjson::export_ifcjson_string(&project.doc)
             .map_err(|e| CliError::Input(format!("{}: {e}", Path::new(file).display())))?
             .into_bytes()
+    } else if format == "gbxml" {
+        let names = project.doc.entities().map(|e| (e.id, project.name(e.id))).collect();
+        let ctx = bim_plugin::EngineContext::new(&project.doc)
+            .with_names(names)
+            .with_kinds(&project.kinds);
+        let energy_model = bim_energy::build_energy_model(&ctx);
+        let bld_name = Path::new(p.positional[0])
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Building");
+        bim_energy::gbxml::to_gbxml(&energy_model, &project.doc, bld_name).into_bytes()
     } else if let Some(view) = view {
         let view = view.to_str().ok_or_else(|| CliError::Usage(format!("view `{}` is not valid UTF-8", view.to_string_lossy())))?;
         let mut view = bim_draw::View::parse(&project.doc, view).map_err(|e| CliError::Usage(e.to_string()))?;
@@ -318,7 +330,7 @@ mod tests {
         let (code, out, err) = run(&["export", d, "--format", "ifc", "--out", ifc.to_str().unwrap()]);
         assert_eq!((code, out.as_str()), (0, ""), "{err}");
         let text = fs::read_to_string(&ifc).unwrap();
-        assert!(text.starts_with("ISO-10303-21;") && text.contains("FILE_SCHEMA(('IFC4'));"), "{text}");
+        assert!(text.starts_with("ISO-10303-21;") && text.contains("FILE_SCHEMA(('IFC4X3_ADD2'));"), "{text}");
         let wall = bim_ifc::export::entity_guid(bim_doc::EntityId::derive("W"));
         assert!(text.contains(&format!("IFCWALL('{wall}'")), "{text}");
         assert!(text.contains("IFCSLAB(") && text.contains("'Pset_WallCommon'"));
@@ -342,7 +354,7 @@ mod tests {
         assert_eq!((code, out.as_str()), (0, ""), "{err}");
         let text = fs::read_to_string(&ifcjson).unwrap();
         assert!(json::parse(&text).is_ok(), "{text}");
-        assert!(text.starts_with("{\n  \"type\": \"ifcJSON\",\n  \"version\": \"0.0.1\",\n  \"schemaIdentifier\": \"IFC4\""), "{text}");
+        assert!(text.starts_with("{\n  \"type\": \"ifcJSON\",\n  \"version\": \"0.0.1\",\n  \"schemaIdentifier\": \"IFC4X3_ADD2\""), "{text}");
         // The wall's object has the GlobalId of the IFC export, in UUID form, and carries the entity.
         let uuid = bim_ifc::guid::to_uuid(bim_doc::EntityId::derive("W").0);
         assert!(text.contains(&format!("\"type\": \"IfcWall\",\n      \"globalId\": \"{uuid}\"")), "{text}");
@@ -369,6 +381,8 @@ mod tests {
             &["export", "d", "--format", "ifc", "--view", "plan:L1@1.2", "--out", "f"],
             &["export", "d", "--format", "gltf", "--view", "elevation:s", "--out", "f"],
             &["export", "d", "--format", "ifcjson", "--view", "elevation:s", "--out", "f"],
+            &["export", "d", "--format", "gbxml", "--view", "plan:L1@1.2", "--out", "f"],
+            &["export", "d", "--format", "gbxml", "--depth", "5", "--out", "f"],
             &["export", "d", "--format", "ifc", "--font", "a.ttf", "--out", "f"],
             &["export", "d", "--format", "pdf", "--view", "plan:L1@1.2", "--font", "--out", "f"],
         ] {

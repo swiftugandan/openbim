@@ -27,7 +27,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 
 use bim_bcf::xml::{is_blank, sanitize};
-use bim_bcf::{datetime, guid, mirror, BcfError, Camera, Topic, Viewpoint};
+use bim_bcf::{datetime, guid, mirror, BcfError, Camera, ClippingPlane, Projection, Topic, Viewpoint, Visibility};
 use bim_doc::{Document, Entity, EntityId, Value};
 use bim_model::Model;
 
@@ -38,7 +38,7 @@ use crate::CliError;
 
 type Outcome = Result<u8, CliError>;
 
-const FORMS: &str = "bim bcf <dir> create --title <t> --entity <id> [<id>…] | bim bcf <dir> export <file.bcfzip> | bim bcf <dir> import <file.bcfzip>";
+const FORMS: &str = "bim bcf <dir> create --title <t> --entity <id> [<id>…] [--viewpoint <json>] | bim bcf <dir> export <file.bcfzip> | bim bcf <dir> import <file.bcfzip>";
 
 fn usage(what: impl Display) -> CliError {
     CliError::Usage(format!("`{FORMS}`: {what}"))
@@ -70,11 +70,11 @@ fn one_file<'a>(rest: &'a [OsString], subcommand: &str) -> Result<&'a Path, CliE
     }
 }
 
-/// The arguments of `create`: `--title <t>` and `--entity <id> [<id>…]` in either order, the
-/// entity form repeatable; every id after `--entity` up to the next `--flag` belongs to it.
+/// The arguments of `create`: `--title <t>`, `--entity <id> [<id>…]`, and optional `--viewpoint <json>`.
 struct CreateArgs {
     title: String,
     entities: Vec<String>,
+    viewpoint: Option<String>,
 }
 
 fn utf8(arg: &OsString, what: &str) -> Result<String, CliError> {
@@ -83,7 +83,7 @@ fn utf8(arg: &OsString, what: &str) -> Result<String, CliError> {
 
 fn parse_create(rest: &[OsString]) -> Result<CreateArgs, CliError> {
     let is_flag = |arg: &OsString| arg.to_str().is_some_and(|s| s.starts_with("--"));
-    let (mut title, mut entities) = (None, Vec::new());
+    let (mut title, mut entities, mut viewpoint) = (None, Vec::new(), None);
     let mut args = rest.iter().peekable();
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -91,6 +91,12 @@ fn parse_create(rest: &[OsString]) -> Result<CreateArgs, CliError> {
                 let value = args.next().ok_or_else(|| usage("`--title` needs a value"))?;
                 if title.replace(value).is_some() {
                     return Err(usage("`--title` given twice"));
+                }
+            }
+            Some("--viewpoint") => {
+                let value = args.next().ok_or_else(|| usage("`--viewpoint` needs a JSON value"))?;
+                if viewpoint.replace(value).is_some() {
+                    return Err(usage("`--viewpoint` given twice"));
                 }
             }
             Some("--entity") => {
@@ -112,10 +118,188 @@ fn parse_create(rest: &[OsString]) -> Result<CreateArgs, CliError> {
     Ok(CreateArgs {
         title: utf8(title, "title")?,
         entities: entities.into_iter().map(|id| utf8(id, "entity id")).collect::<Result<_, _>>()?,
+        viewpoint: viewpoint.map(|v| utf8(v, "viewpoint")).transpose()?,
     })
 }
 
-/// `bim bcf <dir> create --title <t> --entity <id> [<id>…]`.
+struct ParsedViewpointSpec {
+    camera: Option<Camera>,
+    clipping_planes: Vec<ClippingPlane>,
+    selection: Vec<String>,
+    visibility: Option<(bool, Vec<String>)>,
+}
+
+fn parse_vec3_json(v: &serde_json::Value, field: &str) -> Result<[f64; 3], CliError> {
+    let arr = v.as_array().ok_or_else(|| CliError::Input(format!("viewpoint `{field}` must be [x,y,z]")))?;
+    if arr.len() != 3 {
+        return Err(CliError::Input(format!("viewpoint `{field}` must have 3 numbers")));
+    }
+    let mut out = [0.0; 3];
+    for (i, item) in arr.iter().enumerate() {
+        out[i] = item
+            .as_f64()
+            .filter(|x| x.is_finite())
+            .ok_or_else(|| CliError::Input(format!("viewpoint `{field}[{i}]` must be a finite number")))?;
+    }
+    Ok(out)
+}
+
+fn norm3(v: [f64; 3]) -> Option<[f64; 3]> {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    (len.is_finite() && len > 1e-12).then_some([v[0] / len, v[1] / len, v[2] / len])
+}
+
+fn parse_viewpoint_json(raw: &str) -> Result<ParsedViewpointSpec, CliError> {
+    let root: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|e| CliError::Input(format!("invalid `--viewpoint` JSON: {e}")))?;
+    let obj = root
+        .as_object()
+        .ok_or_else(|| CliError::Input("invalid `--viewpoint` JSON: expected an object".into()))?;
+
+    let aspect_ratio = match obj.get("aspect_ratio") {
+        Some(v) => v
+            .as_f64()
+            .filter(|x| x.is_finite() && *x > 0.0)
+            .ok_or_else(|| CliError::Input("viewpoint `aspect_ratio` must be positive".into()))?,
+        None => 16.0 / 9.0,
+    };
+
+    let camera = if obj.contains_key("eye") || obj.contains_key("view_point") {
+        let eye = match obj.get("eye").or_else(|| obj.get("view_point")) {
+            Some(v) => parse_vec3_json(v, "eye")?,
+            None => return Err(CliError::Input("viewpoint camera needs `eye`".into())),
+        };
+        let direction = if let Some(tgt_v) = obj.get("target") {
+            let tgt = parse_vec3_json(tgt_v, "target")?;
+            norm3([tgt[0] - eye[0], tgt[1] - eye[1], tgt[2] - eye[2]])
+                .ok_or_else(|| CliError::Input("viewpoint `eye` and `target` must be distinct".into()))?
+        } else if let Some(dir_v) = obj.get("direction") {
+            let dir = parse_vec3_json(dir_v, "direction")?;
+            norm3(dir).ok_or_else(|| CliError::Input("viewpoint `direction` must be non-zero".into()))?
+        } else {
+            return Err(CliError::Input("viewpoint camera needs `target` or `direction`".into()));
+        };
+        let up = if let Some(up_v) = obj.get("up") {
+            let u = parse_vec3_json(up_v, "up")?;
+            let u = norm3(u).ok_or_else(|| CliError::Input("viewpoint `up` must be non-zero".into()))?;
+            let dot = u[0] * direction[0] + u[1] * direction[1] + u[2] * direction[2];
+            norm3([u[0] - dot * direction[0], u[1] - dot * direction[1], u[2] - dot * direction[2]])
+                .ok_or_else(|| CliError::Input("viewpoint `up` must not be parallel to view direction".into()))?
+        } else {
+            let ref_up = if direction[2].abs() > 0.99 { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] };
+            let dot = ref_up[0] * direction[0] + ref_up[1] * direction[1] + ref_up[2] * direction[2];
+            norm3([ref_up[0] - dot * direction[0], ref_up[1] - dot * direction[1], ref_up[2] - dot * direction[2]])
+                .unwrap_or([0.0, 0.0, 1.0])
+        };
+        let fov_opt = obj.get("fov").or_else(|| obj.get("field_of_view"));
+        let ortho_opt = obj.get("ortho").or_else(|| obj.get("view_to_world_scale"));
+        if fov_opt.is_some() && ortho_opt.is_some() {
+            return Err(CliError::Input("viewpoint cannot specify both `fov` and `ortho`".into()));
+        }
+        let projection = if let Some(ov) = ortho_opt {
+            let scale = ov
+                .as_f64()
+                .filter(|x| x.is_finite() && *x > 0.0)
+                .ok_or_else(|| CliError::Input("viewpoint `ortho` must be positive".into()))?;
+            Projection::Orthogonal { view_to_world_scale: scale }
+        } else {
+            let fov = match fov_opt {
+                Some(fv) => fv
+                    .as_f64()
+                    .filter(|x| x.is_finite() && *x > 0.0 && *x < 180.0)
+                    .ok_or_else(|| CliError::Input("viewpoint `fov` must be in (0, 180)".into()))?,
+                None => 60.0,
+            };
+            Projection::Perspective { field_of_view: fov }
+        };
+        let cam = Camera { projection, view_point: eye, direction, up, aspect_ratio };
+        if !cam.is_valid() {
+            return Err(CliError::Input("viewpoint camera is invalid".into()));
+        }
+        Some(cam)
+    } else {
+        None
+    };
+
+    let mut clipping_planes = Vec::new();
+    if let Some(sb_v) = obj.get("section_box") {
+        let arr = sb_v
+            .as_array()
+            .ok_or_else(|| CliError::Input("viewpoint `section_box` must be [x0,y0,z0,x1,y1,z1]".into()))?;
+        if arr.len() != 6 {
+            return Err(CliError::Input("viewpoint `section_box` must have 6 numbers".into()));
+        }
+        let mut b = [0.0; 6];
+        for (i, item) in arr.iter().enumerate() {
+            b[i] = item
+                .as_f64()
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| CliError::Input(format!("viewpoint `section_box[{i}]` must be finite")))?;
+        }
+        if !(b[0] < b[3] && b[1] < b[4] && b[2] < b[5]) {
+            return Err(CliError::Input("viewpoint `section_box` must satisfy min < max on all axes".into()));
+        }
+        clipping_planes.extend(ClippingPlane::from_section_box(b));
+    }
+    if let Some(cp_v) = obj.get("clipping_planes") {
+        let arr = cp_v
+            .as_array()
+            .ok_or_else(|| CliError::Input("viewpoint `clipping_planes` must be an array".into()))?;
+        for (i, item) in arr.iter().enumerate() {
+            let po = item
+                .as_object()
+                .ok_or_else(|| CliError::Input(format!("viewpoint `clipping_planes[{i}]` must be an object")))?;
+            let loc = parse_vec3_json(
+                po.get("location").ok_or_else(|| CliError::Input(format!("viewpoint `clipping_planes[{i}]` missing `location`")))?,
+                "clipping_planes.location",
+            )?;
+            let dir = parse_vec3_json(
+                po.get("direction").ok_or_else(|| CliError::Input(format!("viewpoint `clipping_planes[{i}]` missing `direction`")))?,
+                "clipping_planes.direction",
+            )?;
+            let plane = ClippingPlane { location: loc, direction: dir };
+            if !plane.is_valid() {
+                return Err(CliError::Input(format!("viewpoint `clipping_planes[{i}]` direction must be non-zero")));
+            }
+            clipping_planes.push(plane);
+        }
+    }
+
+    let selection = match obj.get("selection") {
+        Some(v) => {
+            let arr = v.as_array().ok_or_else(|| CliError::Input("viewpoint `selection` must be an array of ids".into()))?;
+            arr.iter()
+                .map(|item| item.as_str().map(str::to_string).ok_or_else(|| CliError::Input("viewpoint `selection` entries must be strings".into())))
+                .collect::<Result<Vec<_>, _>>()?
+        }
+        None => Vec::new(),
+    };
+
+    let visibility = match obj.get("visibility") {
+        Some(v) => {
+            let vo = v.as_object().ok_or_else(|| CliError::Input("viewpoint `visibility` must be an object".into()))?;
+            let default_visibility = vo
+                .get("default_visibility")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            let exceptions = match vo.get("exceptions") {
+                Some(ev) => {
+                    let arr = ev.as_array().ok_or_else(|| CliError::Input("viewpoint `visibility.exceptions` must be an array".into()))?;
+                    arr.iter()
+                        .map(|item| item.as_str().map(str::to_string).ok_or_else(|| CliError::Input("viewpoint `visibility.exceptions` entries must be strings".into())))
+                        .collect::<Result<Vec<_>, _>>()?
+                }
+                None => Vec::new(),
+            };
+            Some((default_visibility, exceptions))
+        }
+        None => None,
+    };
+
+    Ok(ParsedViewpointSpec { camera, clipping_planes, selection, visibility })
+}
+
+/// `bim bcf <dir> create --title <t> --entity <id> [<id>…] [--viewpoint <json>]`.
 fn create(dir: &Path, rest: &[OsString], out: &mut dyn Write) -> Outcome {
     let args = parse_create(rest)?;
     if is_blank(&args.title) {
@@ -124,6 +308,7 @@ fn create(dir: &Path, rest: &[OsString], out: &mut dyn Write) -> Outcome {
     if sanitize(&args.title) != args.title {
         return Err(CliError::Input("the title contains characters that XML cannot represent".to_string()));
     }
+    let vp_spec = args.viewpoint.as_deref().map(parse_viewpoint_json).transpose()?;
     let project = Project::open(dir)?;
     let mut ids: Vec<EntityId> = Vec::new();
     let mut seen_ids: HashSet<EntityId> = HashSet::new();
@@ -136,11 +321,44 @@ fn create(dir: &Path, rest: &[OsString], out: &mut dyn Write) -> Outcome {
             ids.push(id);
         }
     }
+    let (camera_opt, clipping_planes, visibility) = match vp_spec {
+        Some(spec) => {
+            for name in &spec.selection {
+                let id = resolve_id(name);
+                if project.doc.get(id).is_none() {
+                    return Err(CliError::Input(format!("viewpoint selection entity `{name}` not found")));
+                }
+                if seen_ids.insert(id) {
+                    ids.push(id);
+                }
+            }
+            let vis = match spec.visibility {
+                Some((default_visibility, exc_names)) => {
+                    let mut exceptions = Vec::new();
+                    let mut seen_exc = HashSet::new();
+                    for name in exc_names {
+                        let id = resolve_id(&name);
+                        if project.doc.get(id).is_none() {
+                            return Err(CliError::Input(format!("viewpoint visibility entity `{name}` not found")));
+                        }
+                        if seen_exc.insert(id) {
+                            exceptions.push(mirror::component_guid(id));
+                        }
+                    }
+                    Some(Visibility { default_visibility, exceptions })
+                }
+                None => None,
+            };
+            (spec.camera, spec.clipping_planes, vis)
+        }
+        None => (None, Vec::new(), None),
+    };
 
     let topic_guid = (0..8)
         .map(|_| guid::new_guid())
         .find(|candidate| project.doc.get(EntityId::derive(candidate)).is_none())
         .ok_or_else(|| CliError::Internal("could not draw an unused topic Guid".to_string()))?;
+    let camera = camera_opt.unwrap_or_else(|| frame(&project, &ids));
     let topic = Topic {
         guid: topic_guid,
         title: args.title,
@@ -154,7 +372,11 @@ fn create(dir: &Path, rest: &[OsString], out: &mut dyn Write) -> Outcome {
         viewpoints: vec![Viewpoint {
             guid: guid::new_guid(),
             components: ids.iter().map(|&id| mirror::component_guid(id)).collect(),
-            camera: Some(frame(&project, &ids)),
+            camera: Some(camera),
+            clipping_planes,
+            visibility,
+            snapshot: None,
+            snapshot_name: None,
         }],
     };
     let props = mirror::issue_props(&topic, &[ids]);
@@ -210,14 +432,74 @@ fn export(dir: &Path, file: &Path) -> Outcome {
     let mut seen: HashSet<String> = HashSet::new();
     let mut topics: Vec<Topic> = Vec::new();
     for entity in project.doc.entities().filter(|entity| entity.kind == mirror::ISSUE) {
-        let topic = mirror::topic_from_issue(entity, &project.name(entity.id), &live, &now);
+        let mut topic = mirror::topic_from_issue(entity, &project.name(entity.id), &live, &now);
         if seen.insert(topic.guid.clone()) {
+            for (idx, vp) in topic.viewpoints.iter_mut().enumerate() {
+                if let Some(png) = render_snapshot(&project, vp) {
+                    vp.snapshot_name = Some(if idx == 0 {
+                        "snapshot.png".to_string()
+                    } else {
+                        format!("snapshot_{}.png", idx + 1)
+                    });
+                    vp.snapshot = Some(png);
+                }
+            }
             topics.push(topic);
         }
     }
     let bytes = bim_bcf::write_bcfzip(&topics).map_err(|e| bcf_error(file, e))?;
     write_atomically(file, &bytes)?;
     Ok(0)
+}
+
+/// Renders a PNG snapshot for `vp` using `bim-render` (`GpuRenderer`). Returns `None` with a
+/// stderr warning only when no Vulkan/GPU adapter is available in a headless environment.
+fn render_snapshot(project: &Project, vp: &Viewpoint) -> Option<Vec<u8>> {
+    let cam = vp.camera.filter(Camera::is_valid).unwrap_or_else(Camera::default_view);
+    let eye = cam.view_point;
+    let target = [
+        eye[0] + cam.direction[0] * 10.0,
+        eye[1] + cam.direction[1] * 10.0,
+        eye[2] + cam.direction[2] * 10.0,
+    ];
+    let (fov, ortho_height) = match cam.projection {
+        Projection::Perspective { field_of_view } => (field_of_view, None),
+        Projection::Orthogonal { view_to_world_scale } => (60.0, Some(view_to_world_scale.max(0.1))),
+    };
+    let height = 360u32;
+    let width = ((height as f64) * cam.aspect_ratio).round().clamp(64.0, 1280.0) as u32;
+    let section_box = ClippingPlane::section_box_from_planes(&vp.clipping_planes);
+    let hidden: Option<HashSet<EntityId>> = vp.visibility.as_ref().map(|vis| {
+        let exc: HashSet<EntityId> = vis.exceptions.iter().filter_map(|g| mirror::resolve_component(g)).collect();
+        if vis.default_visibility {
+            exc
+        } else {
+            project
+                .doc
+                .entities()
+                .map(|e| e.id)
+                .filter(|id| !exc.contains(id))
+                .collect()
+        }
+    });
+    match crate::render::render_viewpoint_png(
+        project,
+        eye,
+        target,
+        cam.up,
+        fov,
+        ortho_height,
+        width,
+        height,
+        section_box,
+        hidden.as_ref(),
+    ) {
+        Ok(png) => Some(png),
+        Err(e) => {
+            eprintln!("bim: warning: BCF snapshot render skipped ({e})");
+            None
+        }
+    }
 }
 
 /// `bim bcf <dir> import <file>`.
@@ -593,5 +875,46 @@ mod tests {
         let topics = bim_bcf::read_bcfzip(&std::fs::read(&file).unwrap()).unwrap();
         let level_topic = topics.iter().find(|t| t.guid == g2).unwrap();
         assert_eq!(level_topic.viewpoints[0].camera, Some(Camera::default_view()));
+    }
+
+    #[test]
+    fn viewpoint_flag_round_trips_camera_section_box_visibility_and_snapshot() {
+        let tmp = TempDir::new();
+        let dir = project(&tmp, "vp");
+        let vp_json = r#"{"eye":[8,-8,6],"target":[2.5,0,1.5],"fov":50,"section_box":[-1,-1,-1,6,5,4],"selection":["W2"],"visibility":{"default_visibility":false,"exceptions":["W1"]}}"#;
+        let (code, out, err) = run(&["bcf", &dir, "create", "--title", "Section view", "--entity", "W1", "--viewpoint", vp_json]);
+        assert_eq!(code, 0, "{err}");
+        let g = out.trim();
+        let file = tmp.path().join("vp.bcfzip");
+        let (code, _, err) = run(&["bcf", &dir, "export", file.to_str().unwrap()]);
+        assert_eq!(code, 0, "{err}");
+        let raw = std::fs::read(&file).unwrap();
+        let topics = bim_bcf::read_bcfzip(&raw).unwrap();
+        let topic = topics.iter().find(|t| t.guid == g).unwrap();
+        let vp = &topic.viewpoints[0];
+        let cam = vp.camera.unwrap();
+        assert_eq!(cam.view_point, [8.0, -8.0, 6.0]);
+        assert_eq!(cam.projection, Projection::Perspective { field_of_view: 50.0 });
+        assert_eq!(vp.clipping_planes.len(), 6);
+        assert_eq!(vp.components.len(), 2);
+        let vis = vp.visibility.as_ref().unwrap();
+        assert!(!vis.default_visibility);
+        assert_eq!(vis.exceptions, vec![mirror::component_guid(EntityId::derive("W1"))]);
+        if let Some(snap) = &vp.snapshot {
+            assert!(snap.starts_with(b"\x89PNG\r\n\x1a\n"));
+            assert_eq!(vp.snapshot_name.as_deref(), Some("snapshot.png"));
+        }
+        // Re-import into a second project and verify clipping planes + visibility survive.
+        let other = project(&tmp, "vp2");
+        assert_eq!(run(&["bcf", &other, "import", file.to_str().unwrap()]).0, 0);
+        let (code, _, err) = run(&["diff", &dir, &other]);
+        assert_eq!(code, 0, "{err}");
+        // Invalid --viewpoint JSON exits 2 without modifying project.
+        let before = journal(&dir);
+        for bad_vp in ["{bad", r#"{"eye":[0,0,0]}"#, r#"{"eye":[0,0,0],"target":[1,0,0],"fov":200}"#, r#"{"section_box":[5,0,0,1,2,3]}"#, r#"{"visibility":{"default_visibility":true,"exceptions":["MISSING"]}}"#] {
+            let (code, _, _) = run(&["bcf", &dir, "create", "--title", "Bad", "--entity", "W1", "--viewpoint", bad_vp]);
+            assert_eq!(code, 2, "{bad_vp}");
+        }
+        assert_eq!(journal(&dir), before);
     }
 }
