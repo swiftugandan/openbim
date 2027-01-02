@@ -288,6 +288,7 @@ pub struct RenderScene {
     pending: BTreeMap<u32, PendingGeom>,
     pending_vis: BTreeSet<u32>,
     pending_flags: BTreeSet<u32>,
+    pending_z_dirty: Vec<usize>,
     visibility: VisibilityFilter,
     materials: Vec<MaterialUniform>,
     cut_colors: Vec<[f32; 4]>,
@@ -330,6 +331,7 @@ impl Default for RenderScene {
             pending: BTreeMap::new(),
             pending_vis: BTreeSet::new(),
             pending_flags: BTreeSet::new(),
+            pending_z_dirty: Vec::new(),
             visibility: VisibilityFilter::default(),
             materials: vec![MaterialUniform::default()],
             cut_colors: vec![[0.0, 0.0, 0.0, 1.0]],
@@ -607,6 +609,49 @@ impl RenderScene {
         );
     }
 
+    /// Translates an already-flushed entity rigidly along world Z by `dz`, shifting
+    /// `instances[slot * 16 + 14] += dz as f32`, updating its world AABB and BVH leaf in
+    /// `O(log N)`, and staging only `BufferKind::Instances` dirty for the next
+    /// [`RenderScene::flush`]. Avoids `set_mesh` and PCA congruence re-matching.
+    ///
+    /// Returns `false` if the entity is missing, not yet flushed, has pending geometry changes, or
+    /// `dz` is non-finite so the caller can fall back to [`RenderScene::set_mesh`].
+    pub fn translate_entity_z(&mut self, id: EntityId, dz: f64) -> bool {
+        if !dz.is_finite() {
+            return false;
+        }
+        let Some(&ent_idx) = self.id_to_index.get(&id) else {
+            return false;
+        };
+        if self.pending.contains_key(&ent_idx) {
+            return false;
+        }
+        let ei = ent_idx as usize;
+        let inst = self.entities[ei].instance;
+        if inst >= self.instance_mesh.len() || self.instance_entity.get(inst) != Some(&ent_idx) {
+            return false;
+        }
+        let Some((fam_id, rot, mut trans)) = self.entities[ei].geom_state else {
+            return false;
+        };
+        if dz == 0.0 {
+            return true;
+        }
+        trans.z += dz;
+        self.entities[ei].geom_state = Some((fam_id, rot, trans));
+        if self.entities[ei].visible && !self.instance_bounds[inst].is_empty() {
+            let mbase = inst * 16;
+            self.instances[mbase + 14] += dz as f32;
+            let mut b = self.instance_bounds[inst];
+            b.min[2] += dz;
+            b.max[2] += dz;
+            self.instance_bounds[inst] = b;
+            self.bvh.sync(&self.instance_bounds, &[inst]);
+            self.pending_z_dirty.push(inst);
+        }
+        true
+    }
+
     fn append_family_buffers(&mut self, fam_id: u32, dirty: &mut DirtyCollector) {
         let v_off = (self.family_positions.len() / 3) as u32;
         let i_off = self.family_indices.len() as u32;
@@ -648,14 +693,23 @@ impl RenderScene {
     /// Applies all staged entity, flag, and visibility changes, updates the BVH, and returns
     /// minimal dirty ranges over canonical instanced buffers.
     pub fn flush(&mut self) -> Vec<DirtyRange> {
-        if self.pending.is_empty() && self.pending_vis.is_empty() && self.pending_flags.is_empty() {
+        if self.pending.is_empty()
+            && self.pending_vis.is_empty()
+            && self.pending_flags.is_empty()
+            && self.pending_z_dirty.is_empty()
+        {
             return Vec::new();
         }
         let mut pending = std::mem::take(&mut self.pending);
         let pending_vis = std::mem::take(&mut self.pending_vis);
         let pending_flags = std::mem::take(&mut self.pending_flags);
+        let pending_z_dirty = std::mem::take(&mut self.pending_z_dirty);
 
         let mut dirty = DirtyCollector::default();
+        for inst in pending_z_dirty {
+            let off = inst * 16 + 14;
+            dirty.push(BufferKind::Instances, off, off + 1);
+        }
         for ent_idx in pending_flags {
             let ei = ent_idx as usize;
             let want = self.entities[ei].effective_flags();
@@ -1515,5 +1569,53 @@ mod tests {
             (tx - 5.5).abs() < eps && (ty - 5.0).abs() < eps && (tz - (-0.335)).abs() < eps,
             "unexpected terrain instance translation: ({tx}, {ty}, {tz})"
         );
+    }
+
+    #[test]
+    fn translate_entity_z_updates_transform_aabb_and_only_instances_dirty() {
+        let mut sc = RenderScene::new();
+        let b0 = make_box(2.0, 1.0, 3.0, 0.0, 0.0, 0.0, 0.0);
+        let b1 = make_box(2.0, 1.0, 3.0, 10.0, 0.0, 0.0, 0.0);
+        let id0 = EntityId::derive("e0");
+        let id1 = EntityId::derive("e1");
+        let missing = EntityId::derive("missing");
+        sc.set_entity(id0, &b0);
+        sc.set_entity(id1, &b1);
+        sc.flush();
+
+        let fam_before = sc.family_count();
+        let z0_before = sc.instances()[14];
+        let z1_before = sc.instances()[16 + 14];
+        let b0_before = sc.instance_bounds()[0];
+
+        assert!(!sc.translate_entity_z(missing, 2.5));
+        assert!(!sc.translate_entity_z(id0, f64::NAN));
+        assert!(sc.translate_entity_z(id0, 2.5));
+        assert_eq!(sc.family_count(), fam_before);
+        assert!((sc.instances()[14] - (z0_before + 2.5)).abs() < 1e-5);
+        assert_eq!(sc.instances()[16 + 14], z1_before);
+        assert!((sc.instance_bounds()[0].min[2] - (b0_before.min[2] + 2.5)).abs() < 1e-9);
+        assert!((sc.instance_bounds()[0].max[2] - (b0_before.max[2] + 2.5)).abs() < 1e-9);
+
+        let dirty = sc.flush();
+        assert_eq!(dirty.len(), 1);
+        assert_eq!(dirty[0].kind, BufferKind::Instances);
+        assert_eq!((dirty[0].start, dirty[0].end), (14, 15));
+        assert_eq!(sc.family_count(), fam_before);
+
+        // Shifted box is found by a frustum covering only z in [2.0, 6.0].
+        let hi_frustum = Frustum::new([
+            [1.0, 0.0, 0.0, 100.0],
+            [-1.0, 0.0, 0.0, 100.0],
+            [0.0, 1.0, 0.0, 100.0],
+            [0.0, -1.0, 0.0, 100.0],
+            [0.0, 0.0, 1.0, -3.5],
+            [0.0, 0.0, -1.0, 100.0],
+        ]);
+        assert_eq!(sc.cull(&hi_frustum), vec![0]);
+
+        // Pending full geometry edit rejects fast Z translation so caller falls back to set_mesh.
+        sc.set_entity(id0, &make_box(2.0, 1.0, 4.0, 0.0, 0.0, 2.5, 0.0));
+        assert!(!sc.translate_entity_z(id0, 1.0));
     }
 }

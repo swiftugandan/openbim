@@ -1120,7 +1120,7 @@ fn wall_layers_are_lazy_closed_2_manifolds_summing_to_wall_volume() {
     let wa = m.walls.iter().find(|w| w.name == "WA").unwrap();
     let layers = s.wall_layers("WA").unwrap();
     let layers_again = s.wall_layers("WA").unwrap();
-    assert!(std::rc::Rc::ptr_eq(&layers, &layers_again), "WallLayers query must be memoized");
+    assert!(std::sync::Arc::ptr_eq(&layers, &layers_again), "WallLayers query must be memoized");
     assert_eq!(layers.len(), 3);
     for (i, ls) in layers.iter().enumerate() {
         assert!(ls.mesh.is_closed(), "layer {i} not closed");

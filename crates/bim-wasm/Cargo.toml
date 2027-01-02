@@ -10,14 +10,14 @@ publish.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-bim-arch = { path = "../engines/arch" }
-bim-codes = { path = "../standards/codes" }
+bim-arch = { path = "../engines/arch", default-features = false }
+bim-codes = { path = "../standards/codes", default-features = false }
 bim-doc = { path = "../bim-doc" }
-bim-draw = { path = "../bim-draw" }
-bim-ifc = { path = "../standards/ifc" }
-bim-mep = { path = "../engines/mep" }
-bim-model = { path = "../bim-model" }
-bim-plugin = { path = "../bim-plugin" }
+bim-draw = { path = "../bim-draw", default-features = false }
+bim-ifc = { path = "../standards/ifc", default-features = false }
+bim-mep = { path = "../engines/mep", default-features = false }
+bim-model = { path = "../bim-model", default-features = false }
+bim-plugin = { path = "../bim-plugin", default-features = false }
 bim-schema = { path = "../bim-schema" }
 bim-sketch = { path = "../bim-sketch" }
 bim-struct = { path = "../engines/structural", features = ["engine"] }

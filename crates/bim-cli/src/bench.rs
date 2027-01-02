@@ -204,10 +204,17 @@ fn apply_and_sync(
     ops: Vec<Op>,
 ) {
     let stats = session.apply(ops);
+    let z_map: std::collections::HashMap<EntityId, f64> =
+        stats.rigid_z_shifts.iter().copied().collect();
     for name in &stats.solids {
         let id: EntityId = session.resolve(name);
         if session.document().get(id).map_or(false, |e| e.kind == "Opening") {
             continue;
+        }
+        if let Some(&dz) = z_map.get(&id) {
+            if scene.translate_entity_z(id, dz) {
+                continue;
+            }
         }
         if let Some(m) = session.mesh_by_id(id) {
             scene.set_mesh(id, &m.positions, &m.triangles);

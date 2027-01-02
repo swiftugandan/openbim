@@ -927,6 +927,28 @@ pub fn cut_prism(poly: &[[f64; 2]], z0: f64, h: f64, slots: &[Slot], with_mesh: 
         return (0.0, mesh);
     }
     let z1 = z0 + h;
+    if slots.is_empty() && poly.len() == 4 {
+        let volume = ring_area(&poly) * h;
+        if !with_mesh {
+            return (volume, mesh);
+        }
+        let mut positions = Vec::with_capacity(8);
+        for &p in &poly {
+            positions.push(Point3::new(p[0], p[1], z0));
+        }
+        for &p in &poly {
+            positions.push(Point3::new(p[0], p[1], z1));
+        }
+        let triangles = vec![
+            [0, 2, 1], [0, 3, 2], // bottom -z
+            [4, 5, 6], [4, 6, 7], // top +z
+            [0, 1, 5], [0, 5, 4],
+            [1, 2, 6], [1, 6, 5],
+            [2, 3, 7], [2, 7, 6],
+            [3, 0, 4], [3, 4, 7],
+        ];
+        return (volume, Mesh::new(positions, triangles));
+    }
     let smin = poly.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
     let smax = poly.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
 

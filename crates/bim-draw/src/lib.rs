@@ -13,7 +13,7 @@ pub mod dxf;
 pub mod pdf;
 pub mod sheet;
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 pub use bim_model::drawing::{
     draw, format_area, format_elevation, format_length, hatch_lines, hatch_lines_for_pattern, inside,
@@ -45,11 +45,11 @@ pub struct SvgQuery;
 
 impl bim_incr::Query for SvgQuery {
     type Key = String;
-    type Value = Rc<String>;
-    fn execute(db: &bim_incr::Db, view: &String) -> Rc<String> {
+    type Value = Arc<String>;
+    fn execute(db: &bim_incr::Db, view: &String) -> Arc<String> {
         match db.get::<bim_model::drawing::ViewQuery>(view).as_ref() {
-            Some(drawing) => Rc::new(svg::to_svg(drawing)),
-            None => Rc::new(String::new()),
+            Some(drawing) => Arc::new(svg::to_svg(drawing)),
+            None => Arc::new(String::new()),
         }
     }
 }

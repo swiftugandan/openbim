@@ -83,7 +83,13 @@ mod struct_geom;
 use std::collections::HashSet;
 use bim_doc::{Document, Entity, EntityId, Value};
 
-pub use build::{Built, LayerSolid, OpeningIn, Quantities, SlabRawFootprintData, WallIn, WallJoins, WallOuterLeafData, WallOuterLeafLayer};
+pub use build::{
+    Built, LayerSolid, OpeningIn, Quantities, SlabBaseMeshData, SlabCutRegionsData, SlabPlan2DData,
+    SlabRawFootprintData, WallBaseSolidData, WallIn, WallJoins, WallOuterLeafData,
+    WallOuterLeafLayer, WallPlan2DData,
+};
+#[doc(hidden)]
+pub use poly2d::poly_bool_calls;
 pub use material::{MaterialDef, MaterialTable, PartRange, PartRole};
 pub use mesh::{box_union, cut_prism, cut_prism_clipped, cut_prism_clipped_trimmed, Aabb, LayerTrimSpec, Mesh, RoofClip, RoofPlaneClip, SlabTrimZone, Slot};
 pub use session::{RecomputeStats, Session};

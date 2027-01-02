@@ -16,5 +16,5 @@ engine = ["dep:bim-doc", "dep:bim-plugin", "dep:serde_json"]
 
 [dependencies]
 bim-doc = { path = "../../bim-doc", optional = true }
-bim-plugin = { path = "../../bim-plugin", optional = true }
+bim-plugin = { path = "../../bim-plugin", optional = true, default-features = false }
 serde_json = { version = "1", features = ["preserve_order"], optional = true }

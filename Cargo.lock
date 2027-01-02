@@ -252,6 +252,9 @@ dependencies = [
 [[package]]
 name = "bim-incr"
 version = "0.1.0"
+dependencies = [
+ "rayon",
+]
 
 [[package]]
 name = "bim-mcp"
@@ -293,6 +296,7 @@ dependencies = [
  "bim-schema",
  "bim-sketch",
  "bim-spatial",
+ "rayon",
 ]
 
 [[package]]

@@ -6,11 +6,16 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["parallel"]
+parallel = ["dep:rayon", "bim-incr/parallel"]
+
 [dependencies]
 bim-doc = { path = "../bim-doc" }
 bim-geom = { path = "../bim-geom" }
 bim-sketch = { path = "../bim-sketch" }
-bim-incr = { path = "../bim-incr" }
+bim-incr = { path = "../bim-incr", default-features = false }
 bim-schema = { path = "../bim-schema" }
 bim-spatial = { path = "../bim-spatial" }
 bim-catalog = { path = "../bim-catalog" }
+rayon = { version = "=1.12.0", optional = true }
