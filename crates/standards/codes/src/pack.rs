@@ -49,11 +49,16 @@ pub enum Check {
     UtilizationMax,
     WallBearingMax,
     FoundationBearingMax,
+    MepDisconnectedPort,
+    MepContinuityMax,
+    MepVelocityMax,
+    MepPressureMin,
+    CircuitVoltageDropMax,
 }
 
 impl Check {
     /// Every check, in the order of the table in spec/plugins.md.
-    pub const ALL: [Check; 21] = [
+    pub const ALL: [Check; 26] = [
         Check::MinWidth,
         Check::MinArea,
         Check::MinClearHeight,
@@ -75,6 +80,11 @@ impl Check {
         Check::UtilizationMax,
         Check::WallBearingMax,
         Check::FoundationBearingMax,
+        Check::MepDisconnectedPort,
+        Check::MepContinuityMax,
+        Check::MepVelocityMax,
+        Check::MepPressureMin,
+        Check::CircuitVoltageDropMax,
     ];
 
     /// The check named `name` in a pack file (`"min_width"`, …), if it is one of the vocabulary.
@@ -106,6 +116,11 @@ impl Check {
             Check::UtilizationMax => "utilization_max",
             Check::WallBearingMax => "wall_bearing_max",
             Check::FoundationBearingMax => "foundation_bearing_max",
+            Check::MepDisconnectedPort => "mep_disconnected_port",
+            Check::MepContinuityMax => "mep_continuity_max",
+            Check::MepVelocityMax => "mep_velocity_max",
+            Check::MepPressureMin => "mep_pressure_min",
+            Check::CircuitVoltageDropMax => "circuit_voltage_drop_max",
         }
     }
 
@@ -133,6 +148,10 @@ impl Check {
             Check::UtilizationMax => &["Column", "Beam", "Opening"],
             Check::WallBearingMax => &["Wall"],
             Check::FoundationBearingMax => &["Foundation"],
+            Check::MepDisconnectedPort | Check::MepPressureMin => &["Port"],
+            Check::MepContinuityMax => &["MepSystem"],
+            Check::MepVelocityMax => &["Segment"],
+            Check::CircuitVoltageDropMax => &["Circuit"],
         }
     }
 }
@@ -277,6 +296,9 @@ mod tests {
                 ("Opening", Check::UtilizationMax, Limit::Value(1.0)),
                 ("Wall", Check::WallBearingMax, Limit::Value(1.0)),
                 ("Foundation", Check::FoundationBearingMax, Limit::Value(1.0)),
+                ("Port", Check::MepDisconnectedPort, Limit::Value(0.0)),
+                ("MepSystem", Check::MepContinuityMax, Limit::Value(0.0001)),
+                ("Circuit", Check::CircuitVoltageDropMax, Limit::Value(5.0)),
             ],
             "eurocode" => vec![
                 ("Stair", Check::Blondel, Limit::Range(0.60, 0.65)),
@@ -288,6 +310,9 @@ mod tests {
                 ("Opening", Check::UtilizationMax, Limit::Value(1.0)),
                 ("Wall", Check::WallBearingMax, Limit::Value(1.0)),
                 ("Foundation", Check::FoundationBearingMax, Limit::Value(1.0)),
+                ("Port", Check::MepDisconnectedPort, Limit::Value(0.0)),
+                ("MepSystem", Check::MepContinuityMax, Limit::Value(0.0001)),
+                ("Circuit", Check::CircuitVoltageDropMax, Limit::Value(4.0)),
             ],
             "uk-regs" => vec![
                 ("Stair", Check::StairWidthMin, Limit::Value(0.85)),
@@ -306,6 +331,9 @@ mod tests {
                 ("Ramp", Check::SlopeMax, Limit::Value(1.0 / 12.0)),
                 ("Wall", Check::WallBearingMax, Limit::Value(1.0)),
                 ("Foundation", Check::FoundationBearingMax, Limit::Value(1.0)),
+                ("Port", Check::MepDisconnectedPort, Limit::Value(0.0)),
+                ("MepSystem", Check::MepContinuityMax, Limit::Value(0.0001)),
+                ("Circuit", Check::CircuitVoltageDropMax, Limit::Value(3.0)),
             ],
             "accessibility" => vec![
                 ("Opening", Check::MinWidth, Limit::Value(0.85)),
@@ -360,6 +388,11 @@ mod tests {
             "utilization_max",
             "wall_bearing_max",
             "foundation_bearing_max",
+            "mep_disconnected_port",
+            "mep_continuity_max",
+            "mep_velocity_max",
+            "mep_pressure_min",
+            "circuit_voltage_drop_max",
         ];
         assert_eq!(names, expected);
         for check in Check::ALL {

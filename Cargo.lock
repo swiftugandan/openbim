@@ -199,6 +199,7 @@ version = "0.1.0"
 dependencies = [
  "bim-arch",
  "bim-doc",
+ "bim-mep",
  "bim-model",
  "bim-plugin",
  "bim-struct",
@@ -271,6 +272,7 @@ name = "bim-mep"
 version = "0.1.0"
 dependencies = [
  "bim-doc",
+ "bim-model",
  "bim-plugin",
  "serde_json",
 ]

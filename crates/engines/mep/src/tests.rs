@@ -364,3 +364,84 @@ fn invalid_circuits_are_input_errors() {
     assert!(bad(&|d| d.set("C2", "length", n(f64::NAN))).contains("finite number"));
     assert!(bad(&|d| d.0.apply(Op::Delete { id: EntityId::derive("e5") }).unwrap()).contains("missing entity"));
 }
+
+#[test]
+fn electrical_system_skips_hydraulics_and_ignores_missing_fluid_props() {
+    let mut d = Doc::new();
+    // No density or viscosity on electrical system.
+    d.add("EL", "MepSystem", &[("name", t("Power")), ("service", t("electrical")), ("medium", t("electricity"))]);
+    d.add("pnl", "Port", &[("system", r("EL")), ("x", n(0.0)), ("y", n(0.0)), ("z", n(1.5)), ("kind", t("source"))]);
+    d.add("l1", "Port", &[("system", r("EL")), ("x", n(5.0)), ("y", n(0.0)), ("z", n(1.2)), ("kind", t("sink"))]);
+    d.add("c1", "Segment", &[
+        ("from", r("pnl")), ("to", r("l1")), ("shape", t("round")), ("diameter", n(0.025)), ("roughness", n(1.5e-5)),
+    ]);
+    d.add("C1", "Circuit", &[
+        ("panel", r("pnl")), ("voltage", n(230.0)), ("loads", rl(&["l1"])), ("load_watts", nl(&[2300.0])),
+        ("conductor_area", n(4e-6)), ("resistivity", n(1.72e-8)), ("length", n(10.0)),
+    ]);
+    let out = d.solve().unwrap();
+    assert_eq!(out["segments"], serde_json::json!([]));
+    assert_eq!(out["ports"], serde_json::json!([]));
+    assert_eq!(out["continuity_residual"], 0.0);
+    assert_eq!(out["circuits"][0]["current"], 10.0);
+
+    // Cross-system segment between electricity and water must still error.
+    d.add("W", "MepSystem", &[("medium", t("water")), ("density", n(998.2)), ("viscosity", n(1e-3))]);
+    d.add("ws", "Port", &[("system", r("W")), ("x", n(1.0)), ("y", n(1.0)), ("z", n(0.0)), ("kind", t("source")), ("pressure", n(2e5))]);
+    d.add("bad", "Segment", &[
+        ("from", r("pnl")), ("to", r("ws")), ("shape", t("round")), ("diameter", n(0.025)), ("roughness", n(1.5e-5)),
+    ]);
+    assert!(matches!(d.solve(), Err(EngineError::Input(m)) if m.contains("different systems")));
+}
+
+#[test]
+fn pure_router_synthesizes_tree_dry_run_and_solves_cleanly() {
+    let mut d = Doc::new();
+    d.add("L0", "Level", &[("elevation", n(0.0))]);
+    d.add("L1", "Level", &[("elevation", n(3.0))]);
+    d.add("MC", "Material", &[("name", t("Concrete"))]);
+    d.add("COL", "Column", &[
+        ("x", n(2.0)), ("y", n(0.0)), ("base", r("L0")), ("top", r("L1")),
+        ("section_b", n(0.4)), ("section_h", n(0.4)), ("material", r("MC")),
+    ]);
+    d.add("CW", "MepSystem", &[
+        ("name", t("CW")), ("service", t("cold_water")), ("medium", t("water")),
+        ("density", n(998.2)), ("viscosity", n(1.002e-3)),
+    ]);
+    d.add("src", "Port", &[
+        ("system", r("CW")), ("x", n(0.0)), ("y", n(0.0)), ("z", n(0.8)),
+        ("kind", t("source")), ("pressure", n(300_000.0)),
+    ]);
+    d.add("s1", "Port", &[
+        ("system", r("CW")), ("x", n(4.0)), ("y", n(0.0)), ("z", n(0.8)),
+        ("kind", t("sink")), ("flow", n(0.0003)),
+    ]);
+    d.add("s2", "Port", &[
+        ("system", r("CW")), ("x", n(4.0)), ("y", n(3.0)), ("z", n(3.8)),
+        ("kind", t("sink")), ("flow", n(0.0002)),
+    ]);
+
+    let dry = route::route_document(&d.0, "CW", route::RouteOptions { chase: None, riser: Some([0.0, 0.0]), dry_run: true }).unwrap();
+    assert!(!dry.output.synthesized_segments.is_empty());
+    assert!(dry.ops.is_empty());
+
+    let plan = route::route_document(&d.0, "CW", route::RouteOptions { chase: None, riser: Some([0.0, 0.0]), dry_run: false }).unwrap();
+    assert!(!plan.output.synthesized_segments.is_empty());
+    assert_eq!(plan.output.total_clashes, 0);
+    for op in plan.ops {
+        d.0.apply(op).unwrap();
+    }
+
+    // Re-running routes existing segments without duplicating entities.
+    let second = route::route_document(&d.0, "CW", route::RouteOptions { chase: None, riser: Some([0.0, 0.0]), dry_run: false }).unwrap();
+    assert!(second.output.synthesized_segments.is_empty());
+    assert_eq!(second.output.routed.len(), plan.output.synthesized_segments.len());
+
+    // Hydraulic solve succeeds with zero continuity residual and positive sink pressures.
+    let sol = d.solve().unwrap();
+    assert!(sol["continuity_residual"].as_f64().unwrap() < 1e-10);
+    for p in sol["ports"].as_array().unwrap() {
+        assert!(p["pressure"].as_f64().unwrap() > 0.0, "port pressure must be positive: {p}");
+    }
+}
+

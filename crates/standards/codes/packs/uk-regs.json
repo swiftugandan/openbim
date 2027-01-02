@@ -14,5 +14,8 @@
   {"id": "UK-M-corridor-width", "applies_to": "Space", "where": {"use": "corridor"}, "check": "min_width", "limit": 1.20},
   {"id": "UK-M-ramp-slope", "applies_to": "Ramp", "check": "slope_max", "limit": 0.08333333333333333},
   {"id": "UK-A-wall-bearing", "applies_to": "Wall", "check": "wall_bearing_max", "limit": 1.0},
-  {"id": "UK-A-foundation-bearing", "applies_to": "Foundation", "check": "foundation_bearing_max", "limit": 1.0}
+  {"id": "UK-A-foundation-bearing", "applies_to": "Foundation", "check": "foundation_bearing_max", "limit": 1.0},
+  {"id": "UK-MEP-connected", "applies_to": "Port", "check": "mep_disconnected_port", "limit": 0},
+  {"id": "UK-MEP-continuity", "applies_to": "MepSystem", "check": "mep_continuity_max", "limit": 0.0001},
+  {"id": "UK-P-voltage-drop", "applies_to": "Circuit", "check": "circuit_voltage_drop_max", "limit": 3.0}
 ]}

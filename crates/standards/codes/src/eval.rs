@@ -24,10 +24,11 @@
 //! per run, only if a rule needs it.
 
 use std::cell::OnceCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bim_arch::rooms::{area as poly_area, centroid as poly_centroid, contains};
 use bim_doc::{Document, Entity, EntityId, Value};
+use bim_mep::{solve_best_effort, MepSolution, Method};
 use bim_plugin::{EngineContext, TradeEngine, Violation};
 use serde_json::Value as Json;
 
@@ -45,6 +46,8 @@ pub(crate) fn run(pack: &Pack, ctx: &EngineContext<'_>) -> Vec<Violation> {
         levels: Vec::new(),
         layout: OnceCell::new(),
         struct_utils: OnceCell::new(),
+        mep_data: OnceCell::new(),
+        mep_graph: OnceCell::new(),
     };
     let levels: Vec<(EntityId, f64)> =
         run.ents.iter().filter(|(_, e)| e.kind == "Level").filter_map(|(_, e)| Some((e.id, run.num(e, "elevation")?))).collect();
@@ -89,7 +92,8 @@ fn breach(check: Check, limit: Limit, measured: f64) -> Option<(f64, bool)> {
             | Check::HeadroomMin
             | Check::GuardHeightMin
             | Check::EgressClearAreaMin
-            | Check::DaylightRatioMin,
+            | Check::DaylightRatioMin
+            | Check::MepPressureMin,
             Limit::Value(x),
         ) => (measured < x).then_some((x, true)),
         (
@@ -102,7 +106,11 @@ fn breach(check: Check, limit: Limit, measured: f64) -> Option<(f64, bool)> {
             | Check::EgressDistanceMax
             | Check::UtilizationMax
             | Check::WallBearingMax
-            | Check::FoundationBearingMax,
+            | Check::FoundationBearingMax
+            | Check::MepDisconnectedPort
+            | Check::MepContinuityMax
+            | Check::MepVelocityMax
+            | Check::CircuitVoltageDropMax,
             Limit::Value(x),
         ) => (measured > x).then_some((x, false)),
         _ => None, // a limit of the wrong shape for its check: Pack::parse never makes one
@@ -142,6 +150,11 @@ struct StructUtils {
     foundations: HashMap<String, f64>,
 }
 
+struct MepGraph {
+    connected_ports: HashSet<EntityId>,
+    circuit_ports: HashSet<EntityId>,
+}
+
 struct Run<'c, 'a> {
     ctx: &'c EngineContext<'a>,
     doc: &'a Document,
@@ -151,6 +164,8 @@ struct Run<'c, 'a> {
     levels: Vec<(EntityId, f64)>,
     layout: OnceCell<RoomLayout>,
     struct_utils: OnceCell<StructUtils>,
+    mep_data: OnceCell<MepSolution>,
+    mep_graph: OnceCell<MepGraph>,
 }
 
 impl<'a> Run<'_, 'a> {
@@ -283,6 +298,11 @@ impl<'a> Run<'_, 'a> {
             Check::UtilizationMax => self.struct_utils().members_and_lintels.get(name).copied(),
             Check::WallBearingMax => self.struct_utils().walls.get(name).copied(),
             Check::FoundationBearingMax => self.struct_utils().foundations.get(name).copied(),
+            Check::MepDisconnectedPort => self.mep_disconnected_port(e),
+            Check::MepContinuityMax => self.mep_continuity_max(name, e),
+            Check::MepVelocityMax => self.mep_velocity_max(name),
+            Check::MepPressureMin => self.mep_pressure_min(name, e),
+            Check::CircuitVoltageDropMax => self.circuit_voltage_drop_max(name),
         }
     }
 
@@ -687,6 +707,119 @@ impl<'a> Run<'_, 'a> {
             insert_from("foundations", "id", &mut out.foundations);
             out
         })
+    }
+
+    // ---------------------------------------------------------------- MEP & electrical checks
+
+    fn mep_graph(&self) -> &MepGraph {
+        self.mep_graph.get_or_init(|| {
+            let mut connected_ports = HashSet::new();
+            for &(_, seg) in &self.ents {
+                if seg.kind != "Segment" {
+                    continue;
+                }
+                let (Some(p_from), Some(p_to)) = (self.target(seg, "from", "Port"), self.target(seg, "to", "Port"))
+                else {
+                    continue;
+                };
+                if p_from.id == p_to.id {
+                    continue;
+                }
+                let sys_a = self.target(p_from, "system", "MepSystem").map(|s| s.id);
+                let sys_b = self.target(p_to, "system", "MepSystem").map(|s| s.id);
+                if let (Some(sa), Some(sb)) = (sys_a, sys_b) {
+                    if sa == sb {
+                        connected_ports.insert(p_from.id);
+                        connected_ports.insert(p_to.id);
+                    }
+                }
+            }
+            let mut circuit_ports = HashSet::new();
+            for &(_, c) in &self.ents {
+                if c.kind != "Circuit" {
+                    continue;
+                }
+                if let Some(Value::Ref(pid)) = self.prop(c, "panel") {
+                    circuit_ports.insert(*pid);
+                }
+                if let Some(Value::List(loads)) = self.prop(c, "loads") {
+                    for v in loads {
+                        if let Value::Ref(pid) = v {
+                            circuit_ports.insert(*pid);
+                        }
+                    }
+                }
+            }
+            MepGraph { connected_ports, circuit_ports }
+        })
+    }
+
+    fn mep_data(&self) -> &MepSolution {
+        self.mep_data.get_or_init(|| solve_best_effort(self.ctx, Method::Newton))
+    }
+
+    fn is_electricity_system(&self, sys: &'a Entity) -> bool {
+        matches!(self.prop(sys, "medium"), Some(Value::Text(m)) if m == "electricity")
+    }
+
+    /// `Port` (skipping `MepSystem`s with `medium == "electricity"` and electrical-only `Circuit`
+    /// ports): `1.0` if unconnected to any `Segment` in its `MepSystem`, else `0.0`.
+    fn mep_disconnected_port(&self, port: &'a Entity) -> Option<f64> {
+        let sys = self.target(port, "system", "MepSystem")?;
+        if self.is_electricity_system(sys) {
+            return None;
+        }
+        let g = self.mep_graph();
+        if g.connected_ports.contains(&port.id) {
+            return Some(0.0);
+        }
+        // Match bim-mep: ports referenced solely by electrical Circuits are not hydraulic nodes.
+        if g.circuit_ports.contains(&port.id) {
+            return None;
+        }
+        Some(1.0)
+    }
+
+    /// `MepSystem` (skipping `medium == "electricity"`): max absolute continuity residual from `bim-mep`.
+    fn mep_continuity_max(&self, name: &str, sys: &'a Entity) -> Option<f64> {
+        if self.is_electricity_system(sys) {
+            return None;
+        }
+        self.mep_data().system_continuity_residuals.get(name).copied()
+    }
+
+    /// `Segment`: solved fluid/air speed `|velocity|` (m/s).
+    fn mep_velocity_max(&self, name: &str) -> Option<f64> {
+        self.mep_data()
+            .segments
+            .iter()
+            .find(|s| s.id == name)
+            .map(|s| s.velocity.abs())
+    }
+
+    /// `Port` (`kind: "sink"` on hydronic/air systems): solved gauge/operating pressure (Pa).
+    fn mep_pressure_min(&self, name: &str, port: &'a Entity) -> Option<f64> {
+        if !matches!(self.prop(port, "kind"), Some(Value::Text(k)) if k == "sink") {
+            return None;
+        }
+        let sys = self.target(port, "system", "MepSystem")?;
+        if self.is_electricity_system(sys) {
+            return None;
+        }
+        self.mep_data()
+            .ports
+            .iter()
+            .find(|p| p.id == name)
+            .map(|p| p.pressure)
+    }
+
+    /// `Circuit`: solved `voltage_drop_pct` (%).
+    fn circuit_voltage_drop_max(&self, name: &str) -> Option<f64> {
+        self.mep_data()
+            .circuits
+            .iter()
+            .find(|c| c.id == name)
+            .map(|c| c.voltage_drop_pct)
     }
 
     /// Ramp: (top − base elevation) / `length`, the length being positive.

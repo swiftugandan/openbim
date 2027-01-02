@@ -128,12 +128,18 @@ SPEC_PACKS = {
         ("Space", "min_clear_height"): 2.134,
         ("Column", "utilization_max"): 1.0, ("Beam", "utilization_max"): 1.0,
         ("Opening", "utilization_max"): 1.0,
+        ("Wall", "wall_bearing_max"): 1.0, ("Foundation", "foundation_bearing_max"): 1.0,
+        ("Port", "mep_disconnected_port"): 0, ("MepSystem", "mep_continuity_max"): 0.0001,
+        ("Circuit", "circuit_voltage_drop_max"): 5.0,
     },
     "eurocode": {
         ("Stair", "blondel"): [0.60, 0.65], ("Wall", "u_value_max"): 0.35,
         ("RoofPlane", "roof_u_value_max"): 0.20, ("Opening", "opening_u_value_max"): 1.4,
         ("Column", "utilization_max"): 1.0, ("Beam", "utilization_max"): 1.0,
         ("Opening", "utilization_max"): 1.0,
+        ("Wall", "wall_bearing_max"): 1.0, ("Foundation", "foundation_bearing_max"): 1.0,
+        ("Port", "mep_disconnected_port"): 0, ("MepSystem", "mep_continuity_max"): 0.0001,
+        ("Circuit", "circuit_voltage_drop_max"): 4.0,
     },
     "accessibility": {
         ("Opening", "min_width"): 0.85, ("Space", "min_width"): 1.5,

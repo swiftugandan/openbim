@@ -43,6 +43,7 @@
 
 pub mod circuits;
 pub mod hydraulics;
+pub mod route;
 pub mod solver;
 
 use std::collections::{HashMap, HashSet};
@@ -109,11 +110,15 @@ impl TradeEngine for MepEngine {
     }
 }
 
-/// The medium of a system, for the sizing limits.
+/// The medium of a system, for the sizing limits and hydraulic dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Medium {
     Water,
     Air,
+    /// Electrical distribution (`service: "electrical"`): skipped by hydraulic Darcy-Weisbach
+    /// solving; circuits are solved via voltage drop while conduit/tray segments remain in 3D
+    /// geometry, clash detection, BOQ, and routing.
+    Electricity,
 }
 
 /// A segment's cross-section.
@@ -141,10 +146,22 @@ pub const DN: [u32; 14] = [15, 20, 25, 32, 40, 50, 65, 80, 100, 125, 150, 200, 2
 /// Darcy-Weisbach friction gradient `f/D·ρv²/2` (Colebrook/64-Re at the segment's roughness)
 /// ≤ 400 Pa/m (water) / 1.5 Pa/m (air), else the largest DN; rect, `<w>x<h>` in mm keeping the
 /// authored height, the width the smallest multiple of 50 mm meeting the same limits.
+/// For [`Medium::Electricity`], hydraulic limits do not apply and the closest nominal conduit/tray
+/// size is returned.
 pub fn recommend_size(shape: Shape, flow: f64, roughness: f64, fluid: &Fluid, medium: Medium) -> String {
     let (v_max, g_max) = match medium {
         Medium::Water => (2.0, 400.0),
         Medium::Air => (6.0, 1.5),
+        Medium::Electricity => {
+            return match shape {
+                Shape::Round { diameter } => {
+                    let mm_d = diameter * 1000.0;
+                    let dn = DN.iter().copied().find(|&dn| f64::from(dn) + 1e-6 >= mm_d).unwrap_or(DN[DN.len() - 1]);
+                    format!("DN{dn}")
+                }
+                Shape::Rect { width, height } => format!("{}x{}", mm(width), mm(height)),
+            };
+        }
     };
     let fits = |s: Shape| {
         let (area, dh) = s.area_dh();
@@ -289,33 +306,89 @@ fn circuit_ports(ents: &[(String, &Entity)]) -> HashSet<EntityId> {
     ports
 }
 
+/// A solved hydraulic/air segment.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SolvedSegment {
+    pub id: String,
+    pub service: Option<String>,
+    pub flow: f64,
+    pub velocity: f64,
+    pub dp: f64,
+    pub reynolds: f64,
+    pub friction_factor: f64,
+    pub size: String,
+    pub length: f64,
+}
+
+/// A solved hydraulic/air port.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SolvedPort {
+    pub id: String,
+    pub pressure: f64,
+}
+
+/// A solved electrical circuit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SolvedCircuit {
+    pub id: String,
+    pub current: f64,
+    pub voltage_drop: f64,
+    pub voltage_drop_pct: f64,
+}
+
+/// Complete typed result of solving a document's MEP networks and electrical circuits.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MepSolution {
+    pub segments: Vec<SolvedSegment>,
+    pub ports: Vec<SolvedPort>,
+    pub continuity_residual: f64,
+    /// Per-system (keyed by `MepSystem` `_name`) max absolute continuity residual over non-source
+    /// ports, covering non-electricity systems only.
+    pub system_continuity_residuals: HashMap<String, f64>,
+    pub circuits: Vec<SolvedCircuit>,
+}
+
+fn solve_one_circuit(ctx: &EngineContext<'_>, name: &str, e: &Entity) -> Result<SolvedCircuit, EngineError> {
+    reference(ctx, name, e, "panel", "Port")?;
+    let loads = reference_list(ctx, name, e, "loads", "Port")?;
+    let watts = number_list(name, e, "load_watts")?;
+    if watts.len() != loads.len() {
+        return Err(input(format!(
+            "Circuit `{name}`: `load_watts` has {} entries but `loads` has {}",
+            watts.len(),
+            loads.len()
+        )));
+    }
+    let voltage = positive(name, e, "voltage")?;
+    let area = positive(name, e, "conductor_area")?;
+    let resistivity = non_negative(name, e, "resistivity")?;
+    let length = non_negative(name, e, "length")?;
+    let r = circuits::circuit(&watts, voltage, area, resistivity, length);
+    Ok(SolvedCircuit {
+        id: name.to_string(),
+        current: r.current,
+        voltage_drop: r.voltage_drop,
+        voltage_drop_pct: r.voltage_drop_pct,
+    })
+}
+
 /// The solved `circuits` array: every `Circuit`, by name.
-fn solve_circuits(ctx: &EngineContext<'_>, ents: &[(String, &Entity)]) -> Result<Vec<Json>, EngineError> {
+fn solve_circuits(ctx: &EngineContext<'_>, ents: &[(String, &Entity)]) -> Result<Vec<SolvedCircuit>, EngineError> {
     let mut out = Vec::new();
     for (name, e) in ents.iter().filter(|(_, e)| e.kind == "Circuit") {
-        reference(ctx, name, e, "panel", "Port")?;
-        let loads = reference_list(ctx, name, e, "loads", "Port")?;
-        let watts = number_list(name, e, "load_watts")?;
-        if watts.len() != loads.len() {
-            return Err(input(format!(
-                "Circuit `{name}`: `load_watts` has {} entries but `loads` has {}",
-                watts.len(),
-                loads.len()
-            )));
-        }
-        let voltage = positive(name, e, "voltage")?;
-        let area = positive(name, e, "conductor_area")?;
-        let resistivity = non_negative(name, e, "resistivity")?;
-        let length = non_negative(name, e, "length")?;
-        let r = circuits::circuit(&watts, voltage, area, resistivity, length);
-        out.push(json!({
-            "id": name,
-            "current": num(r.current),
-            "voltage_drop": num(r.voltage_drop),
-            "voltage_drop_pct": num(r.voltage_drop_pct),
-        }));
+        out.push(solve_one_circuit(ctx, name, e)?);
     }
     Ok(out)
+}
+
+/// Solves every valid `Circuit` independently, skipping malformed circuits so code checks can
+/// still report voltage-drop violations even when another circuit or hydraulic system is broken.
+pub fn solve_circuits_best_effort(ctx: &EngineContext<'_>) -> Vec<SolvedCircuit> {
+    let ents = ctx.entities();
+    ents.iter()
+        .filter(|(_, e)| e.kind == "Circuit")
+        .filter_map(|(name, e)| solve_one_circuit(ctx, name, e).ok())
+        .collect()
 }
 
 /// Standard 90° elbow minor-loss coefficient (matches WNTR / Ashrae / Crane TP-410).
@@ -386,7 +459,8 @@ pub fn polyline_length_and_elbow_k(points: &[[f64; 3]]) -> (f64, f64) {
 }
 
 struct System {
-    fluid: Fluid,
+    name: String,
+    fluid: Option<Fluid>,
     medium: Medium,
     service: Option<String>,
     /// Port indices (into `ports`) of this system, by name.
@@ -422,113 +496,25 @@ impl SegmentIn {
     }
 }
 
-fn solve_document(ctx: &EngineContext<'_>, method: Method) -> Result<Json, EngineError> {
-    let ents = ctx.entities();
-    // Systems.
-    let mut systems: Vec<System> = Vec::new();
-    let mut system_index: HashMap<EntityId, usize> = HashMap::new();
-    for (name, e) in ents.iter().filter(|(_, e)| e.kind == "MepSystem") {
-        let medium = match text(name, e, "medium")? {
-            "water" => Medium::Water,
-            "air" => Medium::Air,
-            other => return Err(input(format!("MepSystem `{name}`: unknown medium `{other}` (water, air)"))),
-        };
-        let service = opt_text(name, e, "service")?.map(str::to_string);
-        let fluid = Fluid { density: positive(name, e, "density")?, viscosity: positive(name, e, "viscosity")? };
-        system_index.insert(e.id, systems.len());
-        systems.push(System { fluid, medium, service, ports: Vec::new(), segments: Vec::new() });
-    }
-    // Segments reference ports: a port without `system` is only an error if a segment uses it.
-    let used: HashSet<EntityId> = ents
-        .iter()
-        .filter(|(_, e)| e.kind == "Segment")
-        .flat_map(|(_, e)| ["from", "to"].into_iter().filter_map(|k| match e.props.get(k) {
-            Some(Value::Ref(id)) => Some(*id),
-            _ => None,
-        }))
-        .collect();
-    // A port that only a circuit refers to is electrical, not part of a hydraulic network.
-    let electrical = circuit_ports(&ents);
-    // Ports.
-    let mut ports: Vec<PortIn> = Vec::new();
-    let mut port_index: HashMap<EntityId, (usize, usize)> = HashMap::new(); // id -> (port, system)
-    for (name, e) in ents.iter().filter(|(_, e)| e.kind == "Port") {
-        if !used.contains(&e.id) && (!e.props.contains_key("system") || electrical.contains(&e.id)) {
-            continue;
-        }
-        let sys = system_index[&reference(ctx, name, e, "system", "MepSystem")?];
-        let xyz = [req_num(name, e, "x")?, req_num(name, e, "y")?, req_num(name, e, "z")?];
-        let (fixed, demand) = match text(name, e, "kind")? {
-            "source" => {
-                let p = opt_num(name, e, "pressure")?
-                    .ok_or_else(|| input(format!("Port `{name}`: a source needs a `pressure`")))?;
-                (Some(p), 0.0)
-            }
-            "sink" | "junction" => (None, opt_num(name, e, "flow")?.unwrap_or(0.0)),
-            other => return Err(input(format!("Port `{name}`: unknown kind `{other}` (source, sink, junction)"))),
-        };
-        port_index.insert(e.id, (ports.len(), sys));
-        systems[sys].ports.push(ports.len());
-        ports.push(PortIn { name: name.clone(), xyz, fixed, demand });
-    }
-    // Segments.
-    let mut segments: Vec<SegmentIn> = Vec::new();
-    for (name, e) in ents.iter().filter(|(_, e)| e.kind == "Segment") {
-        let (from, sys_a) = port_index[&reference(ctx, name, e, "from", "Port")?];
-        let (to, sys_b) = port_index[&reference(ctx, name, e, "to", "Port")?];
-        if sys_a != sys_b {
-            return Err(input(format!("Segment `{name}`: connects ports of two different systems")));
-        }
-        if from == to {
-            return Err(input(format!("Segment `{name}`: runs from a port to itself")));
-        }
-        let shape = match text(name, e, "shape")? {
-            "round" => Shape::Round { diameter: positive(name, e, "diameter")? },
-            "rect" => Shape::Rect { width: positive(name, e, "width")?, height: positive(name, e, "height")? },
-            other => return Err(input(format!("Segment `{name}`: unknown shape `{other}` (round, rect)"))),
-        };
-        let roughness = req_num(name, e, "roughness")?;
-        let base_k = opt_num(name, e, "minor_k")?.unwrap_or(0.0);
-        if roughness < 0.0 || base_k < 0.0 {
-            return Err(input(format!("Segment `{name}`: roughness and minor_k must not be negative")));
-        }
-        let service = opt_text(name, e, "service")?
-            .map(str::to_string)
-            .or_else(|| systems[sys_a].service.clone());
-        let waypoints = opt_waypoints(name, e)?;
-        let (pa, pb) = (ports[from].xyz, ports[to].xyz);
-        let mut pts = Vec::with_capacity(waypoints.len() + 2);
-        pts.push(pa);
-        pts.extend(waypoints);
-        pts.push(pb);
-        let (length, elbow_k) = polyline_length_and_elbow_k(&pts);
-        let k = base_k + elbow_k;
-        if length == 0.0 && k == 0.0 {
-            return Err(input(format!("Segment `{name}`: zero length and no minor loss (no resistance)")));
-        }
-        systems[sys_a].segments.push(segments.len());
-        segments.push(SegmentIn { name: name.clone(), service, from, to, shape, roughness, k, length });
-    }
+fn solve_one_system(
+    sys: &System,
+    ports: &[PortIn],
+    segments: &[SegmentIn],
+    method: Method,
+) -> Result<(Vec<(usize, f64)>, Vec<(usize, f64)>, f64), EngineError> {
+    let mut local_pressures = Vec::with_capacity(sys.ports.len());
+    let mut local_flows = Vec::with_capacity(sys.segments.len());
 
-    // Solve every system.
-    let mut flow = vec![0.0; segments.len()];
-    let mut pressure = vec![0.0; ports.len()];
-    let mut system_of = vec![0; segments.len()];
-    for (si, sys) in systems.iter().enumerate() {
-        if sys.segments.is_empty() {
-            // Nothing connects the ports: nothing flows and only a source has a pressure to report.
-            for &p in &sys.ports {
-                pressure[p] = ports[p].fixed.unwrap_or(0.0);
-            }
-            continue;
+    if sys.segments.is_empty() {
+        for &p in &sys.ports {
+            local_pressures.push((p, ports[p].fixed.unwrap_or(0.0)));
         }
+    } else {
+        let fluid = sys.fluid.expect("non-electricity system has fluid");
         let local: HashMap<usize, usize> = sys.ports.iter().enumerate().map(|(k, &p)| (p, k)).collect();
         let nodes = sys.ports.iter().map(|&p| Node { fixed: ports[p].fixed, demand: ports[p].demand }).collect();
         let pipes = sys.segments.iter().map(|&s| segments[s].pipe(local[&segments[s].from], local[&segments[s].to])).collect();
-        for &s in &sys.segments {
-            system_of[s] = si;
-        }
-        let net = Network { fluid: sys.fluid, nodes, pipes };
+        let net = Network { fluid, nodes, pipes };
         let sol = solver::solve(&net, method).map_err(|e| match e {
             SolveError::NoSource(k) => input(format!(
                 "Port `{}`: its part of the network has no source (a fixed pressure)",
@@ -544,43 +530,362 @@ fn solve_document(ctx: &EngineContext<'_>, method: Method) -> Result<Json, Engin
             SolveError::NotConverged(why) => EngineError::Failed(why),
         })?;
         for (k, &s) in sys.segments.iter().enumerate() {
-            flow[s] = sol.flows[k];
+            local_flows.push((s, sol.flows[k]));
         }
         for (k, &p) in sys.ports.iter().enumerate() {
-            pressure[p] = sol.pressures[k];
+            local_pressures.push((p, sol.pressures[k]));
         }
     }
 
-    // Continuity at every non-source port, from the reported flows.
-    let mut net_in: Vec<f64> = ports.iter().map(|p| -p.demand).collect();
-    for (s, seg) in segments.iter().enumerate() {
-        net_in[seg.from] -= flow[s];
-        net_in[seg.to] += flow[s];
+    // Per-system continuity residual across non-source ports.
+    let mut net_in: HashMap<usize, f64> = sys.ports.iter().map(|&p| (p, -ports[p].demand)).collect();
+    for &(s, q) in &local_flows {
+        *net_in.get_mut(&segments[s].from).unwrap() -= q;
+        *net_in.get_mut(&segments[s].to).unwrap() += q;
     }
-    let residual = ports.iter().zip(&net_in).filter(|(p, _)| p.fixed.is_none()).map(|(_, r)| r.abs()).fold(0.0, f64::max);
+    let residual = sys
+        .ports
+        .iter()
+        .filter(|&&p| ports[p].fixed.is_none())
+        .map(|&p| net_in[&p].abs())
+        .fold(0.0, f64::max);
 
-    let mut seg_json = Vec::with_capacity(segments.len());
-    for (s, seg) in segments.iter().enumerate() {
-        let System { fluid, medium, .. } = &systems[system_of[s]];
-        let st = seg.pipe(seg.from, seg.to).state(fluid, flow[s]);
-        seg_json.push(json!({
-            "id": seg.name,
-            "service": seg.service,
-            "flow": num(flow[s]),
-            "velocity": num(st.velocity),
-            "dp": num(st.dp),
-            "reynolds": num(st.reynolds),
-            "friction_factor": num(st.friction_factor),
-            "size": recommend_size(seg.shape, flow[s], seg.roughness, fluid, *medium),
-            "length": num(seg.length),
-        }));
+    Ok((local_flows, local_pressures, residual))
+}
+
+struct ParsedMep {
+    systems: Vec<System>,
+    ports: Vec<PortIn>,
+    segments: Vec<SegmentIn>,
+    segment_system: Vec<usize>,
+}
+
+fn parse_mep(ctx: &EngineContext<'_>, ents: &[(String, &Entity)], strict: bool) -> Result<ParsedMep, EngineError> {
+    // Systems.
+    let mut systems: Vec<System> = Vec::new();
+    let mut system_index: HashMap<EntityId, usize> = HashMap::new();
+    let mut bad_systems: HashSet<EntityId> = HashSet::new();
+    for (name, e) in ents.iter().filter(|(_, e)| e.kind == "MepSystem") {
+        let parsed = (|| -> Result<System, EngineError> {
+            let medium = match text(name, e, "medium")? {
+                "water" => Medium::Water,
+                "air" => Medium::Air,
+                "electricity" => Medium::Electricity,
+                other => return Err(input(format!("MepSystem `{name}`: unknown medium `{other}` (water, air, electricity)"))),
+            };
+            let service = opt_text(name, e, "service")?.map(str::to_string);
+            let fluid = match medium {
+                Medium::Electricity => None,
+                Medium::Water | Medium::Air => {
+                    Some(Fluid { density: positive(name, e, "density")?, viscosity: positive(name, e, "viscosity")? })
+                }
+            };
+            Ok(System { name: name.clone(), fluid, medium, service, ports: Vec::new(), segments: Vec::new() })
+        })();
+        match parsed {
+            Ok(sys) => {
+                system_index.insert(e.id, systems.len());
+                systems.push(sys);
+            }
+            Err(err) if strict => return Err(err),
+            Err(_) => {
+                bad_systems.insert(e.id);
+            }
+        }
     }
-    let port_json: Vec<Json> = ports.iter().zip(&pressure).map(|(p, &pr)| json!({"id": p.name, "pressure": num(pr)})).collect();
+
+    // Segments reference ports: a port without `system` is only an error if a segment uses it.
+    let used: HashSet<EntityId> = ents
+        .iter()
+        .filter(|(_, e)| e.kind == "Segment")
+        .flat_map(|(_, e)| ["from", "to"].into_iter().filter_map(|k| match e.props.get(k) {
+            Some(Value::Ref(id)) => Some(*id),
+            _ => None,
+        }))
+        .collect();
+    // A port that only a circuit refers to is electrical, not part of a hydraulic network.
+    let circuit_only = circuit_ports(ents);
+
+    // Track each port's system (including Electricity ports so cross-system Segment errors are caught).
+    let mut port_system: HashMap<EntityId, usize> = HashMap::new();
+    let mut ports: Vec<PortIn> = Vec::new();
+    let mut port_index: HashMap<EntityId, (usize, usize)> = HashMap::new(); // id -> (port, system)
+    for (name, e) in ents.iter().filter(|(_, e)| e.kind == "Port") {
+        if !used.contains(&e.id) && (!e.props.contains_key("system") || circuit_only.contains(&e.id)) {
+            continue;
+        }
+        let sys_ent_id = match reference(ctx, name, e, "system", "MepSystem") {
+            Ok(id) => id,
+            Err(err) if strict => return Err(err),
+            Err(_) => continue,
+        };
+        if bad_systems.contains(&sys_ent_id) {
+            continue;
+        }
+        let sys = system_index[&sys_ent_id];
+        port_system.insert(e.id, sys);
+        // Electricity ports are skipped by the hydraulic Darcy-Weisbach solver.
+        if systems[sys].medium == Medium::Electricity {
+            continue;
+        }
+        let parsed = (|| -> Result<PortIn, EngineError> {
+            let xyz = [req_num(name, e, "x")?, req_num(name, e, "y")?, req_num(name, e, "z")?];
+            let (fixed, demand) = match text(name, e, "kind")? {
+                "source" => {
+                    let p = opt_num(name, e, "pressure")?
+                        .ok_or_else(|| input(format!("Port `{name}`: a source needs a `pressure`")))?;
+                    (Some(p), 0.0)
+                }
+                "sink" | "junction" => (None, opt_num(name, e, "flow")?.unwrap_or(0.0)),
+                other => return Err(input(format!("Port `{name}`: unknown kind `{other}` (source, sink, junction)"))),
+            };
+            Ok(PortIn { name: name.clone(), xyz, fixed, demand })
+        })();
+        match parsed {
+            Ok(port) => {
+                let idx = ports.len();
+                port_index.insert(e.id, (idx, sys));
+                systems[sys].ports.push(idx);
+                ports.push(port);
+            }
+            Err(err) if strict => return Err(err),
+            Err(_) => {}
+        }
+    }
+
+    // Segments.
+    let mut segments: Vec<SegmentIn> = Vec::new();
+    let mut segment_system: Vec<usize> = Vec::new();
+    for (name, e) in ents.iter().filter(|(_, e)| e.kind == "Segment") {
+        let parsed_refs = (|| -> Result<(EntityId, EntityId, usize, usize), EngineError> {
+            let from_id = reference(ctx, name, e, "from", "Port")?;
+            let to_id = reference(ctx, name, e, "to", "Port")?;
+            let Some(&sys_a) = port_system.get(&from_id) else {
+                return Err(input(format!("Segment `{name}`: `from` port has no valid system")));
+            };
+            let Some(&sys_b) = port_system.get(&to_id) else {
+                return Err(input(format!("Segment `{name}`: `to` port has no valid system")));
+            };
+            if sys_a != sys_b {
+                return Err(input(format!("Segment `{name}`: connects ports of two different systems")));
+            }
+            if from_id == to_id {
+                return Err(input(format!("Segment `{name}`: runs from a port to itself")));
+            }
+            Ok((from_id, to_id, sys_a, sys_b))
+        })();
+        let (from_id, to_id, sys_a, _) = match parsed_refs {
+            Ok(v) => v,
+            Err(err) if strict => return Err(err),
+            Err(_) => continue,
+        };
+        // Skip electrical conduit/tray segments from hydraulic Darcy-Weisbach solving.
+        if systems[sys_a].medium == Medium::Electricity {
+            continue;
+        }
+        let (Some(&(from, _)), Some(&(to, _))) = (port_index.get(&from_id), port_index.get(&to_id)) else {
+            continue;
+        };
+        let parsed = (|| -> Result<SegmentIn, EngineError> {
+            let shape = match text(name, e, "shape")? {
+                "round" => Shape::Round { diameter: positive(name, e, "diameter")? },
+                "rect" => Shape::Rect { width: positive(name, e, "width")?, height: positive(name, e, "height")? },
+                other => return Err(input(format!("Segment `{name}`: unknown shape `{other}` (round, rect)"))),
+            };
+            let roughness = req_num(name, e, "roughness")?;
+            let base_k = opt_num(name, e, "minor_k")?.unwrap_or(0.0);
+            if roughness < 0.0 || base_k < 0.0 {
+                return Err(input(format!("Segment `{name}`: roughness and minor_k must not be negative")));
+            }
+            let service = opt_text(name, e, "service")?
+                .map(str::to_string)
+                .or_else(|| systems[sys_a].service.clone());
+            let waypoints = opt_waypoints(name, e)?;
+            let (pa, pb) = (ports[from].xyz, ports[to].xyz);
+            let mut pts = Vec::with_capacity(waypoints.len() + 2);
+            pts.push(pa);
+            pts.extend(waypoints);
+            pts.push(pb);
+            let (length, elbow_k) = polyline_length_and_elbow_k(&pts);
+            let k = base_k + elbow_k;
+            if length == 0.0 && k == 0.0 {
+                return Err(input(format!("Segment `{name}`: zero length and no minor loss (no resistance)")));
+            }
+            Ok(SegmentIn { name: name.clone(), service, from, to, shape, roughness, k, length })
+        })();
+        match parsed {
+            Ok(seg) => {
+                systems[sys_a].segments.push(segments.len());
+                segment_system.push(sys_a);
+                segments.push(seg);
+            }
+            Err(err) if strict => return Err(err),
+            Err(_) => {}
+        }
+    }
+
+    Ok(ParsedMep { systems, ports, segments, segment_system })
+}
+
+/// Solves all hydronic/air systems (skipping `medium: "electricity"`) and electrical circuits,
+/// returning typed results including per-system continuity residuals.
+pub fn solve_document_details(ctx: &EngineContext<'_>, method: Method) -> Result<MepSolution, EngineError> {
+    let ents = ctx.entities();
+    let parsed = parse_mep(ctx, &ents, true)?;
+    let mut flow = vec![0.0; parsed.segments.len()];
+    let mut pressure = vec![0.0; parsed.ports.len()];
+    let mut sys_residuals = HashMap::new();
+    let mut max_residual = 0.0f64;
+
+    for sys in &parsed.systems {
+        if sys.medium == Medium::Electricity {
+            continue;
+        }
+        let (flows, pressures, residual) = solve_one_system(sys, &parsed.ports, &parsed.segments, method)?;
+        for (s, q) in flows {
+            flow[s] = q;
+        }
+        for (p, pr) in pressures {
+            pressure[p] = pr;
+        }
+        sys_residuals.insert(sys.name.clone(), residual);
+        max_residual = max_residual.max(residual);
+    }
+
+    let mut seg_out = Vec::with_capacity(parsed.segments.len());
+    for (s, seg) in parsed.segments.iter().enumerate() {
+        let sys = &parsed.systems[parsed.segment_system[s]];
+        let fluid = sys.fluid.expect("non-electricity system has fluid");
+        let st = seg.pipe(seg.from, seg.to).state(&fluid, flow[s]);
+        seg_out.push(SolvedSegment {
+            id: seg.name.clone(),
+            service: seg.service.clone(),
+            flow: flow[s],
+            velocity: st.velocity,
+            dp: st.dp,
+            reynolds: st.reynolds,
+            friction_factor: st.friction_factor,
+            size: recommend_size(seg.shape, flow[s], seg.roughness, &fluid, sys.medium),
+            length: seg.length,
+        });
+    }
+    let port_out = parsed
+        .ports
+        .iter()
+        .zip(&pressure)
+        .map(|(p, &pr)| SolvedPort { id: p.name.clone(), pressure: pr })
+        .collect();
+    Ok(MepSolution {
+        segments: seg_out,
+        ports: port_out,
+        continuity_residual: max_residual,
+        system_continuity_residuals: sys_residuals,
+        circuits: solve_circuits(ctx, &ents)?,
+    })
+}
+
+/// Solves each non-electricity `MepSystem` and each `Circuit` independently, skipping systems or
+/// circuits that fail validation/solving so code checks (`bim-codes`) still report violations on
+/// healthy systems and circuits alongside broken ones.
+pub fn solve_best_effort(ctx: &EngineContext<'_>, method: Method) -> MepSolution {
+    let ents = ctx.entities();
+    let parsed = parse_mep(ctx, &ents, false).expect("non-strict parse cannot fail");
+    let mut solved_seg: Vec<Option<f64>> = vec![None; parsed.segments.len()];
+    let mut solved_port: Vec<Option<f64>> = vec![None; parsed.ports.len()];
+    let mut sys_residuals = HashMap::new();
+    let mut max_residual = 0.0f64;
+
+    for sys in &parsed.systems {
+        if sys.medium == Medium::Electricity {
+            continue;
+        }
+        let Ok((flows, pressures, residual)) = solve_one_system(sys, &parsed.ports, &parsed.segments, method) else {
+            continue;
+        };
+        for (s, q) in flows {
+            solved_seg[s] = Some(q);
+        }
+        for (p, pr) in pressures {
+            solved_port[p] = Some(pr);
+        }
+        sys_residuals.insert(sys.name.clone(), residual);
+        max_residual = max_residual.max(residual);
+    }
+
+    let mut seg_out = Vec::new();
+    for (s, seg) in parsed.segments.iter().enumerate() {
+        let Some(q) = solved_seg[s] else { continue };
+        let sys = &parsed.systems[parsed.segment_system[s]];
+        let fluid = sys.fluid.expect("non-electricity system has fluid");
+        let st = seg.pipe(seg.from, seg.to).state(&fluid, q);
+        seg_out.push(SolvedSegment {
+            id: seg.name.clone(),
+            service: seg.service.clone(),
+            flow: q,
+            velocity: st.velocity,
+            dp: st.dp,
+            reynolds: st.reynolds,
+            friction_factor: st.friction_factor,
+            size: recommend_size(seg.shape, q, seg.roughness, &fluid, sys.medium),
+            length: seg.length,
+        });
+    }
+    let port_out = parsed
+        .ports
+        .iter()
+        .zip(&solved_port)
+        .filter_map(|(p, pr)| pr.map(|pressure| SolvedPort { id: p.name.clone(), pressure }))
+        .collect();
+    MepSolution {
+        segments: seg_out,
+        ports: port_out,
+        continuity_residual: max_residual,
+        system_continuity_residuals: sys_residuals,
+        circuits: solve_circuits_best_effort(ctx),
+    }
+}
+
+fn solve_document(ctx: &EngineContext<'_>, method: Method) -> Result<Json, EngineError> {
+    let sol = solve_document_details(ctx, method)?;
+    let seg_json: Vec<Json> = sol
+        .segments
+        .iter()
+        .map(|s| {
+            json!({
+                "id": s.id,
+                "service": s.service,
+                "flow": num(s.flow),
+                "velocity": num(s.velocity),
+                "dp": num(s.dp),
+                "reynolds": num(s.reynolds),
+                "friction_factor": num(s.friction_factor),
+                "size": s.size,
+                "length": num(s.length),
+            })
+        })
+        .collect();
+    let port_json: Vec<Json> = sol
+        .ports
+        .iter()
+        .map(|p| json!({"id": p.id, "pressure": num(p.pressure)}))
+        .collect();
+    let circuit_json: Vec<Json> = sol
+        .circuits
+        .iter()
+        .map(|c| {
+            json!({
+                "id": c.id,
+                "current": num(c.current),
+                "voltage_drop": num(c.voltage_drop),
+                "voltage_drop_pct": num(c.voltage_drop_pct),
+            })
+        })
+        .collect();
     let mut out = Map::new();
     out.insert("segments".into(), Json::Array(seg_json));
     out.insert("ports".into(), Json::Array(port_json));
-    out.insert("continuity_residual".into(), num(residual));
-    out.insert("circuits".into(), Json::Array(solve_circuits(ctx, &ents)?));
+    out.insert("continuity_residual".into(), num(sol.continuity_residual));
+    out.insert("circuits".into(), Json::Array(circuit_json));
     Ok(Json::Object(out))
 }
 
