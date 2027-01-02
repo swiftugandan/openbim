@@ -47,11 +47,13 @@ pub enum Check {
     SlopeMax,
     EgressDistanceMax,
     UtilizationMax,
+    WallBearingMax,
+    FoundationBearingMax,
 }
 
 impl Check {
     /// Every check, in the order of the table in spec/plugins.md.
-    pub const ALL: [Check; 19] = [
+    pub const ALL: [Check; 21] = [
         Check::MinWidth,
         Check::MinArea,
         Check::MinClearHeight,
@@ -71,6 +73,8 @@ impl Check {
         Check::SlopeMax,
         Check::EgressDistanceMax,
         Check::UtilizationMax,
+        Check::WallBearingMax,
+        Check::FoundationBearingMax,
     ];
 
     /// The check named `name` in a pack file (`"min_width"`, …), if it is one of the vocabulary.
@@ -100,6 +104,8 @@ impl Check {
             Check::SlopeMax => "slope_max",
             Check::EgressDistanceMax => "egress_distance_max",
             Check::UtilizationMax => "utilization_max",
+            Check::WallBearingMax => "wall_bearing_max",
+            Check::FoundationBearingMax => "foundation_bearing_max",
         }
     }
 
@@ -125,6 +131,8 @@ impl Check {
             Check::RoofUValueMax => &["Roof", "RoofPlane"],
             Check::SlopeMax => &["Ramp"],
             Check::UtilizationMax => &["Column", "Beam", "Opening"],
+            Check::WallBearingMax => &["Wall"],
+            Check::FoundationBearingMax => &["Foundation"],
         }
     }
 }
@@ -267,6 +275,8 @@ mod tests {
                 ("Column", Check::UtilizationMax, Limit::Value(1.0)),
                 ("Beam", Check::UtilizationMax, Limit::Value(1.0)),
                 ("Opening", Check::UtilizationMax, Limit::Value(1.0)),
+                ("Wall", Check::WallBearingMax, Limit::Value(1.0)),
+                ("Foundation", Check::FoundationBearingMax, Limit::Value(1.0)),
             ],
             "eurocode" => vec![
                 ("Stair", Check::Blondel, Limit::Range(0.60, 0.65)),
@@ -276,6 +286,8 @@ mod tests {
                 ("Column", Check::UtilizationMax, Limit::Value(1.0)),
                 ("Beam", Check::UtilizationMax, Limit::Value(1.0)),
                 ("Opening", Check::UtilizationMax, Limit::Value(1.0)),
+                ("Wall", Check::WallBearingMax, Limit::Value(1.0)),
+                ("Foundation", Check::FoundationBearingMax, Limit::Value(1.0)),
             ],
             "uk-regs" => vec![
                 ("Stair", Check::StairWidthMin, Limit::Value(0.85)),
@@ -292,6 +304,8 @@ mod tests {
                 ("Opening", Check::MinWidth, Limit::Value(0.85)),
                 ("Space", Check::MinWidth, Limit::Value(1.20)),
                 ("Ramp", Check::SlopeMax, Limit::Value(1.0 / 12.0)),
+                ("Wall", Check::WallBearingMax, Limit::Value(1.0)),
+                ("Foundation", Check::FoundationBearingMax, Limit::Value(1.0)),
             ],
             "accessibility" => vec![
                 ("Opening", Check::MinWidth, Limit::Value(0.85)),
@@ -344,6 +358,8 @@ mod tests {
             "slope_max",
             "egress_distance_max",
             "utilization_max",
+            "wall_bearing_max",
+            "foundation_bearing_max",
         ];
         assert_eq!(names, expected);
         for check in Check::ALL {

@@ -166,7 +166,7 @@ pub fn list_tools() -> Value {
             },
             {
                 "name": "structural_utilization",
-                "description": "Return structural member and lintel utilization ratios sorted descending.",
+                "description": "Return structural member, lintel, wall bearing, and foundation bearing utilization ratios sorted descending.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
@@ -495,42 +495,47 @@ fn tool_structural_utilization(dir: &Path, args: &Value) -> Result<Value, String
             .ok_or_else(|| format!("structural member `{id}` is missing numeric `utilization`"))?;
         members.push((id.to_string(), util));
     }
-    members.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-    let json_members: Vec<Value> = members
-        .into_iter()
-        .map(|(id, utilization)| {
-            let mut obj = Map::new();
-            obj.insert("id".to_string(), Value::String(id));
-            obj.insert("utilization".to_string(), project::json_num(utilization));
-            Value::Object(obj)
-        })
-        .collect();
-
-    let mut lintels: Vec<(String, f64)> = Vec::new();
-    if let Some(raw_lintels) = result.get("lintels").and_then(Value::as_array) {
-        for entry in raw_lintels {
-            if let (Some(opening), Some(util)) = (
-                entry.get("opening").and_then(Value::as_str),
-                entry.get("utilization").and_then(Value::as_f64),
-            ) {
-                lintels.push((opening.to_string(), util));
+    let sort_pairs = |mut items: Vec<(String, f64)>| -> Vec<(String, f64)> {
+        items.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        items
+    };
+    let to_json_list = |items: Vec<(String, f64)>, id_key: &str| -> Vec<Value> {
+        sort_pairs(items)
+            .into_iter()
+            .map(|(id, utilization)| {
+                let mut obj = Map::new();
+                obj.insert(id_key.to_string(), Value::String(id));
+                obj.insert("utilization".to_string(), project::json_num(utilization));
+                Value::Object(obj)
+            })
+            .collect()
+    };
+    let extract_optional = |array_key: &str, id_key: &str| -> Vec<(String, f64)> {
+        let mut out = Vec::new();
+        if let Some(raw) = result.get(array_key).and_then(Value::as_array) {
+            for entry in raw {
+                if let (Some(id), Some(util)) = (
+                    entry.get(id_key).and_then(Value::as_str),
+                    entry.get("utilization").and_then(Value::as_f64),
+                ) {
+                    out.push((id.to_string(), util));
+                }
             }
         }
-    }
-    lintels.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        out
+    };
 
-    let json_lintels: Vec<Value> = lintels
-        .into_iter()
-        .map(|(opening, utilization)| {
-            let mut obj = Map::new();
-            obj.insert("opening".to_string(), Value::String(opening));
-            obj.insert("utilization".to_string(), project::json_num(utilization));
-            Value::Object(obj)
-        })
-        .collect();
+    let json_members = to_json_list(members, "id");
+    let json_lintels = to_json_list(extract_optional("lintels", "opening"), "opening");
+    let json_walls = to_json_list(extract_optional("walls", "id"), "id");
+    let json_foundations = to_json_list(extract_optional("foundations", "id"), "id");
 
-    Ok(json!({ "members": json_members, "lintels": json_lintels }))
+    Ok(json!({
+        "members": json_members,
+        "lintels": json_lintels,
+        "walls": json_walls,
+        "foundations": json_foundations,
+    }))
 }
 
 fn opt_f64(obj: &Map<String, Value>, key: &str) -> Result<Option<f64>, String> {
