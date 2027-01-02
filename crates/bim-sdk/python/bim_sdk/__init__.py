@@ -936,6 +936,31 @@ class ProjectBuilder:
     def wall_type(self, entity_id: str) -> EntityHandle:
         return self._add(entity_id, "WallType", {})
 
+    def wall_type_exterior(
+        self,
+        entity_id: str,
+        core: tuple[float, Ref | EntityHandle | str],
+        cladding: tuple[float, Ref | EntityHandle | str],
+        *,
+        insulation: tuple[float, Ref | EntityHandle | str] | None = None,
+    ) -> EntityHandle:
+        """Creates an exterior WallType ordered interior -> exterior (core -> insulation? -> cladding)."""
+        thicknesses = [float(core[0])]
+        materials = [_to_ref(core[1])]
+        roles = [LayerRole.CORE.value]
+        if insulation is not None:
+            thicknesses.append(float(insulation[0]))
+            materials.append(_to_ref(insulation[1]))
+            roles.append(LayerRole.INSULATION.value)
+        thicknesses.append(float(cladding[0]))
+        materials.append(_to_ref(cladding[1]))
+        roles.append(LayerRole.CLADDING.value)
+        return self._add(entity_id, "WallType", {
+            "layer_thickness": thicknesses,
+            "layer_material": materials,
+            "layer_role": roles,
+        })
+
     def wall(
         self, entity_id: str, level: Ref | EntityHandle | str, start: Sequence[float],
         end: Sequence[float], height: float, wall_type: Ref | EntityHandle | str, *,
@@ -1119,6 +1144,23 @@ class ProjectBuilder:
             "angle": angle, "thickness": thickness, "eave_elevation": eave_elevation,
             "ridge_elevation": ridge_elevation, "anchor_edge": anchor_edge, "vault_radius": vault_radius,
         })
+
+    def roof_plane_from_eave(
+        self, entity_id: str, roof: Ref | EntityHandle | str, boundary: Sequence[Sequence[float]],
+        eave_elevation: float, slope: float, angle: float, thickness: float,
+    ) -> EntityHandle:
+        """Creates a RoofPlane with boundary rotated so its lowest eave edge along angle is edge 0."""
+        pts = [(float(p[0]), float(p[1])) for p in boundary]
+        if len(pts) >= 3 and slope > 0.0:
+            ca, sa = math.cos(angle), math.sin(angle)
+            projs = [x * ca + y * sa for x, y in pts]
+            n = len(pts)
+            best = min(range(n), key=lambda i: (max(projs[i], projs[(i + 1) % n]), i))
+            pts = pts[best:] + pts[:best]
+        return self.roof_plane(
+            entity_id, roof, pts, slope, angle, thickness,
+            eave_elevation=eave_elevation, anchor_edge=0,
+        )
 
     def roof_opening(self, entity_id: str, host: Ref | EntityHandle | str, boundary: Sequence[Sequence[float]]) -> EntityHandle:
         return self._add(entity_id, "RoofOpening", {"host": _to_ref(host), "boundary": _flatten_pairs(boundary)})

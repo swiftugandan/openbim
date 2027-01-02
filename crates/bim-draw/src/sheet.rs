@@ -487,7 +487,7 @@ fn title_grid_rows(title: &[(String, String)]) -> Vec<Vec<(String, String, f64)>
     rows
 }
 
-fn title_block_rect(width: f64, height: f64, title: &[(String, String)]) -> Option<[f64; 4]> {
+pub fn title_block_rect(width: f64, height: f64, title: &[(String, String)]) -> Option<[f64; 4]> {
     let row_count = title_grid_rows(title).len();
     if row_count == 0 {
         return None;

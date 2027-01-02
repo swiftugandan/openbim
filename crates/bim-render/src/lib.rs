@@ -13,6 +13,7 @@
 //!   over [`bim_spatial::Aabb`] instance bounds and maintained with `O(log N)` refits.
 
 mod bvh;
+pub mod camera;
 mod congruence;
 #[cfg(feature = "gpu")]
 pub mod gpu;

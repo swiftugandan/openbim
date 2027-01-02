@@ -20,13 +20,52 @@ use crate::geometry::write_atomically;
 use crate::project::Project;
 use crate::CliError;
 
-const FORM: &str = "render <dir> --eye x,y,z --target x,y,z --size WxH [--out f.png] [--ids ids.png] [--pick px,py] [--section-box x0,y0,z0,x1,y1,z1] [--fov <deg>] [--ortho <height_m>] [--sun <az_deg>,<el_deg>] [--datetime <ISO8601>] [--style realistic|clay|technical] [--quality interactive|presentation] [--phase <p>] [--option <o>] [--link-root <dir>] [--discipline <list>] [--hide-kinds <list>] [--no-ssao]";
+const FORM: &str = "render <dir> (--preset <sw|se|ne|nw|aerial|front|rear|left|right|fit> | --eye x,y,z --target x,y,z) --size WxH [--out f.png] [--ids ids.png] [--pick px,py] [--section-box x0,y0,z0,x1,y1,z1] [--fov <deg>] [--ortho <height_m>] [--sun <az_deg>,<el_deg>] [--datetime <ISO8601>] [--style realistic|clay|technical] [--quality interactive|presentation] [--phase <p>] [--option <o>] [--link-root <dir>] [--discipline <list>] [--hide-kinds <list>] [--no-ssao]";
+
+/// Computes the world-space AABB of `model`, excluding `Site` terrain skirts (falling back to
+/// all elements when only `Site` exists, and a default box when the model is empty).
+pub fn building_bounds(model: &bim_model::Model) -> ([f64; 3], [f64; 3]) {
+    let mut bmin = [f64::INFINITY; 3];
+    let mut bmax = [f64::NEG_INFINITY; 3];
+    let mut all_min = [f64::INFINITY; 3];
+    let mut all_max = [f64::NEG_INFINITY; 3];
+    for el in &model.elements {
+        if el.mesh.triangles.is_empty() {
+            continue;
+        }
+        let is_site = el.kind == "Site";
+        for p in &el.mesh.positions {
+            all_min[0] = all_min[0].min(p.x);
+            all_min[1] = all_min[1].min(p.y);
+            all_min[2] = all_min[2].min(p.z);
+            all_max[0] = all_max[0].max(p.x);
+            all_max[1] = all_max[1].max(p.y);
+            all_max[2] = all_max[2].max(p.z);
+            if !is_site {
+                bmin[0] = bmin[0].min(p.x);
+                bmin[1] = bmin[1].min(p.y);
+                bmin[2] = bmin[2].min(p.z);
+                bmax[0] = bmax[0].max(p.x);
+                bmax[1] = bmax[1].max(p.y);
+                bmax[2] = bmax[2].max(p.z);
+            }
+        }
+    }
+    if bmin[0].is_finite() {
+        (bmin, bmax)
+    } else if all_min[0].is_finite() {
+        (all_min, all_max)
+    } else {
+        ([0.0, 0.0, 0.0], [6.0, 6.0, 3.0])
+    }
+}
 
 /// Executes `bim render`.
 pub(crate) fn render(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliError> {
     let usage = |what: String| CliError::Usage(format!("`bim {FORM}`: {what}"));
 
     let mut dir: Option<&OsString> = None;
+    let mut preset_arg: Option<&OsString> = None;
     let mut eye_arg: Option<&OsString> = None;
     let mut target_arg: Option<&OsString> = None;
     let mut size_arg: Option<&OsString> = None;
@@ -50,6 +89,7 @@ pub(crate) fn render(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliEr
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.to_str() {
+            Some("--preset") => set_once(&mut preset_arg, it.next(), "--preset", &usage)?,
             Some("--eye") => set_once(&mut eye_arg, it.next(), "--eye", &usage)?,
             Some("--target") => set_once(&mut target_arg, it.next(), "--target", &usage)?,
             Some("--size") => set_once(&mut size_arg, it.next(), "--size", &usage)?,
@@ -87,16 +127,23 @@ pub(crate) fn render(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliEr
     }
 
     let dir = dir.ok_or_else(|| usage("missing <dir>".into()))?;
-    let eye = parse_vec3(
-        eye_arg.ok_or_else(|| usage("`--eye` is required".into()))?,
-        "--eye",
-        &usage,
-    )?;
-    let target = parse_vec3(
-        target_arg.ok_or_else(|| usage("`--target` is required".into()))?,
-        "--target",
-        &usage,
-    )?;
+    let preset = match preset_arg {
+        Some(v) => {
+            let s = v.to_str().ok_or_else(|| usage("`--preset` is not valid UTF-8".into()))?;
+            Some(s.parse::<bim_render::camera::CameraPreset>().map_err(&usage)?)
+        }
+        None => None,
+    };
+    let eye_opt = match eye_arg {
+        Some(v) => Some(parse_vec3(v, "--eye", &usage)?),
+        None if preset.is_some() => None,
+        None => return Err(usage("`--eye` is required (or pass `--preset`)".into())),
+    };
+    let target_opt = match target_arg {
+        Some(v) => Some(parse_vec3(v, "--target", &usage)?),
+        None if preset.is_some() => None,
+        None => return Err(usage("`--target` is required (or pass `--preset`)".into())),
+    };
     let (width, height) = parse_size(
         size_arg.ok_or_else(|| usage("`--size` is required".into()))?,
         &usage,
@@ -208,18 +255,6 @@ pub(crate) fn render(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliEr
         return Err(usage("one of `--out`, `--ids`, or `--pick` is required".into()));
     }
 
-    let dx = target[0] - eye[0];
-    let dy = target[1] - eye[1];
-    let dz = target[2] - eye[2];
-    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-    if !dist.is_finite() || dist < 1e-9 {
-        return Err(usage("`--eye` and `--target` must be distinct points".into()));
-    }
-    let horiz = (dx * dx + dy * dy).sqrt();
-    if horiz <= dist * 1e-9 {
-        return Err(usage("view direction must not be parallel to +z".into()));
-    }
-
     let project = Project::open(Path::new(dir))?;
     let (phase_id, option_id) =
         crate::links::resolve_phase_option(&project.doc, phase_arg, option_arg)?;
@@ -241,6 +276,28 @@ pub(crate) fn render(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliEr
     let mut model = session.model();
     crate::links::mount_project_links(&project, &mut model, link_root)?;
     let model = model.filter_phase_option(phase_id, option_id);
+    let (preset_eye, preset_target) = if let Some(p) = preset {
+        let (bmin, bmax) = building_bounds(&model);
+        let aspect = (width as f64) / (height as f64).max(1.0);
+        let fov_deg = fov.unwrap_or(45.0);
+        let (e, t) = bim_render::camera::camera_for_bounds(p, bmin, bmax, aspect, fov_deg);
+        (Some(e), Some(t))
+    } else {
+        (None, None)
+    };
+    let eye = eye_opt.or(preset_eye).ok_or_else(|| usage("`--eye` is required".into()))?;
+    let target = target_opt.or(preset_target).ok_or_else(|| usage("`--target` is required".into()))?;
+    let dx = target[0] - eye[0];
+    let dy = target[1] - eye[1];
+    let dz = target[2] - eye[2];
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+    if !dist.is_finite() || dist < 1e-9 {
+        return Err(usage("`--eye` and `--target` must be distinct points".into()));
+    }
+    let horiz = (dx * dx + dy * dy).sqrt();
+    if horiz <= dist * 1e-9 {
+        return Err(usage("view direction must not be parallel to +z".into()));
+    }
     let (scene, has_site_terrain) = build_render_scene_from_session(
         &project,
         &session,
@@ -298,6 +355,7 @@ pub struct PngRenderParams {
     pub view: String,
     pub eye: Option<[f64; 3]>,
     pub target: Option<[f64; 3]>,
+    pub preset: Option<String>,
     pub width: u32,
     pub height: u32,
     pub fov: Option<f64>,
@@ -331,26 +389,16 @@ pub fn render_png(project: &Project, params: PngRenderParams) -> Result<(Vec<u8>
     let session = Session::from_document_with_kinds(&project.doc, &project.kinds);
     let model = session.model();
 
-    // Compute scene bounding box for automatic camera placement when eye/target are omitted.
-    let mut bmin = [f64::INFINITY; 3];
-    let mut bmax = [f64::NEG_INFINITY; 3];
-    for el in &model.elements {
-        if el.mesh.triangles.is_empty() {
-            continue;
-        }
-        for p in &el.mesh.positions {
-            bmin[0] = bmin[0].min(p.x);
-            bmin[1] = bmin[1].min(p.y);
-            bmin[2] = bmin[2].min(p.z);
-            bmax[0] = bmax[0].max(p.x);
-            bmax[1] = bmax[1].max(p.y);
-            bmax[2] = bmax[2].max(p.z);
-        }
-    }
-    if !bmin[0].is_finite() {
-        bmin = [0.0, 0.0, 0.0];
-        bmax = [6.0, 6.0, 3.0];
-    }
+    let (bmin, bmax) = building_bounds(&model);
+    let aspect = (params.width as f64) / (params.height as f64).max(1.0);
+    let fov_deg = params.fov.unwrap_or(45.0);
+    let (preset_eye, preset_target) = if let Some(preset_name) = params.preset.as_deref() {
+        let preset = preset_name.parse::<bim_render::camera::CameraPreset>()?;
+        let (e, t) = bim_render::camera::camera_for_bounds(preset, bmin, bmax, aspect, fov_deg);
+        (Some(e), Some(t))
+    } else {
+        (None, None)
+    };
     let center = [
         0.5 * (bmin[0] + bmax[0]),
         0.5 * (bmin[1] + bmax[1]),
@@ -361,8 +409,8 @@ pub fn render_png(project: &Project, params: PngRenderParams) -> Result<(Vec<u8>
         .max(2.0);
     let dist = extent * 1.35;
 
-    let target = params.target.unwrap_or(center);
-    let eye = params.eye.unwrap_or_else(|| match params.view.to_ascii_lowercase().as_str() {
+    let target = params.target.or(preset_target).unwrap_or(center);
+    let eye = params.eye.or(preset_eye).unwrap_or_else(|| match params.view.to_ascii_lowercase().as_str() {
         "elevation:n" | "north" => [target[0], target[1] + dist, target[2]],
         "elevation:s" | "south" => [target[0], target[1] - dist, target[2]],
         "elevation:e" | "east" => [target[0] + dist, target[1], target[2]],
