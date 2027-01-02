@@ -963,7 +963,60 @@ fn element_default_hatch(e: Option<&Entity>, get: impl Fn(EntityId) -> Option<Ar
 }
 
 /// Builds the drawing of `view` from `doc` and its compiled `model` (see the module docs).
+/// If a thread-local [`crate::extension::GeometryProvider`] is active, invokes `draw_2d` for
+/// visible extension entities.
 pub fn draw(doc: &Document, model: &Model, view: &View) -> Drawing {
+    let provider = crate::extension::active_geometry_provider();
+    draw_inner(doc, model, view, provider.as_deref())
+}
+
+/// Like [`draw`], invoking `provider` explicitly for visible extension entities' 2D symbology.
+pub fn draw_with_provider(
+    doc: &Document,
+    model: &Model,
+    view: &View,
+    provider: &dyn crate::extension::GeometryProvider,
+) -> Drawing {
+    draw_inner(doc, model, view, Some(provider))
+}
+
+/// Invokes `provider.draw_2d` for every visible extension entity in `doc` and appends the parsed
+/// typed `bim-draw` vector IR primitives to `drawing`.
+pub fn apply_provider_2d(
+    doc: &Document,
+    view: &View,
+    drawing: &mut Drawing,
+    provider: &dyn crate::extension::GeometryProvider,
+) {
+    let view_kind = match view.kind {
+        ViewKind::Plan { .. } => "plan",
+        ViewKind::Section { .. } => "section",
+        ViewKind::Elevation { .. } => "elevation",
+    };
+    let mut exts: Vec<(String, &Entity)> = doc
+        .entities()
+        .filter(|e| e.kind.contains(':') && view.allows_kind(&e.kind) && provider.supports_kind(&e.kind))
+        .map(|e| (entity_name(e), e))
+        .collect();
+    exts.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
+    for (name, e) in exts {
+        let props_json = crate::extension::entity_props_json_in_doc(doc, e);
+        if let Some(Ok(ir_json)) = provider.draw_2d(&name, e, &props_json, view_kind) {
+            if let Ok(prims) = ir::parse_primitives_json(&ir_json) {
+                let (items, hatches) = ir::primitives_to_drawing_items(&prims, &name);
+                drawing.items.extend(items);
+                drawing.hatch_regions.extend(hatches);
+            }
+        }
+    }
+}
+
+fn draw_inner(
+    doc: &Document,
+    model: &Model,
+    view: &View,
+    provider: Option<&dyn crate::extension::GeometryProvider>,
+) -> Drawing {
     let get = |id: EntityId| doc.get(id).cloned().map(Arc::new);
     let mut all_ents: Vec<Arc<Entity>> = doc.entities().cloned().map(Arc::new).collect();
     all_ents.sort_by(|a, b| entity_name(a).cmp(&entity_name(b)).then_with(|| a.id.cmp(&b.id)));
@@ -1163,6 +1216,9 @@ pub fn draw(doc: &Document, model: &Model, view: &View) -> Drawing {
             drawing.hatch_regions.extend(earth_hatches);
         }
         layout::solve(&mut drawing, view, &layout::LayoutHints::default());
+    }
+    if let Some(provider) = provider {
+        apply_provider_2d(doc, view, &mut drawing, provider);
     }
     if let Some(crop) = view.crop {
         clip::clip_drawing_to_crop(&mut drawing, crop);

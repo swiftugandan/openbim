@@ -8,3 +8,8 @@ publish.workspace = true
 
 [dependencies]
 bim-doc = { path = "../bim-doc" }
+semver = "=1.0.28"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ring = "=0.17.14"
+

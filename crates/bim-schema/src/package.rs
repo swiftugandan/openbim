@@ -13,7 +13,7 @@ use std::io;
 use std::path::Path;
 
 use crate::json::{self, Json};
-use crate::{Geometry, KindDef, PackageInfo, PropType, SchemaError, Term, ABI, RESERVED_PACKAGES};
+use crate::{check_abi, Geometry, KindDef, PackageInfo, PropType, SchemaError, Term, RESERVED_PACKAGES};
 
 /// The manifest every package directory holds.
 const MANIFEST: &str = "trade.json";
@@ -61,14 +61,14 @@ pub(crate) fn load_all(dir: &Path) -> Result<Vec<Package>, SchemaError> {
             // A dangling symlink or an unreadable entry: a package that cannot be read.
             Err(e) => return Err(fail(&file, e.to_string())),
         }
-        let package = read(&name, &file).map_err(|reason| fail(&file, reason))?;
+        let package = read_package(&name, &file).map_err(|reason| fail(&file, reason))?;
         packages.push(package);
     }
     Ok(packages)
 }
 
 /// Reads and checks the manifest `file` of the package directory called `dir_name`.
-fn read(dir_name: &OsStr, file: &Path) -> Result<Package, String> {
+pub(crate) fn read_package(dir_name: &OsStr, file: &Path) -> Result<Package, String> {
     let bytes = match fs::read(file) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(format!("missing {MANIFEST}")),
@@ -76,7 +76,8 @@ fn read(dir_name: &OsStr, file: &Path) -> Result<Package, String> {
     };
     let text = String::from_utf8(bytes).map_err(|_| "not valid UTF-8".to_string())?;
     let dir_name = dir_name.to_str().ok_or("the package directory name is not valid UTF-8")?;
-    parse(dir_name, &text)
+    let package_dir = file.parent().unwrap_or_else(|| Path::new("."));
+    parse_in_dir(dir_name, &text, Some(package_dir))
 }
 
 /// Checks the text of a `trade.json` found in the package directory `dir_name` and returns the
@@ -84,15 +85,20 @@ fn read(dir_name: &OsStr, file: &Path) -> Result<Package, String> {
 ///
 /// The rules (spec/schema.md, Extension kinds; spec/plugins.md, Trade packages): the document is a
 /// JSON object without repeated keys; `package` matches `[a-z][a-z0-9-]*`, equals the directory
-/// name and is not [`RESERVED_PACKAGES`]; `version` is a non-empty string; `abi` is [`ABI`];
-/// `engine`, when present, is a non-empty string; `kinds` is an object whose keys
-/// are `<package>:<Kind>` (Kind matching `[A-Z][A-Za-z0-9]*`), each declaring only `props` (names
-/// not starting with `_`, types `num`, `text`, `bool`, `ref` or `list`) and `geometry` (a `box` or
-/// a `segment` whose entries are numbers or declared prop names). Unknown top-level members are
-/// ignored; an unknown member of a kind, of a geometry template or of `geometry` is an error.
+/// name and is not [`RESERVED_PACKAGES`]; `version` is a non-empty string; `abi` is a valid semver
+/// range matching `openbim:trade@1.0.0`; `engine`, when present, is a non-empty string; `public_key`
+/// and `signature`, when present, must both be valid base64 Ed25519 fields verifying the canonical
+/// manifest (minus `signature`, sorted keys) plus the hex SHA-256 of the `.wasm` engine bytes (if
+/// `engine` is present); `kinds` is an object whose keys are `<package>:<Kind>` (Kind matching
+/// `[A-Z][A-Za-z0-9]*`), each declaring only `props` and `geometry`.
+#[cfg(test)]
 pub(crate) fn parse(dir_name: &str, text: &str) -> Result<Package, String> {
-    let root = json::parse(text).map_err(|e| format!("malformed JSON: {e}"))?;
-    let root = Members::new(&root, "the top level")?;
+    parse_in_dir(dir_name, text, None)
+}
+
+fn parse_in_dir(dir_name: &str, text: &str, package_dir: Option<&Path>) -> Result<Package, String> {
+    let root_val = json::parse(text).map_err(|e| format!("malformed JSON: {e}"))?;
+    let root = Members::new(&root_val, "the top level")?;
 
     let package = string(root.require("package")?, "`package`")?;
     if RESERVED_PACKAGES.contains(&package) {
@@ -109,10 +115,10 @@ pub(crate) fn parse(dir_name: &str, text: &str) -> Result<Package, String> {
         return Err("`version` must not be empty".to_string());
     }
     let abi = string(root.require("abi")?, "`abi`")?;
-    if abi != ABI {
-        return Err(format!("unsupported abi `{abi}` (expected `{ABI}`)"));
-    }
+    check_abi(abi)?;
     let engine = root.get("engine").map(engine).transpose()?;
+
+    let signed = verify_signature_fields(&root, &root_val, engine.as_deref(), package_dir)?;
 
     let declared = Members::new(root.require("kinds")?, "`kinds`")?;
     let mut kinds = Vec::new();
@@ -122,8 +128,50 @@ pub(crate) fn parse(dir_name: &str, text: &str) -> Result<Package, String> {
     }
     let mut names: Vec<String> = kinds.iter().map(|kind| kind.name.clone()).collect();
     names.sort();
-    let info = PackageInfo { name: package.to_string(), version: version.to_string(), abi: abi.to_string(), engine, kinds: names };
+    let info = PackageInfo {
+        name: package.to_string(),
+        version: version.to_string(),
+        abi: abi.to_string(),
+        signed,
+        engine,
+        kinds: names,
+    };
     Ok(Package { info, kinds })
+}
+
+fn verify_signature_fields(
+    root: &Members<'_>,
+    root_val: &Json,
+    engine_rel: Option<&str>,
+    package_dir: Option<&Path>,
+) -> Result<bool, String> {
+    match (root.get("public_key"), root.get("signature")) {
+        (None, None) => Ok(false),
+        (Some(_), None) | (None, Some(_)) => {
+            Err("both `public_key` and `signature` must be present when signing a package".to_string())
+        }
+        (Some(pk_val), Some(sig_val)) => {
+            let pk_b64 = string(pk_val, "`public_key`")?;
+            let sig_b64 = string(sig_val, "`signature`")?;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let engine_bytes = match (engine_rel, package_dir) {
+                    (Some(rel), Some(dir)) => Some(crate::signing::read_confined_engine(dir, rel)?),
+                    (Some(_), None) => {
+                        return Err("cannot verify signed package with `engine` without package directory".to_string());
+                    }
+                    (None, _) => None,
+                };
+                crate::signing::verify_parsed_manifest(root_val, pk_b64, sig_b64, engine_bytes.as_deref())?;
+                Ok(true)
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = (root_val, engine_rel, package_dir, pk_b64, sig_b64);
+                Ok(false)
+            }
+        }
+    }
 }
 
 /// `engine`: the component file of the package, a non-empty string. Only its type is checked here:
@@ -301,7 +349,7 @@ mod tests {
 
     /// A valid package document with `kinds` (JSON text) for the package `fire`.
     fn doc(kinds: &str) -> String {
-        format!(r#"{{"package": "fire", "version": "0.1.0", "abi": "openbim:trade@0.1.0", "kinds": {kinds}}}"#)
+        format!(r#"{{"package": "fire", "version": "1.0.0", "abi": "openbim:trade@1.0.0", "kinds": {kinds}}}"#)
     }
 
     fn defect(dir: &str, text: &str) -> String {
@@ -322,7 +370,7 @@ mod tests {
 
     #[test]
     fn parses_the_spec_example() {
-        let text = r#"{"package": "fire", "version": "0.1.0", "abi": "openbim:trade@0.1.0",
+        let text = r#"{"package": "fire", "version": "1.0.0", "abi": "openbim:trade@^1.0",
          "kinds": {
            "fire:Sprinkler": {"props": {"level": "ref", "x": "num", "y": "num", "z": "num", "coverage_radius": "num"},
                               "geometry": {"box": {"centre": ["x", "y", "z"], "size": [0.1, 0.1, 0.1]}}},
@@ -332,8 +380,9 @@ mod tests {
          "engine": "fire.wasm"}"#;
         let package = parse("fire", text).unwrap();
         assert_eq!(package.info.name, "fire");
-        assert_eq!(package.info.version, "0.1.0");
-        assert_eq!(package.info.abi, "openbim:trade@0.1.0");
+        assert_eq!(package.info.version, "1.0.0");
+        assert_eq!(package.info.abi, "openbim:trade@^1.0");
+        assert!(!package.info.signed);
         assert_eq!(package.info.engine.as_deref(), Some("fire.wasm"));
         assert_eq!(package.info.kinds, ["fire:Main", "fire:Sprinkler"], "sorted by name");
         let sprinkler = package.kinds.iter().find(|kind| kind.name == "fire:Sprinkler").unwrap();
@@ -411,45 +460,63 @@ mod tests {
 
     #[test]
     fn rejects_inconsistent_package_headers() {
-        let mep = r#"{"package": "mep", "version": "1", "abi": "openbim:trade@0.1.0", "kinds": {"mep:H": {}}}"#;
+        let mep = r#"{"package": "mep", "version": "1", "abi": "openbim:trade@1.0.0", "kinds": {"mep:H": {}}}"#;
         assert!(defect("fire2", &doc("{}")).contains("does not match its directory name `fire2`"));
         assert!(defect("mep", mep).contains("reserved"));
         for name in ["arch", "struct", "mep", "energy", "carbon", "cost_schedule", "ibc", "eurocode", "uk-regs", "accessibility"] {
-            let text = format!(r#"{{"package": "{name}", "version": "1", "abi": "openbim:trade@0.1.0", "kinds": {{}}}}"#);
+            let text = format!(r#"{{"package": "{name}", "version": "1", "abi": "openbim:trade@1.0.0", "kinds": {{}}}}"#);
             assert!(defect(name, &text).contains("reserved"), "{name}");
         }
         for name in ["Fire", "fire_x", "1fire", "", "fire x", "fïre"] {
-            let text = format!(r#"{{"package": "{name}", "version": "1", "abi": "openbim:trade@0.1.0", "kinds": {{}}}}"#);
+            let text = format!(r#"{{"package": "{name}", "version": "1", "abi": "openbim:trade@1.0.0", "kinds": {{}}}}"#);
             assert!(defect(name, &text).contains("must match [a-z][a-z0-9-]*"), "{name:?}");
         }
-        assert!(parse("a-b-2", r#"{"package": "a-b-2", "version": "1", "abi": "openbim:trade@0.1.0", "kinds": {}}"#).is_ok());
-        for abi in ["openbim:trade@0.2.0", "openbim:plugin@0.1.0", "", "OPENBIM:TRADE@0.1.0"] {
+        assert!(parse("a-b-2", r#"{"package": "a-b-2", "version": "1", "abi": "openbim:trade@1.0.0", "kinds": {}}"#).is_ok());
+        for abi in ["openbim:trade@^1.0", "openbim:trade@1.0.0", "openbim:trade@>=1.0, <2.0", "openbim:trade@=1.0.0", "openbim:trade@~1.0"] {
+            let text = format!(r#"{{"package": "fire", "version": "1", "abi": "{abi}", "kinds": {{}}}}"#);
+            assert!(parse("fire", &text).is_ok(), "{abi}");
+        }
+        for abi in [
+            "openbim:trade@^2.0",
+            "openbim:trade@0.1.0",
+            "openbim:trade@0.2.0",
+            "openbim:trade@>=1.0 <2.0",
+            "openbim:trade@^",
+            "openbim:trade@",
+            "openbim:trade@not-a-range",
+            "openbim:plugin@1.0.0",
+            "",
+            "OPENBIM:TRADE@1.0.0",
+        ] {
             let text = format!(r#"{{"package": "fire", "version": "1", "abi": "{abi}", "kinds": {{}}}}"#);
             assert!(defect("fire", &text).contains("unsupported abi"), "{abi}");
         }
-        assert!(defect("fire", r#"{"package": "fire", "version": "", "abi": "openbim:trade@0.1.0", "kinds": {}}"#).contains("must not be empty"));
+        assert!(defect("fire", r#"{"package": "fire", "version": "", "abi": "openbim:trade@1.0.0", "kinds": {}}"#).contains("must not be empty"));
     }
 
     #[test]
     fn rejects_missing_and_mistyped_members() {
         let cases = [
-            (r#"{"version": "1", "abi": "openbim:trade@0.1.0", "kinds": {}}"#, "no member `package`"),
-            (r#"{"package": "fire", "abi": "openbim:trade@0.1.0", "kinds": {}}"#, "no member `version`"),
+            (r#"{"version": "1", "abi": "openbim:trade@1.0.0", "kinds": {}}"#, "no member `package`"),
+            (r#"{"package": "fire", "abi": "openbim:trade@1.0.0", "kinds": {}}"#, "no member `version`"),
             (r#"{"package": "fire", "version": "1", "kinds": {}}"#, "no member `abi`"),
-            (r#"{"package": "fire", "version": "1", "abi": "openbim:trade@0.1.0"}"#, "no member `kinds`"),
-            (r#"{"package": 1, "version": "1", "abi": "openbim:trade@0.1.0", "kinds": {}}"#, "`package` must be a string"),
-            (r#"{"package": "fire", "version": 1, "abi": "openbim:trade@0.1.0", "kinds": {}}"#, "`version` must be a string"),
+            (r#"{"package": "fire", "version": "1", "abi": "openbim:trade@1.0.0"}"#, "no member `kinds`"),
+            (r#"{"package": 1, "version": "1", "abi": "openbim:trade@1.0.0", "kinds": {}}"#, "`package` must be a string"),
+            (r#"{"package": "fire", "version": 1, "abi": "openbim:trade@1.0.0", "kinds": {}}"#, "`version` must be a string"),
             (r#"{"package": "fire", "version": "1", "abi": null, "kinds": {}}"#, "`abi` must be a string"),
-            (r#"{"package": "fire", "version": "1", "abi": "openbim:trade@0.1.0", "kinds": []}"#, "`kinds` must be an object"),
-            (r#"{"package": "fire", "version": "1", "abi": "openbim:trade@0.1.0", "kinds": {}, "engine": null}"#, "`engine` must be a string"),
-            (r#"{"package": "fire", "version": "1", "abi": "openbim:trade@0.1.0", "kinds": {}, "engine": 3}"#, "`engine` must be a string"),
+            (r#"{"package": "fire", "version": "1", "abi": "openbim:trade@1.0.0", "kinds": []}"#, "`kinds` must be an object"),
+            (r#"{"package": "fire", "version": "1", "abi": "openbim:trade@1.0.0", "kinds": {}, "engine": null}"#, "`engine` must be a string"),
+            (r#"{"package": "fire", "version": "1", "abi": "openbim:trade@1.0.0", "kinds": {}, "engine": 3}"#, "`engine` must be a string"),
+            (r#"{"package": "fire", "version": "1", "abi": "openbim:trade@1.0.0", "kinds": {}, "public_key": "AAAA"}"#, "both `public_key` and `signature`"),
+            (r#"{"package": "fire", "version": "1", "abi": "openbim:trade@1.0.0", "kinds": {}, "signature": "AAAA"}"#, "both `public_key` and `signature`"),
+            (r#"{"package": "fire", "version": "1", "abi": "openbim:trade@1.0.0", "kinds": {}, "public_key": "!!!", "signature": "AAAA"}"#, "invalid `public_key` base64"),
         ];
         for (text, reason) in cases {
             let got = defect("fire", text);
             assert!(got.contains(reason), "{text}: {got}");
         }
         // Unknown top-level members are ignored.
-        let text = r#"{"package": "fire", "version": "1", "abi": "openbim:trade@0.1.0", "kinds": {}, "description": "x", "n": 1}"#;
+        let text = r#"{"package": "fire", "version": "1", "abi": "openbim:trade@1.0.0", "kinds": {}, "description": "x", "n": 1}"#;
         assert!(parse("fire", text).is_ok());
     }
 
@@ -458,7 +525,7 @@ mod tests {
         let with = |engine: &str| {
             parse(
                 "fire",
-                &format!(r#"{{"package": "fire", "version": "1", "abi": "openbim:trade@0.1.0", "kinds": {{}}, "engine": "{engine}"}}"#),
+                &format!(r#"{{"package": "fire", "version": "1", "abi": "openbim:trade@1.0.0", "kinds": {{}}, "engine": "{engine}"}}"#),
             )
             .map(|package| package.info.engine)
         };
@@ -467,6 +534,39 @@ mod tests {
             assert_eq!(with(engine), Ok(Some(engine.to_string())), "{engine}");
         }
         assert_eq!(with("").unwrap_err(), "`engine` must not be empty");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn signed_packages_verify_and_reject_tampering() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!("bim-schema-sign-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst)));
+        let pkg_dir = dir.join("plugins").join("fire");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&pkg_dir).unwrap();
+        let wasm = b"\0asm\x01\0\0\0dummy";
+        fs::write(pkg_dir.join("fire.wasm"), wasm).unwrap();
+        let manifest = r#"{"package":"fire","version":"1.0.0","abi":"openbim:trade@^1.0","kinds":{"fire:Sprinkler":{"props":{"x":"num"}}},"engine":"fire.wasm"}"#;
+        fs::write(pkg_dir.join("trade.json"), manifest).unwrap();
+
+        let seed = [7u8; 32];
+        crate::signing::sign_package(&pkg_dir, &seed).unwrap();
+        assert!(crate::signing::verify_package(&pkg_dir).unwrap());
+        let reg = crate::KindRegistry::load(&dir).unwrap();
+        assert!(reg.packages()[0].signed);
+
+        // Tamper with wasm binary.
+        fs::write(pkg_dir.join("fire.wasm"), b"\0asm\x01\0\0\0EVIL!").unwrap();
+        assert!(crate::KindRegistry::load(&dir).is_err());
+
+        // Restore wasm, tamper with manifest.
+        fs::write(pkg_dir.join("fire.wasm"), wasm).unwrap();
+        let signed = fs::read_to_string(pkg_dir.join("trade.json")).unwrap();
+        fs::write(pkg_dir.join("trade.json"), signed.replace("1.0.0", "1.0.9")).unwrap();
+        assert!(crate::KindRegistry::load(&dir).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -546,7 +646,7 @@ mod tests {
 
     #[test]
     fn mutated_manifests_are_accepted_or_rejected_but_never_panic() {
-        let original = r#"{"package": "fire", "version": "0.1.0", "abi": "openbim:trade@0.1.0",
+        let original = r#"{"package": "fire", "version": "1.0.0", "abi": "openbim:trade@1.0.0",
          "kinds": {"fire:Sprinkler": {"props": {"level": "ref", "x": "num", "z": "num"},
                                       "geometry": {"box": {"centre": ["x", 0, "z"], "size": [0.1, 1e-3, 2]}}},
                    "fire:Main": {"props": {"d": "num"}, "geometry": {"segment": {"from": [0, 0, 0], "to": [1, 1, 1], "diameter": "d"}}}},

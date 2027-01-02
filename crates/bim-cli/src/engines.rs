@@ -39,7 +39,10 @@ use bim_codes::PackRuleSet;
 use bim_cost_schedule::CostScheduleEngine;
 use bim_energy::EnergyEngine;
 use bim_mep::{Method, MepEngine};
-use bim_plugin::{EngineContext, EngineError, Metric, Registry, StandardRuleSet, TradeEngine, Violation, WasmRuleSet, WasmTradeEngine};
+use bim_plugin::{
+    CustomMeshData, EngineContext, EngineError, GeometryProvider, Metric, Registry,
+    StandardRuleSet, TradeEngine, Violation, WasmGeometryProvider, WasmRuleSet, WasmTradeEngine,
+};
 
 use crate::commands::emit;
 use crate::geometry::parse;
@@ -49,7 +52,7 @@ use crate::CliError;
 
 type Outcome = Result<u8, CliError>;
 
-/// Lazy wrapper around a trade package's `openbim:trade@0.1.0` component so missing or invalid
+/// Lazy wrapper around a trade package's `openbim:trade@1.0.0` component so missing or invalid
 /// engine files fail only when the engine (or rule set) is actually invoked (spec/plugins.md).
 struct PackageTrade {
     name: String,
@@ -128,6 +131,80 @@ pub(crate) fn registry_for(dir: &Path, kinds: &bim_schema::KindRegistry) -> Regi
         }
     }
     reg
+}
+
+/// Lazy multi-package wrapper dispatching `geometry-provider` calls by `<package>:<Kind>`.
+/// Silently yields `None` for packages whose `.wasm` does not export `geometry-provider`.
+pub(crate) struct PackageGeometryProvider {
+    paths: std::collections::BTreeMap<String, PathBuf>,
+    loaded: std::sync::Mutex<std::collections::HashMap<String, Option<Arc<WasmGeometryProvider>>>>,
+}
+
+impl PackageGeometryProvider {
+    fn get_provider(&self, pkg: &str) -> Option<Arc<WasmGeometryProvider>> {
+        let path = self.paths.get(pkg)?;
+        let mut cache = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.get(pkg) {
+            return entry.clone();
+        }
+        let loaded = WasmGeometryProvider::load_for_package(path, pkg).ok().map(Arc::new);
+        cache.insert(pkg.to_string(), loaded.clone());
+        loaded
+    }
+}
+
+impl GeometryProvider for PackageGeometryProvider {
+    fn supports_kind(&self, kind: &str) -> bool {
+        let Some((pkg, _)) = kind.split_once(':') else {
+            return false;
+        };
+        self.get_provider(pkg).is_some()
+    }
+
+    fn build_mesh(
+        &self,
+        name: &str,
+        entity: &bim_doc::Entity,
+        props_json: &str,
+    ) -> Option<Result<CustomMeshData, String>> {
+        let (pkg, _) = entity.kind.split_once(':')?;
+        let prov = self.get_provider(pkg)?;
+        GeometryProvider::build_mesh(prov.as_ref(), name, entity, props_json)
+    }
+
+    fn draw_2d(
+        &self,
+        name: &str,
+        entity: &bim_doc::Entity,
+        props_json: &str,
+        view_kind: &str,
+    ) -> Option<Result<String, String>> {
+        let (pkg, _) = entity.kind.split_once(':')?;
+        let prov = self.get_provider(pkg)?;
+        GeometryProvider::draw_2d(prov.as_ref(), name, entity, props_json, view_kind)
+    }
+}
+
+/// Builds a [`GeometryProvider`] covering all packages in `kinds` that declare an `engine`,
+/// or `None` if no package declares one.
+pub(crate) fn geometry_provider_for(
+    dir: &Path,
+    kinds: &bim_schema::KindRegistry,
+) -> Option<Arc<dyn GeometryProvider>> {
+    let mut paths = std::collections::BTreeMap::new();
+    for pkg in kinds.packages() {
+        if let Some(engine_rel) = &pkg.engine {
+            paths.insert(pkg.name.clone(), dir.join("plugins").join(&pkg.name).join(engine_rel));
+        }
+    }
+    if paths.is_empty() {
+        None
+    } else {
+        Some(Arc::new(PackageGeometryProvider {
+            paths,
+            loaded: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }))
+    }
 }
 
 /// `bim solve <dir> --trade <trade> [--method newton|hardy-cross] [--json]`.

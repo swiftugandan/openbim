@@ -3736,7 +3736,7 @@ mod tests {
         std::fs::create_dir_all(&pkg_dir).unwrap();
         std::fs::write(
             pkg_dir.join("trade.json"),
-            r#"{"package":"fire","version":"0.1.0","abi":"openbim:trade@0.1.0","kinds":{
+            r#"{"package":"fire","version":"1.0.0","abi":"openbim:trade@1.0.0","kinds":{
                 "fire:Sprinkler":{"props":{"level":"ref","x":"num","y":"num","z":"num","head":"text","concealed":"bool","tags":"list"},
                                   "geometry":{"box":{"centre":["x","y","z"],"size":[0.1,0.1,0.1]}}},
                 "fire:Pump":{"props":{"duty":"num","model":"text","standby":"bool"}}

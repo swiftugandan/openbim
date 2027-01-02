@@ -17,7 +17,7 @@ use crate::drawing::{self, ViewQuery};
 use crate::material::MaterialTable;
 use crate::query::{
     extension_geometries, DimensionsForInput, ElementIdsInput, ElementSolid, EntitySet,
-    ExtensionGeometries, GlobalKindInput, GradingPadsOfInput, GridAnchoredWallsInput,
+    ExtensionGeometries, ExtensionProviderInput, GlobalKindInput, GradingPadsOfInput, GridAnchoredWallsInput,
     HasParametricInput, HostInterfaceGraphQuery, IntersectingSlabsInput, IntersectingWallsInput,
     IsDefinitionShapeInput, KindList, KindOnLevelInput, OpeningsOfInput, Record, ResolvedParams,
     RoofOpeningsOfInput, RoofPlanesOfInput, SlabOpeningsOfInput, SolidIdsInput,
@@ -797,12 +797,31 @@ impl Session {
     }
 
     /// A session holding a copy of `doc`'s entities with extension kind geometry templates taken
-    /// from `kinds`, with every solid computed.
+    /// from `kinds`, with every solid computed. Picks up the thread-local active
+    /// [`crate::extension::GeometryProvider`], if one is installed.
     pub fn from_document_with_kinds(doc: &Document, kinds: &KindRegistry) -> Session {
+        let provider = crate::extension::active_geometry_provider();
+        Session::from_document_with_kinds_and_provider(doc, kinds, provider)
+    }
+
+    /// Like [`Session::from_document_with_kinds`], with an explicit optional [`crate::extension::GeometryProvider`].
+    pub fn from_document_with_kinds_and_provider(
+        doc: &Document,
+        kinds: &KindRegistry,
+        provider: Option<Arc<dyn crate::extension::GeometryProvider>>,
+    ) -> Session {
         let mut s = Session::new();
         let ext = extension_geometries(kinds);
         s.kinds = kinds.clone();
         s.ext_kinds = ext.keys().cloned().collect();
+        if let Some(ref prov) = provider {
+            for e in doc.entities() {
+                if e.kind.contains(':') && kinds.kind(&e.kind).is_some() && prov.supports_kind(&e.kind) {
+                    s.ext_kinds.insert(e.kind.clone());
+                }
+            }
+            s.db.set::<ExtensionProviderInput>(&(), Some(crate::extension::ProviderHandle(Arc::clone(prov))));
+        }
         s.db.set::<ExtensionGeometries>(&(), Some(ext));
         s.doc = doc.clone();
         let mut touched: BTreeSet<EntityId> = BTreeSet::new();
@@ -823,7 +842,14 @@ impl Session {
         self.db.take_log();
         let ext = extension_geometries(kinds);
         self.kinds = kinds.clone();
-        let new_ext_kinds: BTreeSet<String> = ext.keys().cloned().collect();
+        let mut new_ext_kinds: BTreeSet<String> = ext.keys().cloned().collect();
+        if let Some(prov) = self.db.input::<ExtensionProviderInput>(&()) {
+            for e in self.doc.entities() {
+                if e.kind.contains(':') && kinds.kind(&e.kind).is_some() && prov.0.supports_kind(&e.kind) {
+                    new_ext_kinds.insert(e.kind.clone());
+                }
+            }
+        }
         let kinds_changed = new_ext_kinds != self.ext_kinds;
         self.ext_kinds = new_ext_kinds;
         self.db.set::<ExtensionGeometries>(&(), Some(ext));

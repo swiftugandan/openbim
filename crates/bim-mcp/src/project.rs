@@ -20,7 +20,7 @@ use bim_schema::KindRegistry;
 use bim_struct::StructEngine;
 use serde_json::{Map, Number, Value};
 
-/// Lazy wrapper around a trade package's `openbim:trade@0.1.0` component so missing or invalid
+/// Lazy wrapper around a trade package's `openbim:trade@1.0.0` component so missing or invalid
 /// engine files fail only when the engine (or rule set) is actually invoked (spec/plugins.md).
 struct PackageTrade {
     name: String,

@@ -746,13 +746,13 @@ const CORE_KINDS: [&str; 55] = [
     "StairFlight", "StairLanding", "Support", "Wall", "WallType",
 ];
 
-const FIRE: &str = r#"{"package": "fire", "version": "0.1.0", "abi": "openbim:trade@0.1.0", "kinds": {
+const FIRE: &str = r#"{"package": "fire", "version": "1.0.0", "abi": "openbim:trade@1.0.0", "kinds": {
     "fire:Sprinkler": {"props": {"level": "ref", "x": "num", "y": "num", "z": "num", "coverage_radius": "num"},
                        "geometry": {"box": {"centre": ["x", "y", "z"], "size": [0.1, 0.1, 0.1]}}},
     "fire:Zone": {"props": {"name": "text", "active": "bool", "rooms": "list"}}},
     "engine": "fire.wasm"}"#;
 
-const ACOUSTIC: &str = r#"{"package": "acoustic", "version": "2.1.0", "abi": "openbim:trade@0.1.0",
+const ACOUSTIC: &str = r#"{"package": "acoustic", "version": "2.1.0", "abi": "openbim:trade@^1.0",
     "kinds": {"acoustic:Panel": {"props": {"nrc": "num"}}, "acoustic:Baffle": {}}}"#;
 
 /// Installs `text` as `<dir>/plugins/<package>/trade.json`.
@@ -926,7 +926,7 @@ fn a_malformed_or_inconsistent_package_makes_every_command_exit_2_naming_its_fil
         ("malformed JSON", "fire", Some("{\"package\": \"fire\", \"kinds\": {".to_string())),
         ("a directory that is not the package name", "fire2", Some(FIRE.to_string())),
         ("a built-in trade", "mep", Some(mep)),
-        ("a wrong abi", "fire", Some(FIRE.replace("trade@0.1.0", "trade@0.2.0"))),
+        ("a wrong abi", "fire", Some(FIRE.replace("trade@1.0.0", "trade@0.2.0"))),
         ("an unknown prop type", "fire", Some(FIRE.replace(r#""coverage_radius": "num""#, r#""coverage_radius": "float""#))),
         ("an unknown geometry template", "fire", Some(FIRE.replace(r#""box""#, r#""sphere""#))),
         ("a geometry entry that names no prop", "fire", Some(FIRE.replace(r#"["x", "y", "z"]"#, r#"["x", "y", "w"]"#))),
@@ -995,8 +995,8 @@ fn plugin_list_reports_the_packages_and_the_core_kinds() {
     install(&dir, "acoustic", ACOUSTIC);
     let want = format!(
         concat!(
-            r#"{{"packages":[{{"name":"acoustic","version":"2.1.0","abi":"openbim:trade@0.1.0","kinds":["acoustic:Baffle","acoustic:Panel"],"engine":null}},"#,
-            r#"{{"name":"fire","version":"0.1.0","abi":"openbim:trade@0.1.0","kinds":["fire:Sprinkler","fire:Zone"],"engine":"plugins/fire/fire.wasm"}}],"#,
+            r#"{{"packages":[{{"name":"acoustic","version":"2.1.0","abi":"openbim:trade@^1.0","signed":false,"kinds":["acoustic:Baffle","acoustic:Panel"],"engine":null}},"#,
+            r#"{{"name":"fire","version":"1.0.0","abi":"openbim:trade@1.0.0","signed":false,"kinds":["fire:Sprinkler","fire:Zone"],"engine":"plugins/fire/fire.wasm"}}],"#,
             r#""core_kinds":{},"trades":["arch","carbon","cost_schedule","energy","fire","mep","struct"]}}"#,
             "\n"
         ),
@@ -1018,6 +1018,45 @@ fn plugin_list_reports_the_packages_and_the_core_kinds() {
     bim(&[&"plugin", &"list", &s.path("missing"), &"--json"]).rejected();
     let file = s.write("file", "x");
     bim(&[&"plugin", &"list", &file, &"--json"]).rejected();
+}
+
+#[test]
+fn plugin_list_enforces_semver_abi_and_ed25519_signatures() {
+    let s = Scratch::new();
+    let dir = s.project("p", A_OPS);
+
+    // Incompatible semver ABI ranges exit 2.
+    for bad_abi in ["openbim:trade@^2.0", "openbim:trade@0.1.0", "openbim:trade@bad"] {
+        let manifest = format!(
+            r#"{{"package": "bad", "version": "1.0.0", "abi": "{bad_abi}", "kinds": {{}}}}"#
+        );
+        install(&dir, "bad", &manifest);
+        let run = bim(&[&"plugin", &"list", &dir, &"--json"]).rejected();
+        assert!(run.err.contains("unsupported abi"), "{bad_abi}: {}", run.err);
+    }
+    fs::remove_dir_all(dir.join("plugins").join("bad")).unwrap();
+
+    // Valid Ed25519 signed package reports `"signed":true`.
+    let pkg_dir = dir.join("plugins").join("fire");
+    install(&dir, "fire", FIRE);
+    let wasm = b"\0asm\x01\0\0\0placeholder";
+    fs::write(pkg_dir.join("fire.wasm"), wasm).unwrap();
+    let seed = [11u8; 32];
+    bim_plugin::sign_package(&pkg_dir, &seed).unwrap();
+    let out = bim(&[&"plugin", &"list", &dir, &"--json"]).expect(0).out;
+    assert!(out.contains(r#""signed":true"#), "{out}");
+
+    // Tampered .wasm binary exits 2.
+    fs::write(pkg_dir.join("fire.wasm"), b"\0asm\x01\0\0\0tampered").unwrap();
+    let run = bim(&[&"plugin", &"list", &dir, &"--json"]).rejected();
+    assert!(run.err.contains("signature verification failed"), "{}", run.err);
+
+    // Restore wasm, tamper manifest -> exits 2.
+    fs::write(pkg_dir.join("fire.wasm"), wasm).unwrap();
+    let signed = fs::read_to_string(pkg_dir.join("trade.json")).unwrap();
+    fs::write(pkg_dir.join("trade.json"), signed.replace(r#""version":"1.0.0""#, r#""version":"1.0.9""#)).unwrap();
+    let run = bim(&[&"plugin", &"list", &dir, &"--json"]).rejected();
+    assert!(run.err.contains("signature verification failed"), "{}", run.err);
 }
 
 // ---- command line -------------------------------------------------------------------------

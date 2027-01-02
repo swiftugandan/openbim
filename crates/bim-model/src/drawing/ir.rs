@@ -9,7 +9,8 @@
 use std::fmt::Write;
 
 use super::paper::{dim_marks, num, offset_dim_marks, offset_dim_points, Frame, MARGIN};
-use super::{Drawing, Layer, Shape, SymbolPrim, TextAnchor, P2};
+use super::{Drawing, HatchRegion, Item, Layer, Shape, SymbolPrim, TextAnchor, P2};
+use bim_schema::json::{self, Json};
 
 /// Stroke line style of a drawing layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -655,4 +656,416 @@ fn push_json_str(s: &mut String, v: &str) {
         }
     }
     s.push('"');
+}
+
+/// Parses typed `bim-draw` vector IR primitives JSON returned by a `geometry-provider` plugin's
+/// `draw-2d` export. Accepts either a full IR object (`{"primitives":[...]}`) or a bare JSON array
+/// (`[...]`) of [`VectorPrimitive`] objects.
+pub fn parse_primitives_json(input: &str) -> Result<Vec<VectorPrimitive>, String> {
+    let root = json::parse(input).map_err(|e| format!("invalid draw-2d IR JSON: {e}"))?;
+    let items = match root {
+        Json::Array(arr) => arr,
+        Json::Object(ref members) => match find_field(members, "primitives") {
+            Some(Json::Array(arr)) => arr.clone(),
+            Some(other) => {
+                return Err(format!("`primitives` must be an array, got {}", other.type_name()))
+            }
+            None => return Err("IR object must contain a `primitives` array".to_string()),
+        },
+        other => {
+            return Err(format!(
+                "draw-2d IR must be an array or object with `primitives`, got {}",
+                other.type_name()
+            ))
+        }
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        out.push(parse_primitive(item).map_err(|e| format!("primitives[{idx}]: {e}"))?);
+    }
+    Ok(out)
+}
+
+/// Converts parsed [`VectorPrimitive`]s into [`Item`]s and [`HatchRegion`]s ready to append to a
+/// [`Drawing`]. Empty `entity` fields default to `fallback_entity`.
+pub fn primitives_to_drawing_items(
+    primitives: &[VectorPrimitive],
+    fallback_entity: &str,
+) -> (Vec<Item>, Vec<HatchRegion>) {
+    let mut items = Vec::new();
+    let mut hatches = Vec::new();
+    for prim in primitives {
+        match prim {
+            VectorPrimitive::Path { layer, entity, segments, .. } => {
+                let ent = if entity.is_empty() { fallback_entity } else { entity.as_str() };
+                let mut lines = Vec::new();
+                for seg in segments {
+                    match seg {
+                        PathSegment::Line { a, b } => lines.push([*a, *b]),
+                        PathSegment::Arc { center, radius, start_angle, end_angle } => {
+                            items.push(Item {
+                                layer: *layer,
+                                entity: ent.to_string(),
+                                shape: Shape::Arc {
+                                    center: *center,
+                                    radius: *radius,
+                                    start_angle: *start_angle,
+                                    end_angle: *end_angle,
+                                    dashed: *layer == Layer::Hidden,
+                                },
+                            });
+                        }
+                    }
+                }
+                if !lines.is_empty() {
+                    items.push(Item {
+                        layer: *layer,
+                        entity: ent.to_string(),
+                        shape: Shape::Lines(lines),
+                    });
+                }
+            }
+            VectorPrimitive::Fill { layer, entity, rings, pattern, color } => {
+                let ent = if entity.is_empty() { fallback_entity } else { entity.as_str() };
+                if !rings.is_empty() {
+                    if *layer == Layer::Hatch && color.is_none() {
+                        hatches.push(HatchRegion {
+                            entity: ent.to_string(),
+                            pattern: pattern.clone(),
+                            rings: rings.clone(),
+                        });
+                    } else {
+                        items.push(Item {
+                            layer: *layer,
+                            entity: ent.to_string(),
+                            shape: Shape::Fill {
+                                rings: rings.clone(),
+                                pattern: pattern.clone(),
+                                color: color.clone(),
+                            },
+                        });
+                    }
+                }
+            }
+            VectorPrimitive::Text { layer, entity, at, text, height_mm, anchor, rotation } => {
+                let ent = if entity.is_empty() { fallback_entity } else { entity.as_str() };
+                items.push(Item {
+                    layer: *layer,
+                    entity: ent.to_string(),
+                    shape: Shape::Text {
+                        at: *at,
+                        text: text.clone(),
+                        height_mm: *height_mm,
+                        anchor: *anchor,
+                        rotation: *rotation,
+                    },
+                });
+            }
+            VectorPrimitive::Dimension { layer, entity, a, b, offset, text, .. } => {
+                let ent = if entity.is_empty() { fallback_entity } else { entity.as_str() };
+                let shape = if offset.abs() > 1e-9 {
+                    Shape::OffsetDimension { a: *a, b: *b, offset: *offset, text: text.clone() }
+                } else {
+                    Shape::Dimension { a: *a, b: *b, text: text.clone() }
+                };
+                items.push(Item { layer: *layer, entity: ent.to_string(), shape });
+            }
+            VectorPrimitive::Symbol { layer, entity, symbol_type, origin, rotation, paths, fills, texts } => {
+                let ent = if entity.is_empty() { fallback_entity } else { entity.as_str() };
+                let mut sprims = Vec::new();
+                for seg in paths {
+                    match seg {
+                        PathSegment::Line { a, b } => sprims.push(SymbolPrim::Line([*a, *b])),
+                        PathSegment::Arc { center, radius, start_angle, end_angle } => {
+                            sprims.push(SymbolPrim::Arc {
+                                center: *center,
+                                radius: *radius,
+                                start_angle: *start_angle,
+                                end_angle: *end_angle,
+                                dashed: false,
+                            });
+                        }
+                    }
+                }
+                for ring in fills {
+                    if ring.len() >= 3 {
+                        sprims.push(SymbolPrim::Polygon { pts: ring.clone(), filled: true });
+                    }
+                }
+                for t in texts {
+                    sprims.push(SymbolPrim::Text {
+                        at: t.at,
+                        text: t.text.clone(),
+                        height_mm: t.height_mm,
+                        anchor: t.anchor,
+                        rotation: t.rotation,
+                    });
+                }
+                items.push(Item {
+                    layer: *layer,
+                    entity: ent.to_string(),
+                    shape: Shape::Symbol {
+                        symbol_type: symbol_type.clone(),
+                        origin: *origin,
+                        rotation: *rotation,
+                        primitives: sprims,
+                    },
+                });
+            }
+        }
+    }
+    (items, hatches)
+}
+
+fn find_field<'a>(members: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
+    members.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn parse_layer(s: &str) -> Result<Layer, String> {
+    Layer::ALL
+        .iter()
+        .copied()
+        .find(|l| l.name().eq_ignore_ascii_case(s))
+        .ok_or_else(|| format!("unknown layer `{s}`"))
+}
+
+fn parse_anchor(s: &str) -> Result<TextAnchor, String> {
+    match s {
+        "left" => Ok(TextAnchor::Left),
+        "center" | "middle" => Ok(TextAnchor::Center),
+        "right" => Ok(TextAnchor::Right),
+        _ => Err(format!("unknown text anchor `{s}`")),
+    }
+}
+
+fn as_str<'a>(members: &'a [(String, Json)], key: &str) -> Result<&'a str, String> {
+    match find_field(members, key) {
+        Some(Json::Str(s)) => Ok(s.as_str()),
+        Some(other) => Err(format!("`{key}` must be a string, got {}", other.type_name())),
+        None => Err(format!("missing `{key}`")),
+    }
+}
+
+fn as_f64(members: &[(String, Json)], key: &str) -> Result<f64, String> {
+    match find_field(members, key) {
+        Some(Json::Num(x)) if x.is_finite() => Ok(*x),
+        Some(other) => Err(format!("`{key}` must be a finite number, got {}", other.type_name())),
+        None => Err(format!("missing `{key}`")),
+    }
+}
+
+fn as_p2_val(v: &Json, what: &str) -> Result<P2, String> {
+    let Json::Array(arr) = v else {
+        return Err(format!("{what} must be [x, y], got {}", v.type_name()));
+    };
+    let [Json::Num(x), Json::Num(y)] = arr.as_slice() else {
+        return Err(format!("{what} must be two finite numbers"));
+    };
+    if !x.is_finite() || !y.is_finite() {
+        return Err(format!("{what} must be finite"));
+    }
+    Ok([*x, *y])
+}
+
+fn as_p2(members: &[(String, Json)], key: &str) -> Result<P2, String> {
+    let v = find_field(members, key).ok_or_else(|| format!("missing `{key}`"))?;
+    as_p2_val(v, key)
+}
+
+fn parse_segment(v: &Json) -> Result<PathSegment, String> {
+    let Json::Object(members) = v else {
+        return Err(format!("path segment must be an object, got {}", v.type_name()));
+    };
+    match as_str(members, "type")? {
+        "line" => Ok(PathSegment::Line { a: as_p2(members, "a")?, b: as_p2(members, "b")? }),
+        "arc" => Ok(PathSegment::Arc {
+            center: as_p2(members, "center")?,
+            radius: as_f64(members, "radius")?,
+            start_angle: as_f64(members, "start_angle")?,
+            end_angle: as_f64(members, "end_angle")?,
+        }),
+        other => Err(format!("unknown segment type `{other}`")),
+    }
+}
+
+fn parse_ring(v: &Json) -> Result<Vec<P2>, String> {
+    let Json::Array(pts) = v else {
+        return Err(format!("ring must be an array of points, got {}", v.type_name()));
+    };
+    pts.iter().map(|p| as_p2_val(p, "ring point")).collect()
+}
+
+fn parse_primitive(v: &Json) -> Result<VectorPrimitive, String> {
+    let Json::Object(members) = v else {
+        return Err(format!("primitive must be an object, got {}", v.type_name()));
+    };
+    let kind = as_str(members, "kind")?;
+    let layer = match find_field(members, "layer") {
+        Some(Json::Str(s)) => parse_layer(s)?,
+        None => Layer::Symbol,
+        Some(other) => return Err(format!("`layer` must be a string, got {}", other.type_name())),
+    };
+    let entity = match find_field(members, "entity") {
+        Some(Json::Str(s)) => s.clone(),
+        None => String::new(),
+        Some(other) => return Err(format!("`entity` must be a string, got {}", other.type_name())),
+    };
+    match kind {
+        "path" => {
+            let closed = match find_field(members, "closed") {
+                Some(Json::Bool(b)) => *b,
+                None => false,
+                Some(other) => return Err(format!("`closed` must be a bool, got {}", other.type_name())),
+            };
+            let dashed = match find_field(members, "dashed") {
+                Some(Json::Bool(b)) => *b,
+                None => false,
+                Some(other) => return Err(format!("`dashed` must be a bool, got {}", other.type_name())),
+            };
+            let stroke_mm = match find_field(members, "stroke_mm") {
+                Some(Json::Num(x)) if x.is_finite() => Some(*x),
+                None => None,
+                Some(other) => return Err(format!("`stroke_mm` must be a finite number, got {}", other.type_name())),
+            };
+            let segs = match find_field(members, "segments") {
+                Some(Json::Array(arr)) => arr.iter().map(parse_segment).collect::<Result<Vec<_>, _>>()?,
+                Some(other) => return Err(format!("`segments` must be an array, got {}", other.type_name())),
+                None => return Err("missing `segments`".to_string()),
+            };
+            Ok(VectorPrimitive::Path { layer, entity, segments: segs, closed, stroke_mm, dashed })
+        }
+        "fill" => {
+            let pattern = match find_field(members, "pattern") {
+                Some(Json::Str(s)) => s.clone(),
+                None => "solid".to_string(),
+                Some(other) => return Err(format!("`pattern` must be a string, got {}", other.type_name())),
+            };
+            let color = match find_field(members, "color") {
+                Some(Json::Str(s)) => Some(s.clone()),
+                Some(Json::Null) | None => None,
+                Some(other) => return Err(format!("`color` must be a string, got {}", other.type_name())),
+            };
+            let rings = match find_field(members, "rings") {
+                Some(Json::Array(arr)) => arr.iter().map(parse_ring).collect::<Result<Vec<_>, _>>()?,
+                Some(other) => return Err(format!("`rings` must be an array, got {}", other.type_name())),
+                None => return Err("missing `rings`".to_string()),
+            };
+            Ok(VectorPrimitive::Fill { layer, entity, rings, pattern, color })
+        }
+        "text" => Ok(VectorPrimitive::Text {
+            layer,
+            entity,
+            at: as_p2(members, "at")?,
+            text: as_str(members, "text")?.to_string(),
+            height_mm: match find_field(members, "height_mm") {
+                Some(Json::Num(x)) if x.is_finite() => *x,
+                None => 2.5,
+                Some(other) => return Err(format!("`height_mm` must be a finite number, got {}", other.type_name())),
+            },
+            anchor: match find_field(members, "anchor") {
+                Some(Json::Str(s)) => parse_anchor(s)?,
+                None => TextAnchor::Center,
+                Some(other) => return Err(format!("`anchor` must be a string, got {}", other.type_name())),
+            },
+            rotation: match find_field(members, "rotation") {
+                Some(Json::Num(x)) if x.is_finite() => *x,
+                None => 0.0,
+                Some(other) => return Err(format!("`rotation` must be a finite number, got {}", other.type_name())),
+            },
+        }),
+        "dimension" => Ok(VectorPrimitive::Dimension {
+            layer,
+            entity,
+            a: as_p2(members, "a")?,
+            b: as_p2(members, "b")?,
+            offset: match find_field(members, "offset") {
+                Some(Json::Num(x)) if x.is_finite() => *x,
+                None => 0.0,
+                Some(other) => return Err(format!("`offset` must be a finite number, got {}", other.type_name())),
+            },
+            text: as_str(members, "text")?.to_string(),
+            label_at: None,
+            label_rotation: None,
+            chain: Vec::new(),
+        }),
+        "symbol" => {
+            let symbol_type = as_str(members, "symbol_type")?.to_string();
+            let origin = as_p2(members, "origin")?;
+            let rotation = match find_field(members, "rotation") {
+                Some(Json::Num(x)) if x.is_finite() => *x,
+                None => 0.0,
+                Some(other) => return Err(format!("`rotation` must be a finite number, got {}", other.type_name())),
+            };
+            let paths = match find_field(members, "paths") {
+                Some(Json::Array(arr)) => arr.iter().map(parse_segment).collect::<Result<Vec<_>, _>>()?,
+                None => Vec::new(),
+                Some(other) => return Err(format!("`paths` must be an array, got {}", other.type_name())),
+            };
+            let fills = match find_field(members, "fills") {
+                Some(Json::Array(arr)) => arr.iter().map(parse_ring).collect::<Result<Vec<_>, _>>()?,
+                None => Vec::new(),
+                Some(other) => return Err(format!("`fills` must be an array, got {}", other.type_name())),
+            };
+            let texts = match find_field(members, "texts") {
+                Some(Json::Array(arr)) => arr
+                    .iter()
+                    .map(|tv| {
+                        let Json::Object(tm) = tv else {
+                            return Err("symbol text must be an object".to_string());
+                        };
+                        Ok(SymbolText {
+                            at: as_p2(tm, "at")?,
+                            text: as_str(tm, "text")?.to_string(),
+                            height_mm: match find_field(tm, "height_mm") {
+                                Some(Json::Num(x)) if x.is_finite() => *x,
+                                None => 2.0,
+                                Some(other) => {
+                                    return Err(format!("`height_mm` must be a finite number, got {}", other.type_name()))
+                                }
+                            },
+                            anchor: match find_field(tm, "anchor") {
+                                Some(Json::Str(s)) => parse_anchor(s)?,
+                                None => TextAnchor::Center,
+                                Some(other) => return Err(format!("`anchor` must be a string, got {}", other.type_name())),
+                            },
+                            rotation: match find_field(tm, "rotation") {
+                                Some(Json::Num(x)) if x.is_finite() => *x,
+                                None => 0.0,
+                                Some(other) => {
+                                    return Err(format!("`rotation` must be a finite number, got {}", other.type_name()))
+                                }
+                            },
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                None => Vec::new(),
+                Some(other) => return Err(format!("`texts` must be an array, got {}", other.type_name())),
+            };
+            Ok(VectorPrimitive::Symbol { layer, entity, symbol_type, origin, rotation, paths, fills, texts })
+        }
+        other => Err(format!("unknown primitive kind `{other}`")),
+    }
+}
+
+#[cfg(test)]
+mod ir_parse_tests {
+    use super::*;
+
+    #[test]
+    fn parses_symbol_and_converts_to_drawing_items() {
+        let json = r#"{"primitives":[
+            {"kind":"symbol","layer":"SYMBOL","entity":"W1","symbol_type":"custom:Beacon","origin":[2,3],"rotation":0,
+             "paths":[{"type":"arc","center":[2,3],"radius":0.5,"start_angle":0,"end_angle":3.14159}],
+             "fills":[[[1.8,2.8],[2.2,2.8],[2.2,3.2],[1.8,3.2]]],
+             "texts":[{"at":[2,3.8],"text":"BCN","height_mm":2.5,"anchor":"center","rotation":0}]}
+        ]}"#;
+        let prims = parse_primitives_json(json).unwrap();
+        assert_eq!(prims.len(), 1);
+        let (items, hatches) = primitives_to_drawing_items(&prims, "FALLBACK");
+        assert!(hatches.is_empty());
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].entity, "W1");
+        assert!(matches!(items[0].shape, Shape::Symbol { .. }));
+        assert!(parse_primitives_json(r#"{"primitives":[{"kind":"bogus"}]}"#).is_err());
+    }
 }

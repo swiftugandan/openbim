@@ -6,11 +6,11 @@
 //! that overflow `f64`, and caps nesting depth so hostile input cannot exhaust the stack.
 
 /// Deepest array/object nesting [`parse`] accepts.
-pub(crate) const MAX_DEPTH: usize = 128;
+pub const MAX_DEPTH: usize = 128;
 
 /// A parsed JSON value.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Json {
+pub enum Json {
     /// `null`
     Null,
     /// `true` / `false`
@@ -27,7 +27,7 @@ pub(crate) enum Json {
 
 impl Json {
     /// A short name of the value's type, for error messages.
-    pub(crate) fn type_name(&self) -> &'static str {
+    pub fn type_name(&self) -> &'static str {
         match self {
             Json::Null => "null",
             Json::Bool(_) => "a boolean",
@@ -37,11 +37,89 @@ impl Json {
             Json::Object(_) => "an object",
         }
     }
+
+    /// Serializes this value as compact canonical JSON (object keys sorted byte-wise at every level).
+    pub fn to_canonical_json(&self) -> String {
+        let mut out = String::new();
+        write_canonical(self, &mut out, None);
+        out
+    }
+}
+
+/// Serializes `value` as compact canonical JSON with object keys sorted byte-wise.
+/// When `skip_top_key` is `Some(k)`, omits member `k` from the top-level object only.
+pub fn write_canonical(value: &Json, out: &mut String, skip_top_key: Option<&str>) {
+    use std::fmt::Write;
+    match value {
+        Json::Null => out.push_str("null"),
+        Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Json::Num(x) => {
+            if !x.is_finite() {
+                out.push_str("null");
+            } else if *x == 0.0 {
+                out.push('0');
+            } else if x.fract() == 0.0 && x.abs() <= 9_007_199_254_740_992.0 {
+                let _ = write!(out, "{}", *x as i64);
+            } else {
+                let _ = write!(out, "{x}");
+            }
+        }
+        Json::Str(s) => write_json_str(out, s),
+        Json::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_canonical(item, out, None);
+            }
+            out.push(']');
+        }
+        Json::Object(members) => {
+            let mut sorted: Vec<(&str, &Json)> = members
+                .iter()
+                .filter(|(k, _)| skip_top_key != Some(k.as_str()))
+                .map(|(k, v)| (k.as_str(), v))
+                .collect();
+            sorted.sort_by(|a, b| a.0.cmp(b.0));
+            out.push('{');
+            for (i, (k, v)) in sorted.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_json_str(out, k);
+                out.push(':');
+                write_canonical(v, out, None);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn write_json_str(out: &mut String, s: &str) {
+    use std::fmt::Write;
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
 /// Parses one JSON document (surrounding whitespace allowed, a leading UTF-8 byte order mark
 /// ignored). The error names the byte offset of the problem.
-pub(crate) fn parse(text: &str) -> Result<Json, String> {
+pub fn parse(text: &str) -> Result<Json, String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut p = Parser { s: text.as_bytes(), i: 0, text };
     p.ws();

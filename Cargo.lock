@@ -388,6 +388,17 @@ name = "bim-schema"
 version = "0.1.0"
 dependencies = [
  "bim-doc",
+ "ring",
+ "semver",
+]
+
+[[package]]
+name = "bim-sdk"
+version = "0.1.0"
+dependencies = [
+ "bim-doc",
+ "bim-schema",
+ "serde_json",
 ]
 
 [[package]]

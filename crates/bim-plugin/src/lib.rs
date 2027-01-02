@@ -29,8 +29,14 @@ use std::sync::OnceLock;
 use bim_doc::{Document, Entity, EntityId, Value};
 use bim_model::Model;
 
+pub use bim_model::extension::{CustomMeshData, GeometryProvider};
 #[cfg(not(target_arch = "wasm32"))]
-pub use wasm::{WasmRuleSet, WasmTradeEngine};
+pub use bim_schema::signing::{
+    base64_decode, base64_encode, ed25519_public_key_bytes, generate_ed25519_keypair_pkcs8,
+    sha256_hex, sign_package, sign_package_manifest, verify_package,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use wasm::{WasmGenerator, WasmGeometryProvider, WasmRuleSet, WasmTradeEngine};
 
 /// One rule broken by one entity (spec/plugins.md).
 #[derive(Debug, Clone, PartialEq)]

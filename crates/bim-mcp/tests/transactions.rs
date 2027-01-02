@@ -31,7 +31,7 @@ impl TempProject {
         fs::create_dir_all(&pkg_dir).unwrap();
         fs::write(
             pkg_dir.join("trade.json"),
-            r#"{"package":"sensor","version":"0.1.0","abi":"openbim:trade@0.1.0","kinds":{"sensor:Node":{"props":{"gain":"num","label":"text"}}}}"#,
+            r#"{"package":"sensor","version":"1.0.0","abi":"openbim:trade@1.0.0","kinds":{"sensor:Node":{"props":{"gain":"num","label":"text"}}}}"#,
         )
         .unwrap();
     }

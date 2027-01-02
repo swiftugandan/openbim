@@ -64,6 +64,13 @@ impl Cx<'_> {
     pub fn extension_geometry(&self, kind: &str) -> Option<bim_schema::Geometry> {
         (*self.db.get::<crate::query::KindGeometry>(&kind.to_string())).clone()
     }
+
+    /// Optional custom geometry provider hook installed on this session.
+    pub fn geometry_provider(&self) -> Option<std::sync::Arc<dyn crate::extension::GeometryProvider>> {
+        self.db
+            .input::<crate::query::ExtensionProviderInput>(&())
+            .map(|h| std::sync::Arc::clone(&h.0))
+    }
 }
 
 // ------------------------------------------------------------------ prop access
@@ -279,10 +286,7 @@ pub(crate) fn element(cx: &Cx, id: EntityId) -> Option<Built> {
         "Foundation" | "Site" => crate::struct_geom::build(cx, &e),
         "Furniture" => crate::catalog_geom::furniture_built(cx, &e),
         "Shape" | "ComponentInstance" => crate::shape::shape_element(cx, &e).map(|m| Built::new(&e, Quantities::None, m)),
-        other => {
-            let geom = cx.extension_geometry(other)?;
-            crate::extension::extension_element(&e, &geom).map(|m| Built::new(&e, Quantities::None, m))
-        }
+        other => crate::extension::build_extension_element(cx, &e, other),
     }?;
     finish_materials(cx, &e, &mut built);
     Some(built)
