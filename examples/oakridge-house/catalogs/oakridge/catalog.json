@@ -16,10 +16,12 @@
         "frame_depth": 0.09,
         "swing": "right_in",
         "open_angle": 0.0,
+        "panel_style": "half_glazed",
+        "glazing_ratio": 0.25,
         "colour": "#3b2a1e",
         "roughness": 0.50
       },
-      "geometry": { "template": "door", "params": { "panels": 4, "glazing_ratio": 0.15 } }
+      "geometry": { "template": "door", "params": { "panels": 4, "glazing_ratio": 0.25 } }
     },
     {
       "sku": "door-patio",
@@ -33,11 +35,13 @@
         "frame_depth": 0.085,
         "swing": "double",
         "open_angle": 0.0,
+        "panel_style": "french",
+        "glazing_ratio": 0.65,
         "colour": "#334155",
         "roughness": 0.42,
         "transmission": 0.78
       },
-      "geometry": { "template": "door", "params": { "panels": 2, "glazing_ratio": 0.75 } }
+      "geometry": { "template": "door", "params": { "panels": 2, "glazing_ratio": 0.65 } }
     },
     {
       "sku": "door-internal",
@@ -51,6 +55,8 @@
         "frame_depth": 0.07,
         "swing": "left_in",
         "open_angle": 0.25,
+        "panel_style": "solid",
+        "glazing_ratio": 0.0,
         "colour": "#a67c52",
         "roughness": 0.55
       },

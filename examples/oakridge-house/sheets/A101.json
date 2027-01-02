@@ -2,28 +2,74 @@
   "size": "A3",
   "viewports": [
     {
-      "view": "plan:L0_GROUND@1.2",
+      "view": "plan:L0_GROUND@1.2,auto_dims=on",
       "scale": "auto",
       "x": 14,
-      "y": 90,
-      "w": 190,
-      "h": 190,
+      "y": 110,
+      "w": 192,
+      "h": 172,
       "title": "Ground Floor Plan"
     },
     {
-      "view": "plan:L1_FIRST@1.2",
+      "view": "plan:L1_FIRST@1.2,auto_dims=on",
       "scale": "auto",
-      "x": 216,
-      "y": 90,
-      "w": 190,
-      "h": 190,
+      "x": 214,
+      "y": 110,
+      "w": 192,
+      "h": 172,
       "title": "First Floor Plan"
+    }
+  ],
+  "tables": [
+    {
+      "source": "rooms",
+      "x": 14,
+      "y": 58,
+      "w": 112,
+      "h": 46
+    },
+    {
+      "source": "keynotes",
+      "title": "KEYNOTES",
+      "x": 14,
+      "y": 14,
+      "w": 112,
+      "h": 40,
+      "columns": ["Key", "Specification"],
+      "rows": [
+        ["KN1", "355 mm cavity wall: facing brick, mineral wool, block, plaster"],
+        ["KN2", "Brick & insulation run past SLAB_FIRST; core stops at soffit"],
+        ["KN3", "Welsh slate pitched roof on attic Fink trusses, ridge cap & downpipes"],
+        ["KN4", "Flush masonry chimney through RoofOpening with stone coping & flashing"]
+      ]
+    },
+    {
+      "source": "openings",
+      "x": 130,
+      "y": 14,
+      "w": 116,
+      "h": 90
+    },
+    {
+      "source": "boq",
+      "x": 250,
+      "y": 62,
+      "w": 156,
+      "h": 42
     }
   ],
   "title": {
     "project": "Oakridge House",
-    "drawing": "Ground & First Floor Plans (182 m² GIA)",
+    "project_no": "OBM-2027-001",
+    "client": "Oakridge Residential Trust",
+    "drawing": "Ground & First Floor Plans",
     "number": "A101",
-    "scale": "AUTO"
+    "revision": "P01",
+    "status": "S2",
+    "date": "2027-01-02",
+    "drawn_by": "OpenBIM",
+    "checked_by": "QA",
+    "scale": "AUTO",
+    "paper": "A3"
   }
 }

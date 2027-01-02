@@ -2,37 +2,61 @@
   "size": "A3",
   "viewports": [
     {
-      "view": "elevation:s",
+      "view": "elevation:s,auto_dims=on",
       "scale": "auto",
       "x": 14,
-      "y": 175,
-      "w": 190,
-      "h": 105,
+      "y": 182,
+      "w": 192,
+      "h": 100,
       "title": "South Elevation"
     },
     {
-      "view": "elevation:n",
+      "view": "elevation:n,auto_dims=on",
       "scale": "auto",
-      "x": 216,
-      "y": 175,
-      "w": 190,
-      "h": 105,
+      "x": 214,
+      "y": 182,
+      "w": 192,
+      "h": 100,
       "title": "North Elevation"
     },
     {
-      "view": "section:0,4.3,11,4.3",
+      "view": "section:-1.5,4.3,12.5,4.3,auto_dims=on",
       "scale": "auto",
       "x": 14,
-      "y": 65,
-      "w": 265,
+      "y": 78,
+      "w": 228,
       "h": 100,
-      "title": "Longitudinal Section (y = 4.3 m)"
+      "title": "Longitudinal Section A-A"
+    }
+  ],
+  "tables": [
+    {
+      "source": "struct",
+      "x": 14,
+      "y": 14,
+      "w": 228,
+      "h": 60
+    },
+    {
+      "source": "mep",
+      "x": 250,
+      "y": 64,
+      "w": 156,
+      "h": 114
     }
   ],
   "title": {
     "project": "Oakridge House",
-    "drawing": "Elevations & Longitudinal Section (182 m² GIA)",
+    "project_no": "OBM-2027-001",
+    "client": "Oakridge Residential Trust",
+    "drawing": "Elevations & Section A-A (161 m² GIA)",
     "number": "A201",
-    "scale": "AUTO"
+    "revision": "P01",
+    "status": "S2",
+    "date": "2027-01-02",
+    "drawn_by": "OpenBIM",
+    "checked_by": "QA",
+    "scale": "AUTO",
+    "paper": "A3"
   }
 }
