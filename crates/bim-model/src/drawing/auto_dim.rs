@@ -10,7 +10,7 @@
 //! Synthesized auto-dimensions carry empty `entity` so SVG/DXF omit `data-entity`/XDATA per
 //! `spec/cli.md`.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use bim_doc::{Entity, EntityId, Value};
 use bim_geom::Point3;
@@ -44,13 +44,13 @@ fn ref_prop(e: &Entity, key: &str) -> Option<EntityId> {
     }
 }
 
-fn level_elev(e: &Entity, key: &str, get: &impl Fn(EntityId) -> Option<Rc<Entity>>) -> Option<f64> {
+fn level_elev(e: &Entity, key: &str, get: &impl Fn(EntityId) -> Option<Arc<Entity>>) -> Option<f64> {
     let lid = ref_prop(e, key)?;
     let lvl = get(lid)?;
     (lvl.kind == "Level").then(|| num_prop(&lvl, "elevation"))?
 }
 
-fn wall_thickness(wall: &Entity, get: &impl Fn(EntityId) -> Option<Rc<Entity>>) -> f64 {
+fn wall_thickness(wall: &Entity, get: &impl Fn(EntityId) -> Option<Arc<Entity>>) -> f64 {
     let Some(tid) = ref_prop(wall, "type") else { return 0.2 };
     let Some(wt) = get(tid).filter(|t| t.kind == "WallType") else { return 0.2 };
     let Some(Value::List(ts)) = wt.props.get("layer_thickness") else { return 0.2 };
@@ -79,7 +79,7 @@ fn parse_boundary(e: &Entity) -> Option<Vec<P2>> {
     Some(flat.chunks(2).map(|c| [c[0], c[1]]).collect())
 }
 
-fn eff_num(e: &Entity, key: &str, get: &impl Fn(EntityId) -> Option<Rc<Entity>>) -> Option<f64> {
+fn eff_num(e: &Entity, key: &str, get: &impl Fn(EntityId) -> Option<Arc<Entity>>) -> Option<f64> {
     num_prop(e, key).or_else(|| ref_prop(e, "product").and_then(|pid| get(pid)).and_then(|p| num_prop(&p, key)))
 }
 
@@ -107,9 +107,9 @@ pub(crate) fn plan_envelope(
     plan_level: EntityId,
     level_z: f64,
     cut_z: f64,
-    ents: &[Rc<Entity>],
+    ents: &[Arc<Entity>],
     drawing: &Drawing,
-    get: &impl Fn(EntityId) -> Option<Rc<Entity>>,
+    get: &impl Fn(EntityId) -> Option<Arc<Entity>>,
 ) -> Option<ExtEnvelope> {
     let (mut wall_lo, mut wall_hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
     let mut wall_ids: std::collections::BTreeSet<EntityId> = std::collections::BTreeSet::new();
@@ -333,10 +333,10 @@ fn push_chain(
 pub(crate) fn emit_plan_auto_dims(
     plan_level: EntityId,
     env: &ExtEnvelope,
-    ents: &[Rc<Entity>],
+    ents: &[Arc<Entity>],
     display_units: &str,
     scale: f64,
-    get: &impl Fn(EntityId) -> Option<Rc<Entity>>,
+    get: &impl Fn(EntityId) -> Option<Arc<Entity>>,
 ) -> Vec<Item> {
     let sc = scale.max(1e-6);
     let d1 = TIER1_MM / sc;
@@ -489,11 +489,11 @@ pub(crate) fn emit_plan_auto_dims(
 /// to the left of the maximum exterior horizontal projections on Elevation/Section views.
 pub(crate) fn emit_vertical_auto_dims(
     view: &ViewSpec,
-    all_ents: &[Rc<Entity>],
+    all_ents: &[Arc<Entity>],
     u_bounds: (f64, f64),
     z_bounds: (f64, f64),
     display_units: &str,
-    get: &impl Fn(EntityId) -> Option<Rc<Entity>>,
+    get: &impl Fn(EntityId) -> Option<Arc<Entity>>,
 ) -> Vec<Item> {
     if matches!(view.kind, ViewKind::Plan { .. }) {
         return Vec::new();

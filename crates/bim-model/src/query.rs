@@ -8,18 +8,17 @@
 //! [`IsDefinitionShape`], [`ElementIds`] and [`SolidIds`] cut off when their slice of it is
 //! unchanged, so an edit to one wall's props never dirties another element through the indices.
 //!
-//! **Per-entity derived data.** [`Elevation`] of a level, [`WallInput`] of a wall, [`OpeningParams`]
-//! of an opening; the global [`Joins`] of all walls (plan-only, so a height or elevation edit cuts
-//! off) projected per wall by [`WallJoinsOf`], and [`MaxThickness`].
+//! **Per-entity derived data & rigid Z-shift separation.** 2D/XY topology queries
+//! ([`SlabPlan2D`], [`SlabWallCutters`], [`SlabCutRegions`], [`SlabBaseMesh`], [`WallPlan2D`],
+//! [`WallOuterLeaf2D`], [`WallBaseSolid`], [`RoofPlaneRegions2D`]) do not read [`Elevation`], so
+//! pure `Level.elevation` edits that alter no 2D topology translate cached solids directly without
+//! re-running polygon booleans (`poly2d::subtract_polygons`) or cell-complex cuts.
 //!
-//! **Solids.** [`ElementSolid`] builds one entity (the per-element builder). A wall's solid reads
-//! its own inputs, its joins, the inputs of every joined wall (both directions of L- and T-joins)
-//! and its openings' params; an opening's solid reads its own params and its host wall's inputs;
-//! slabs, beams and columns read their records and their levels' elevations. No solid reads
+//! **Solids.** [`ElementSolid`] builds one entity (the per-element builder). No solid reads
 //! another solid.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use bim_doc::{Entity, EntityId, Value};
 use bim_incr::{Db, Input, Query};
@@ -27,6 +26,7 @@ use bim_schema::{Geometry, KindRegistry};
 
 use crate::build::{self, Built, Cx, OpeningIn, WallIn, WallJoins};
 use crate::entity_name;
+use crate::poly2d::Region2D;
 
 /// Input: the record (kind and props) of one entity; cleared when it is deleted.
 pub struct Record;
@@ -123,7 +123,7 @@ impl Input for SolidIdsInput {
 pub struct WallJoinsOfInput;
 impl Input for WallJoinsOfInput {
     type Key = EntityId;
-    type Value = Rc<WallJoins>;
+    type Value = Arc<WallJoins>;
 }
 
 /// Input: `(name, id)` of entities of `kind` associated with `level_id`, sorted by name then id.
@@ -145,7 +145,7 @@ impl Input for GlobalKindInput {
 pub struct IntersectingSlabsInput;
 impl Input for IntersectingSlabsInput {
     type Key = EntityId;
-    type Value = Rc<Vec<EntityId>>;
+    type Value = Arc<Vec<EntityId>>;
 }
 
 /// Input: sorted `Wall` ids whose 3D AABB strictly overlaps a `Slab`'s 3D AABB (maintained
@@ -153,7 +153,7 @@ impl Input for IntersectingSlabsInput {
 pub struct IntersectingWallsInput;
 impl Input for IntersectingWallsInput {
     type Key = EntityId;
-    type Value = Rc<Vec<EntityId>>;
+    type Value = Arc<Vec<EntityId>>;
 }
 
 /// Extracts the geometry templates of all extension kinds from `kinds`.
@@ -243,12 +243,12 @@ pub struct CatalogData {
 pub struct Catalog;
 impl Query for Catalog {
     type Key = ();
-    type Value = Rc<CatalogData>;
-    fn execute(db: &Db, _: &()) -> Rc<CatalogData> {
+    type Value = Arc<CatalogData>;
+    fn execute(db: &Db, _: &()) -> Arc<CatalogData> {
         let cx = Cx { db };
         let ids = db.input::<EntitySet>(&());
-        let mut ents: Vec<Rc<Entity>> = ids.iter().flat_map(|s| s.iter()).filter_map(|id| cx.get(*id)).collect();
-        let mut named: Vec<(String, Rc<Entity>)> = ents.drain(..).map(|e| (entity_name(&e), e)).collect();
+        let mut ents: Vec<Arc<Entity>> = ids.iter().flat_map(|s| s.iter()).filter_map(|id| cx.get(*id)).collect();
+        let mut named: Vec<(String, Arc<Entity>)> = ents.drain(..).map(|e| (entity_name(&e), e)).collect();
         named.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.id.cmp(&b.1.id)));
         let mut data = CatalogData::default();
         for (name, e) in &named {
@@ -284,7 +284,7 @@ impl Query for Catalog {
                 }
             }
         }
-        Rc::new(data)
+        Arc::new(data)
     }
 }
 
@@ -434,15 +434,28 @@ impl Query for Elevation {
     }
 }
 
+/// Elevation-independent parsed inputs of a Wall (plan line, layers, thickness, height).
+/// Does NOT depend on [`Elevation`], so pure `Level.elevation` edits leave it clean.
+pub struct WallPlan2D;
+impl Query for WallPlan2D {
+    type Key = EntityId;
+    type Value = Option<Arc<build::WallPlan2DData>>;
+    fn execute(db: &Db, id: &EntityId) -> Self::Value {
+        let cx = Cx { db };
+        let e = cx.get(*id).filter(|e| e.kind == "Wall")?;
+        build::wall_plan_2d(&cx, &e).map(Arc::new)
+    }
+}
+
 /// The parsed inputs of a Wall (`None` when it cannot be built).
 pub struct WallInput;
 impl Query for WallInput {
     type Key = EntityId;
-    type Value = Option<Rc<WallIn>>;
+    type Value = Option<Arc<WallIn>>;
     fn execute(db: &Db, id: &EntityId) -> Self::Value {
         let cx = Cx { db };
         let e = cx.get(*id).filter(|e| e.kind == "Wall")?;
-        build::wall_in(&cx, &e).map(Rc::new)
+        build::wall_in(&cx, &e).map(Arc::new)
     }
 }
 
@@ -450,11 +463,11 @@ impl Query for WallInput {
 pub struct OpeningParams;
 impl Query for OpeningParams {
     type Key = EntityId;
-    type Value = Option<Rc<OpeningIn>>;
+    type Value = Option<Arc<OpeningIn>>;
     fn execute(db: &Db, id: &EntityId) -> Self::Value {
         let cx = Cx { db };
         let e = cx.get(*id).filter(|e| e.kind == "Opening")?;
-        build::opening_in(&cx, &e).map(Rc::new)
+        build::opening_in(&cx, &e).map(Arc::new)
     }
 }
 
@@ -463,9 +476,9 @@ impl Query for OpeningParams {
 pub struct Joins;
 impl Query for Joins {
     type Key = ();
-    type Value = Rc<BTreeMap<EntityId, WallJoins>>;
+    type Value = Arc<BTreeMap<EntityId, WallJoins>>;
     fn execute(db: &Db, _: &()) -> Self::Value {
-        let walls: Vec<Rc<WallIn>> =
+        let walls: Vec<Arc<WallIn>> =
             db.get::<KindList>(&"Wall".to_string()).iter().filter_map(|(_, id)| db.get::<WallInput>(id).as_ref().clone()).collect();
         let found = build::find_joins(&walls);
         let mut out: BTreeMap<EntityId, WallJoins> = walls.iter().map(|w| (w.id, WallJoins::default())).collect();
@@ -483,7 +496,7 @@ impl Query for Joins {
                 }
             }
         }
-        Rc::new(out)
+        Arc::new(out)
     }
 }
 
@@ -491,9 +504,9 @@ impl Query for Joins {
 pub struct WallJoinsOf;
 impl Query for WallJoinsOf {
     type Key = EntityId;
-    type Value = Option<Rc<WallJoins>>;
+    type Value = Option<Arc<WallJoins>>;
     fn execute(db: &Db, id: &EntityId) -> Self::Value {
-        db.get::<Joins>(&()).get(id).cloned().map(Rc::new)
+        db.get::<Joins>(&()).get(id).cloned().map(Arc::new)
     }
 }
 
@@ -505,8 +518,20 @@ impl Query for MaxThickness {
     fn execute(db: &Db, _: &()) -> f64 {
         db.get::<KindList>(&"Wall".to_string())
             .iter()
-            .filter_map(|(_, id)| db.get::<WallInput>(id).as_ref().as_ref().map(|w| w.t))
+            .filter_map(|(_, id)| db.get::<WallPlan2D>(id).as_ref().as_ref().map(|w| w.t))
             .fold(0.0, f64::max)
+    }
+}
+
+/// Elevation-independent 2D footprint of a `Slab` (`boundary` minus `SlabOpening`s), thickness,
+/// and join priority. Does NOT depend on [`Elevation`], so `Level.elevation` edits never re-run
+/// opening boolean subtraction.
+pub struct SlabPlan2D;
+impl Query for SlabPlan2D {
+    type Key = EntityId;
+    type Value = Option<Arc<build::SlabPlan2DData>>;
+    fn execute(db: &Db, id: &EntityId) -> Self::Value {
+        build::slab_plan_2d(&Cx { db }, *id).map(Arc::new)
     }
 }
 
@@ -515,9 +540,53 @@ impl Query for MaxThickness {
 pub struct SlabRawFootprint;
 impl Query for SlabRawFootprint {
     type Key = EntityId;
-    type Value = Option<Rc<build::SlabRawFootprintData>>;
+    type Value = Option<Arc<build::SlabRawFootprintData>>;
     fn execute(db: &Db, id: &EntityId) -> Self::Value {
-        build::slab_raw_footprint(&Cx { db }, *id).map(Rc::new)
+        build::slab_raw_footprint(&Cx { db }, *id).map(Arc::new)
+    }
+}
+
+/// 2D outer-leaf wall polygons actively subtracting a `Slab` (early-cutoff barrier so pure Z
+/// shifts that keep the same overlapping cutter polygons never re-run [`SlabCutRegions`]).
+pub struct SlabWallCutters;
+impl Query for SlabWallCutters {
+    type Key = EntityId;
+    type Value = Arc<Vec<Vec<[f64; 2]>>>;
+    fn execute(db: &Db, id: &EntityId) -> Self::Value {
+        Arc::new(build::slab_wall_cutters(&Cx { db }, *id))
+    }
+}
+
+/// Final 2D cut regions and area of a `Slab` (`SlabPlan2D` minus [`SlabWallCutters`]).
+/// Does NOT depend directly on [`Elevation`].
+pub struct SlabCutRegions;
+impl Query for SlabCutRegions {
+    type Key = EntityId;
+    type Value = Option<Arc<build::SlabCutRegionsData>>;
+    fn execute(db: &Db, id: &EntityId) -> Self::Value {
+        build::slab_cut_regions(&Cx { db }, *id).map(Arc::new)
+    }
+}
+
+/// Elevation-independent triangulated slab mesh (bottom marked `z = 0.0`, top `z = 1.0`).
+/// Pure `Level.elevation` shifts reuse this mesh verbatim with exact Z placement.
+pub struct SlabBaseMesh;
+impl Query for SlabBaseMesh {
+    type Key = EntityId;
+    type Value = Option<Arc<build::SlabBaseMeshData>>;
+    fn execute(db: &Db, id: &EntityId) -> Self::Value {
+        build::slab_base_mesh(&Cx { db }, *id).map(Arc::new)
+    }
+}
+
+/// Elevation-independent continuous outer-leaf 2D polygons of a `Wall`.
+/// Has ZERO dependency on slabs or [`Elevation`].
+pub struct WallOuterLeaf2D;
+impl Query for WallOuterLeaf2D {
+    type Key = EntityId;
+    type Value = Option<Arc<Vec<build::WallOuterLeafLayer>>>;
+    fn execute(db: &Db, id: &EntityId) -> Self::Value {
+        build::wall_outer_leaf_2d(&Cx { db }, *id).map(Arc::new)
     }
 }
 
@@ -527,9 +596,32 @@ impl Query for SlabRawFootprint {
 pub struct WallOuterLeafFootprint;
 impl Query for WallOuterLeafFootprint {
     type Key = EntityId;
-    type Value = Option<Rc<build::WallOuterLeafData>>;
+    type Value = Option<Arc<build::WallOuterLeafData>>;
     fn execute(db: &Db, id: &EntityId) -> Self::Value {
-        build::wall_outer_leaf_footprint(&Cx { db }, *id).map(Rc::new)
+        build::wall_outer_leaf_footprint(&Cx { db }, *id).map(Arc::new)
+    }
+}
+
+/// Elevation-independent cached solid data of a `Wall` without roof clips or slab trims.
+/// Stores exact per-vertex `(a, b)` Z expressions so rigid `Level.elevation` edits evaluate
+/// `p.z = (z0 + a) + b` bit-for-bit without re-running `cut_prism` or half-plane clips.
+pub struct WallBaseSolid;
+impl Query for WallBaseSolid {
+    type Key = EntityId;
+    type Value = Option<Arc<build::WallBaseSolidData>>;
+    fn execute(db: &Db, id: &EntityId) -> Self::Value {
+        build::wall_base_solid(&Cx { db }, *id).map(Arc::new)
+    }
+}
+
+/// Elevation-independent 2D regions (clipped rings minus `RoofOpening`s) of a `RoofPlane` or
+/// standalone `Roof`. Pure `Level.elevation` shifts never re-run roof polygon booleans.
+pub struct RoofPlaneRegions2D;
+impl Query for RoofPlaneRegions2D {
+    type Key = EntityId;
+    type Value = Option<Arc<Vec<Region2D>>>;
+    fn execute(db: &Db, id: &EntityId) -> Self::Value {
+        crate::roof_stair::roof_plane_regions_2d(&Cx { db }, *id).map(Arc::new)
     }
 }
 
@@ -537,9 +629,9 @@ impl Query for WallOuterLeafFootprint {
 pub struct ElementSolid;
 impl Query for ElementSolid {
     type Key = EntityId;
-    type Value = Option<Rc<Built>>;
+    type Value = Option<Arc<Built>>;
     fn execute(db: &Db, id: &EntityId) -> Self::Value {
-        build::element(&Cx { db }, *id).map(Rc::new)
+        build::element(&Cx { db }, *id).map(Arc::new)
     }
 }
 
@@ -549,8 +641,8 @@ impl Query for ElementSolid {
 pub struct WallLayers;
 impl Query for WallLayers {
     type Key = EntityId;
-    type Value = Option<Rc<Vec<build::LayerSolid>>>;
+    type Value = Option<Arc<Vec<build::LayerSolid>>>;
     fn execute(db: &Db, id: &EntityId) -> Self::Value {
-        build::wall_layers(&Cx { db }, *id).map(Rc::new)
+        build::wall_layers(&Cx { db }, *id).map(Arc::new)
     }
 }

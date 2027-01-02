@@ -79,7 +79,7 @@ fn svg_query_is_memoized_and_follows_edits() {
     db.take_log();
     // Same revision: no re-render.
     let again = db.get::<SvgQuery>(&"plan:L1@1.2".to_string());
-    assert!(Rc::ptr_eq(&first, &again));
+    assert!(Arc::ptr_eq(&first, &again));
     assert!(db.take_log().is_empty());
     // An edit that leaves the drawing unchanged (the column's top is above the cut either way)
     // re-runs the drawing but not the SVG rendering (early cutoff).

@@ -2,10 +2,19 @@
 //! planar arrangement — zero 3D CSG booleans (issue #24).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bim_geom::{orient2d, Point2, Polygon};
 
 use crate::mesh;
+
+static POLY_BOOL_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// Total number of polygon boolean (`subtract_polygons`) invocations with active cutters.
+#[doc(hidden)]
+pub fn poly_bool_calls() -> usize {
+    POLY_BOOL_CALLS.load(Ordering::Relaxed)
+}
 
 pub type P2 = [f64; 2];
 
@@ -632,6 +641,7 @@ pub fn subtract_polygons(outer: &[P2], cutters: &[Vec<P2>]) -> Vec<Region2D> {
     if active.is_empty() {
         return vec![Region2D { outer, holes: Vec::new() }];
     }
+    POLY_BOOL_CALLS.fetch_add(1, Ordering::Relaxed);
     // Fast path: all cutters strictly inside `outer` and pairwise strictly disjoint.
     let simple = active.iter().all(|h| !rings_meet(h, &outer) && classify_ring(&outer, h[0], 1e-9) > 0)
         && (0..active.len()).all(|i| {

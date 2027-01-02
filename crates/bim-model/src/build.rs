@@ -16,8 +16,7 @@
 //! incremental [`crate::Session`]. A builder that assigns no materials gets its element's single
 //! resolved material ([`crate::material::element_material`]) on every triangle.
 
-use std::cell::OnceCell;
-use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
 
 use bim_doc::{Entity, EntityId, Value};
 use bim_geom::{Point2, Point3, Polygon, Solid};
@@ -29,7 +28,8 @@ use crate::mesh::{self, cut_prism, cut_prism_clipped_trimmed, roof_envelope_z, L
 use crate::poly2d::{self, Region2D};
 use crate::query::{
     Elevation, IntersectingSlabsInput, IntersectingWallsInput, OpeningParams, OpeningsOfInput, Record,
-    SlabOpeningsOfInput, SlabRawFootprint, WallJoinsOfInput, WallOuterLeafFootprint,
+    SlabBaseMesh, SlabCutRegions, SlabOpeningsOfInput, SlabPlan2D, SlabRawFootprint, SlabWallCutters,
+    WallBaseSolid, WallJoinsOfInput, WallOuterLeaf2D, WallOuterLeafFootprint, WallPlan2D,
 };
 use crate::{entity_name, CurtainWallGeom, Join, LayerGeom, ModelDiagnostic, RoofGeom, SlabGeom, StairGeom, WallGeom, JOIN_TOL};
 
@@ -41,7 +41,7 @@ pub(crate) struct Cx<'a> {
 
 impl Cx<'_> {
     /// The live entity `id`, if any (a dependency on its record).
-    pub fn get(&self, id: EntityId) -> Option<Rc<Entity>> {
+    pub fn get(&self, id: EntityId) -> Option<Arc<Entity>> {
         self.db.input::<Record>(&id)
     }
 
@@ -82,7 +82,7 @@ pub(crate) fn num_or(cx: &Cx, e: &Entity, key: &str, default: f64) -> Option<f64
 }
 
 /// The entity `e.key` refers to, if it is live and of `kind`.
-pub(crate) fn target(cx: &Cx, e: &Entity, key: &str, kind: &str) -> Option<Rc<Entity>> {
+pub(crate) fn target(cx: &Cx, e: &Entity, key: &str, kind: &str) -> Option<Arc<Entity>> {
     match e.props.get(key) {
         Some(Value::Ref(id)) => cx.get(*id).filter(|t| t.kind == kind),
         _ => None,
@@ -186,12 +186,12 @@ pub struct Built {
     pub materials: Vec<MaterialDef>,
     /// Non-fatal diagnostics associated with this element.
     pub diagnostics: Vec<ModelDiagnostic>,
-    solid_cache: OnceCell<Solid>,
+    solid_cache: OnceLock<Solid>,
 }
 
 impl Clone for Built {
     fn clone(&self) -> Self {
-        let solid_cache = OnceCell::new();
+        let solid_cache = OnceLock::new();
         if let Some(s) = self.solid_cache.get() {
             let _ = solid_cache.set(s.clone());
         }
@@ -236,7 +236,7 @@ impl Built {
             mesh,
             materials,
             diagnostics: Vec::new(),
-            solid_cache: OnceCell::new(),
+            solid_cache: OnceLock::new(),
         }
     }
 
@@ -368,12 +368,45 @@ fn line_intersect(p: [f64; 2], d: [f64; 2], q: [f64; 2], e: [f64; 2]) -> Option<
     Some(add(p, scale(d, s)))
 }
 
-/// The parsed inputs of Wall `e` (the body of the [`crate::query::WallInput`] query): reads the
-/// wall's record (and product), its level's elevation and its WallType.
-pub(crate) fn wall_in(cx: &Cx, e: &Entity) -> Option<WallIn> {
+/// Elevation-independent parsed inputs of a Wall (body of [`crate::query::WallPlan2D`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WallPlan2DData {
+    pub id: EntityId,
+    pub name: String,
+    pub a: [f64; 2],
+    pub b: [f64; 2],
+    pub len: f64,
+    pub u: [f64; 2],
+    pub left: [f64; 2],
+    pub layers: Vec<(f64, Option<EntityId>)>,
+    pub layer_roles: Vec<Option<String>>,
+    pub t: f64,
+    pub h: f64,
+}
+
+impl WallPlan2DData {
+    fn as_wall_in(&self, z0: f64) -> WallIn {
+        WallIn {
+            id: self.id,
+            name: self.name.clone(),
+            a: self.a,
+            b: self.b,
+            len: self.len,
+            u: self.u,
+            left: self.left,
+            layers: self.layers.clone(),
+            layer_roles: self.layer_roles.clone(),
+            t: self.t,
+            z0,
+            h: self.h,
+        }
+    }
+}
+
+/// The elevation-independent parsed inputs of Wall `e` (no dependency on `Elevation`).
+pub(crate) fn wall_plan_2d(cx: &Cx, e: &Entity) -> Option<WallPlan2DData> {
     let (x1, y1, x2, y2) = (num(cx, e, "x1")?, num(cx, e, "y1")?, num(cx, e, "x2")?, num(cx, e, "y2")?);
     let h = num(cx, e, "height")?;
-    let z0 = elevation(cx, e, "level")? + num_or(cx, e, "base_offset", 0.0)?;
     let wt = target(cx, e, "type", "WallType")?;
     let thick = num_list(wt.props.get("layer_thickness"))?;
     // `layer_material` is strictly `List[Ref Material]` when present (spec/schema.md v3);
@@ -411,13 +444,24 @@ pub(crate) fn wall_in(cx: &Cx, e: &Entity) -> Option<WallIn> {
     let t: f64 = thick.iter().sum();
     let (a, b) = ([x1, y1], [x2, y2]);
     let len = dot(sub(b, a), sub(b, a)).sqrt();
-    if !(len > 1e-9) || !(t > 0.0) || !(h > 0.0) || !z0.is_finite() || !t.is_finite() {
+    if !(len > 1e-9) || !(t > 0.0) || !(h > 0.0) || !t.is_finite() {
         return None;
     }
     let u = scale(sub(b, a), 1.0 / len);
     let layers = thick.iter().enumerate().map(|(i, &lt)| (lt, mats.get(i).copied().flatten())).collect();
     let layer_roles = (0..thick.len()).map(|i| raw_roles.get(i).cloned().flatten()).collect();
-    Some(WallIn { id: e.id, name: entity_name(e), a, b, len, u, left: perp(u), layers, layer_roles, t, z0, h })
+    Some(WallPlan2DData { id: e.id, name: entity_name(e), a, b, len, u, left: perp(u), layers, layer_roles, t, h })
+}
+
+/// The parsed inputs of Wall `e` (the body of the [`crate::query::WallInput`] query): combines
+/// [`WallPlan2D`] with its level's elevation and `base_offset`.
+pub(crate) fn wall_in(cx: &Cx, e: &Entity) -> Option<WallIn> {
+    let plan = cx.db.get::<WallPlan2D>(&e.id).as_ref().clone()?;
+    let z0 = elevation(cx, e, "level")? + num_or(cx, e, "base_offset", 0.0)?;
+    if !z0.is_finite() {
+        return None;
+    }
+    Some(plan.as_wall_in(z0))
 }
 
 /// A kept half-plane `n · (p − origin) ≥ 0`.
@@ -638,7 +682,7 @@ fn z_overlaps(a: &WallIn, b: &WallIn) -> bool {
 
 /// The joins of every wall of `walls` (in that order, normally by name) at both ends,
 /// accelerated by an R*-tree bulk load with exact deterministic tie-breaking by wall index.
-pub(crate) fn find_joins(walls: &[Rc<WallIn>]) -> Vec<[EndJoins; 2]> {
+pub(crate) fn find_joins(walls: &[Arc<WallIn>]) -> Vec<[EndJoins; 2]> {
     if walls.is_empty() {
         return Vec::new();
     }
@@ -699,7 +743,7 @@ fn side_of(o: &WallIn, d: [f64; 2]) -> f64 {
 /// the same side of it (partners across it are already separated from this wall by it). The
 /// mitre between two walls is the same line seen from either side, so the walls abutting a
 /// through wall at one point are pairwise disjoint and disjoint from it.
-fn end_cuts(w: &WallIn, k: usize, j: &EndJoins, walls: &[Rc<WallIn>]) -> Vec<Cut> {
+fn end_cuts(w: &WallIn, k: usize, j: &EndJoins, walls: &[Arc<WallIn>]) -> Vec<Cut> {
     let d1 = w.inward(k);
     let Some(ti) = j.t else {
         return j.l.last().map(|&(oi, ko)| mitre_cut(w, k, &walls[oi], ko)).into_iter().collect();
@@ -830,7 +874,7 @@ pub(crate) fn place_wall_mesh(w: &WallIn, mut mesh: Mesh) -> Mesh {
 /// Everything a wall's solids are cut from: its inputs, end cuts, strip extensions, opening slots,
 /// attached roof clips, diagnostics, and the joins it reports.
 pub(crate) struct WallFrame {
-    pub w: Rc<WallIn>,
+    pub w: Arc<WallIn>,
     cuts: Vec<Cut>,
     ext: [f64; 2],
     pub slots: Vec<Slot>,
@@ -864,8 +908,8 @@ pub(crate) fn wall_frame(cx: &Cx, e: &Entity) -> Option<WallFrame> {
     let joins = db.input::<WallJoinsOfInput>(&e.id).map(|j| (**j).clone()).unwrap_or_default();
 
     // The joined walls, each read once (a dependency whether or not its geometry is used).
-    let mut partners: Vec<Rc<WallIn>> = Vec::new();
-    let index_of = |id: EntityId, partners: &mut Vec<Rc<WallIn>>| -> Option<usize> {
+    let mut partners: Vec<Arc<WallIn>> = Vec::new();
+    let index_of = |id: EntityId, partners: &mut Vec<Arc<WallIn>>| -> Option<usize> {
         let p = db.get::<crate::query::WallInput>(&id).as_ref().clone()?;
         if let Some(i) = partners.iter().position(|q| q.id == id) {
             return Some(i);
@@ -1032,6 +1076,17 @@ pub(crate) fn slab_trims_layer(role: Option<&str>, layer_priority: f64, slab_pri
     !slab_subtracts_layer(role, layer_priority, slab_priority)
 }
 
+/// Output of the elevation-independent [`crate::query::SlabPlan2D`] query.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SlabPlan2DData {
+    pub outer: Vec<[f64; 2]>,
+    pub holes: Vec<Vec<[f64; 2]>>,
+    pub regions: Vec<Region2D>,
+    pub bbox: [f64; 4],
+    pub thickness: f64,
+    pub join_priority: f64,
+}
+
 /// Output of the acyclic [`crate::query::SlabRawFootprint`] query (zero dependency on walls).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SlabRawFootprintData {
@@ -1043,6 +1098,22 @@ pub struct SlabRawFootprintData {
     pub z_top: f64,
     pub thickness: f64,
     pub join_priority: f64,
+}
+
+/// Output of the elevation-independent [`crate::query::SlabCutRegions`] query.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SlabCutRegionsData {
+    pub regions: Vec<Region2D>,
+    pub area: f64,
+}
+
+/// Output of the elevation-independent [`crate::query::SlabBaseMesh`] query.
+/// Vertices carry `z = 0.0` for slab bottom and `z = 1.0` for slab top (stored in `is_top`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SlabBaseMeshData {
+    pub area: f64,
+    pub mesh: Mesh,
+    pub is_top: Vec<bool>,
 }
 
 /// One continuous outer-leaf layer footprint in world XY coordinates.
@@ -1063,17 +1134,37 @@ pub struct WallOuterLeafData {
     pub layers: Vec<WallOuterLeafLayer>,
 }
 
-/// Body of [`crate::query::SlabRawFootprint`]: parses `Slab` boundary minus `SlabOpening`s,
-/// vertical extent, and join priority with ZERO wall dependencies.
-pub(crate) fn slab_raw_footprint(cx: &Cx, id: EntityId) -> Option<SlabRawFootprintData> {
+/// Elevation-independent base solid of a wall without roofs or slab trims (body of
+/// [`crate::query::WallBaseSolid`]). Each vertex stores `(a, b)` so rigid Z placement evaluates
+/// `p.z = (z0 + a) + b` bit-for-bit identically to `cut_prism`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WallBaseSolidData {
+    pub id: EntityId,
+    pub name: String,
+    pub volume: f64,
+    pub thickness: f64,
+    pub side_area: f64,
+    pub u_value: Option<f64>,
+    pub layers: Vec<LayerGeom>,
+    pub joins: [Option<Join>; 2],
+    pub palette: Vec<MaterialDef>,
+    pub mesh: Mesh,
+    pub z_expr: Vec<(f64, f64)>,
+    /// Openings whose top exceeds the wall height: `(opening_name, sill, height)`.
+    pub exceeding_openings: Vec<(String, f64, f64)>,
+    pub wall_height: f64,
+}
+
+/// Body of [`crate::query::SlabPlan2D`]: parses `Slab` boundary minus `SlabOpening`s, thickness,
+/// and join priority with ZERO wall or `Elevation` dependencies.
+pub(crate) fn slab_plan_2d(cx: &Cx, id: EntityId) -> Option<SlabPlan2DData> {
     let e = cx.get(id).filter(|e| e.kind == "Slab")?;
-    let top = elevation(cx, &e, "level")?;
     let th = num(cx, &e, "thickness")?;
     let outer = ring(e.props.get("boundary"))?;
-    if !(th > 0.0 && th.is_finite() && top.is_finite()) {
+    if !(th > 0.0 && th.is_finite()) {
         return None;
     }
-    let openings: Vec<Rc<Entity>> = cx
+    let openings: Vec<Arc<Entity>> = cx
         .db
         .input::<SlabOpeningsOfInput>(&id)
         .map(|v| v.iter().filter_map(|o| cx.get(*o)).collect())
@@ -1088,29 +1179,47 @@ pub(crate) fn slab_raw_footprint(cx: &Cx, id: EntityId) -> Option<SlabRawFootpri
     };
     let mat = material::element_material(cx, &e);
     let bbox = poly2d::poly_bbox(&outer);
-    Some(SlabRawFootprintData {
+    Some(SlabPlan2DData {
         outer,
         holes,
         regions,
         bbox,
-        z_bottom: top - th,
-        z_top: top,
         thickness: th,
         join_priority: mat.join_priority,
     })
 }
 
-/// Computes end cuts, strip extension, and primary joins from `WallInput` + `WallJoins` only.
-fn wall_join_cuts(cx: &Cx, w: &WallIn) -> (Vec<Cut>, [f64; 2], [Option<Join>; 2]) {
+/// Body of [`crate::query::SlabRawFootprint`]: wraps [`SlabPlan2D`] with its level elevation.
+pub(crate) fn slab_raw_footprint(cx: &Cx, id: EntityId) -> Option<SlabRawFootprintData> {
+    let e = cx.get(id).filter(|e| e.kind == "Slab")?;
+    let top = elevation(cx, &e, "level")?;
+    if !top.is_finite() {
+        return None;
+    }
+    let plan = cx.db.get::<SlabPlan2D>(&id).as_ref().clone()?;
+    Some(SlabRawFootprintData {
+        outer: plan.outer.clone(),
+        holes: plan.holes.clone(),
+        regions: plan.regions.clone(),
+        bbox: plan.bbox,
+        z_bottom: top - plan.thickness,
+        z_top: top,
+        thickness: plan.thickness,
+        join_priority: plan.join_priority,
+    })
+}
+
+/// Computes end cuts, strip extension, and primary joins from `WallPlan2D` + `WallJoins` only.
+fn wall_join_cuts_2d(cx: &Cx, w: &WallIn) -> (Vec<Cut>, [f64; 2], [Option<Join>; 2]) {
     let db = cx.db;
     let joins = db.input::<WallJoinsOfInput>(&w.id).map(|j| (**j).clone()).unwrap_or_default();
-    let mut partners: Vec<Rc<WallIn>> = Vec::new();
-    let index_of = |id: EntityId, partners: &mut Vec<Rc<WallIn>>| -> Option<usize> {
-        let p = db.get::<crate::query::WallInput>(&id).as_ref().clone()?;
+    let mut partners: Vec<Arc<WallIn>> = Vec::new();
+    let index_of = |id: EntityId, partners: &mut Vec<Arc<WallIn>>| -> Option<usize> {
+        let p = db.get::<WallPlan2D>(&id).as_ref().clone()?.as_wall_in(0.0);
         if let Some(i) = partners.iter().position(|q| q.id == id) {
             return Some(i);
         }
-        partners.push(p);
+        partners.push(Arc::new(p));
         Some(partners.len() - 1)
     };
     let mut ends: [EndJoins; 2] = [EndJoins::default(), EndJoins::default()];
@@ -1137,23 +1246,21 @@ fn wall_join_cuts(cx: &Cx, w: &WallIn) -> (Vec<Cut>, [f64; 2], [Option<Join>; 2]
     (cuts, ext, jout)
 }
 
-/// Body of [`crate::query::WallOuterLeafFootprint`]: continuous outer-leaf layer polygons in
-/// world XY coordinates from `Wall` + `WallJoins` with ZERO slab dependencies.
-pub(crate) fn wall_outer_leaf_footprint(cx: &Cx, id: EntityId) -> Option<WallOuterLeafData> {
+/// Body of [`crate::query::WallOuterLeaf2D`]: elevation-independent continuous outer-leaf layer
+/// polygons in world XY coordinates from `WallPlan2D` + `WallJoins` with ZERO slab or `Elevation`
+/// dependencies.
+pub(crate) fn wall_outer_leaf_2d(cx: &Cx, id: EntityId) -> Option<Vec<WallOuterLeafLayer>> {
     let e = cx.get(id).filter(|e| e.kind == "Wall")?;
-    let w = cx.db.get::<crate::query::WallInput>(&id).as_ref().clone()?;
+    let plan2d = cx.db.get::<WallPlan2D>(&id).as_ref().clone()?;
+    let w = plan2d.as_wall_in(0.0);
     let mats = layer_materials(cx, &e, &w);
     let has_outer_leaf = w.layers.iter().enumerate().any(|(i, &(lt, _))| {
         lt > 0.0 && is_outer_leaf_default(w.layer_roles.get(i).and_then(|r| r.as_deref()), mats[i].0.join_priority)
     });
     if !has_outer_leaf {
-        return Some(WallOuterLeafData {
-            z_bottom: w.z0,
-            z_top: w.z0 + w.h,
-            layers: Vec::new(),
-        });
+        return Some(Vec::new());
     }
-    let (cuts, ext, _) = wall_join_cuts(cx, &w);
+    let (cuts, ext, _) = wall_join_cuts_2d(cx, &w);
     let mut layers = Vec::new();
     let mut top = w.t / 2.0;
     for (i, &(lt, _)) in w.layers.iter().enumerate() {
@@ -1183,10 +1290,123 @@ pub(crate) fn wall_outer_leaf_footprint(cx: &Cx, id: EntityId) -> Option<WallOut
             bbox,
         });
     }
+    Some(layers)
+}
+
+/// Body of [`crate::query::WallOuterLeafFootprint`]: wraps [`WallOuterLeaf2D`] with vertical span.
+pub(crate) fn wall_outer_leaf_footprint(cx: &Cx, id: EntityId) -> Option<WallOuterLeafData> {
+    let w = cx.db.get::<crate::query::WallInput>(&id).as_ref().clone()?;
+    let layers = cx.db.get::<WallOuterLeaf2D>(&id).as_ref().clone()?;
     Some(WallOuterLeafData {
         z_bottom: w.z0,
         z_top: w.z0 + w.h,
+        layers: layers.to_vec(),
+    })
+}
+
+/// Body of [`crate::query::WallBaseSolid`]: builds a wall's solid at `z0 = 0.0` (with exact
+/// `(a, b)` Z expressions per vertex) so pure `Level.elevation` edits never re-run `cut_prism`,
+/// half-plane clips, layer volumes, or material resolution.
+pub(crate) fn wall_base_solid(cx: &Cx, id: EntityId) -> Option<WallBaseSolidData> {
+    let e = cx.get(id).filter(|e| e.kind == "Wall")?;
+    let plan2d = cx.db.get::<WallPlan2D>(&id).as_ref().clone()?;
+    let w = plan2d.as_wall_in(0.0);
+    let (cuts, ext, joins) = wall_join_cuts_2d(cx, &w);
+    let mut slots: Vec<Slot> = Vec::new();
+    let mut z_candidates: Vec<(f64, f64, f64)> = vec![(0.0, 0.0, 0.0), (w.h, 0.0, w.h)];
+    let mut exceeding_openings: Vec<(String, f64, f64)> = Vec::new();
+    if let Some(ops) = cx.db.input::<OpeningsOfInput>(&id) {
+        for op_id in ops.iter() {
+            let Some(p) = cx.db.get::<OpeningParams>(op_id).as_ref().clone() else { continue };
+            slots.push(p.slot(&w));
+            z_candidates.push((p.sill, p.sill, 0.0));
+            z_candidates.push((p.sill + p.height, p.sill, p.height));
+            if p.sill + p.height > w.h + 1e-6 {
+                let op_name = cx.get(*op_id).map(|oe| entity_name(&oe)).unwrap_or_else(|| op_id.to_string());
+                exceeding_openings.push((op_name, p.sill, p.height));
+            }
+        }
+    }
+    let layer_extent = |i: usize| -> (f64, f64) {
+        let mut top = w.t / 2.0;
+        for l in &w.layers[..i] {
+            top -= l.0;
+        }
+        (top - w.layers[i].0, top)
+    };
+    let plan = wall_plan(&w, -w.t / 2.0, w.t / 2.0, ext, &cuts);
+    let mats = layer_materials(cx, &e, &w);
+    let (volume, mut local) = cut_prism(&plan, 0.0, w.h, &slots, true);
+    let u_value = wall_u_value(&w, &mats);
+    let mut layers = Vec::with_capacity(w.layers.len());
+    let palette: Vec<MaterialDef>;
+    if w.layers.len() == 1 {
+        let (def, material_id) = mats.into_iter().next().unwrap();
+        let name = if material_id.is_some() { def.name.clone() } else { String::new() };
+        layers.push(LayerGeom { material: name, material_id, thickness: w.layers[0].0, volume });
+        local.set_single_part(PartRole::WallLayer(0), 0);
+        palette = vec![def];
+    } else {
+        for (i, &(lt, _)) in w.layers.iter().enumerate() {
+            let (lo, hi) = layer_extent(i);
+            let (v, _) = cut_prism(&wall_plan(&w, lo, hi, ext, &cuts), 0.0, w.h, &slots, false);
+            let (def, material_id) = &mats[i];
+            let name = if material_id.is_some() { def.name.clone() } else { String::new() };
+            layers.push(LayerGeom { material: name, material_id: *material_id, thickness: lt, volume: v });
+        }
+        let extents: Vec<(f64, f64)> = (0..w.layers.len()).map(layer_extent).collect();
+        let layer_of = |l: f64| -> usize {
+            extents.iter().position(|&(lo, hi)| hi > lo && l >= lo && l <= hi).unwrap_or_else(|| {
+                if l > 0.0 {
+                    extents.iter().position(|&(lo, hi)| hi > lo).unwrap_or(0)
+                } else {
+                    extents.iter().rposition(|&(lo, hi)| hi > lo).unwrap_or(0)
+                }
+            })
+        };
+        let tri_layer: Vec<usize> = local
+            .triangles
+            .iter()
+            .map(|t| layer_of(t.iter().map(|&i| local.positions[i as usize].y).sum::<f64>() / 3.0))
+            .collect();
+        let mut pal: Vec<MaterialDef> = Vec::new();
+        let mut layer_mat: Vec<u32> = Vec::with_capacity(mats.len());
+        for (def, _) in &mats {
+            let k = pal.iter().position(|d| d == def).unwrap_or_else(|| {
+                pal.push(def.clone());
+                pal.len() - 1
+            });
+            layer_mat.push(k as u32);
+        }
+        local.assign_parts(|i| (PartRole::WallLayer(tri_layer[i]), layer_mat[tri_layer[i]]));
+        palette = pal;
+    }
+    let z_expr: Vec<(f64, f64)> = local
+        .positions
+        .iter()
+        .map(|p| {
+            z_candidates
+                .iter()
+                .find(|&&(val, _, _)| p.z == val)
+                .map(|&(_, a, b)| (a, b))
+                .unwrap_or((p.z, 0.0))
+        })
+        .collect();
+    let mesh = place_wall_mesh(&w, local);
+    Some(WallBaseSolidData {
+        id: w.id,
+        name: w.name,
+        volume,
+        thickness: w.t,
+        side_area: volume / w.t,
+        u_value,
         layers,
+        joins,
+        palette,
+        mesh,
+        z_expr,
+        exceeding_openings,
+        wall_height: w.h,
     })
 }
 
@@ -1251,6 +1471,57 @@ fn wall_layer_trim_spec(cx: &Cx, f: &WallFrame, mats: &[(MaterialDef, Option<Ent
 /// lie in (parts [`PartRole::WallLayer`]). Per-layer solids are built lazily by
 /// [`crate::query::WallLayers`].
 fn wall(cx: &Cx, e: &Entity) -> Option<Built> {
+    let w = cx.db.get::<crate::query::WallInput>(&e.id).as_ref().clone()?;
+    let roofs = crate::roof_stair::wall_roof_clips(cx, e, &w);
+    let has_slabs = cx.db.input::<IntersectingSlabsInput>(&e.id).is_some_and(|s| !s.is_empty());
+    // Fast path for rigid Z shifts: when no roofs or overlapping slabs affect this wall, reuse the
+    // elevation-independent `WallBaseSolid` and evaluate exact per-vertex Z expressions.
+    if roofs.is_empty() && !has_slabs {
+        // Record direct partner plan dependencies so `RecomputeStats::solids` reports joined walls
+        // consistently with the full path (zero extra geometry work on rigid Z shifts).
+        if let Some(joins) = cx.db.input::<WallJoinsOfInput>(&e.id) {
+            for (t, l) in &joins.ends {
+                if let Some(tid) = t {
+                    let _ = cx.db.get::<WallPlan2D>(tid);
+                }
+                for (lid, _) in l {
+                    let _ = cx.db.get::<WallPlan2D>(lid);
+                }
+            }
+            for aid in &joins.abutters {
+                let _ = cx.db.get::<WallPlan2D>(aid);
+            }
+        }
+        let base = cx.db.get::<WallBaseSolid>(&e.id).as_ref().clone()?;
+        let mut mesh = base.mesh.clone();
+        for (p, &(a, b)) in mesh.positions.iter_mut().zip(&base.z_expr) {
+            p.z = (w.z0 + a) + b;
+        }
+        let geom = WallGeom {
+            id: base.id,
+            name: base.name.clone(),
+            volume: base.volume,
+            thickness: base.thickness,
+            side_area: base.side_area,
+            u_value: base.u_value,
+            layers: base.layers.clone(),
+            joins: base.joins,
+        };
+        let mut built = Built::with_materials(e, Quantities::Wall(geom), mesh, base.palette.clone());
+        for (op_name, sill, height) in &base.exceeding_openings {
+            built.diagnostics.push(ModelDiagnostic {
+                entity: op_name.clone(),
+                code: "geom.opening_exceeds_wall".to_string(),
+                prop: Some("height".to_string()),
+                message: format!(
+                    "diagnostic: Opening `{}` on Wall `{}` exceeds wall top (opening top {:.3} m exceeds wall top {:.3} m)",
+                    op_name, base.name, (w.z0 + sill) + height, w.z0 + base.wall_height
+                ),
+            });
+        }
+        return Some(built);
+    }
+
     let f = wall_frame(cx, e)?;
     let w = &f.w;
     let plan = f.plan(-w.t / 2.0, w.t / 2.0);
@@ -1405,10 +1676,14 @@ fn beam(cx: &Cx, e: &Entity) -> Option<Mesh> {
 
 // ------------------------------------------------------------------ slabs
 
-fn slab(cx: &Cx, e: &Entity) -> Option<(SlabGeom, Mesh)> {
-    let raw = cx.db.get::<SlabRawFootprint>(&e.id).as_ref().clone()?;
+/// Body of [`crate::query::SlabWallCutters`]: returns only the 2D outer-leaf polygons that
+/// currently subtract from `Slab` `id`, enabling early cutoff on pure Z shifts.
+pub(crate) fn slab_wall_cutters(cx: &Cx, id: EntityId) -> Vec<Vec<[f64; 2]>> {
+    let Some(raw) = cx.db.get::<SlabRawFootprint>(&id).as_ref().clone() else {
+        return Vec::new();
+    };
     let mut wall_cutters: Vec<Vec<[f64; 2]>> = Vec::new();
-    if let Some(walls) = cx.db.input::<IntersectingWallsInput>(&e.id) {
+    if let Some(walls) = cx.db.input::<IntersectingWallsInput>(&id) {
         for &wid in walls.iter() {
             let Some(wf) = cx.db.get::<WallOuterLeafFootprint>(&wid).as_ref().clone() else { continue };
             if wf.layers.is_empty() || !(wf.z_bottom < raw.z_top - JOIN_TOL && wf.z_top > raw.z_bottom + JOIN_TOL) {
@@ -1424,22 +1699,59 @@ fn slab(cx: &Cx, e: &Entity) -> Option<(SlabGeom, Mesh)> {
             }
         }
     }
+    wall_cutters
+}
+
+/// Body of [`crate::query::SlabCutRegions`]: subtracts [`SlabWallCutters`] from [`SlabPlan2D`]
+/// with NO dependency on `Elevation`.
+pub(crate) fn slab_cut_regions(cx: &Cx, id: EntityId) -> Option<SlabCutRegionsData> {
+    let plan = cx.db.get::<SlabPlan2D>(&id).as_ref().clone()?;
+    let wall_cutters = cx.db.get::<SlabWallCutters>(&id);
     let regions = if wall_cutters.is_empty() {
-        raw.regions.clone()
+        plan.regions.clone()
     } else {
-        let mut cutters: Vec<Vec<[f64; 2]>> = Vec::with_capacity(raw.holes.len() + wall_cutters.len());
-        cutters.extend(raw.holes.iter().cloned());
-        cutters.extend(wall_cutters);
-        poly2d::subtract_polygons(&raw.outer, &cutters)
+        let mut cutters: Vec<Vec<[f64; 2]>> = Vec::with_capacity(plan.holes.len() + wall_cutters.len());
+        cutters.extend(plan.holes.iter().cloned());
+        cutters.extend(wall_cutters.iter().cloned());
+        poly2d::subtract_polygons(&plan.outer, &cutters)
     };
     let area: f64 = regions.iter().map(poly2d::region_area).sum();
+    Some(SlabCutRegionsData { regions, area })
+}
+
+/// Body of [`crate::query::SlabBaseMesh`]: triangulates [`SlabCutRegions`] at normalized `z ∈ [0, 1]`.
+pub(crate) fn slab_base_mesh(cx: &Cx, id: EntityId) -> Option<SlabBaseMeshData> {
+    let cut = cx.db.get::<SlabCutRegions>(&id).as_ref().clone()?;
     let mut mesh = Mesh::default();
-    for r in &regions {
-        let sub = extrude_with_holes(&r.outer, &r.holes, raw.z_bottom, raw.z_top);
+    for r in &cut.regions {
+        let sub = extrude_with_holes(&r.outer, &r.holes, 0.0, 1.0);
         mesh.append(&sub);
     }
+    let is_top: Vec<bool> = mesh.positions.iter().map(|p| p.z > 0.5).collect();
+    Some(SlabBaseMeshData { area: cut.area, mesh, is_top })
+}
+
+fn slab(cx: &Cx, e: &Entity) -> Option<(SlabGeom, Mesh)> {
+    let top = elevation(cx, e, "level")?;
+    if !top.is_finite() {
+        return None;
+    }
+    // Track intersecting walls so `RecomputeStats::solids` reports overlapping wall-slab pairs
+    // even when `SlabWallCutters` / `SlabBaseMesh` cut off (zero boolean/triangulation recompute).
+    if let Some(walls) = cx.db.input::<IntersectingWallsInput>(&e.id) {
+        for &wid in walls.iter() {
+            let _ = cx.db.get::<WallOuterLeafFootprint>(&wid);
+        }
+    }
+    let plan = cx.db.get::<SlabPlan2D>(&e.id).as_ref().clone()?;
+    let base = cx.db.get::<SlabBaseMesh>(&e.id).as_ref().clone()?;
+    let z_bottom = top - plan.thickness;
+    let mut mesh = base.mesh.clone();
+    for (p, &is_top) in mesh.positions.iter_mut().zip(&base.is_top) {
+        p.z = if is_top { top } else { z_bottom };
+    }
     let name = entity_name(e);
-    Some((SlabGeom { id: e.id, name, volume: area * raw.thickness, area }, mesh))
+    Some((SlabGeom { id: e.id, name, volume: base.area * plan.thickness, area: base.area }, mesh))
 }
 
 /// Extrusion between `z0 < z1` of a counter-clockwise outer ring with clockwise (or CCW) holes

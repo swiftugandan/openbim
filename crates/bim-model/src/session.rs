@@ -5,7 +5,7 @@
 //! drawing queries re-executed.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use bim_doc::{Document, Entity, EntityId, Op, Value};
 use bim_incr::Db;
@@ -198,7 +198,7 @@ impl JoinIndex {
         if ends[0].0.is_none() && ends[0].1.is_empty() && ends[1].0.is_none() && ends[1].1.is_empty() && abutters.is_empty() {
             db.set::<WallJoinsOfInput>(&id, None);
         } else {
-            db.set::<WallJoinsOfInput>(&id, Some(Rc::new(WallJoins { ends: ends.clone(), abutters })));
+            db.set::<WallJoinsOfInput>(&id, Some(Arc::new(WallJoins { ends: ends.clone(), abutters })));
         }
     }
 
@@ -336,24 +336,28 @@ impl JoinIndex {
         }
 
         let mut cands = Vec::new();
+        let mut to_write: HashSet<EntityId> = changed_abutters;
+        to_write.extend(deleted);
         for &id in &affected {
             let Some(p) = self.plans.get(&id) else {
                 self.ends.remove(&id);
+                to_write.insert(id);
                 continue;
             };
             let new_e = self.compute_ends(p, &mut cands);
             for (t, _) in &new_e {
                 if let Some(tid) = *t {
-                    self.abutters.entry(tid).or_default().insert((p.name.clone(), id));
-                    changed_abutters.insert(tid);
+                    if self.abutters.entry(tid).or_default().insert((p.name.clone(), id)) {
+                        to_write.insert(tid);
+                    }
                 }
             }
-            self.ends.insert(id, new_e);
+            if self.ends.get(&id) != Some(&new_e) {
+                self.ends.insert(id, new_e);
+                to_write.insert(id);
+            }
         }
 
-        let mut to_write: HashSet<EntityId> = affected;
-        to_write.extend(changed_abutters);
-        to_write.extend(deleted);
         for id in to_write {
             self.write_joins(db, id);
         }
@@ -511,12 +515,12 @@ impl WallSlabIndex {
     }
 
     fn write_wall(db: &Db, wid: EntityId, set: Option<&BTreeSet<EntityId>>) {
-        let v = set.filter(|s| !s.is_empty()).map(|s| Rc::new(s.iter().copied().collect::<Vec<_>>()));
+        let v = set.filter(|s| !s.is_empty()).map(|s| Arc::new(s.iter().copied().collect::<Vec<_>>()));
         db.set::<IntersectingSlabsInput>(&wid, v);
     }
 
     fn write_slab(db: &Db, sid: EntityId, set: Option<&BTreeSet<EntityId>>) {
-        let v = set.filter(|s| !s.is_empty()).map(|s| Rc::new(s.iter().copied().collect::<Vec<_>>()));
+        let v = set.filter(|s| !s.is_empty()).map(|s| Arc::new(s.iter().copied().collect::<Vec<_>>()));
         db.set::<IntersectingWallsInput>(&sid, v);
     }
 
@@ -695,7 +699,7 @@ pub struct Session {
     wall_slabs: WallSlabIndex,
     /// The current solid of every entity that has one (non-empty mesh), by id, with `mesh.material_ids`
     /// and `mesh.parts` mapped into `self.materials`.
-    built: HashMap<EntityId, Rc<Built>>,
+    built: HashMap<EntityId, Arc<Built>>,
     /// Session-wide canonical material palette (index 0 is [`crate::MaterialDef::default`]).
     materials: MaterialTable,
     /// Number of live `built` elements referencing each material id in `materials`.
@@ -1132,7 +1136,7 @@ impl Session {
         self.db.take_log();
     }
 
-    fn remap_built(raw: &Built, table: &mut MaterialTable, mat_counts: &mut Vec<usize>) -> Rc<Built> {
+    fn remap_built(raw: &Built, table: &mut MaterialTable, mat_counts: &mut Vec<usize>) -> Arc<Built> {
         let mut cloned = raw.clone();
         if raw.materials.len() == 1 {
             let mid = table.lookup(&raw.materials[0]).unwrap_or_else(|| table.intern(&raw.materials[0]));
@@ -1146,7 +1150,7 @@ impl Session {
             for p in &mut cloned.mesh.parts {
                 p.material_id = if p.material_id == 0 { mid } else { 0 };
             }
-            return Rc::new(cloned);
+            return Arc::new(cloned);
         }
         let map: Vec<u32> = raw
             .materials
@@ -1171,7 +1175,7 @@ impl Session {
         for p in &mut cloned.mesh.parts {
             p.material_id = map.get(p.material_id as usize).copied().unwrap_or(0);
         }
-        Rc::new(cloned)
+        Arc::new(cloned)
     }
 
     fn release_built_materials(old: &Built, table: &MaterialTable, mat_counts: &mut [usize]) -> bool {
@@ -1227,11 +1231,23 @@ impl Session {
             }
         }
         let log_start = self.db.log_len();
-        for id in added {
-            let _ = self.db.get::<ElementSolid>(&id);
+        #[cfg(feature = "parallel")]
+        if added.len() >= 16 {
+            use rayon::prelude::*;
+            added.par_iter().for_each(|id| {
+                let _ = self.db.get::<ElementSolid>(id);
+            });
+        } else {
+            for id in &added {
+                let _ = self.db.get::<ElementSolid>(id);
+            }
+        }
+        #[cfg(not(feature = "parallel"))]
+        for id in &added {
+            let _ = self.db.get::<ElementSolid>(id);
         }
         let solid_id_set = &self.solid_id_set;
-        self.db.ensure_dirty::<ElementSolid>(|id| solid_id_set.contains(id));
+        self.db.ensure_dirty_par::<ElementSolid>(|id| solid_id_set.contains(id));
 
         if was_empty {
             self.repack_canonical();
@@ -1268,7 +1284,7 @@ impl Session {
                                 for p in &mut cloned.mesh.parts {
                                     p.material_id = if p.material_id == 0 { mid } else { 0 };
                                 }
-                                Rc::new(cloned)
+                                Arc::new(cloned)
                             } else {
                                 let map: Vec<u32> = raw
                                     .materials
@@ -1282,7 +1298,7 @@ impl Session {
                                 for p in &mut cloned.mesh.parts {
                                     p.material_id = map.get(p.material_id as usize).copied().unwrap_or(0);
                                 }
-                                Rc::new(cloned)
+                                Arc::new(cloned)
                             };
                             self.built.insert(id, mapped);
                         } else {
@@ -1369,13 +1385,13 @@ impl Session {
 
     /// Lazily computes and memoizes the closed 2-manifold per-layer solids of wall `id`
     /// (`_name` or id string); `None` when `id` is not a valid buildable `Wall`.
-    pub fn wall_layers(&self, id: &str) -> Option<Rc<Vec<LayerSolid>>> {
+    pub fn wall_layers(&self, id: &str) -> Option<Arc<Vec<LayerSolid>>> {
         self.wall_layers_by_id(self.resolve(id))
     }
 
     /// Lazily computes and memoizes the closed 2-manifold per-layer solids of wall `id` by
     /// exact `EntityId`.
-    pub fn wall_layers_by_id(&self, id: EntityId) -> Option<Rc<Vec<LayerSolid>>> {
+    pub fn wall_layers_by_id(&self, id: EntityId) -> Option<Arc<Vec<LayerSolid>>> {
         self.db.get::<WallLayers>(&id).as_ref().clone()
     }
 
@@ -1390,7 +1406,7 @@ impl Session {
     }
 
     /// Iterates over every currently built element with a non-empty mesh.
-    pub fn built_elements(&self) -> impl Iterator<Item = (&EntityId, &Rc<Built>)> {
+    pub fn built_elements(&self) -> impl Iterator<Item = (&EntityId, &Arc<Built>)> {
         self.built.iter()
     }
 
@@ -1405,7 +1421,7 @@ impl Session {
     }
 
     /// The drawing of a registered view. `None` for an unregistered or invalid view.
-    pub fn drawing(&self, view: &str) -> Option<Rc<drawing::Drawing>> {
+    pub fn drawing(&self, view: &str) -> Option<Arc<drawing::Drawing>> {
         if !self.views.iter().any(|v| v == view) {
             return None;
         }

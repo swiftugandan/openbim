@@ -692,7 +692,7 @@ pub fn stair_landing_wall_builtin() -> MaterialDef {
 // ------------------------------------------------------------------ resolution
 
 /// The `Material` entity a Ref value names, if it is live and of kind `Material`.
-pub(crate) fn material_entity(cx: &Cx, v: Option<&Value>) -> Option<std::rc::Rc<Entity>> {
+pub(crate) fn material_entity(cx: &Cx, v: Option<&Value>) -> Option<std::sync::Arc<Entity>> {
     match v {
         Some(Value::Ref(id)) => cx.get(*id).filter(|m| m.kind == "Material"),
         _ => None,

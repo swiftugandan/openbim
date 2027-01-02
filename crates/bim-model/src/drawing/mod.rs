@@ -54,7 +54,7 @@ mod symbology;
 pub use symbology::opening_tags;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use bim_doc::{Document, Entity, EntityId, Value};
 use bim_geom::{hlr, section, OrthoView, Plane3, Point3, Polygon3, Solid, Vec3};
@@ -725,7 +725,7 @@ fn material_hatch_from_entity(mat: Option<&Entity>, fallback_name: &str) -> Stri
     normalize_hatch_pattern(fallback_name).to_string()
 }
 
-fn element_default_hatch(e: Option<&Entity>, get: impl Fn(EntityId) -> Option<Rc<Entity>>) -> String {
+fn element_default_hatch(e: Option<&Entity>, get: impl Fn(EntityId) -> Option<Arc<Entity>>) -> String {
     let Some(e) = e else { return "ansi31".into() };
     if let Some(Value::Ref(mid)) = e.props.get("material") {
         return material_hatch_from_entity(get(*mid).as_deref(), "");
@@ -735,8 +735,8 @@ fn element_default_hatch(e: Option<&Entity>, get: impl Fn(EntityId) -> Option<Rc
 
 /// Builds the drawing of `view` from `doc` and its compiled `model` (see the module docs).
 pub fn draw(doc: &Document, model: &Model, view: &View) -> Drawing {
-    let get = |id: EntityId| doc.get(id).cloned().map(Rc::new);
-    let mut all_ents: Vec<Rc<Entity>> = doc.entities().cloned().map(Rc::new).collect();
+    let get = |id: EntityId| doc.get(id).cloned().map(Arc::new);
+    let mut all_ents: Vec<Arc<Entity>> = doc.entities().cloned().map(Arc::new).collect();
     all_ents.sort_by(|a, b| entity_name(a).cmp(&entity_name(b)).then_with(|| a.id.cmp(&b.id)));
     let display_units = symbology::display_units_from(&all_ents);
     let is_plan = matches!(view.kind, ViewKind::Plan { .. });
@@ -762,7 +762,7 @@ pub fn draw(doc: &Document, model: &Model, view: &View) -> Drawing {
     // Lazily construct a Session only if this view cuts and there is at least one visible Wall,
     // so per-layer wall hatches use `Session::wall_layers_by_id` without eager overhead.
     let mut layer_session: Option<Session> = None;
-    let mut parts_with_ids: Vec<(EntityId, Rc<Cut>)> = model
+    let mut parts_with_ids: Vec<(EntityId, Arc<Cut>)> = model
         .elements
         .iter()
         .filter(|e| {
@@ -804,14 +804,14 @@ pub fn draw(doc: &Document, model: &Model, view: &View) -> Drawing {
                 layer_refs.as_deref(),
                 &default_pat,
             )
-            .map(|c| (e.id, Rc::new(c)))
+            .map(|c| (e.id, Arc::new(c)))
         })
         .collect();
-    let mut parts: Vec<Rc<Cut>> = parts_with_ids.iter().map(|(_, c)| Rc::clone(c)).collect();
+    let mut parts: Vec<Arc<Cut>> = parts_with_ids.iter().map(|(_, c)| Arc::clone(c)).collect();
     if !is_plan && !view.effective_hidden() {
         for (id, _) in &parts_with_ids {
             if let Some(occl) = double_door_astragal_cut(view, *id, far_depth, &get) {
-                parts.push(Rc::new(occl));
+                parts.push(Arc::new(occl));
             }
         }
     }
@@ -890,7 +890,7 @@ pub fn draw(doc: &Document, model: &Model, view: &View) -> Drawing {
         let geom_bounds = drawing_geom_uv_bounds(&drawing);
         if let Some((u_bounds, z_bounds)) = geom_bounds {
             let ref_levels = collect_referenced_levels(parts_with_ids.drain(..).map(|(id, _)| id), &get);
-            let mut ents: Vec<Rc<Entity>> = Vec::new();
+            let mut ents: Vec<Arc<Entity>> = Vec::new();
             for lid in ref_levels {
                 if let Some(e) = get(lid).filter(|e| e.kind == "Level") {
                     ents.push(e);
@@ -898,7 +898,7 @@ pub fn draw(doc: &Document, model: &Model, view: &View) -> Drawing {
             }
             for e in &all_ents {
                 if e.kind == "Grid" {
-                    ents.push(Rc::clone(e));
+                    ents.push(Arc::clone(e));
                 }
             }
             ents.sort_by(|a, b| entity_name(a).cmp(&entity_name(b)).then_with(|| a.id.cmp(&b.id)));
@@ -921,7 +921,7 @@ pub fn draw(doc: &Document, model: &Model, view: &View) -> Drawing {
             }
         }
 
-        let sites: Vec<Rc<Entity>> = all_ents.iter().filter(|e| e.kind == "Site").cloned().collect();
+        let sites: Vec<Arc<Entity>> = all_ents.iter().filter(|e| e.kind == "Site").cloned().collect();
         if view.allows_kind("Site") && !sites.is_empty() {
             let (earth_items, earth_hatches) = emit_site_earth_cut(
                 view,
@@ -939,7 +939,7 @@ pub fn draw(doc: &Document, model: &Model, view: &View) -> Drawing {
 
 fn collect_referenced_levels(
     ids: impl IntoIterator<Item = EntityId>,
-    get: &impl Fn(EntityId) -> Option<Rc<Entity>>,
+    get: &impl Fn(EntityId) -> Option<Arc<Entity>>,
 ) -> BTreeSet<EntityId> {
     let mut levels = BTreeSet::new();
     let add_level_refs = |e: &Entity, levels: &mut BTreeSet<EntityId>| {
@@ -1252,7 +1252,7 @@ pub fn element_cut_with_layers(
 /// Assembles the drawing of `view` from its elements' contributions (in element order: by name
 /// then id) and its dimension items: CUT and HATCH per part, then the visible (and optionally
 /// hidden) edges of the hidden-line removal over the far parts, then the dimensions.
-pub fn compose(view: &View, parts: &[Rc<Cut>], dims: Vec<Item>) -> Drawing {
+pub fn compose(view: &View, parts: &[Arc<Cut>], dims: Vec<Item>) -> Drawing {
     let ortho = view.ortho();
     let mut drawing = Drawing {
         view: view.text.clone(),
@@ -1327,7 +1327,7 @@ pub fn compose(view: &View, parts: &[Rc<Cut>], dims: Vec<Item>) -> Drawing {
 /// The DIMENSION items of the Dimension entities `dims` (in drawing order), with `get` resolving
 /// the entities they reference. A Dimension whose references do not name entities with numeric
 /// `x` and `y` is not drawn; the text is the 3D distance in millimetres, rounded half up.
-pub fn dimension_items(view: &View, dims: impl Iterator<Item = EntityId>, get: impl Fn(EntityId) -> Option<Rc<Entity>>) -> Vec<Item> {
+pub fn dimension_items(view: &View, dims: impl Iterator<Item = EntityId>, get: impl Fn(EntityId) -> Option<Arc<Entity>>) -> Vec<Item> {
     symbology::dimension_items_with_units(view, dims, "mm", get)
 }
 
@@ -1351,7 +1351,7 @@ impl Query for ViewGeometry {
 pub struct ElementCut;
 impl Query for ElementCut {
     type Key = (String, EntityId);
-    type Value = Option<Rc<Cut>>;
+    type Value = Option<Arc<Cut>>;
     fn execute(db: &Db, (view_str, id): &(String, EntityId)) -> Self::Value {
         let view = db.get::<ViewGeometry>(view_str).as_ref().clone()?;
         let built = db.get::<ElementSolid>(id).as_ref().clone()?;
@@ -1395,7 +1395,7 @@ impl Query for ElementCut {
             layer_refs.as_deref(),
             &default_pat,
         )
-        .map(Rc::new)
+        .map(Arc::new)
     }
 }
 
@@ -1404,16 +1404,16 @@ impl Query for ElementCut {
 pub struct OpeningTagsQuery;
 impl Query for OpeningTagsQuery {
     type Key = ();
-    type Value = Rc<BTreeMap<EntityId, String>>;
+    type Value = Arc<BTreeMap<EntityId, String>>;
     fn execute(db: &Db, _key: &()) -> Self::Value {
         let cx = Cx { db };
         let solid_ids = db.input::<SolidIdsInput>(&()).unwrap_or_default();
-        let openings: Vec<Rc<Entity>> = solid_ids
+        let openings: Vec<Arc<Entity>> = solid_ids
             .iter()
             .filter_map(|(_, id)| cx.get(*id))
             .filter(|e| e.kind == "Opening")
             .collect();
-        Rc::new(symbology::opening_tags_from(&openings, &|id| cx.get(id)))
+        Arc::new(symbology::opening_tags_from(&openings, &|id| cx.get(id)))
     }
 }
 
@@ -1433,10 +1433,10 @@ impl Query for OpeningTagOf {
 pub struct ViewPartsQuery;
 impl Query for ViewPartsQuery {
     type Key = String;
-    type Value = Rc<Vec<(EntityId, Rc<Cut>)>>;
+    type Value = Arc<Vec<(EntityId, Arc<Cut>)>>;
     fn execute(db: &Db, text: &String) -> Self::Value {
         let Some(view) = db.get::<ViewGeometry>(text).as_ref().clone() else {
-            return Rc::new(Vec::new());
+            return Arc::new(Vec::new());
         };
         let is_plan = matches!(view.kind, ViewKind::Plan { .. });
         let elem_ids = if is_plan {
@@ -1453,7 +1453,7 @@ impl Query for ViewPartsQuery {
                     .map(|c| (*id, c))
             })
             .collect();
-        Rc::new(parts)
+        Arc::new(parts)
     }
 }
 
@@ -1463,25 +1463,25 @@ impl Query for ViewPartsQuery {
 pub struct ViewQuery;
 impl Query for ViewQuery {
     type Key = String;
-    type Value = Option<Rc<Drawing>>;
+    type Value = Option<Arc<Drawing>>;
     fn execute(db: &Db, text: &String) -> Self::Value {
         let view = db.get::<ViewGeometry>(text).as_ref().clone()?;
         let is_plan = matches!(view.kind, ViewKind::Plan { .. });
         let parts_rc = db.get::<ViewPartsQuery>(text);
-        let parts_with_ids: &[(EntityId, Rc<Cut>)] = parts_rc.as_ref().as_ref();
-        let mut parts: Vec<Rc<Cut>> = parts_with_ids.iter().map(|(_, c)| Rc::clone(c)).collect();
+        let parts_with_ids: &[(EntityId, Arc<Cut>)] = parts_rc.as_ref().as_ref();
+        let mut parts: Vec<Arc<Cut>> = parts_with_ids.iter().map(|(_, c)| Arc::clone(c)).collect();
         let cx = Cx { db };
         let far_depth = view.far_depth(None);
         if !is_plan && !view.effective_hidden() {
             for (id, _) in parts_with_ids {
                 if let Some(occl) = double_door_astragal_cut(&view, *id, far_depth, &|rid| cx.get(rid)) {
-                    parts.push(Rc::new(occl));
+                    parts.push(Arc::new(occl));
                 }
             }
         }
         let dim_ids = db.input::<DimensionsForInput>(&view.text).unwrap_or_default();
         let site_ids = db.input::<GlobalKindInput>(&"Site".to_string()).unwrap_or_default();
-        let sites: Vec<Rc<Entity>> = site_ids.iter().filter_map(|(_, id)| cx.get(*id)).collect();
+        let sites: Vec<Arc<Entity>> = site_ids.iter().filter_map(|(_, id)| cx.get(*id)).collect();
         let display_units = symbology::display_units_from(&sites);
         let dims = symbology::dimension_items_with_units(&view, dim_ids.iter().copied(), &display_units, |id| cx.get(id));
         let mut drawing = compose(&view, &parts, dims);
@@ -1559,7 +1559,7 @@ impl Query for ViewQuery {
                     cand_ids.insert(*id);
                 }
             }
-            let mut ents: Vec<Rc<Entity>> = cand_ids.into_iter().filter_map(|id| cx.get(id)).collect();
+            let mut ents: Vec<Arc<Entity>> = cand_ids.into_iter().filter_map(|id| cx.get(id)).collect();
             ents.sort_by(|a, b| entity_name(a).cmp(&entity_name(b)).then_with(|| a.id.cmp(&b.id)));
             let mut plan_tags = BTreeMap::new();
             for e in &ents {
@@ -1570,8 +1570,8 @@ impl Query for ViewQuery {
                 }
             }
             let tags_ref = &plan_tags;
-            let all_for_auto: Option<Vec<Rc<Entity>>> = if view.auto_dims {
-                let mut v: Vec<Rc<Entity>> = db
+            let all_for_auto: Option<Vec<Arc<Entity>>> = if view.auto_dims {
+                let mut v: Vec<Arc<Entity>> = db
                     .input::<crate::query::EntitySet>(&())
                     .unwrap_or_default()
                     .iter()
@@ -1608,7 +1608,7 @@ impl Query for ViewQuery {
             }
             layout::solve(&mut drawing, &view, &hints);
         } else {
-            let built_elems: Vec<Rc<crate::build::Built>> = parts_with_ids
+            let built_elems: Vec<Arc<crate::build::Built>> = parts_with_ids
                 .iter()
                 .filter_map(|&(id, _)| db.get::<ElementSolid>(&id).as_ref().clone())
                 .collect();
@@ -1624,7 +1624,7 @@ impl Query for ViewQuery {
             let geom_bounds = drawing_geom_uv_bounds(&drawing);
             if let Some((u_bounds, z_bounds)) = geom_bounds {
                 let ref_levels = collect_referenced_levels(parts_with_ids.iter().map(|&(id, _)| id), &|id| cx.get(id));
-                let mut ents: Vec<Rc<Entity>> = Vec::new();
+                let mut ents: Vec<Arc<Entity>> = Vec::new();
                 for lid in ref_levels {
                     if let Some(e) = cx.get(lid).filter(|e| e.kind == "Level") {
                         ents.push(e);
@@ -1644,7 +1644,7 @@ impl Query for ViewQuery {
                     &display_units,
                 ));
                 if view.auto_dims {
-                    let mut all_ents: Vec<Rc<Entity>> = db
+                    let mut all_ents: Vec<Arc<Entity>> = db
                         .input::<crate::query::EntitySet>(&())
                         .unwrap_or_default()
                         .iter()
@@ -1673,7 +1673,7 @@ impl Query for ViewQuery {
             }
             layout::solve(&mut drawing, &view, &layout::LayoutHints::default());
         }
-        Some(Rc::new(drawing))
+        Some(Arc::new(drawing))
     }
 }
 
@@ -1873,7 +1873,7 @@ fn double_door_astragal_cut(
     view: &ViewSpec,
     id: EntityId,
     far_depth: Option<f64>,
-    get: &impl Fn(EntityId) -> Option<Rc<Entity>>,
+    get: &impl Fn(EntityId) -> Option<Arc<Entity>>,
 ) -> Option<Cut> {
     let e = get(id)?;
     if e.kind != "Opening" {
@@ -2728,7 +2728,7 @@ fn site_grade_profile(view: &ViewSpec, site: &Entity, u_lo: f64, u_hi: f64) -> V
 /// overlapping cut concrete foundation/slab regions so hatch never scribbles over cut solids.
 fn emit_site_earth_cut(
     view: &ViewSpec,
-    sites: &[Rc<Entity>],
+    sites: &[Arc<Entity>],
     geom_u_bounds: Option<(f64, f64)>,
     drawing: &Drawing,
 ) -> (Vec<Item>, Vec<HatchRegion>) {

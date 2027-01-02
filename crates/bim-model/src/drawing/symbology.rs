@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{FRAC_PI_2, PI};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use bim_doc::{Document, Entity, EntityId, Value};
 use bim_geom::Point3;
@@ -39,7 +39,7 @@ fn ref_prop(e: &Entity, key: &str) -> Option<EntityId> {
     }
 }
 
-fn eff_text_prop<'a>(e: &'a Entity, key: &str, get: &impl Fn(EntityId) -> Option<Rc<Entity>>) -> Option<String> {
+fn eff_text_prop<'a>(e: &'a Entity, key: &str, get: &impl Fn(EntityId) -> Option<Arc<Entity>>) -> Option<String> {
     text_prop(e, key).map(str::to_owned).or_else(|| {
         ref_prop(e, "product")
             .filter(|&pid| pid != e.id)
@@ -55,15 +55,15 @@ fn eff_text_prop<'a>(e: &'a Entity, key: &str, get: &impl Fn(EntityId) -> Option
 /// lowest unused `{prefix}{n:02}` tag (`W` for `kind == "window"`, `D` otherwise). Identical rule to
 /// `bim_arch::opening_tags`.
 pub fn opening_tags(doc: &Document) -> BTreeMap<EntityId, String> {
-    let all: Vec<Rc<Entity>> = doc.entities().filter(|e| e.kind == "Opening").cloned().map(Rc::new).collect();
-    opening_tags_from(&all, &|id| doc.get(id).cloned().map(Rc::new))
+    let all: Vec<Arc<Entity>> = doc.entities().filter(|e| e.kind == "Opening").cloned().map(Arc::new).collect();
+    opening_tags_from(&all, &|id| doc.get(id).cloned().map(Arc::new))
 }
 
 pub(crate) fn opening_tags_from(
-    openings_in: &[Rc<Entity>],
-    get: &impl Fn(EntityId) -> Option<Rc<Entity>>,
+    openings_in: &[Arc<Entity>],
+    get: &impl Fn(EntityId) -> Option<Arc<Entity>>,
 ) -> BTreeMap<EntityId, String> {
-    let mut openings: Vec<(String, EntityId, &Rc<Entity>)> = openings_in
+    let mut openings: Vec<(String, EntityId, &Arc<Entity>)> = openings_in
         .iter()
         .filter(|e| e.kind == "Opening")
         .map(|e| (entity_name(e), e.id, e))
@@ -102,7 +102,7 @@ pub(crate) fn opening_tags_from(
     out
 }
 
-fn level_elevation(e: &Entity, key: &str, get: &impl Fn(EntityId) -> Option<Rc<Entity>>) -> Option<f64> {
+fn level_elevation(e: &Entity, key: &str, get: &impl Fn(EntityId) -> Option<Arc<Entity>>) -> Option<f64> {
     let lid = ref_prop(e, key)?;
     let lvl = get(lid)?;
     if lvl.kind != "Level" {
@@ -111,7 +111,7 @@ fn level_elevation(e: &Entity, key: &str, get: &impl Fn(EntityId) -> Option<Rc<E
     num_prop(&lvl, "elevation")
 }
 
-fn wall_thickness(wall: &Entity, get: &impl Fn(EntityId) -> Option<Rc<Entity>>) -> f64 {
+fn wall_thickness(wall: &Entity, get: &impl Fn(EntityId) -> Option<Arc<Entity>>) -> f64 {
     let Some(tid) = ref_prop(wall, "type") else { return 0.2 };
     let Some(wt) = get(tid).filter(|t| t.kind == "WallType") else { return 0.2 };
     let Some(Value::List(ts)) = wt.props.get("layer_thickness") else { return 0.2 };
@@ -141,7 +141,7 @@ fn parse_boundary(e: &Entity) -> Option<Vec<P2>> {
 }
 
 /// Resolves `Site.display_units` (`"mm"` | `"m"` | `"ft-in"`, default `"mm"`).
-pub(crate) fn display_units_from(sites: &[Rc<Entity>]) -> String {
+pub(crate) fn display_units_from(sites: &[Arc<Entity>]) -> String {
     for s in sites {
         if s.kind == "Site" {
             if let Some(u) = text_prop(s, "display_units") {
@@ -166,7 +166,7 @@ pub(crate) fn display_units_from(sites: &[Rc<Entity>]) -> String {
 pub(crate) fn effective_plan_repr(
     kind: &str,
     entity: Option<&Entity>,
-    get: &impl Fn(EntityId) -> Option<Rc<Entity>>,
+    get: &impl Fn(EntityId) -> Option<Arc<Entity>>,
 ) -> PlanRepr {
     match kind {
         "Opening" => {
@@ -188,7 +188,7 @@ pub(crate) fn effective_plan_repr(
     }
 }
 
-fn furniture_has_symbol(e: &Entity, get: &impl Fn(EntityId) -> Option<Rc<Entity>>) -> bool {
+fn furniture_has_symbol(e: &Entity, get: &impl Fn(EntityId) -> Option<Arc<Entity>>) -> bool {
     let Some(pid) = ref_prop(e, "product") else { return false };
     let Some(prod) = get(pid) else { return false };
     if text_prop(&prod, "plan_symbol").is_some() {
@@ -207,12 +207,12 @@ fn furniture_has_symbol(e: &Entity, get: &impl Fn(EntityId) -> Option<Rc<Entity>
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_plan_items(
     view: &ViewSpec,
-    ents: &[Rc<Entity>],
+    ents: &[Arc<Entity>],
     display_units: &str,
     opening_tags: &BTreeMap<EntityId, String>,
     auto_grid_extent: Option<(P2, P2)>,
     base_idx: usize,
-    get: &impl Fn(EntityId) -> Option<Rc<Entity>>,
+    get: &impl Fn(EntityId) -> Option<Arc<Entity>>,
 ) -> (Vec<Item>, LayoutHints) {
     let ViewKind::Plan { level: plan_level, z: cut_z, level_z } = view.kind else {
         return (Vec::new(), LayoutHints::default());
@@ -296,7 +296,7 @@ fn emit_opening_plan(
     e: &Entity,
     opening_tags: &BTreeMap<EntityId, String>,
     base_idx: usize,
-    get: &impl Fn(EntityId) -> Option<Rc<Entity>>,
+    get: &impl Fn(EntityId) -> Option<Arc<Entity>>,
     out: &mut Vec<Item>,
     hints: &mut LayoutHints,
 ) {
@@ -539,7 +539,7 @@ fn emit_opening_plan(
 fn emit_furniture_plan(
     view: &ViewSpec,
     e: &Entity,
-    get: &impl Fn(EntityId) -> Option<Rc<Entity>>,
+    get: &impl Fn(EntityId) -> Option<Arc<Entity>>,
     out: &mut Vec<Item>,
 ) {
     let eff_prop = |key: &str| -> Option<Value> {
@@ -647,7 +647,7 @@ fn emit_stair_flight_plan(
     e: &Entity,
     stair_total_risers: &BTreeMap<EntityId, u64>,
     base_idx: usize,
-    get: &impl Fn(EntityId) -> Option<Rc<Entity>>,
+    get: &impl Fn(EntityId) -> Option<Arc<Entity>>,
     out: &mut Vec<Item>,
     hints: &mut LayoutHints,
 ) {
@@ -683,7 +683,7 @@ fn emit_standalone_stair_plan(
     cut_z: f64,
     e: &Entity,
     base_idx: usize,
-    get: &impl Fn(EntityId) -> Option<Rc<Entity>>,
+    get: &impl Fn(EntityId) -> Option<Arc<Entity>>,
     out: &mut Vec<Item>,
     hints: &mut LayoutHints,
 ) {
@@ -912,8 +912,8 @@ fn emit_stair_geometry(
 /// Emits perimeter + diagonal void cross lines across every `SlabOpening` on `plan_level`.
 fn emit_slab_openings_plan(
     plan_level: EntityId,
-    ents: &[Rc<Entity>],
-    get: &impl Fn(EntityId) -> Option<Rc<Entity>>,
+    ents: &[Arc<Entity>],
+    get: &impl Fn(EntityId) -> Option<Arc<Entity>>,
     out: &mut Vec<Item>,
 ) {
     let mut slab_levels: BTreeMap<EntityId, EntityId> = BTreeMap::new();
@@ -986,11 +986,11 @@ fn emit_slab_openings_plan(
 #[allow(clippy::too_many_arguments)]
 fn emit_space_tags(
     plan_level: EntityId,
-    ents: &[Rc<Entity>],
+    ents: &[Arc<Entity>],
     display_units: &str,
     scale: f64,
     base_idx: usize,
-    get: &impl Fn(EntityId) -> Option<Rc<Entity>>,
+    get: &impl Fn(EntityId) -> Option<Arc<Entity>>,
     out: &mut Vec<Item>,
     hints: &mut LayoutHints,
 ) {
@@ -1110,7 +1110,7 @@ fn grid_bubble_flags(e: &Entity) -> (bool, bool) {
 }
 
 fn emit_plan_grids(
-    ents: &[Rc<Entity>],
+    ents: &[Arc<Entity>],
     scale: f64,
     auto_grid_extent: Option<(P2, P2)>,
     out: &mut Vec<Item>,
@@ -1173,7 +1173,7 @@ fn emit_plan_grids(
 /// Emits ISO cutting-plane `SectionMarker` symbols on plans: dashed/chain cut line, heavy end
 /// ticks, directional view arrows (`direction`: `left`/`right`, default `left`), and white-filled
 /// callout bubbles (`A / A201` with horizontal divider bar, or `A`).
-fn emit_section_markers(ents: &[Rc<Entity>], scale: f64, out: &mut Vec<Item>) {
+fn emit_section_markers(ents: &[Arc<Entity>], scale: f64, out: &mut Vec<Item>) {
     let sc = scale.max(1e-6);
     for e in ents {
         if e.kind != "SectionMarker" {
@@ -1276,7 +1276,7 @@ fn emit_section_markers(ents: &[Rc<Entity>], scale: f64, out: &mut Vec<Item>) {
     }
 }
 
-fn emit_section_callouts(ents: &[Rc<Entity>], scale: f64, out: &mut Vec<Item>) {
+fn emit_section_callouts(ents: &[Arc<Entity>], scale: f64, out: &mut Vec<Item>) {
     let bubble_r = 3.2 / scale.max(1e-6);
     for e in ents {
         if e.kind != "Scene" {
@@ -1333,7 +1333,7 @@ fn emit_section_callouts(ents: &[Rc<Entity>], scale: f64, out: &mut Vec<Item>) {
 /// vertical `Grid` lines/bubbles on `Layer::Grid`.
 pub(crate) fn collect_vertical_annotations(
     view: &ViewSpec,
-    ents: &[Rc<Entity>],
+    ents: &[Arc<Entity>],
     geom_u_bounds: Option<(f64, f64)>,
     geom_z_bounds: Option<(f64, f64)>,
     display_units: &str,
@@ -1478,7 +1478,7 @@ pub(crate) fn dimension_items_with_units(
     view: &ViewSpec,
     dims: impl Iterator<Item = EntityId>,
     display_units: &str,
-    get: impl Fn(EntityId) -> Option<Rc<Entity>>,
+    get: impl Fn(EntityId) -> Option<Arc<Entity>>,
 ) -> Vec<Item> {
     let resolve_point = |id: EntityId| -> Option<Point3> {
         let t = get(id)?;

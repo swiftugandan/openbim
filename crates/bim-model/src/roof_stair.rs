@@ -2,7 +2,7 @@
 //! `Stair`s (`StairFlight` + `StairLanding`), and parametric `Railing`s
 //! (spec/schema.md, "Stairs & Railings", "Roofs, RoofPlanes & RoofOpenings", "Chimneys").
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use bim_doc::{Entity, EntityId, Value};
 use bim_geom::{Point2, Point3, Polygon};
@@ -12,7 +12,7 @@ use crate::build::{elevation, num, num_list, num_or, prop, ring, target, Built, 
 use crate::material::{self, MaterialDef, PartRole};
 use crate::mesh::{self, box_union, Aabb, Mesh, RoofClip, RoofPlaneClip};
 use crate::poly2d::{self, Region2D};
-use crate::query::{KindList, RoofOpeningsOfInput, RoofPlanesOfInput, StairFlightsOfInput, StairLandingsOfInput};
+use crate::query::{KindList, RoofOpeningsOfInput, RoofPlaneRegions2D, RoofPlanesOfInput, StairFlightsOfInput, StairLandingsOfInput};
 use crate::segment::{segment_mesh, Section};
 use crate::{entity_name, RoofGeom, StairGeom};
 
@@ -94,8 +94,7 @@ fn parse_plane_spec(cx: &Cx, e: &Entity, z_level: f64) -> Option<RoofPlaneSpec> 
 
 /// Collects all valid `RoofPlaneSpec`s of `Roof` `roof_ent` (or a single standalone plane when
 /// `roof_ent` has no `RoofPlane` children and carries legacy `boundary` props directly).
-fn roof_plane_specs(cx: &Cx, roof_ent: &Rc<Entity>) -> Option<(f64, Vec<RoofPlaneSpec>, bool)> {
-    let z_level = elevation(cx, roof_ent, "level")?;
+fn roof_plane_specs_at(cx: &Cx, roof_ent: &Arc<Entity>, z_level: f64) -> Option<(Vec<RoofPlaneSpec>, bool)> {
     let child_ids = cx.db.input::<RoofPlanesOfInput>(&roof_ent.id).unwrap_or_default();
     if !child_ids.is_empty() {
         let specs: Vec<RoofPlaneSpec> = child_ids
@@ -104,12 +103,49 @@ fn roof_plane_specs(cx: &Cx, roof_ent: &Rc<Entity>) -> Option<(f64, Vec<RoofPlan
             .filter(|pe| pe.kind == "RoofPlane")
             .filter_map(|pe| parse_plane_spec(cx, &pe, z_level))
             .collect();
-        return Some((z_level, specs, true));
+        return Some((specs, true));
     }
     if let Some(spec) = parse_plane_spec(cx, roof_ent, z_level) {
-        return Some((z_level, vec![spec], false));
+        return Some((vec![spec], false));
     }
-    Some((z_level, Vec::new(), true))
+    Some((Vec::new(), true))
+}
+
+fn roof_plane_specs(cx: &Cx, roof_ent: &Arc<Entity>) -> Option<(f64, Vec<RoofPlaneSpec>, bool)> {
+    let z_level = elevation(cx, roof_ent, "level")?;
+    let (specs, has_children) = roof_plane_specs_at(cx, roof_ent, z_level)?;
+    Some((z_level, specs, has_children))
+}
+
+/// Body of [`crate::query::RoofPlaneRegions2D`]: computes clipped 2D regions minus `RoofOpening`s
+/// with `z_level = 0.0` (zero dependency on `Elevation`).
+pub(crate) fn roof_plane_regions_2d(cx: &Cx, id: EntityId) -> Option<Vec<Region2D>> {
+    let e = cx.get(id)?;
+    match e.kind.as_str() {
+        "Roof" => {
+            let (specs, has_children) = roof_plane_specs_at(cx, &e, 0.0)?;
+            if has_children {
+                return None;
+            }
+            let spec = specs.first()?;
+            let roof_holes = roof_opening_holes(cx, id);
+            Some(subtract_roof_openings(&[spec.outer.clone()], &roof_holes))
+        }
+        "RoofPlane" => {
+            let roof_ent = target(cx, &e, "roof", "Roof")?;
+            let (specs, _) = roof_plane_specs_at(cx, &roof_ent, 0.0)?;
+            let idx = specs.iter().position(|s| s.id == id)?;
+            let all_rings: Vec<Vec<Vec<[f64; 2]>>> = (0..specs.len()).map(|i| clipped_plane_rings(i, &specs)).collect();
+            let my_rings = &all_rings[idx];
+            if my_rings.is_empty() {
+                return Some(Vec::new());
+            }
+            let mut holes = roof_opening_holes(cx, roof_ent.id);
+            holes.extend(roof_opening_holes(cx, id));
+            Some(subtract_roof_openings(my_rings, &holes))
+        }
+        _ => None,
+    }
 }
 
 fn point_in_or_near_ring(poly: &[[f64; 2]], pt: [f64; 2], tol: f64) -> bool {
@@ -1360,10 +1396,10 @@ fn build_roof(cx: &Cx, e: &Entity) -> Option<Built> {
     if !has_children {
         // Standalone v1-style Roof carrying boundary/slope/angle/thickness directly on Roof.
         let spec = specs.first()?;
-        let regions = subtract_roof_openings(&[spec.outer.clone()], &roof_holes);
+        let regions = cx.db.get::<RoofPlaneRegions2D>(&e.id).as_ref().clone()?;
         let mut mesh = Mesh::default();
         let mut plan_area = 0.0;
-        for reg in &regions {
+        for reg in regions.iter() {
             if let Some(m) = extrude_sloped_region(spec, reg) {
                 mesh.append(&m);
                 plan_area += poly2d::region_area(reg).max(0.0);
@@ -1389,10 +1425,8 @@ fn build_roof(cx: &Cx, e: &Entity) -> Option<Built> {
     let mut total_volume = 0.0;
     for i in 0..specs.len() {
         let plane_holes = roof_opening_holes(cx, specs[i].id);
-        let mut holes = roof_holes.clone();
-        holes.extend(plane_holes.iter().cloned());
         all_holes.extend(plane_holes);
-        let regions = subtract_roof_openings(&all_rings[i], &holes);
+        let regions = cx.db.get::<RoofPlaneRegions2D>(&specs[i].id).as_ref().clone().unwrap_or_default();
         let plan_area: f64 = regions.iter().map(|r| poly2d::region_area(r).max(0.0)).sum();
         total_area += plan_area * (1.0 + specs[i].slope * specs[i].slope).sqrt();
         total_volume += plan_area * specs[i].thickness;
@@ -1481,13 +1515,13 @@ fn build_roof_plane(cx: &Cx, e: &Entity) -> Option<Built> {
     }
     let spec = &specs[idx];
 
-    // Subtract both parent Roof openings and individual RoofPlane openings in 2D prior to extrusion.
-    let mut holes = roof_opening_holes(cx, roof_ent.id);
-    holes.extend(roof_opening_holes(cx, e.id));
-    let my_regions = subtract_roof_openings(my_rings, &holes);
+    // Subtract both parent Roof openings and individual RoofPlane openings via elevation-independent query.
+    let my_regions = cx.db.get::<RoofPlaneRegions2D>(&e.id).as_ref().clone()?;
     if my_regions.is_empty() {
         return None;
     }
+    let has_holes = cx.db.input::<RoofOpeningsOfInput>(&roof_ent.id).is_some_and(|v| !v.is_empty())
+        || cx.db.input::<RoofOpeningsOfInput>(&e.id).is_some_and(|v| !v.is_empty());
 
     let fascia_depth = num_or(cx, &roof_ent, "fascia_depth", 0.20)?.max(0.0);
     let bargeboard_depth = match prop(cx, &roof_ent, "bargeboard_depth") {
@@ -1511,7 +1545,7 @@ fn build_roof_plane(cx: &Cx, e: &Entity) -> Option<Built> {
     let mut palette: Vec<MaterialDef> = Vec::new();
 
     let mut cover_mesh = Mesh::default();
-    for reg in &my_regions {
+    for reg in my_regions.iter() {
         if let Some(m) = extrude_sloped_region(spec, reg) {
             cover_mesh.append(&m);
         }
@@ -1530,7 +1564,7 @@ fn build_roof_plane(cx: &Cx, e: &Entity) -> Option<Built> {
         let mut soffit_mesh = Mesh::default();
         let mut gutter_mesh = Mesh::default();
 
-        for reg in &my_regions {
+        for reg in my_regions.iter() {
             let r = &reg.outer;
             let n_ring = r.len();
             let mut trim_edges: Vec<ActiveEdge> = Vec::new();
@@ -1546,7 +1580,7 @@ fn build_roof_plane(cx: &Cx, e: &Entity) -> Option<Built> {
                 let out_n = [dy / len, -dx / len];
                 let mid = [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])];
                 // Skip edges introduced by RoofOpening cutouts and ridge/hip/valley shared edges.
-                if !holes.is_empty() && !point_on_ring_boundary(mid, my_rings, 1e-4) {
+                if has_holes && !point_on_ring_boundary(mid, my_rings, 1e-4) {
                     continue;
                 }
                 if edge_is_shared_with_sibling(mid, idx, &all_rings) {
@@ -1955,8 +1989,8 @@ enum StairStructure {
 
 struct FlightSpec {
     id: EntityId,
-    entity: Rc<Entity>,
-    stair: Rc<Entity>,
+    entity: Arc<Entity>,
+    stair: Arc<Entity>,
     x: f64,
     y: f64,
     z0: f64,
@@ -2007,14 +2041,14 @@ fn parse_stair_structure(cx: &Cx, stair_ent: &Entity) -> Option<(StairStructure,
     Some((s, wt.max(0.02)))
 }
 
-fn stair_flights_specs(cx: &Cx, stair_ent: &Rc<Entity>) -> Option<Vec<FlightSpec>> {
+fn stair_flights_specs(cx: &Cx, stair_ent: &Arc<Entity>) -> Option<Vec<FlightSpec>> {
     let (zb, zt) = (elevation(cx, stair_ent, "base")?, elevation(cx, stair_ent, "top")?);
     let (structure, waist_thickness) = parse_stair_structure(cx, stair_ent)?;
     let flight_ids = cx.db.input::<StairFlightsOfInput>(&stair_ent.id).unwrap_or_default();
     if flight_ids.is_empty() {
         return Some(Vec::new());
     }
-    let raw_flights: Vec<(Rc<Entity>, u64)> = flight_ids
+    let raw_flights: Vec<(Arc<Entity>, u64)> = flight_ids
         .iter()
         .filter_map(|id| cx.get(*id))
         .filter(|fe| fe.kind == "StairFlight")
@@ -2093,7 +2127,7 @@ fn stair_flights_specs(cx: &Cx, stair_ent: &Rc<Entity>) -> Option<Vec<FlightSpec
         out.push(FlightSpec {
             id: fe.id,
             entity: fe,
-            stair: Rc::clone(stair_ent),
+            stair: Arc::clone(stair_ent),
             x,
             y,
             z0,
