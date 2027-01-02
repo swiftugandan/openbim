@@ -127,3 +127,83 @@ impl Pipe {
         }
     }
 }
+
+/// Standard ASHRAE / Crane TP-410 minor-loss K-factor table for common pipe and duct fittings.
+///
+/// Names are matched case-insensitively with `-` and spaces normalized to `_` via [`fitting_k`].
+pub const FITTING_K_TABLE: &[(&str, f64)] = &[
+    // Elbows and bends
+    ("elbow_90", 0.9),
+    ("elbow_90_std", 0.9),
+    ("elbow_90_lr", 0.6),
+    ("elbow_90_sr", 1.1),
+    ("elbow_45", 0.4),
+    ("elbow_45_lr", 0.3),
+    ("return_bend", 1.5),
+    ("bend_180", 1.5),
+    // Tees
+    ("tee_through", 0.6),
+    ("tee_run", 0.6),
+    ("tee_branch", 1.8),
+    ("tee_side", 1.8),
+    // Valves
+    ("gate_valve", 0.2),
+    ("gate_valve_open", 0.2),
+    ("ball_valve", 0.05),
+    ("ball_valve_open", 0.05),
+    ("butterfly_valve", 0.9),
+    ("globe_valve", 10.0),
+    ("globe_valve_open", 10.0),
+    ("angle_valve", 5.0),
+    ("check_valve", 2.5),
+    ("swing_check_valve", 2.5),
+    ("lift_check_valve", 12.0),
+    ("foot_valve", 15.0),
+    // Transitions, entrances, exits, and accessories
+    ("reducer", 0.5),
+    ("sudden_contraction", 0.5),
+    ("gradual_reducer", 0.15),
+    ("expander", 1.0),
+    ("sudden_expansion", 1.0),
+    ("gradual_expander", 0.3),
+    ("entrance", 0.5),
+    ("entrance_sharp", 0.5),
+    ("entrance_rounded", 0.04),
+    ("entrance_reentrant", 0.8),
+    ("exit", 1.0),
+    ("coupling", 0.08),
+    ("union", 0.08),
+    ("strainer", 2.0),
+    ("y_strainer", 2.0),
+    ("damper_open", 0.2),
+    ("transition", 0.2),
+];
+
+/// Looks up the minor-loss coefficient `K` for a fitting name in [`FITTING_K_TABLE`].
+/// Matching trims whitespace, lowercases ASCII, and replaces `-` and spaces with `_`.
+pub fn fitting_k(name: &str) -> Option<f64> {
+    let norm: String = name
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '-' | ' ' => '_',
+            other => other.to_ascii_lowercase(),
+        })
+        .collect();
+    FITTING_K_TABLE
+        .iter()
+        .find(|&&(k, _)| k == norm)
+        .map(|&(_, v)| v)
+}
+
+/// Sums the minor-loss coefficients `K` for a slice of fitting names.
+/// Returns the first unrecognized fitting name as `Err`.
+pub fn fittings_k(names: &[String]) -> Result<f64, String> {
+    let mut sum = 0.0;
+    for name in names {
+        let k = fitting_k(name).ok_or_else(|| name.clone())?;
+        sum += k;
+    }
+    Ok(sum)
+}
+

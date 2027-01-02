@@ -96,7 +96,7 @@ pub const USAGE: &str = "usage:
   bim sync serve <dir> --port <p> [--tls-cert <pem> --tls-key <pem>] [--auth-config <json>]
   bim sync <dir> <ws-url> [--token <tok>] [--branch <name>] [--tls-ca <pem>]
   bim solve <dir> --trade <trade> [--method newton|hardy-cross] --json
-  bim route <dir> --system <id> [--chase x,y] [--riser x,y] [--dry-run] [--json]
+  bim route <dir> (--system <id> | --all) [--chase x,y] [--riser x,y] [--dry-run] [--json]
   bim clash <dir> [--clearance <m>] --json
   bim export <dir> --format gltf|ifc|ifcjson --out <file>
   bim export <dir> --format svg|dxf|pdf --view <view> --out <file>

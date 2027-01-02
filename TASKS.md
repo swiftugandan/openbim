@@ -903,7 +903,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
 
 ## M25 Coordinated MEP, slab plate FEM, Energy/Carbon/4D–5D and spatial code packs
 
-- [ ] T25.1: Coordinated multi-system MEP router (`--all`), drainage slope/inverts, fittings K-factors & `Panelboard`s
+- [x] T25.1: Coordinated multi-system MEP router (`--all`), drainage slope/inverts, fittings K-factors & `Panelboard`s
   - Files: crates/engines/mep/, crates/bim-cli/src/route.rs, judges/T25.1.sh
   - Opens: T22.1
   - Needs: .oracles/py/bin/python

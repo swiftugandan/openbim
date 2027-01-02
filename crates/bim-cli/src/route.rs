@@ -1,15 +1,15 @@
-//! `bim route <dir> --system <id> [--chase x,y] [--riser x,y] [--dry-run] [--json]`
+//! `bim route <dir> (--system <id> | --all) [--chase x,y] [--riser x,y] [--dry-run] [--json]`
 //!
 //! Thin CLI adapter over the pure `bim_mep::route` auto-synthesizing orthogonal router.
-//! Commits synthesized `Port`s, `Segment`s, and collision-free `waypoints` atomically
-//! (unless `--dry-run` is set).
+//! Commits synthesized `Port`s, `Segment`s, drainage slopes/inverts, and collision-free
+//! `waypoints` atomically (unless `--dry-run` is set).
 
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::Path;
 
 use bim_doc::{EntityId, Value};
-use bim_mep::route::{route_document_with_model, RouteOptions};
+use bim_mep::route::{route_all_with_model, route_document_with_model, RouteOptions};
 use bim_model::Model;
 use serde_json::Value as Json;
 
@@ -17,7 +17,7 @@ use crate::ops::LineOp;
 use crate::project::Project;
 use crate::CliError;
 
-const FORM: &str = "route <dir> --system <id> [--chase x,y] [--riser x,y] [--dry-run] [--json]";
+const FORM: &str = "route <dir> (--system <id> | --all) [--chase x,y] [--riser x,y] [--dry-run] [--json]";
 
 /// Executes `bim route`.
 pub(crate) fn route_command(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliError> {
@@ -25,6 +25,7 @@ pub(crate) fn route_command(args: &[OsString], out: &mut dyn Write) -> Result<u8
 
     let mut dir: Option<&OsString> = None;
     let mut system: Option<&OsString> = None;
+    let mut route_all = false;
     let mut chase_arg: Option<&OsString> = None;
     let mut riser_arg: Option<&OsString> = None;
     let mut dry_run = false;
@@ -38,6 +39,12 @@ pub(crate) fn route_command(args: &[OsString], out: &mut dyn Write) -> Result<u8
                 if system.replace(v).is_some() {
                     return Err(usage("`--system` given twice".into()));
                 }
+            }
+            Some("--all") => {
+                if route_all {
+                    return Err(usage("`--all` given twice".into()));
+                }
+                route_all = true;
             }
             Some("--chase") => {
                 let v = it.next().ok_or_else(|| usage("`--chase` needs `x,y`".into()))?;
@@ -75,10 +82,12 @@ pub(crate) fn route_command(args: &[OsString], out: &mut dyn Write) -> Result<u8
     }
 
     let dir = dir.ok_or_else(|| usage("missing <dir>".into()))?;
-    let system = system
-        .ok_or_else(|| usage("`--system` is required".into()))?
-        .to_str()
-        .ok_or_else(|| usage("`--system` is not valid UTF-8".into()))?;
+    if route_all && system.is_some() {
+        return Err(usage("`--system` and `--all` are mutually exclusive".into()));
+    }
+    if !route_all && system.is_none() {
+        return Err(usage("either `--system <id>` or `--all` is required".into()));
+    }
     let chase = match chase_arg {
         Some(v) => Some(parse_xy(v, "--chase", &usage)?),
         None => None,
@@ -89,7 +98,15 @@ pub(crate) fn route_command(args: &[OsString], out: &mut dyn Write) -> Result<u8
     };
 
     let project = Project::open(Path::new(dir))?;
-    let result = route_system(&project, system, chase, riser, dry_run)?;
+    let result = if route_all {
+        route_all_systems(&project, chase, riser, dry_run)?
+    } else {
+        let system = system
+            .expect("checked above")
+            .to_str()
+            .ok_or_else(|| usage("`--system` is not valid UTF-8".into()))?;
+        route_system(&project, system, chase, riser, dry_run)?
+    };
     if as_json {
         writeln!(out, "{result}")
             .map_err(|e| CliError::Input(format!("cannot write to standard output: {e}")))?;
@@ -125,9 +142,34 @@ pub fn route_system(
     )
     .map_err(|e| CliError::Input(e.to_string()))?;
 
-    if !dry_run && !plan.ops.is_empty() {
+    commit_route_ops(project, &plan.ops, dry_run)?;
+    Ok(plan.output.to_json())
+}
+
+/// Calls the pure [`bim_mep::route::route_all_with_model`] coordinated router and commits the
+/// returned ops atomically to `project` unless `dry_run` is `true`.
+pub fn route_all_systems(
+    project: &Project,
+    chase: Option<[f64; 2]>,
+    riser: Option<[f64; 2]>,
+    dry_run: bool,
+) -> Result<Json, CliError> {
+    let model = Model::compile_with_kinds(&project.doc, &project.kinds);
+    let plan = route_all_with_model(
+        &project.doc,
+        &model,
+        RouteOptions { chase, riser, dry_run },
+    )
+    .map_err(|e| CliError::Input(e.to_string()))?;
+
+    commit_route_ops(project, &plan.ops, dry_run)?;
+    Ok(plan.output.to_json())
+}
+
+fn commit_route_ops(project: &Project, ops: &[bim_doc::Op], dry_run: bool) -> Result<(), CliError> {
+    if !dry_run && !ops.is_empty() {
         let mut scratch = project.doc.clone();
-        for op in &plan.ops {
+        for op in ops {
             scratch
                 .apply(op.clone())
                 .map_err(|e| CliError::Input(format!("route op failed: {e}")))?;
@@ -138,11 +180,10 @@ pub fn route_system(
             }
             project.name(id)
         };
-        let line_ops = LineOp::from_doc_ops(&plan.ops, &name_of);
+        let line_ops = LineOp::from_doc_ops(ops, &name_of);
         project.apply_ops(&line_ops, &scratch)?;
     }
-
-    Ok(plan.output.to_json())
+    Ok(())
 }
 
 fn parse_xy(
@@ -221,5 +262,83 @@ mod tests {
         let proj_after = Project::open(p).unwrap();
         let report_after = clash(&proj_after.doc, &Model::compile(&proj_after.doc), DEFAULT_CLEARANCE);
         assert!(report_after.hard.is_empty(), "orthogonal routed pipe must have 0 hard clashes, got {:?}", report_after.hard);
+    }
+
+    #[test]
+    fn route_all_cli_validation_dry_run_and_zero_clashes() {
+        let dir = TempDir::new();
+        let p = dir.path();
+        let ops_file = p.join("setup.json");
+        std::fs::write(
+            &ops_file,
+            r#"{
+              "schema": 4,
+              "ops": [
+                {"op": "create", "id": "L0", "kind": "Level", "props": {"elevation": 0.0}},
+                {"op": "create", "id": "L1", "kind": "Level", "props": {"elevation": 3.0}},
+                {"op": "create", "id": "MC", "kind": "Material", "props": {"name": "Concrete"}},
+                {"op": "create", "id": "COL", "kind": "Column", "props": {
+                  "x": 4.0, "y": 2.0, "base": {"ref": "L0"}, "top": {"ref": "L1"},
+                  "section_b": 0.4, "section_h": 0.4, "material": {"ref": "MC"}
+                }},
+                {"op": "create", "id": "CW", "kind": "MepSystem", "props": {"name": "CW", "service": "cold_water", "medium": "water", "density": 998.2, "viscosity": 0.001}},
+                {"op": "create", "id": "CW_A", "kind": "Port", "props": {"system": {"ref": "CW"}, "x": 0.0, "y": 1.6, "z": 1.0, "kind": "source", "pressure": 300000.0}},
+                {"op": "create", "id": "CW_B", "kind": "Port", "props": {"system": {"ref": "CW"}, "x": 8.0, "y": 2.4, "z": 1.0, "kind": "sink", "flow": 0.001}},
+                {"op": "create", "id": "CW_S", "kind": "Segment", "props": {"from": {"ref": "CW_A"}, "to": {"ref": "CW_B"}, "shape": "round", "diameter": 0.06, "roughness": 0.000045}},
+                {"op": "create", "id": "HW", "kind": "MepSystem", "props": {"name": "HW", "service": "hot_water", "medium": "water", "density": 983.0, "viscosity": 0.00047}},
+                {"op": "create", "id": "HW_A", "kind": "Port", "props": {"system": {"ref": "HW"}, "x": 0.0, "y": 2.4, "z": 1.0, "kind": "source", "pressure": 300000.0}},
+                {"op": "create", "id": "HW_B", "kind": "Port", "props": {"system": {"ref": "HW"}, "x": 8.0, "y": 1.6, "z": 1.0, "kind": "sink", "flow": 0.001}},
+                {"op": "create", "id": "HW_S", "kind": "Segment", "props": {"from": {"ref": "HW_A"}, "to": {"ref": "HW_B"}, "shape": "round", "diameter": 0.06, "roughness": 0.000045}},
+                {"op": "create", "id": "EL", "kind": "MepSystem", "props": {"name": "EL", "service": "electrical", "medium": "electricity"}},
+                {"op": "create", "id": "EL_A", "kind": "Port", "props": {"system": {"ref": "EL"}, "x": 0.0, "y": 2.0, "z": 1.0, "kind": "source"}},
+                {"op": "create", "id": "EL_B", "kind": "Port", "props": {"system": {"ref": "EL"}, "x": 8.0, "y": 2.0, "z": 1.0, "kind": "sink"}},
+                {"op": "create", "id": "EL_S", "kind": "Segment", "props": {"from": {"ref": "EL_A"}, "to": {"ref": "EL_B"}, "shape": "round", "diameter": 0.03, "roughness": 0.000015}}
+              ]
+            }"#,
+        )
+        .unwrap();
+
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(crate::run(&["init".into(), p.as_os_str().to_owned()], &mut out, &mut err), 0);
+        assert_eq!(
+            crate::run(&["apply".into(), p.as_os_str().to_owned(), ops_file.as_os_str().to_owned()], &mut out, &mut err),
+            0
+        );
+
+        // Missing both --system and --all -> exit 2.
+        assert_eq!(crate::run(&["route".into(), p.as_os_str().to_owned()], &mut out, &mut err), 2);
+        // Both --system and --all -> exit 2.
+        assert_eq!(
+            crate::run(&["route".into(), p.as_os_str().to_owned(), "--system".into(), "CW".into(), "--all".into()], &mut out, &mut err),
+            2
+        );
+
+        // Dry run must leave document unchanged.
+        out.clear();
+        assert_eq!(
+            crate::run(&["route".into(), p.as_os_str().to_owned(), "--all".into(), "--dry-run".into(), "--json".into()], &mut out, &mut err),
+            0
+        );
+        let dry_json: Json = serde_json::from_slice(&out).unwrap();
+        assert_eq!(dry_json["all"], true);
+        assert_eq!(dry_json["dry_run"], true);
+
+        // Real coordinated run.
+        out.clear();
+        err.clear();
+        assert_eq!(
+            crate::run(&["route".into(), p.as_os_str().to_owned(), "--all".into(), "--json".into()], &mut out, &mut err),
+            0,
+            "stderr: {}",
+            String::from_utf8_lossy(&err)
+        );
+        let res_json: Json = serde_json::from_slice(&out).unwrap();
+        assert_eq!(res_json["total_clashes"].as_u64(), Some(0), "res_json: {res_json}");
+        assert_eq!(res_json["cross_system_clashes"].as_u64(), Some(0), "res_json: {res_json}");
+
+        // Verify zero hard clashes in compiled model.
+        let proj = Project::open(p).unwrap();
+        let report = clash(&proj.doc, &Model::compile(&proj.doc), DEFAULT_CLEARANCE);
+        assert!(report.hard.is_empty(), "hard clashes after bim route --all: {:?}", report.hard);
     }
 }
