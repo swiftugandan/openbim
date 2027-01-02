@@ -11,5 +11,7 @@
   {"id": "IBC-1208.2-ceiling", "applies_to": "Space", "check": "min_clear_height", "limit": 2.134},
   {"id": "IBC-1604-column-util", "applies_to": "Column", "check": "utilization_max", "limit": 1.0},
   {"id": "IBC-1604-beam-util", "applies_to": "Beam", "check": "utilization_max", "limit": 1.0},
-  {"id": "IBC-1604-lintel-util", "applies_to": "Opening", "check": "utilization_max", "limit": 1.0}
+  {"id": "IBC-1604-lintel-util", "applies_to": "Opening", "check": "utilization_max", "limit": 1.0},
+  {"id": "IBC-2109-wall-bearing", "applies_to": "Wall", "check": "wall_bearing_max", "limit": 1.0},
+  {"id": "IBC-1806-foundation-bearing", "applies_to": "Foundation", "check": "foundation_bearing_max", "limit": 1.0}
 ]}
