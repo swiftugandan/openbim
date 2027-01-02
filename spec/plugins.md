@@ -1,6 +1,6 @@
-# Plugin boundary and standards packs (v2)
+# Plugin boundary and standards packs (v3)
 
-Frozen v2 contract.
+Frozen v3 contract (clean break to `"schema": 3`; no legacy v1/v2 shims).
 
 ## Rust traits (`crates/bim-plugin`)
 
@@ -18,11 +18,11 @@ pub struct Metric { pub key: String, pub value: f64 }
 pub struct Violation { pub rule: String, pub entity: String, pub message: String, pub measured: f64, pub limit: f64 }
 ```
 
-Built-in metrics: `arch` → `total_area` = Σ `rooms[].area`; `struct` → `max_utilization` = max `members[].utilization` (incl. lintels);
+Built-in metrics: `arch` → `total_area` = Σ `rooms[].area`; `struct` → `max_utilization` = max of `members[].utilization`, `lintels[].utilization`, `walls[].utilization`, and `foundations[].utilization`;
 `mep` → `max_dp` = max |`segments[].dp`|; each is 0 when its list is empty.
 `Registry::engine_names()` returns every registered engine name, sorted.
 
-`EngineContext` gives read-only access to the document and memoized derived data (multi-material solids, lazy wall layers, rooms with `SlabOpening` subtraction, analytical model). Engines are pure projections: they never mutate the document. A `Registry` maps names to engines and rule sets; CLI, MCP, and WASM resolve through it only.
+`EngineContext` gives read-only access to the document and memoized derived data (multi-material solids, lazy priority-trimmed wall layers, rooms with `SlabOpening` subtraction and exact host-wall opening intervals, analytical structural model, solved MEP network). Engines are pure projections: they never mutate the document. A `Registry` maps names to engines and rule sets; CLI, MCP, and WASM resolve through it only.
 
 ## WASM Component Model plugins
 
@@ -73,10 +73,11 @@ Same sandbox rules apply. `bim solve --trade <package> --json` prints `output.js
 ## Declarative packs (`crates/standards/codes/packs/*.json`, or any path)
 
 ```json
-{"pack": "uk-regs", "version": "2026", "rules": [
+{"pack": "uk-regs", "version": "2027", "rules": [
   {"id": "UK-K-headroom", "applies_to": "Stair", "check": "headroom_min", "limit": 2.0},
   {"id": "UK-K-guard", "applies_to": "Railing", "check": "guard_height_min", "limit": 0.9},
-  {"id": "UK-L-wall-u", "applies_to": "Wall", "check": "u_value_max", "limit": 0.26}
+  {"id": "UK-L-wall-u", "applies_to": "Wall", "check": "u_value_max", "limit": 0.26},
+  {"id": "UK-MEP-connected", "applies_to": "Port", "check": "mep_disconnected_port", "limit": 0}
 ]}
 ```
 
@@ -95,18 +96,25 @@ Check vocabulary (closed set):
 | `headroom_min` | `Stair` / `StairFlight`: minimum vertical clearance above pitch line of every tread nosing to any overlying `Slab` (minus `SlabOpening`), `Beam`, or `RoofPlane` | < limit |
 | `guard_height_min` | `Railing`: `height` above attached stair pitch line or floor datum | < limit |
 | `blondel` | `Stair` / `StairFlight`: `2·riser + tread`; `limit` is `[lo, hi]` | outside `[lo, hi]` |
-| `egress_clear_area_min` | `Space` (e.g. `use: "bedroom"`): max clear opening area (`width × height`) of an exterior window bounding the room | < limit |
-| `egress_sill_max` | `Space` (e.g. `use: "bedroom"`): sill height of the qualifying egress window above room floor | > limit |
-| `daylight_ratio_min` | `Space`: total exterior window glazing area bounding the room / net room floor area | < limit |
+| `egress_clear_area_min` | `Space` (e.g. `use: "bedroom"`): max clear opening area (`width × height`) of an exterior window whose host-wall interval overlaps the room's boundary edge | < limit |
+| `egress_sill_max` | `Space` (e.g. `use: "bedroom"`): sill height of the qualifying egress window (matched by exact host-wall interval) above room floor | > limit |
+| `daylight_ratio_min` | `Space`: total exterior window glazing area projected onto the room's shared host-wall boundary edges / net room floor area | < limit |
 | `u_value_max` | `Wall` (external only): `U = 1 / (0.13 + Σ tᵢ/λᵢ + 0.04)` W/m²K using referenced `Material.conductivity` | > limit |
 | `opening_u_value_max` | `Opening`: effective `u_value` prop from `Opening` or `Product` | > limit |
 | `roof_u_value_max` | `Roof` / `RoofPlane`: effective `U` from `Material.conductivity` / thickness | > limit |
 | `slope_max` | `Ramp`: `(top − base elevation) / length` | > limit |
 | `egress_distance_max` | `Space`: longest shortest path inside the room polygon from any vertex to nearest bounding door midpoint | > limit |
 | `utilization_max` | `Column` / `Beam` (and opening lintels): structural envelope `utilization` from `bim-struct` | > limit |
+| `wall_bearing_max` | `Wall` (load-bearing): axial/slenderness utilization ratio from `bim-struct` `walls[]` | > limit |
+| `foundation_bearing_max` | `Foundation`: soil bearing pressure utilization (`bearing_pressure_pa / allowable_pa`) from `bim-struct` `foundations[]` | > limit |
+| `mep_disconnected_port` | `Port` (excluding electrical-only circuit load ports handled by `Circuit`): `1.0` if unconnected to any `Segment` in its `MepSystem`, else `0.0` | > limit |
+| `mep_continuity_max` | `MepSystem`: absolute solved flow continuity residual from `bim-mep` | > limit |
+| `mep_velocity_max` | `Segment`: solved fluid/air speed `|velocity|` (m/s) | > limit |
+| `mep_pressure_min` | `Port` (`kind: "sink"` on hydronic/air systems): solved gauge/operating pressure (Pa) | < limit |
+| `circuit_voltage_drop_max` | `Circuit`: solved `voltage_drop_pct` (%) | > limit |
 
 Shipped packs:
-- **`ibc`:** corridor ≥ 1.118 m, door ≥ 0.813 m, stair width ≥ 0.914 m, riser ≤ 0.1778 m, tread ≥ 0.2794 m, headroom ≥ 2.032 m, guard ≥ 0.914 m, bedroom egress area ≥ 0.53 m² & sill ≤ 1.118 m, ceiling height ≥ 2.134 m, member utilization ≤ 1.0.
-- **`eurocode`:** blondel `[0.60, 0.65]`, external wall U ≤ 0.35 W/m²K, roof U ≤ 0.20 W/m²K, opening U ≤ 1.4 W/m²K, member utilization ≤ 1.0.
-- **`uk-regs` (Parts B/K/L/M):** stair width ≥ 0.85 m, riser ≤ 0.22 m, tread ≥ 0.22 m, headroom ≥ 2.0 m, guard ≥ 0.90 m, bedroom egress area ≥ 0.33 m² & sill ≤ 1.10 m, daylight ratio ≥ 0.05, external wall U ≤ 0.26 W/m²K, roof U ≤ 0.16 W/m²K, opening U ≤ 1.4 W/m²K, accessible door ≥ 0.85 m, corridor ≥ 1.20 m, ramp slope ≤ 1:12.
+- **`ibc`:** corridor ≥ 1.118 m, door ≥ 0.813 m, stair width ≥ 0.914 m, riser ≤ 0.1778 m, tread ≥ 0.2794 m, headroom ≥ 2.032 m, guard ≥ 0.914 m, bedroom egress area ≥ 0.53 m² & sill ≤ 1.118 m, ceiling height ≥ 2.134 m, member utilization ≤ 1.0, wall/foundation bearing ≤ 1.0, disconnected MEP ports = 0, continuity residual ≤ 1e-4, circuit voltage drop ≤ 5.0%.
+- **`eurocode`:** blondel `[0.60, 0.65]`, external wall U ≤ 0.35 W/m²K, roof U ≤ 0.20 W/m²K, opening U ≤ 1.4 W/m²K, member utilization ≤ 1.0, wall/foundation bearing ≤ 1.0, disconnected MEP ports = 0, continuity residual ≤ 1e-4, circuit voltage drop ≤ 4.0%.
+- **`uk-regs` (Parts B/K/L/M/G/P):** stair width ≥ 0.85 m, riser ≤ 0.22 m, tread ≥ 0.22 m, headroom ≥ 2.0 m, guard ≥ 0.90 m, bedroom egress area ≥ 0.33 m² & sill ≤ 1.10 m, daylight ratio ≥ 0.05 (exact per-room wall-segment attribution), external wall U ≤ 0.26 W/m²K, roof U ≤ 0.16 W/m²K, opening U ≤ 1.4 W/m²K, accessible door ≥ 0.85 m, corridor ≥ 1.20 m, ramp slope ≤ 1:12, wall/foundation bearing ≤ 1.0, disconnected MEP ports = 0, continuity residual ≤ 1e-4, circuit voltage drop ≤ 3.0%.
 - **`accessibility`:** door ≥ 0.85 m, corridor ≥ 1.50 m, ramp slope ≤ 1:12, stair width ≥ 1.0 m.
