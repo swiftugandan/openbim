@@ -27,10 +27,22 @@ use crate::CliError;
 
 type Outcome = Result<u8, CliError>;
 
-/// `bim clash <dir> [--clearance <m>] [--phase <p>] [--option <o>] [--link-root <dir>] [--json]`.
+/// `bim clash <dir> [--clearance <m>] [--phase <p>] [--option <o>] [--link-root <dir>] [--detail] [--json]`.
 pub(crate) fn clash_command(args: &[OsString], out: &mut dyn Write) -> Outcome {
-    let form = "clash <dir> [--clearance <m>] [--phase <p>] [--option <o>] [--link-root <dir>] --json";
-    let p = parse(args, &["--clearance", "--phase", "--option", "--link-root"], form)?;
+    let form = "clash <dir> [--clearance <m>] [--phase <p>] [--option <o>] [--link-root <dir>] [--detail] [--json]";
+    let mut detail = false;
+    let mut filtered = Vec::with_capacity(args.len());
+    for arg in args {
+        if arg == "--detail" {
+            if detail {
+                return Err(CliError::Usage(format!("`bim {form}`: `--detail` given twice")));
+            }
+            detail = true;
+        } else {
+            filtered.push(arg.clone());
+        }
+    }
+    let p = parse(&filtered, &["--clearance", "--phase", "--option", "--link-root"], form)?;
     let clearance = match p.value("--clearance") {
         None => DEFAULT_CLEARANCE,
         Some(value) => value.to_str().and_then(|s| s.parse::<f64>().ok()).filter(|x| x.is_finite() && *x >= 0.0).ok_or_else(|| {
@@ -48,10 +60,20 @@ pub(crate) fn clash_command(args: &[OsString], out: &mut dyn Write) -> Outcome {
     let model = model.filter_phase_option(phase_id, option_id);
     let report = clash(&project.doc, &model, clearance);
     if p.json {
-        emit(out, &report_json(&report))?;
+        emit(out, &report_json(&report, detail))?;
     } else {
         for c in &report.hard {
-            emit(out, &format!("hard {} {} {}", c.a, c.b, c.volume))?;
+            if detail {
+                let pa = c.part_a.as_deref().unwrap_or("-");
+                let pb = c.part_b.as_deref().unwrap_or("-");
+                let loc = c
+                    .centroid
+                    .map(|[x, y, z]| format!(" ({x:.3},{y:.3},{z:.3})"))
+                    .unwrap_or_default();
+                emit(out, &format!("hard {} {} {} [{pa} vs {pb}]{loc}", c.a, c.b, c.volume))?;
+            } else {
+                emit(out, &format!("hard {} {} {}", c.a, c.b, c.volume))?;
+            }
         }
         for c in &report.soft {
             emit(out, &format!("soft {} {} {}", c.a, c.b, c.distance))?;
@@ -60,8 +82,8 @@ pub(crate) fn clash_command(args: &[OsString], out: &mut dyn Write) -> Outcome {
     Ok(u8::from(!report.hard.is_empty()))
 }
 
-/// The JSON document of `report`.
-fn report_json(report: &ClashReport) -> String {
+/// The JSON document of `report` (localization keys included only when `detail` is true).
+fn report_json(report: &ClashReport, detail: bool) -> String {
     let mut s = String::from("{\"hard\":[");
     for (i, c) in report.hard.iter().enumerate() {
         if i > 0 {
@@ -73,6 +95,50 @@ fn report_json(report: &ClashReport) -> String {
         json::write_str(&mut s, &c.b);
         s.push_str(",\"volume\":");
         json::write_num(&mut s, c.volume);
+        if detail {
+            s.push_str(",\"part_a\":");
+            match &c.part_a {
+                Some(p) => json::write_str(&mut s, p),
+                None => s.push_str("null"),
+            }
+            s.push_str(",\"part_b\":");
+            match &c.part_b {
+                Some(p) => json::write_str(&mut s, p),
+                None => s.push_str("null"),
+            }
+            s.push_str(",\"centroid\":");
+            match c.centroid {
+                Some([x, y, z]) => {
+                    s.push('[');
+                    json::write_num(&mut s, x);
+                    s.push(',');
+                    json::write_num(&mut s, y);
+                    s.push(',');
+                    json::write_num(&mut s, z);
+                    s.push(']');
+                }
+                None => s.push_str("null"),
+            }
+            s.push_str(",\"overlap_bbox\":");
+            match c.overlap_bbox {
+                Some((lo, hi)) => {
+                    s.push_str("[[");
+                    json::write_num(&mut s, lo[0]);
+                    s.push(',');
+                    json::write_num(&mut s, lo[1]);
+                    s.push(',');
+                    json::write_num(&mut s, lo[2]);
+                    s.push_str("],[");
+                    json::write_num(&mut s, hi[0]);
+                    s.push(',');
+                    json::write_num(&mut s, hi[1]);
+                    s.push(',');
+                    json::write_num(&mut s, hi[2]);
+                    s.push_str("]]");
+                }
+                None => s.push_str("null"),
+            }
+        }
         s.push('}');
     }
     s.push_str("],\"soft\":[");

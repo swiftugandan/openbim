@@ -236,13 +236,23 @@ pub fn clash_warnings(before: &ClashReport, after: &ClashReport) -> Vec<Authorin
         .iter()
         .filter(|c| !old_pairs.contains(&(c.a.as_str(), c.b.as_str())))
         .take(10)
-        .map(|c| AuthoringWarning {
-            entity: c.a.clone(),
-            code: "hint.clash.new_hard".to_string(),
-            message: format!(
-                "New hard clash between `{}` and `{}` (overlap {:.4} m³). Inspect with `clash_matrix` or `bim clash --json` before committing.",
-                c.a, c.b, c.volume
-            ),
+        .map(|c| {
+            let parts = match (&c.part_a, &c.part_b) {
+                (Some(pa), Some(pb)) => format!(" [{pa} vs {pb}]"),
+                _ => String::new(),
+            };
+            let loc = match c.centroid {
+                Some([x, y, z]) => format!(" at ({x:.2}, {y:.2}, {z:.2})"),
+                None => String::new(),
+            };
+            AuthoringWarning {
+                entity: c.a.clone(),
+                code: "hint.clash.new_hard".to_string(),
+                message: format!(
+                    "New hard clash between `{}` and `{}`{parts}{loc} (overlap {:.4} m³). Inspect with `clash_matrix` or `bim clash --detail --json` before committing.",
+                    c.a, c.b, c.volume
+                ),
+            }
         })
         .collect()
 }

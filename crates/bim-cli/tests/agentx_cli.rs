@@ -233,3 +233,39 @@ fn inspect_list_filter_props_query_atom_stdin_and_branch_checkout() {
         .collect();
     assert_eq!(active, vec!["alt"]);
 }
+
+#[test]
+fn clash_detail_is_opt_in_and_preserves_default_keys() {
+    let tmp = TempDir::new("clash-detail");
+    let dir = tmp.0.join("proj");
+    let ds = dir.to_str().unwrap();
+    assert_eq!(run_cli(&["init", ds]).0, 0);
+    let ops = tmp.0.join("ops.json");
+    fs::write(
+        &ops,
+        r#"{"schema":4,"ops":[
+            {"op":"create","id":"L0","kind":"Level","props":{"elevation":0}},
+            {"op":"create","id":"L1","kind":"Level","props":{"elevation":3}},
+            {"op":"create","id":"C1","kind":"Column","props":{"x":0,"y":0,"section_b":0.6,"section_h":0.6,"base":{"ref":"L0"},"top":{"ref":"L1"}}},
+            {"op":"create","id":"C2","kind":"Column","props":{"x":0.2,"y":0,"section_b":0.6,"section_h":0.6,"base":{"ref":"L0"},"top":{"ref":"L1"}}}
+        ]}"#,
+    )
+    .unwrap();
+    let (c, _o, e) = run_cli(&["apply", ds, ops.to_str().unwrap()]);
+    assert_eq!(c, 0, "{e}");
+
+    let (code, out, _err) = run_cli(&["clash", ds, "--json"]);
+    assert_eq!(code, 1);
+    let j: Value = serde_json::from_str(&out).unwrap();
+    let h = &j["hard"][0];
+    assert!(h.get("a").is_some() && h.get("b").is_some() && h.get("volume").is_some());
+    assert!(h.get("part_a").is_none() && h.get("centroid").is_none(), "default clash leaked detail: {h}");
+
+    let (code, out_d, _err) = run_cli(&["clash", ds, "--detail", "--json"]);
+    assert_eq!(code, 1);
+    let jd: Value = serde_json::from_str(&out_d).unwrap();
+    let hd = &jd["hard"][0];
+    assert!(hd.get("part_a").is_some() && hd.get("part_b").is_some());
+    assert!(hd["centroid"].as_array().unwrap().len() == 3);
+    assert!(hd["overlap_bbox"].as_array().unwrap().len() == 2);
+}

@@ -47,6 +47,8 @@ pub enum InterfaceKind {
     FlushContact,
     /// `(Wall, Wall)` — L-join or T-join (including cross junctions).
     WallJoin,
+    /// `(Foundation, Foundation)` — strip foundations whose host walls share a `WallJoin`.
+    FoundationJoin,
     /// `(Wall, Slab)` — priority-trimmed wall–slab interface.
     WallSlabTrim,
     /// `(Column, Slab)` — column whose top or base terminates on/supports a slab.
@@ -1117,6 +1119,32 @@ pub(crate) fn build_host_interface_graph(cx: &Cx) -> HostInterfaceGraph {
         .iter()
         .filter_map(|(_, fid)| db.get::<FoundationFootprint>(fid).as_ref().clone())
         .collect();
+    // 6a. Joined strip Foundations: if two strip foundations host walls sharing a WallJoin,
+    //     their corner/T-junction overlap is intentional rather than a hard clash.
+    let mut strip_by_wall: HashMap<EntityId, Vec<EntityId>> = HashMap::new();
+    for f in &fnds {
+        if let Some(fe) = cx.get(f.id) {
+            if matches!(fe.props.get("kind"), Some(Value::Text(k)) if k == "strip") {
+                strip_by_wall.entry(f.host).or_default().push(f.id);
+            }
+        }
+    }
+    let wall_joins: Vec<(EntityId, EntityId)> = edges
+        .iter()
+        .filter(|e| e.kind == InterfaceKind::WallJoin)
+        .map(|e| (e.a, e.b))
+        .collect();
+    for (wa, wb) in wall_joins {
+        if let (Some(fa_list), Some(fb_list)) = (strip_by_wall.get(&wa), strip_by_wall.get(&wb)) {
+            for &fa in fa_list {
+                for &fb in fb_list {
+                    if fa != fb {
+                        edges.push(HostInterfaceEdge::symmetric(fa, fb, InterfaceKind::FoundationJoin));
+                    }
+                }
+            }
+        }
+    }
     for (_, site_id) in db.get::<KindList>(&"Site".to_string()).iter() {
         let site_arc = db.get::<SiteTerrainSurface>(site_id);
         let Some(site) = site_arc.as_ref() else { continue };

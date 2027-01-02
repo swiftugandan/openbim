@@ -477,3 +477,26 @@ fn cli_dry_run_and_mcp_propose_emit_identical_warnings_without_mutating() {
     assert_eq!(before_oplog, after_oplog);
 }
 
+#[test]
+fn clash_matrix_detail_is_opt_in() {
+    let oplog = concat!(
+        "create L0 Level\nset L0 elevation num 0\n",
+        "create L1 Level\nset L1 elevation num 3\n",
+        "create C1 Column\nset C1 x num 0\nset C1 y num 0\nset C1 section_b num 0.6\nset C1 section_h num 0.6\nset C1 base ref L0\nset C1 top ref L1\n",
+        "create C2 Column\nset C2 x num 0.2\nset C2 y num 0\nset C2 section_b num 0.6\nset C2 section_h num 0.6\nset C2 base ref L0\nset C2 top ref L1\n",
+    );
+    let proj = TempProject::new(oplog);
+    let mut server = Server::new(proj.0.clone());
+
+    let default_res = call_tool(&mut server, "clash_matrix", json!({}));
+    let h = &default_res["structuredContent"]["hard"][0];
+    assert!(h.get("a").is_some() && h.get("b").is_some() && h.get("volume").is_some());
+    assert!(h.get("part_a").is_none() && h.get("centroid").is_none(), "{h}");
+
+    let detail_res = call_tool(&mut server, "clash_matrix", json!({ "detail": true }));
+    let hd = &detail_res["structuredContent"]["hard"][0];
+    assert!(hd.get("part_a").is_some() && hd.get("part_b").is_some(), "{hd}");
+    assert_eq!(hd["centroid"].as_array().unwrap().len(), 3);
+    assert_eq!(hd["overlap_bbox"].as_array().unwrap().len(), 2);
+}
+
