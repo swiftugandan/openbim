@@ -926,7 +926,7 @@ fn a_malformed_or_inconsistent_package_makes_every_command_exit_2_naming_its_fil
         ("malformed JSON", "fire", Some("{\"package\": \"fire\", \"kinds\": {".to_string())),
         ("a directory that is not the package name", "fire2", Some(FIRE.to_string())),
         ("a built-in trade", "mep", Some(mep)),
-        ("a wrong abi", "fire", Some(FIRE.replace("trade@0.1.0", "trade@0.2.0"))),
+        ("a wrong abi", "fire", Some(FIRE.replace("trade@1.0.0", "trade@0.2.0"))),
         ("an unknown prop type", "fire", Some(FIRE.replace(r#""coverage_radius": "num""#, r#""coverage_radius": "float""#))),
         ("an unknown geometry template", "fire", Some(FIRE.replace(r#""box""#, r#""sphere""#))),
         ("a geometry entry that names no prop", "fire", Some(FIRE.replace(r#"["x", "y", "z"]"#, r#"["x", "y", "w"]"#))),

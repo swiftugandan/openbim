@@ -954,7 +954,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
 
 ## M28 Plugin ABI `1.0.0`, typed authoring SDK and 18-tool MCP
 
-- [ ] T28.1: WASM Plugin ABI `1.0.0` (`geometry-provider`, `generator`), Ed25519 signing, semver ABI & typed SDK
+- [x] T28.1: WASM Plugin ABI `1.0.0` (`geometry-provider`, `generator`), Ed25519 signing, semver ABI & typed SDK
   - Files: Cargo.toml, crates/bim-plugin/, crates/bim-sdk/, crates/bim-model/src/extension.rs, crates/bim-draw/src/lib.rs, crates/bim-cli/src/commands.rs, judges/T28.1.sh
   - Opens: T22.3, T24.2, T25.3
   - Verification: bash judges/T28.1.sh

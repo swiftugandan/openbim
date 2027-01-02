@@ -74,7 +74,7 @@ world trade-engine {
 world geometry-provider {
   use types.{entity, mesh-data};
   export build-mesh: func(entity: entity) -> result<mesh-data, string>;
-  export draw-2d: func(entity: entity, view-kind: string) -> result<string, string>; // typed bim-draw vector IR JSON
+  export draw2d: func(entity: entity, view-kind: string) -> result<string, string>; // typed bim-draw vector IR JSON (WIT identifiers disallow segments starting with digits)
 }
 
 world generator {
