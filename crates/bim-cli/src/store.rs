@@ -40,7 +40,10 @@ use crate::CliError;
 /// internal one, because the store lives in a user's directory and fails like any file there.
 pub(crate) fn store_error(dir: &Path, error: StoreError) -> CliError {
     match error {
-        StoreError::UnknownRevision(_) => CliError::Input(error.to_string()),
+        StoreError::UnknownRevision(_)
+        | StoreError::UnknownBranch(_)
+        | StoreError::BranchExists(_)
+        | StoreError::InvalidBranch(_) => CliError::Input(error.to_string()),
         other => CliError::Input(format!("{}: {other}", dir.join(STORE_FILE).display())),
     }
 }
@@ -328,6 +331,11 @@ impl Project {
         let txn = self.begin(&mut store)?;
         let snapshot = self.doc.entities().map(|entity| (shown_name(entity), entity));
         txn.record_revision(&rev, message, snapshot).map_err(fail)?;
+        let active = txn.active_branch().map_err(fail)?;
+        if txn.branch(&active).map_err(fail)?.is_some() {
+            txn.update_branch_state(&active, &rev, self.ops.len() as u64, self.journal.as_bytes())
+                .map_err(fail)?;
+        }
         txn.commit().map_err(fail)?;
         Ok(rev)
     }

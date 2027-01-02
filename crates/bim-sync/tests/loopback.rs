@@ -927,3 +927,131 @@ fn compaction_checkpoint_reset_blocks_tombstone_resurrection_and_keeps_post_hori
     assert!(server_doc.get(bim_doc::EntityId::parse("W2")).is_none(), "compacted tombstone must NOT be resurrected");
     assert!(server_doc.get(bim_doc::EntityId::parse("W3")).is_some(), "strictly-post-VV_c local op must survive");
 }
+
+#[test]
+fn branch_partitioning_and_live_broadcast_isolation() {
+    use std::collections::BTreeMap;
+    use bim_sync::BranchInfo;
+
+    struct BranchMemBackend {
+        branches: Arc<Mutex<BTreeMap<String, OpLog>>>,
+    }
+    impl Backend for BranchMemBackend {
+        fn snapshot(&mut self) -> Result<OpLog, String> {
+            self.snapshot_branch("main")
+        }
+        fn merge(&mut self, ops: Vec<StampedOp>) -> Result<OpLog, String> {
+            self.merge_branch("main", ops)
+        }
+        fn snapshot_branch(&mut self, branch: &str) -> Result<OpLog, String> {
+            Ok(self.branches.lock().unwrap().get(branch).cloned().unwrap_or_default())
+        }
+        fn merge_branch(&mut self, branch: &str, ops: Vec<StampedOp>) -> Result<OpLog, String> {
+            let mut map = self.branches.lock().unwrap();
+            let log = map.entry(branch.to_string()).or_default();
+            log.insert_all(ops).map_err(|e| e.to_string())?;
+            Ok(log.clone())
+        }
+        fn branches(&mut self) -> Result<Vec<BranchInfo>, String> {
+            let map = self.branches.lock().unwrap();
+            Ok(map
+                .iter()
+                .map(|(name, log)| BranchInfo {
+                    name: name.clone(),
+                    head_rev: format!("{:016x}", log.materialize().doc.content_hash()),
+                    op_count: log.len() as u64,
+                })
+                .collect())
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let branches = Arc::new(Mutex::new(BTreeMap::from([("main".to_string(), OpLog::new())])));
+    let backend = BranchMemBackend { branches: Arc::clone(&branches) };
+    let limits = Limits { message: Duration::from_secs(5), close: Duration::from_secs(1) };
+    thread::spawn(move || {
+        let _ = bim_sync::server::serve_with(listener, backend, limits);
+    });
+    let url = format!("ws://127.0.0.1:{port}");
+
+    // Seed "main" with L1.
+    let mut main_log = OpLog::new();
+    main_log.insert(stamped(1, 1, create("L1"))).unwrap();
+    branches.lock().unwrap().insert("main".to_string(), main_log.clone());
+
+    let open_live = |peer: u32, branch: &str, summary: bim_sync::Summary| {
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_millis(400))).unwrap();
+        let (mut ws, _) = tungstenite::client::client(&url, stream).unwrap();
+        send(
+            &mut ws,
+            &Message::Hello {
+                peer,
+                token: None,
+                branch: branch.into(),
+                mode: SessionMode::Live,
+                summary,
+                horizon: Default::default(),
+            },
+        );
+        assert!(matches!(recv(&mut ws), Some(Message::Delta { .. })));
+        send(&mut ws, &Message::Push { ops: vec![] });
+        assert!(matches!(recv(&mut ws), Some(Message::Ack { .. })));
+        assert!(matches!(recv(&mut ws), Some(Message::CatalogManifest { .. })));
+        assert!(matches!(recv(&mut ws), Some(Message::PresenceUpdate { .. })));
+        ws
+    };
+
+    // Open live watcher on "main" and live watcher on "arch".
+    let mut main_ws = open_live(10, "main", main_log.summary());
+    let mut arch_ws = open_live(20, "arch", Default::default());
+
+    // Push wall W_arch on branch "arch".
+    let mut peer_a = main_log.clone();
+    peer_a.insert(stamped(2, 2, create("W_arch"))).unwrap();
+    bim_sync::client::exchange_with_config(
+        &url,
+        2,
+        &peer_a,
+        &bim_sync::ClientConfig { limits, branch: "arch".into(), ..Default::default() },
+    )
+    .unwrap();
+
+    // "arch" watcher receives OpsBroadcast for W_arch.
+    let arch_msg = recv(&mut arch_ws);
+    assert!(
+        matches!(arch_msg, Some(Message::OpsBroadcast { ref ops }) if ops.iter().any(|o| matches!(&o.op, SyncOp::Create { name, .. } if name == "W_arch"))),
+        "arch watcher expected W_arch broadcast, got {arch_msg:?}"
+    );
+
+    // Server "main" must NOT contain W_arch!
+    let main_doc = branches.lock().unwrap().get("main").unwrap().materialize().doc;
+    assert!(main_doc.get(bim_doc::EntityId::parse("W_arch")).is_none(), "arch leaked into main");
+
+    // BranchList on live session returns both "arch" and "main" sorted alphabetically
+    // (proving main_ws received no stale OpsBroadcast ahead of BranchRefs!).
+    send(&mut main_ws, &Message::BranchList);
+    match recv(&mut main_ws) {
+        Some(Message::BranchRefs { branches }) => {
+            let names: Vec<_> = branches.into_iter().map(|b| b.name).collect();
+            assert_eq!(names, ["arch", "main"]);
+        }
+        other => panic!("expected BranchRefs, got {other:?}"),
+    }
+
+    // Peer B syncing "--branch arch" converges to exact same content_hash as Peer A.
+    let mut peer_b = main_log.clone();
+    let outcome = bim_sync::client::exchange_with_config(
+        &url,
+        3,
+        &peer_b,
+        &bim_sync::ClientConfig { limits, branch: "arch".into(), ..Default::default() },
+    )
+    .unwrap();
+    peer_b.insert_new(outcome.ops).unwrap();
+    assert_eq!(
+        peer_b.materialize().doc.content_hash(),
+        peer_a.materialize().doc.content_hash()
+    );
+}

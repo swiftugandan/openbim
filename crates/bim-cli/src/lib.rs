@@ -52,6 +52,7 @@
 
 mod bcf;
 mod bench;
+mod branch;
 mod catalog;
 mod clash;
 mod commands;
@@ -83,6 +84,9 @@ pub const USAGE: &str = "usage:
   bim validate <dir> [--standard <pack>] [--json]
   bim commit <dir> -m <msg>
   bim log <dir> --json
+  bim branch <dir> [name] [--json]
+  bim checkout <dir> <branch>
+  bim merge <dir> <branch> [--review] [--clearance <m>] [--json]
   bim diff <dirA> <dirB>
   bim diff <dir> <revA> <revB> --json
   bim plugin list <dir> --json
@@ -184,6 +188,9 @@ fn dispatch(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> Resu
         Some("validate") => engines::validate(operands, out),
         Some("commit") => commands::commit(operands, out),
         Some("log") => commands::log(operands, out),
+        Some("branch") => branch::branch(operands, out),
+        Some("checkout") => branch::checkout(operands, out),
+        Some("merge") => branch::merge(operands, out),
         Some("diff") => commands::diff(operands, out),
         Some("plugin") => commands::plugin(operands, out),
         Some("undo") => commands::undo(operands, out),

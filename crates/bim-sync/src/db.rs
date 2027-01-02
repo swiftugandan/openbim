@@ -41,11 +41,39 @@ CREATE TABLE IF NOT EXISTS sync_checkpoints(
 );
 ";
 
+const BRANCH_SYNC_TABLES: &str = "
+CREATE TABLE IF NOT EXISTS sync_branch_ops(
+    branch TEXT NOT NULL,
+    peer INTEGER NOT NULL,
+    counter INTEGER NOT NULL,
+    op BLOB NOT NULL,
+    PRIMARY KEY(branch, peer, counter)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sync_branch_meta(
+    branch TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY(branch, key)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sync_branch_checkpoints(
+    branch TEXT PRIMARY KEY,
+    data BLOB NOT NULL
+) WITHOUT ROWID;
+";
+
 const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS sync_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS sync_ops(
     peer INTEGER NOT NULL, counter INTEGER NOT NULL, op BLOB NOT NULL, PRIMARY KEY(peer, counter)) WITHOUT ROWID;
 ";
+
+fn table_exists(conn: &Connection, name: &str) -> Result<bool, SyncError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [name],
+        |row| row.get(0),
+    )?)
+}
 
 /// An open `bim.sqlite`, seen through the sync tables.
 pub struct SyncDb {
@@ -110,12 +138,80 @@ impl SyncDb {
         Ok(peer)
     }
 
+    /// Returns the CRDT peer id used for local edits authored on `branch`.
+    /// `"main"` uses the project's primary peer id; other branches get an independent peer id so
+    /// edits made on divergent branches on one machine never collide on Lamport stamps.
+    pub fn branch_peer(&self, branch: &str) -> Result<Option<u32>, SyncError> {
+        if branch == "main" {
+            return self.peer();
+        }
+        match self.branch_meta(branch, PEER_KEY)? {
+            None => Ok(None),
+            Some(text) => text
+                .parse::<u32>()
+                .map(Some)
+                .map_err(|_| SyncError::Corrupt(format!("the stored peer id `{text}` for branch `{branch}` is not a 32-bit number"))),
+        }
+    }
+
+    /// Returns (creating if absent) the CRDT peer id for `branch`.
+    pub fn ensure_branch_peer(&mut self, branch: &str) -> Result<u32, SyncError> {
+        if branch == "main" {
+            return self.ensure_peer();
+        }
+        if let Some(peer) = self.branch_peer(branch)? {
+            return Ok(peer);
+        }
+        let txn = self.transaction()?;
+        let peer = txn.set_branch_peer(branch, crate::random_peer())?;
+        txn.commit()?;
+        Ok(peer)
+    }
+
     /// One meta value.
     pub fn meta(&self, key: &str) -> Result<Option<String>, SyncError> {
         if !self.tables {
             return Ok(None);
         }
         Ok(self.conn.query_row("SELECT value FROM sync_meta WHERE key = ?1", [key], |row| row.get(0)).optional()?)
+    }
+
+    /// One branch-scoped meta value.
+    pub fn branch_meta(&self, branch: &str, key: &str) -> Result<Option<String>, SyncError> {
+        if !self.tables || !table_exists(&self.conn, "sync_branch_meta")? {
+            return Ok(None);
+        }
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT value FROM sync_branch_meta WHERE branch = ?1 AND key = ?2",
+                params![branch, key],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Lists branch names present in `sync_branch_ops` or `sync_branch_meta`, sorted alphabetically.
+    pub fn branch_names(&self) -> Result<Vec<String>, SyncError> {
+        if !self.tables {
+            return Ok(Vec::new());
+        }
+        let mut names = std::collections::BTreeSet::new();
+        if table_exists(&self.conn, "sync_branch_ops")? {
+            let mut stmt = self.conn.prepare("SELECT DISTINCT branch FROM sync_branch_ops")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for r in rows {
+                names.insert(r?);
+            }
+        }
+        if table_exists(&self.conn, "sync_branch_meta")? {
+            let mut stmt = self.conn.prepare("SELECT DISTINCT branch FROM sync_branch_meta")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for r in rows {
+                names.insert(r?);
+            }
+        }
+        Ok(names.into_iter().collect())
     }
 
     /// Every stored edit, with `horizon` populated from the stored checkpoint if present.
@@ -141,17 +237,39 @@ impl SyncDb {
         Ok(log)
     }
 
+    /// Loads the partitioned `OpLog` stored for `branch`, with its checkpoint horizon if present.
+    pub fn load_branch_log(&self, branch: &str) -> Result<OpLog, SyncError> {
+        let mut log = OpLog::new();
+        if !self.tables || !table_exists(&self.conn, "sync_branch_ops")? {
+            if let Some(ckpt) = self.load_branch_checkpoint(branch)? {
+                log.set_horizon(ckpt.vv);
+            }
+            return Ok(log);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT peer, counter, op FROM sync_branch_ops WHERE branch = ?1 ORDER BY peer, counter",
+        )?;
+        let mut rows = stmt.query([branch])?;
+        while let Some(row) = rows.next()? {
+            let (peer, counter, bytes): (i64, i64, Vec<u8>) = (row.get(0)?, row.get(1)?, row.get(2)?);
+            let corrupt = |what: String| {
+                SyncError::Corrupt(format!("stored branch `{branch}` edit (counter {counter}, peer {peer}): {what}"))
+            };
+            let peer = u32::try_from(peer).map_err(|_| corrupt("the peer id is out of range".to_string()))?;
+            let counter = u64::try_from(counter).map_err(|_| corrupt("the counter is out of range".to_string()))?;
+            let op = op_from_bytes(&bytes).map_err(corrupt)?;
+            log.insert(StampedOp { stamp: Stamp { counter, peer }, op })
+                .map_err(|e| SyncError::Corrupt(format!("stored branch `{branch}` edit (counter {counter}, peer {peer}): {e}")))?;
+        }
+        if let Some(ckpt) = self.load_branch_checkpoint(branch)? {
+            log.set_horizon(ckpt.vv);
+        }
+        Ok(log)
+    }
+
     /// Loads and verifies the persisted signed checkpoint, if any.
     pub fn load_checkpoint(&self) -> Result<Option<Checkpoint>, SyncError> {
-        if !self.tables {
-            return Ok(None);
-        }
-        let exists: bool = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_checkpoints')",
-            [],
-            |row| row.get(0),
-        )?;
-        if !exists {
+        if !self.tables || !table_exists(&self.conn, "sync_checkpoints")? {
             return Ok(None);
         }
         let data: Option<Vec<u8>> = self
@@ -161,6 +279,23 @@ impl SyncDb {
         let Some(bytes) = data else { return Ok(None) };
         let ckpt = Checkpoint::decode(&bytes).map_err(|e| SyncError::Corrupt(format!("stored checkpoint: {e}")))?;
         ckpt.verify().map_err(|e| SyncError::Corrupt(format!("stored checkpoint failed verification: {e}")))?;
+        Ok(Some(ckpt))
+    }
+
+    /// Loads and verifies the persisted signed checkpoint for `branch`, if any.
+    pub fn load_branch_checkpoint(&self, branch: &str) -> Result<Option<Checkpoint>, SyncError> {
+        if !self.tables || !table_exists(&self.conn, "sync_branch_checkpoints")? {
+            return Ok(None);
+        }
+        let data: Option<Vec<u8>> = self
+            .conn
+            .query_row("SELECT data FROM sync_branch_checkpoints WHERE branch = ?1", [branch], |row| row.get(0))
+            .optional()?;
+        let Some(bytes) = data else { return Ok(None) };
+        let ckpt = Checkpoint::decode(&bytes)
+            .map_err(|e| SyncError::Corrupt(format!("stored branch `{branch}` checkpoint: {e}")))?;
+        ckpt.verify()
+            .map_err(|e| SyncError::Corrupt(format!("stored branch `{branch}` checkpoint failed verification: {e}")))?;
         Ok(Some(ckpt))
     }
 
@@ -219,12 +354,127 @@ impl SyncTxn<'_> {
         Ok(())
     }
 
+    /// Replaces all rows in `sync_ops` with `ops` (used when switching active branches).
+    pub fn replace_ops(&self, ops: &[StampedOp]) -> Result<(), SyncError> {
+        self.tx.execute("DELETE FROM sync_ops", [])?;
+        self.insert_ops(ops)
+    }
+
+    /// Ensures the lazy per-branch sync tables exist inside this transaction.
+    pub fn ensure_branch_tables(&self) -> Result<(), SyncError> {
+        self.tx.execute_batch(BRANCH_SYNC_TABLES)?;
+        Ok(())
+    }
+
+    /// Inserts edits into `sync_branch_ops` for `branch`, enforcing conflict checks per branch.
+    pub fn insert_branch_ops(&self, branch: &str, ops: &[StampedOp]) -> Result<(), SyncError> {
+        self.ensure_branch_tables()?;
+        let mut insert = self.tx.prepare_cached(
+            "INSERT INTO sync_branch_ops(branch, peer, counter, op) VALUES(?1, ?2, ?3, ?4) \
+             ON CONFLICT(branch, peer, counter) DO NOTHING",
+        )?;
+        let mut stored = self.tx.prepare_cached(
+            "SELECT op FROM sync_branch_ops WHERE branch = ?1 AND peer = ?2 AND counter = ?3",
+        )?;
+        for op in ops {
+            op.check().map_err(|why| SyncError::Protocol(format!("invalid edit: {why}")))?;
+            let (peer, counter) = (i64::from(op.stamp.peer), op.stamp.counter.min(MAX_COUNTER) as i64);
+            let bytes = op_bytes(&op.op);
+            if insert.execute(params![branch, peer, counter, bytes])? == 0 {
+                let held: Vec<u8> = stored.query_row(params![branch, peer, counter], |row| row.get(0))?;
+                if held != bytes {
+                    return Err(SyncError::Conflict(op.stamp));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Replaces all rows in `sync_branch_ops` for `branch` with `ops`.
+    pub fn replace_branch_ops(&self, branch: &str, ops: &[StampedOp]) -> Result<(), SyncError> {
+        self.ensure_branch_tables()?;
+        self.tx.execute("DELETE FROM sync_branch_ops WHERE branch = ?1", [branch])?;
+        self.insert_branch_ops(branch, ops)
+    }
+
+    /// Replaces all ops and optional checkpoint for `branch` atomically.
+    pub fn replace_branch_ops_and_checkpoint(
+        &self,
+        branch: &str,
+        ops: &[StampedOp],
+        checkpoint: Option<&Checkpoint>,
+    ) -> Result<(), SyncError> {
+        self.replace_branch_ops(branch, ops)?;
+        match checkpoint {
+            Some(ckpt) => {
+                ckpt.verify().map_err(|e| SyncError::Corrupt(format!("refusing to persist invalid checkpoint: {e}")))?;
+                let data = ckpt.encode();
+                self.tx.execute(
+                    "INSERT INTO sync_branch_checkpoints(branch, data) VALUES(?1, ?2) \
+                     ON CONFLICT(branch) DO UPDATE SET data = excluded.data",
+                    params![branch, data],
+                )?;
+            }
+            None => {
+                self.tx.execute("DELETE FROM sync_branch_checkpoints WHERE branch = ?1", [branch])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Sets or clears the active checkpoint row (`sync_checkpoints`) during branch checkout.
+    pub fn set_checkpoint(&self, checkpoint: Option<&Checkpoint>) -> Result<(), SyncError> {
+        match checkpoint {
+            Some(ckpt) => {
+                ckpt.verify().map_err(|e| SyncError::Corrupt(format!("refusing to persist invalid checkpoint: {e}")))?;
+                self.tx.execute_batch(CHECKPOINT_TABLE)?;
+                let data = ckpt.encode();
+                self.tx.execute(
+                    "INSERT INTO sync_checkpoints(id, data) VALUES(1, ?1) \
+                     ON CONFLICT(id) DO UPDATE SET data = excluded.data",
+                    params![data],
+                )?;
+            }
+            None => {
+                if table_exists(&self.tx, "sync_checkpoints")? {
+                    self.tx.execute("DELETE FROM sync_checkpoints WHERE id = 1", [])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Sets a meta value.
     pub fn set_meta(&self, key: &str, value: &str) -> Result<(), SyncError> {
         self.tx.execute(
             "INSERT INTO sync_meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![key, value],
         )?;
+        Ok(())
+    }
+
+    /// Deletes a meta value.
+    pub fn delete_meta(&self, key: &str) -> Result<(), SyncError> {
+        self.tx.execute("DELETE FROM sync_meta WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
+    /// Sets a branch-scoped meta value.
+    pub fn set_branch_meta(&self, branch: &str, key: &str, value: &str) -> Result<(), SyncError> {
+        self.ensure_branch_tables()?;
+        self.tx.execute(
+            "INSERT INTO sync_branch_meta(branch, key, value) VALUES(?1, ?2, ?3) \
+             ON CONFLICT(branch, key) DO UPDATE SET value = excluded.value",
+            params![branch, key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes a branch-scoped meta value.
+    pub fn delete_branch_meta(&self, branch: &str, key: &str) -> Result<(), SyncError> {
+        if table_exists(&self.tx, "sync_branch_meta")? {
+            self.tx.execute("DELETE FROM sync_branch_meta WHERE branch = ?1 AND key = ?2", params![branch, key])?;
+        }
         Ok(())
     }
 
@@ -236,6 +486,26 @@ impl SyncTxn<'_> {
         )?;
         let text: String = self.tx.query_row("SELECT value FROM sync_meta WHERE key = ?1", [PEER_KEY], |row| row.get(0))?;
         text.parse::<u32>().map_err(|_| SyncError::Corrupt(format!("the stored peer id `{text}` is not a 32-bit number")))
+    }
+
+    /// Stores `peer` as the peer id for `branch` unless one is stored already; returns the stored id.
+    pub fn set_branch_peer(&self, branch: &str, peer: u32) -> Result<u32, SyncError> {
+        if branch == "main" {
+            return self.set_peer(peer);
+        }
+        self.ensure_branch_tables()?;
+        self.tx.execute(
+            "INSERT OR IGNORE INTO sync_branch_meta(branch, key, value) VALUES(?1, ?2, ?3)",
+            params![branch, PEER_KEY, peer.to_string()],
+        )?;
+        let text: String = self.tx.query_row(
+            "SELECT value FROM sync_branch_meta WHERE branch = ?1 AND key = ?2",
+            params![branch, PEER_KEY],
+            |row| row.get(0),
+        )?;
+        text.parse::<u32>().map_err(|_| {
+            SyncError::Corrupt(format!("the stored peer id `{text}` for branch `{branch}` is not a 32-bit number"))
+        })
     }
 
     /// Replaces all rows in `sync_ops` with `ops` and persists `checkpoint` atomically (used by

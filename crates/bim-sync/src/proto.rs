@@ -44,6 +44,8 @@ const TAG_CATALOG_MANIFEST: u8 = 8;
 const TAG_CATALOG_BLOB: u8 = 9;
 const TAG_AUTH_ERROR: u8 = 10;
 const TAG_CHECKPOINT_RESET: u8 = 11;
+const TAG_BRANCH_LIST: u8 = 12;
+const TAG_BRANCH_REFS: u8 = 13;
 
 const MODE_ONE_SHOT: u8 = 0;
 const MODE_LIVE: u8 = 1;
@@ -52,6 +54,8 @@ const MODE_LIVE: u8 = 1;
 const MIN_PRESENCE_BYTES: usize = 4 + 4 + 1;
 /// Fewest bytes an encoded [`CatalogEntry`] takes: empty name(4) + hash(8) + size(8).
 const MIN_CATALOG_ENTRY_BYTES: usize = 4 + 8 + 8;
+/// Fewest bytes an encoded [`BranchInfo`] takes: empty name(4) + empty head_rev(4) + op_count(8).
+const MIN_BRANCH_INFO_BYTES: usize = 4 + 4 + 8;
 
 /// Whether a connection is a one-shot CLI sync or a persistent Studio live session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +87,17 @@ pub struct CatalogEntry {
     pub hash: u64,
     /// Byte length of the raw catalogue JSON.
     pub size: u64,
+}
+
+/// Replicated branch ref metadata exchanged over `BIMS`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchInfo {
+    /// Branch name (e.g. `"main"`, `"arch"`).
+    pub name: String,
+    /// Content hash (16 lowercase hex digits) of the branch's head document.
+    pub head_rev: String,
+    /// Number of stamped CRDT ops in the branch's `OpLog`.
+    pub op_count: u64,
 }
 
 /// One protocol message.
@@ -162,6 +177,13 @@ pub enum Message {
         /// Strictly-post-`VV_c` ops already present on the server.
         ops: Vec<StampedOp>,
     },
+    /// Client to server: request the server's known branch refs.
+    BranchList,
+    /// Server to client: branch refs sorted alphabetically by name.
+    BranchRefs {
+        /// Known branches on the server.
+        branches: Vec<BranchInfo>,
+    },
 }
 
 /// The frame for `message`.
@@ -236,6 +258,18 @@ pub fn encode(message: &Message) -> Vec<u8> {
             snapshot.put_body(&mut out);
             put_ops(&mut out, ops);
         }
+        Message::BranchList => {
+            out.push(TAG_BRANCH_LIST);
+        }
+        Message::BranchRefs { branches } => {
+            out.push(TAG_BRANCH_REFS);
+            put_len(&mut out, branches.len());
+            for b in branches {
+                put_str(&mut out, &b.name);
+                put_str(&mut out, &b.head_rev);
+                put_u64(&mut out, b.op_count);
+            }
+        }
     }
     out
 }
@@ -292,6 +326,15 @@ pub fn decode(frame: &[u8]) -> Result<Message, String> {
             let snapshot = Checkpoint::read_body(&mut r)?;
             let ops = r.ops()?;
             Message::CheckpointReset { snapshot, ops }
+        }
+        TAG_BRANCH_LIST => Message::BranchList,
+        TAG_BRANCH_REFS => {
+            let n = r.count(MIN_BRANCH_INFO_BYTES)?;
+            let mut branches = Vec::with_capacity(n);
+            for _ in 0..n {
+                branches.push(BranchInfo { name: r.str()?, head_rev: r.str()?, op_count: r.u64()? });
+            }
+            Message::BranchRefs { branches }
         }
         other => return Err(format!("unknown message tag {other}")),
     };
@@ -518,6 +561,14 @@ mod tests {
             Message::CheckpointReset {
                 snapshot: ckpt,
                 ops: vec![stamped(6, 1, SyncOp::Delete { name: "W1".into() })],
+            },
+            Message::BranchList,
+            Message::BranchRefs { branches: vec![] },
+            Message::BranchRefs {
+                branches: vec![
+                    BranchInfo { name: "arch".into(), head_rev: "0123456789abcdef".into(), op_count: 12 },
+                    BranchInfo { name: "main".into(), head_rev: "fedcba9876543210".into(), op_count: 4 },
+                ],
             },
         ]
     }

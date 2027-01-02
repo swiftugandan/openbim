@@ -44,11 +44,11 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 
 use bim_doc::{Document, Entity, EntityId, Value};
-use bim_store::{bytes_hash, store_path, Store, STORE_FILE};
+use bim_store::{bytes_hash, store_path, validate_branch_name, Store, DEFAULT_BRANCH, STORE_FILE};
 use bim_sync::server::Backend;
 use bim_sync::{
-    same_state, same_value, Checkpoint, ClientConfig, Materialized, OpLog, ServerConfig, StampedOp, SyncDb,
-    SyncError, SyncOp, SyncValue,
+    same_state, same_value, BranchInfo, Checkpoint, ClientConfig, Materialized, OpLog, ServerConfig,
+    StampedOp, SyncDb, SyncError, SyncOp, SyncValue,
 };
 
 use crate::json;
@@ -58,35 +58,43 @@ use crate::store::store_error;
 use crate::CliError;
 
 /// Meta key: the journal as the last sync left it.
-const CUR: &str = "journal_cur";
+pub(crate) const CUR: &str = "journal_cur";
 /// Meta key: the journal as it was before the last sync wrote it.
-const PREV: &str = "journal_prev";
+pub(crate) const PREV: &str = "journal_prev";
 
 /// A journal as remembered between syncs: its length and the hash of its bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Mark {
+pub(crate) struct Mark {
     len: u64,
     hash: u64,
 }
 
 impl Mark {
-    fn of(bytes: &[u8]) -> Mark {
+    pub(crate) fn of(bytes: &[u8]) -> Mark {
         Mark { len: bytes.len() as u64, hash: bytes_hash(bytes) }
     }
 
-    fn encode(self) -> String {
+    pub(crate) fn encode(self) -> String {
         format!("{}:{:016x}", self.len, self.hash)
     }
 
-    fn decode(text: &str) -> Option<Mark> {
+    pub(crate) fn decode(text: &str) -> Option<Mark> {
         let (len, hash) = text.split_once(':')?;
         Some(Mark { len: len.parse().ok()?, hash: u64::from_str_radix(hash, 16).ok().filter(|_| hash.len() == 16)? })
     }
 }
 
+/// Returns the active branch name stored in `<dir>/bim.sqlite`, defaulting to `"main"`.
+pub(crate) fn active_branch_name(dir: &Path) -> Result<String, CliError> {
+    match Store::open_existing(dir).map_err(|e| store_error(dir, e))? {
+        None => Ok(DEFAULT_BRANCH.to_string()),
+        Some(store) => store.active_branch().map_err(|e| store_error(dir, e)),
+    }
+}
+
 /// A sync failure as a command error: always an input error (exit 2), because the network and the
 /// store fail like any file or peer the user pointed `bim` at.
-fn sync_error(dir: &Path, error: SyncError) -> CliError {
+pub(crate) fn sync_error(dir: &Path, error: SyncError) -> CliError {
     match error {
         SyncError::Sqlite(_) | SyncError::Corrupt(_) => CliError::Input(format!("{}: {error}", dir.join(STORE_FILE).display())),
         other => CliError::Input(format!("sync failed: {other}")),
@@ -234,7 +242,7 @@ fn update_ops(before: &Entity, after: &Entity, name: &dyn Fn(EntityId) -> String
 
 /// How an id is written: the smallest name any edit gave it, else the name the journal gave it,
 /// else its ULID text (which parses back to it).
-fn name_of<'a>(merged: &'a Materialized, project: &'a Project) -> impl Fn(EntityId) -> String + 'a {
+pub(crate) fn name_of<'a>(merged: &'a Materialized, project: &'a Project) -> impl Fn(EntityId) -> String + 'a {
     move |id| {
         merged
             .names
@@ -275,12 +283,13 @@ fn marked_ops(project: &Project, mark: Mark) -> Option<usize> {
 /// A project opened for syncing: what the journal and the sync log hold, and the journal's new
 /// lines stamped. Nothing has been written.
 pub(crate) struct Local {
-    project: Project,
-    peer: u32,
-    /// The project has no peer id yet: `peer` is a fresh one, stored by `persist`.
+    pub(crate) project: Project,
+    pub(crate) active_branch: String,
+    pub(crate) peer: u32,
+    /// The project (or active branch) has no peer id yet: `peer` is a fresh one, stored by `persist`.
     peer_is_new: bool,
     /// The persisted edits plus `local`.
-    log: OpLog,
+    pub(crate) log: OpLog,
     /// The journal's tail since the last sync, stamped.
     local: Vec<StampedOp>,
     /// The journal as the last sync left it.
@@ -291,6 +300,7 @@ impl Local {
     /// Reads `dir`. Writes nothing, creates nothing, not even a missing `bim.sqlite`.
     pub(crate) fn load(dir: &Path) -> Result<Local, CliError> {
         let project = Project::open(dir)?;
+        let active_branch = active_branch_name(dir)?;
         let fail = |e: SyncError| sync_error(dir, e);
         let (peer, mut log, cur, prev) = match SyncDb::open_existing(&store_path(dir)).map_err(fail)? {
             None => (None, OpLog::new(), None, None),
@@ -298,7 +308,8 @@ impl Local {
                 let mark = |key: &str| -> Result<Option<Mark>, CliError> {
                     Ok(db.meta(key).map_err(fail)?.as_deref().and_then(Mark::decode))
                 };
-                (db.peer().map_err(fail)?, db.load_log().map_err(fail)?, mark(CUR)?, mark(PREV)?)
+                let branch_peer = db.branch_peer(&active_branch).map_err(fail)?;
+                (branch_peer, db.load_log().map_err(fail)?, mark(CUR)?, mark(PREV)?)
             }
         };
         let (peer, peer_is_new) = match peer {
@@ -315,7 +326,7 @@ impl Local {
         };
         let local = log.stamp_local(peer, tail.iter().flat_map(line_to_sync).collect()).map_err(fail)?;
         log.insert_all(local.clone()).map_err(fail)?;
-        Ok(Local { project, peer, peer_is_new, log, local, cur })
+        Ok(Local { project, active_branch, peer, peer_is_new, log, local, cur })
     }
 
     /// Merges `incoming` and makes the result durable, in the order the module docs describe.
@@ -364,7 +375,7 @@ impl Local {
             }
             txn.insert_ops(&self.local).map_err(fail)?;
             txn.insert_ops(&fresh).map_err(fail)?;
-            if self.peer_is_new && txn.set_peer(self.peer).map_err(fail)? != self.peer {
+            if self.peer_is_new && txn.set_branch_peer(&self.active_branch, self.peer).map_err(fail)? != self.peer {
                 return Err(CliError::Input("another process gave this project its peer id meanwhile; run it again".to_string()));
             }
             txn.set_meta(PREV, &current.encode()).map_err(fail)?;
@@ -389,6 +400,75 @@ impl Local {
             }
         }
         Ok(self.log)
+    }
+
+    /// Persists an already-unioned branch merge `OpLog` (`ours ∪ theirs`), appending minimal
+    /// forward journal lines and replacing `sync_ops` without re-stamping merged lines.
+    pub(crate) fn persist_merged(self, merged_log: OpLog) -> Result<OpLog, CliError> {
+        let dir = self.project.dir.clone();
+        let fail = |e: SyncError| sync_error(&dir, e);
+        let merged = merged_log.materialize();
+        let lines = diff_ops(&self.project.doc, &merged.doc, &name_of(&merged, &self.project));
+        let new_journal = (!lines.is_empty()).then(|| self.project.appended(&lines));
+        if let Some(text) = &new_journal {
+            let replayed = Project::from_journal(&dir, text.clone()).map_err(|e| {
+                CliError::Input(format!("the merged document cannot be written to the journal ({e}); nothing was changed"))
+            })?;
+            if !same_state(&replayed.doc, &merged.doc) {
+                return Err(CliError::Input(
+                    "the merged document cannot be written to the journal; nothing was changed".to_string(),
+                ));
+            }
+            self.project.ensure_journal_writable()?;
+        }
+        let current = Mark::of(self.project.journal.as_bytes());
+        let next_text = new_journal.as_deref().unwrap_or(&self.project.journal);
+        let next_mark = Mark::of(next_text.as_bytes());
+        let next_bytes = next_text.as_bytes().to_vec();
+        let next_ops_len = (self.project.ops.len() + lines.len()) as u64;
+        let next_hash = format!("{:016x}", merged.doc.content_hash());
+
+        Store::open_or_create(&dir).map_err(|e| store_error(&dir, e))?;
+        let mut db = SyncDb::open_or_create(&store_path(&dir)).map_err(fail)?;
+        let journal_path = dir.join(OPLOG);
+        let read_journal = || fs::read(&journal_path).map_err(|e| io_error(&journal_path, &e));
+        let changed = || CliError::Input(format!("{}: changed while this command was running; run it again", journal_path.display()));
+
+        {
+            let txn = db.transaction().map_err(fail)?;
+            if read_journal()? != self.project.journal.as_bytes() {
+                return Err(changed());
+            }
+            txn.replace_ops(&merged_log.to_vec()).map_err(fail)?;
+            if self.peer_is_new && txn.set_branch_peer(&self.active_branch, self.peer).map_err(fail)? != self.peer {
+                return Err(CliError::Input("another process gave this project its peer id meanwhile; run it again".to_string()));
+            }
+            txn.set_meta(PREV, &current.encode()).map_err(fail)?;
+            txn.set_meta(CUR, &next_mark.encode()).map_err(fail)?;
+            txn.commit().map_err(fail)?;
+        }
+
+        if let Some(text) = new_journal {
+            let txn = db.transaction().map_err(fail)?;
+            if read_journal()? != self.project.journal.as_bytes() {
+                return Err(changed());
+            }
+            replace_journal(&dir, text.as_bytes()).map_err(|e| io_error(&journal_path, &e))?;
+            txn.commit().map_err(fail)?;
+        }
+        drop(db);
+
+        // Keep bim-store state and active branch ref in step.
+        Project::open(&dir)?.sync_store()?;
+        if let Some(mut store) = Store::open_existing(&dir).map_err(|e| store_error(&dir, e))? {
+            if store.branch(&self.active_branch).map_err(|e| store_error(&dir, e))?.is_some() {
+                let txn = store.transaction().map_err(|e| store_error(&dir, e))?;
+                txn.update_branch_state(&self.active_branch, &next_hash, next_ops_len, &next_bytes)
+                    .map_err(|e| store_error(&dir, e))?;
+                txn.commit().map_err(|e| store_error(&dir, e))?;
+            }
+        }
+        Ok(merged_log)
     }
 
     /// Resets `sync_ops` to a verified server checkpoint at `VV_c`, rebasing strictly-post-`VV_c`
@@ -474,15 +554,88 @@ pub(crate) fn stamp_pending_local(dir: &Path) -> Result<(), CliError> {
 
 /// `bim sync <dir> <ws-url> [--token <tok>] [--branch <name>] [--tls-ca <pem>]`.
 pub(crate) fn client(dir: &Path, url: &str, config: &ClientConfig) -> Result<u8, CliError> {
-    let local = Local::load(dir)?;
-    let outcome = bim_sync::client::exchange_with_config(url, local.peer, &local.log, config)
-        .map_err(|e| sync_error(dir, e))?;
-    if let Some(checkpoint) = outcome.checkpoint_reset {
-        local.persist_reset(checkpoint, outcome.ops)?;
-    } else {
-        local.persist(outcome.ops)?;
+    validate_branch_name(&config.branch).map_err(|e| store_error(dir, e))?;
+    let active = active_branch_name(dir)?;
+    if config.branch == active {
+        let local = Local::load(dir)?;
+        let outcome = bim_sync::client::exchange_with_config(url, local.peer, &local.log, config)
+            .map_err(|e| sync_error(dir, e))?;
+        if let Some(checkpoint) = outcome.checkpoint_reset {
+            local.persist_reset(checkpoint, outcome.ops)?;
+        } else {
+            local.persist(outcome.ops)?;
+        }
+        refresh_active_branch_ref(dir, &active)?;
+        return Ok(0);
     }
+
+    // Syncing an inactive branch updates only its isolated branch storage without mutating the
+    // currently checked-out working tree (`doc.oplog`, `state_*`, or active `sync_ops`).
+    Project::open(dir)?;
+    let fail = |e: SyncError| sync_error(dir, e);
+    let mut db = SyncDb::open_or_create(&store_path(dir)).map_err(fail)?;
+    let peer = db.ensure_branch_peer(&config.branch).map_err(fail)?;
+    let mut log = db.load_branch_log(&config.branch).map_err(fail)?;
+    let outcome = bim_sync::client::exchange_with_config(url, peer, &log, config).map_err(fail)?;
+    let checkpoint_reset = outcome.checkpoint_reset;
+    let final_log = if let Some(ref ckpt) = checkpoint_reset {
+        OpLog::from_checkpoint(ckpt, log.ops_after(&ckpt.vv).into_iter().chain(outcome.ops)).map_err(fail)?
+    } else {
+        log.insert_new(outcome.ops).map_err(fail)?;
+        log
+    };
+    let materialized = final_log.materialize();
+    let project = Project::open(dir)?;
+    let lines = diff_ops(&Document::new(), &materialized.doc, &name_of(&materialized, &project));
+    let mut journal_text = String::new();
+    for line in &lines {
+        journal_text.push_str(&line.to_string());
+        journal_text.push('\n');
+    }
+    let head_rev = format!("{:016x}", materialized.doc.content_hash());
+    let oplog_len = lines.len() as u64;
+
+    {
+        let txn = db.transaction().map_err(fail)?;
+        txn.replace_branch_ops_and_checkpoint(&config.branch, &final_log.to_vec(), checkpoint_reset.as_ref())
+            .map_err(fail)?;
+        let mark = Mark::of(journal_text.as_bytes()).encode();
+        txn.set_branch_meta(&config.branch, CUR, &mark).map_err(fail)?;
+        txn.set_branch_meta(&config.branch, PREV, &mark).map_err(fail)?;
+        txn.commit().map_err(fail)?;
+    }
+    drop(db);
+
+    let mut store = Store::open_or_create(dir).map_err(|e| store_error(dir, e))?;
+    let txn = store.transaction().map_err(|e| store_error(dir, e))?;
+    let active_head = format!("{:016x}", project.doc.content_hash());
+    if txn.branch(&active).map_err(|e| store_error(dir, e))?.is_none() {
+        txn.upsert_branch(&active, &active_head, &active_head, project.ops.len() as u64)
+            .map_err(|e| store_error(dir, e))?;
+        txn.save_branch_journal(&active, project.journal.as_bytes(), project.ops.len() as u64)
+            .map_err(|e| store_error(dir, e))?;
+    }
+    txn.upsert_branch(&config.branch, &head_rev, &head_rev, oplog_len)
+        .map_err(|e| store_error(dir, e))?;
+    txn.save_branch_journal(&config.branch, journal_text.as_bytes(), oplog_len)
+        .map_err(|e| store_error(dir, e))?;
+    txn.commit().map_err(|e| store_error(dir, e))?;
     Ok(0)
+}
+
+fn refresh_active_branch_ref(dir: &Path, active: &str) -> Result<(), CliError> {
+    let Some(mut store) = Store::open_existing(dir).map_err(|e| store_error(dir, e))? else {
+        return Ok(());
+    };
+    if store.branch(active).map_err(|e| store_error(dir, e))?.is_none() {
+        return Ok(());
+    }
+    let project = Project::open(dir)?;
+    let head = format!("{:016x}", project.doc.content_hash());
+    let txn = store.transaction().map_err(|e| store_error(dir, e))?;
+    txn.update_branch_state(active, &head, project.ops.len() as u64, project.journal.as_bytes())
+        .map_err(|e| store_error(dir, e))?;
+    txn.commit().map_err(|e| store_error(dir, e))
 }
 
 /// `bim compact <dir> [--json]`: writes a signed checkpoint snapshot recording `VV_c`, compacts
@@ -596,6 +749,100 @@ impl Backend for DirBackend {
             None => Ok(None),
             Some(db) => db.load_checkpoint().map_err(|e| e.to_string()),
         }
+    }
+
+    fn snapshot_branch(&mut self, branch: &str) -> Result<OpLog, String> {
+        validate_branch_name(branch).map_err(|e| e.to_string())?;
+        let active = active_branch_name(&self.dir).map_err(|e| e.to_string())?;
+        if branch == active {
+            return self.snapshot();
+        }
+        match SyncDb::open_existing(&store_path(&self.dir)).map_err(|e| e.to_string())? {
+            None => Ok(OpLog::new()),
+            Some(db) => db.load_branch_log(branch).map_err(|e| e.to_string()),
+        }
+    }
+
+    fn merge_branch(&mut self, branch: &str, ops: Vec<StampedOp>) -> Result<OpLog, String> {
+        validate_branch_name(branch).map_err(|e| e.to_string())?;
+        let active = active_branch_name(&self.dir).map_err(|e| e.to_string())?;
+        if branch == active {
+            let merged = self.merge(ops)?;
+            let _ = refresh_active_branch_ref(&self.dir, &active);
+            return Ok(merged);
+        }
+        Store::open_or_create(&self.dir).map_err(|e| e.to_string())?;
+        let mut db = SyncDb::open_or_create(&store_path(&self.dir)).map_err(|e| e.to_string())?;
+        let mut log = db.load_branch_log(branch).map_err(|e| e.to_string())?;
+        let fresh = log.insert_new(ops).map_err(|e| e.to_string())?;
+        if !fresh.is_empty() {
+            let txn = db.transaction().map_err(|e| e.to_string())?;
+            txn.insert_branch_ops(branch, &fresh).map_err(|e| e.to_string())?;
+            txn.commit().map_err(|e| e.to_string())?;
+        }
+        drop(db);
+        let materialized = log.materialize();
+        let head_rev = format!("{:016x}", materialized.doc.content_hash());
+        let op_count = log.len() as u64;
+        if let Ok(mut store) = Store::open_or_create(&self.dir) {
+            if let Ok(txn) = store.transaction() {
+                let _ = txn.upsert_branch(branch, &head_rev, &head_rev, op_count);
+                let _ = txn.commit();
+            }
+        }
+        Ok(log)
+    }
+
+    fn checkpoint_branch(&mut self, branch: &str) -> Result<Option<Checkpoint>, String> {
+        validate_branch_name(branch).map_err(|e| e.to_string())?;
+        let active = active_branch_name(&self.dir).map_err(|e| e.to_string())?;
+        if branch == active {
+            return self.checkpoint();
+        }
+        match SyncDb::open_existing(&store_path(&self.dir)).map_err(|e| e.to_string())? {
+            None => Ok(None),
+            Some(db) => db.load_branch_checkpoint(branch).map_err(|e| e.to_string()),
+        }
+    }
+
+    fn branches(&mut self) -> Result<Vec<BranchInfo>, String> {
+        let active = active_branch_name(&self.dir).map_err(|e| e.to_string())?;
+        let mut map: std::collections::BTreeMap<String, BranchInfo> = std::collections::BTreeMap::new();
+        let active_log = self.snapshot()?;
+        map.insert(
+            active.clone(),
+            BranchInfo {
+                name: active.clone(),
+                head_rev: format!("{:016x}", active_log.materialize().doc.content_hash()),
+                op_count: active_log.len() as u64,
+            },
+        );
+        if let Some(store) = Store::open_existing(&self.dir).map_err(|e| e.to_string())? {
+            for b in store.branches().map_err(|e| e.to_string())? {
+                map.entry(b.name.clone()).or_insert(BranchInfo {
+                    name: b.name,
+                    head_rev: b.head_rev,
+                    op_count: b.oplog_len,
+                });
+            }
+        }
+        if let Some(db) = SyncDb::open_existing(&store_path(&self.dir)).map_err(|e| e.to_string())? {
+            for name in db.branch_names().map_err(|e| e.to_string())? {
+                if name == active {
+                    continue;
+                }
+                let log = db.load_branch_log(&name).map_err(|e| e.to_string())?;
+                map.insert(
+                    name.clone(),
+                    BranchInfo {
+                        name,
+                        head_rev: format!("{:016x}", log.materialize().doc.content_hash()),
+                        op_count: log.len() as u64,
+                    },
+                );
+            }
+        }
+        Ok(map.into_values().collect())
     }
 
     fn catalogs(&mut self) -> Result<Vec<(String, Vec<u8>)>, String> {

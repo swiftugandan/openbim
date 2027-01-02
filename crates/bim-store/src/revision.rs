@@ -160,6 +160,291 @@ pub(crate) fn diff(conn: &Connection, rev_a: &str, rev_b: &str) -> Result<RevDif
     Ok(diff_rows(&snapshot(&tx, rev_a)?, &snapshot(&tx, rev_b)?))
 }
 
+// ---- Branches (lazy tables; backwards-compatible with existing stores) ----------------------------
+
+/// The default active branch name when `meta.active_branch` is unset.
+pub const DEFAULT_BRANCH: &str = "main";
+
+/// The `meta` key holding the active branch name.
+pub const ACTIVE_BRANCH_KEY: &str = "active_branch";
+
+/// Persistent ref metadata for one named model branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchRef {
+    /// Branch name (e.g. `"main"`, `"arch"`, `"feat/roof"`).
+    pub name: String,
+    /// Content hash (16 lowercase hex digits) of the branch's head state.
+    pub head_rev: String,
+    /// Content hash (16 lowercase hex digits) of the common-ancestor fork state.
+    pub base_rev: String,
+    /// Number of ops in the branch's journal at the last recorded update.
+    pub oplog_len: u64,
+    /// Unix timestamp (seconds) when the branch ref was created.
+    pub created_at: i64,
+}
+
+/// Returns `true` when `name` is a valid branch name:
+/// non-empty, ≤128 bytes, ASCII alphanumeric plus `-`, `_`, `/`, `.`, with no leading/trailing
+/// `/` or `.`, no `..`, and no `//`.
+pub fn is_valid_branch_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 128 {
+        return false;
+    }
+    if name.starts_with('/') || name.ends_with('/') || name.starts_with('.') || name.ends_with('.') {
+        return false;
+    }
+    if name.starts_with('-') || name.contains("..") || name.contains("//") {
+        return false;
+    }
+    name.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/' | b'.'))
+}
+
+/// Validates `name`, returning [`StoreError::InvalidBranch`] if it is unusable.
+pub fn validate_branch_name(name: &str) -> Result<(), StoreError> {
+    if is_valid_branch_name(name) {
+        Ok(())
+    } else {
+        Err(StoreError::InvalidBranch(name.to_string()))
+    }
+}
+
+const BRANCH_TABLES: &str = "
+CREATE TABLE IF NOT EXISTS branches(
+    name TEXT PRIMARY KEY,
+    head_rev TEXT NOT NULL,
+    base_rev TEXT NOT NULL,
+    oplog_len INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS branch_journals(
+    name TEXT PRIMARY KEY,
+    journal BLOB NOT NULL,
+    oplog_len INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS branch_bases(
+    rev TEXT PRIMARY KEY,
+    journal BLOB NOT NULL
+) WITHOUT ROWID;
+";
+
+pub(crate) fn ensure_branch_tables(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch(BRANCH_TABLES)?;
+    Ok(())
+}
+
+fn table_exists(conn: &Connection, name: &str) -> Result<bool, StoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [name],
+        |row| row.get(0),
+    )?)
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn active_branch(conn: &Connection) -> Result<String, StoreError> {
+    use rusqlite::OptionalExtension;
+    let found: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = ?1", [ACTIVE_BRANCH_KEY], |row| row.get(0))
+        .optional()?;
+    Ok(found.unwrap_or_else(|| DEFAULT_BRANCH.to_string()))
+}
+
+pub(crate) fn branches(conn: &Connection) -> Result<Vec<BranchRef>, StoreError> {
+    if !table_exists(conn, "branches")? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT name, head_rev, base_rev, oplog_len, created_at FROM branches ORDER BY name",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        let oplog_len: i64 = row.get(3)?;
+        Ok(BranchRef {
+            name: row.get(0)?,
+            head_rev: row.get(1)?,
+            base_rev: row.get(2)?,
+            oplog_len: u64::try_from(oplog_len).unwrap_or(0),
+            created_at: row.get(4)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+pub(crate) fn get_branch(conn: &Connection, name: &str) -> Result<Option<BranchRef>, StoreError> {
+    use rusqlite::OptionalExtension;
+    if !table_exists(conn, "branches")? {
+        return Ok(None);
+    }
+    let found = conn
+        .query_row(
+            "SELECT name, head_rev, base_rev, oplog_len, created_at FROM branches WHERE name = ?1",
+            [name],
+            |row| {
+                let oplog_len: i64 = row.get(3)?;
+                Ok(BranchRef {
+                    name: row.get(0)?,
+                    head_rev: row.get(1)?,
+                    base_rev: row.get(2)?,
+                    oplog_len: u64::try_from(oplog_len).unwrap_or(0),
+                    created_at: row.get(4)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(found)
+}
+
+pub(crate) fn create_branch(
+    conn: &Connection,
+    name: &str,
+    head_rev: &str,
+    base_rev: &str,
+    oplog_len: u64,
+) -> Result<BranchRef, StoreError> {
+    validate_branch_name(name)?;
+    ensure_branch_tables(conn)?;
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM branches WHERE name = ?1)",
+        [name],
+        |row| row.get(0),
+    )?;
+    if exists {
+        return Err(StoreError::BranchExists(name.to_string()));
+    }
+    let created_at = unix_now();
+    let len_i64 = i64::try_from(oplog_len).unwrap_or(i64::MAX);
+    conn.execute(
+        "INSERT INTO branches(name, head_rev, base_rev, oplog_len, created_at) VALUES(?1, ?2, ?3, ?4, ?5)",
+        params![name, head_rev, base_rev, len_i64, created_at],
+    )?;
+    Ok(BranchRef {
+        name: name.to_string(),
+        head_rev: head_rev.to_string(),
+        base_rev: base_rev.to_string(),
+        oplog_len,
+        created_at,
+    })
+}
+
+pub(crate) fn upsert_branch(
+    conn: &Connection,
+    name: &str,
+    head_rev: &str,
+    base_rev: &str,
+    oplog_len: u64,
+) -> Result<(), StoreError> {
+    validate_branch_name(name)?;
+    ensure_branch_tables(conn)?;
+    let len_i64 = i64::try_from(oplog_len).unwrap_or(i64::MAX);
+    let created_at = unix_now();
+    conn.execute(
+        "INSERT INTO branches(name, head_rev, base_rev, oplog_len, created_at) VALUES(?1, ?2, ?3, ?4, ?5) \
+         ON CONFLICT(name) DO UPDATE SET head_rev = excluded.head_rev, oplog_len = excluded.oplog_len",
+        params![name, head_rev, base_rev, len_i64, created_at],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn set_active_branch(conn: &Connection, name: &str) -> Result<(), StoreError> {
+    validate_branch_name(name)?;
+    if name != DEFAULT_BRANCH {
+        if get_branch(conn, name)?.is_none() {
+            return Err(StoreError::UnknownBranch(name.to_string()));
+        }
+    }
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![ACTIVE_BRANCH_KEY, name],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn update_branch_head(conn: &Connection, name: &str, head_rev: &str) -> Result<(), StoreError> {
+    validate_branch_name(name)?;
+    ensure_branch_tables(conn)?;
+    let changed = conn.execute(
+        "UPDATE branches SET head_rev = ?2 WHERE name = ?1",
+        params![name, head_rev],
+    )?;
+    if changed == 0 {
+        return Err(StoreError::UnknownBranch(name.to_string()));
+    }
+    Ok(())
+}
+
+pub(crate) fn update_branch_state(
+    conn: &Connection,
+    name: &str,
+    head_rev: &str,
+    oplog_len: u64,
+    journal: &[u8],
+) -> Result<(), StoreError> {
+    validate_branch_name(name)?;
+    ensure_branch_tables(conn)?;
+    let len_i64 = i64::try_from(oplog_len).unwrap_or(i64::MAX);
+    let changed = conn.execute(
+        "UPDATE branches SET head_rev = ?2, oplog_len = ?3 WHERE name = ?1",
+        params![name, head_rev, len_i64],
+    )?;
+    if changed == 0 {
+        return Err(StoreError::UnknownBranch(name.to_string()));
+    }
+    save_branch_journal(conn, name, journal, oplog_len)?;
+    Ok(())
+}
+
+pub(crate) fn save_branch_journal(
+    conn: &Connection,
+    name: &str,
+    journal: &[u8],
+    oplog_len: u64,
+) -> Result<(), StoreError> {
+    validate_branch_name(name)?;
+    ensure_branch_tables(conn)?;
+    let len_i64 = i64::try_from(oplog_len).unwrap_or(i64::MAX);
+    conn.execute(
+        "INSERT INTO branch_journals(name, journal, oplog_len) VALUES(?1, ?2, ?3) \
+         ON CONFLICT(name) DO UPDATE SET journal = excluded.journal, oplog_len = excluded.oplog_len",
+        params![name, journal, len_i64],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn branch_journal(conn: &Connection, name: &str) -> Result<Option<Vec<u8>>, StoreError> {
+    use rusqlite::OptionalExtension;
+    if !table_exists(conn, "branch_journals")? {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row("SELECT journal FROM branch_journals WHERE name = ?1", [name], |row| row.get(0))
+        .optional()?)
+}
+
+pub(crate) fn save_branch_base(conn: &Connection, rev: &str, journal: &[u8]) -> Result<(), StoreError> {
+    ensure_branch_tables(conn)?;
+    conn.execute(
+        "INSERT OR IGNORE INTO branch_bases(rev, journal) VALUES(?1, ?2)",
+        params![rev, journal],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn branch_base_journal(conn: &Connection, rev: &str) -> Result<Option<Vec<u8>>, StoreError> {
+    use rusqlite::OptionalExtension;
+    if !table_exists(conn, "branch_bases")? {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row("SELECT journal FROM branch_bases WHERE rev = ?1", [rev], |row| row.get(0))
+        .optional()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,5 +510,54 @@ mod tests {
         let b = rows(&[("2", row("w", "Wall", &[]))]);
         let d = diff_rows(&a, &b);
         assert_eq!((d.added, d.removed), (vec!["w".to_string()], vec!["w".to_string()]));
+    }
+
+    #[test]
+    fn branch_name_validation() {
+        for ok in ["main", "arch", "struct", "feat/roof", "rel-1.0", "a_b/c.d"] {
+            assert!(is_valid_branch_name(ok), "should be valid: {ok}");
+        }
+        for bad in ["", " ", "a b", "/arch", "arch/", ".hidden", "arch.", "-bad", "a..b", "a//b", "héllo"] {
+            assert!(!is_valid_branch_name(bad), "should be invalid: {bad:?}");
+        }
+        let long = "a".repeat(129);
+        assert!(!is_valid_branch_name(&long));
+    }
+
+    #[test]
+    fn branch_refs_and_journals_persist_lazily() {
+        let dir = std::env::temp_dir().join(format!("bim-store-branch-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = crate::Store::open_or_create(&dir).unwrap();
+        // Lazy default: no branches table written yet, active_branch defaults to "main".
+        assert_eq!(store.active_branch().unwrap(), "main");
+        assert!(store.branches().unwrap().is_empty());
+        assert!(store.branch_journal("main").unwrap().is_none());
+
+        store.create_branch("main", "0000000000000001").unwrap();
+        store.create_branch("struct", "0000000000000001").unwrap();
+        store.create_branch("arch", "0000000000000001").unwrap();
+        assert!(matches!(store.create_branch("arch", "0000000000000001"), Err(StoreError::BranchExists(_))));
+        assert!(matches!(store.create_branch("bad name", "0000000000000001"), Err(StoreError::InvalidBranch(_))));
+        assert!(matches!(store.set_active_branch("missing"), Err(StoreError::UnknownBranch(_))));
+
+        let names: Vec<_> = store.branches().unwrap().into_iter().map(|b| b.name).collect();
+        assert_eq!(names, ["arch", "main", "struct"]);
+
+        let txn = store.transaction().unwrap();
+        txn.save_branch_base("0000000000000001", b"create L1 Level\n").unwrap();
+        txn.update_branch_state("arch", "0000000000000002", 2, b"create L1 Level\ncreate W1 Wall\n").unwrap();
+        txn.set_active_branch("arch").unwrap();
+        txn.commit().unwrap();
+
+        drop(store);
+        let reopened = crate::Store::open_existing(&dir).unwrap().unwrap();
+        assert_eq!(reopened.active_branch().unwrap(), "arch");
+        assert_eq!(reopened.branch("arch").unwrap().unwrap().head_rev, "0000000000000002");
+        assert_eq!(reopened.branch("arch").unwrap().unwrap().oplog_len, 2);
+        assert_eq!(reopened.branch_journal("arch").unwrap().unwrap(), b"create L1 Level\ncreate W1 Wall\n");
+        assert_eq!(reopened.branch_base_journal("0000000000000001").unwrap().unwrap(), b"create L1 Level\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
