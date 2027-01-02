@@ -580,6 +580,121 @@ impl fmt::Display for SchemaError {
 
 impl std::error::Error for SchemaError {}
 
+/// One canonical OpenBIM authoring convention exposed identically by CLI, MCP, and WASM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConventionDoc {
+    pub key: &'static str,
+    pub summary: &'static str,
+}
+
+/// Canonical OpenBIM schema-4 authoring conventions (single source of truth).
+pub const CONVENTIONS: &[ConventionDoc] = &[
+    ConventionDoc {
+        key: "wall_type_layers",
+        summary: "Layers run left-to-right across wall direction (x1,y1 -> x2,y2). For counter-clockwise exterior perimeter walls, layer 0 is interior (e.g. finish_int/core) and the last layer is exterior (cladding).",
+    },
+    ConventionDoc {
+        key: "roof_plane_elevation",
+        summary: "anchor_edge defaults to 0 (boundary vertices 0 -> 1). eave_elevation anchors at the lower projected endpoint of anchor_edge; ridge_elevation anchors at the higher endpoint. Start boundary along the eave edge (or set anchor_edge explicitly) so slopes rise inward toward the ridge.",
+    },
+    ConventionDoc {
+        key: "beam_z_offset",
+        summary: "Beam top sits at level.elevation - z_offset (positive z_offset shifts the beam downward).",
+    },
+    ConventionDoc {
+        key: "assembly_instance_level",
+        summary: "AssemblyInstance applies level.elevation once to member geometry; define member elevations relative to the instance level.",
+    },
+    ConventionDoc {
+        key: "shape_faces",
+        summary: "Shape.faces is a nested list of faces, where each face is a list of vertex-index loops (outer loop first, then optional holes): [[[v0, v1, v2, ...]]]. face_materials maps 1:1 to faces.",
+    },
+    ConventionDoc {
+        key: "datalog_query",
+        summary: "Query built-in relations with an empty program: MCP `{\"program\": \"\", \"query\": \"entity(E, \\\"Wall\\\")\"}` or CLI `bim query <dir> --atom 'entity(E, \"Wall\")' --json`.",
+    },
+];
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let b_chars: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut curr = vec![0usize; b_chars.len() + 1];
+    for (i, ca) in a.chars().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b_chars.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b_chars.len()]
+}
+
+fn closest_match<'a>(needle: &str, candidates: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let needle_lower = needle.to_ascii_lowercase();
+    let mut best: Option<(&str, usize)> = None;
+    for cand in candidates {
+        let cand_lower = cand.to_ascii_lowercase();
+        let d = levenshtein(&needle_lower, &cand_lower);
+        let is_prefix = needle_lower.len() >= 3
+            && (cand_lower.starts_with(&needle_lower) || needle_lower.starts_with(&cand_lower));
+        let max_d = if is_prefix { 5 } else { 3 };
+        if d <= max_d && best.map_or(true, |(_, bd)| d < bd) {
+            best = Some((cand, d));
+        }
+    }
+    best.map(|(s, _)| s)
+}
+
+impl SchemaError {
+    /// Returns an actionable hint for agents/users without altering [`fmt::Display`] output.
+    pub fn hint(&self, kinds: &KindRegistry) -> Option<String> {
+        match self {
+            SchemaError::UndeclaredProp { kind, key } => {
+                let mut parts = Vec::new();
+                if let Some(def) = kinds.kind(kind) {
+                    let valid: Vec<&str> = def.props.keys().map(String::as_str).collect();
+                    if let Some(suggestion) = closest_match(key, valid.iter().copied()) {
+                        parts.push(format!("did you mean `{suggestion}`?"));
+                    }
+                    if !valid.is_empty() {
+                        parts.push(format!("valid props for `{kind}`: {}", valid.join(", ")));
+                    }
+                }
+                parts.push(format!("see `bim schema --kind {kind}` or `bim://doc/schema/{kind}`"));
+                Some(parts.join("; "))
+            }
+            SchemaError::UnknownKind(kind) => {
+                let all_kinds = kinds.kinds();
+                let mut parts = Vec::new();
+                if let Some(suggestion) = closest_match(kind, all_kinds.iter().map(String::as_str)) {
+                    parts.push(format!("did you mean `{suggestion}`?"));
+                }
+                parts.push("see `bim schema` or `bim://doc/schema` for valid kinds".to_string());
+                Some(parts.join("; "))
+            }
+            SchemaError::MissingRequiredProp { kind, key } => Some(format!(
+                "set `{key}` on `{kind}` (see `bim schema --kind {kind}` or `bim://doc/schema/{kind}`)"
+            )),
+            SchemaError::InvalidEnum { allowed, .. } => {
+                Some(format!("allowed values: {}", allowed.join(", ")))
+            }
+            SchemaError::WrongRefKind { expected, .. } => {
+                Some(format!("reference an entity of kind {}", expected.join(" or ")))
+            }
+            _ => None,
+        }
+    }
+
+    /// Formats `self` with its [`Self::hint`] appended when available.
+    pub fn display_with_hint(&self, kinds: &KindRegistry) -> String {
+        match self.hint(kinds) {
+            Some(h) => format!("{self} ({h})"),
+            None => self.to_string(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

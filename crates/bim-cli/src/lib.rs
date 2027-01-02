@@ -65,6 +65,7 @@ pub mod project;
 mod query;
 pub mod render;
 pub mod route;
+pub mod schema_doc;
 mod sheet;
 pub mod store;
 mod sync;
@@ -78,6 +79,7 @@ use std::panic::{self, AssertUnwindSafe};
 pub const USAGE: &str = "usage:
   bim init <dir>
   bim apply <dir> <ops-file|->
+  bim schema [<dir>] [--kind <K>] [--conventions] [--relations] [--json]
   bim hash <dir>
   bim list <dir> [--json]
   bim show <dir> <id> --json
@@ -189,6 +191,7 @@ fn dispatch(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> Resu
     match command.to_str() {
         Some("init") => commands::init(operands, out),
         Some("apply") => commands::apply(operands, out),
+        Some("schema") => schema_doc::schema_command(operands, out),
         Some("hash") => commands::hash(operands, out),
         Some("list") => commands::list(operands, out),
         Some("show") => commands::show(operands, out),

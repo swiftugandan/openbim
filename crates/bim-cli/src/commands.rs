@@ -208,8 +208,8 @@ pub(crate) fn apply(args: &[OsString], _out: &mut dyn Write) -> Outcome {
     let project = Project::open(dir)?;
     let mut scratch = project.doc.clone();
     let authored: Vec<(String, AuthoredOp)> = parsed.into_iter().map(|fo| (fo.at, fo.op)).collect();
-    let ops = ops::desugar_and_validate(&authored, &mut scratch, &project.kinds, project.names_map())
-        .map_err(CliError::Input)?;
+    let ops = ops::desugar_and_validate_all(&authored, &mut scratch, &project.kinds, project.names_map())
+        .map_err(|errs| CliError::Input(errs.join("\n  ")))?;
     project.apply_ops(&ops, &scratch)?;
     Ok(0)
 }

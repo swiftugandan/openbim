@@ -83,14 +83,14 @@ pub fn propose(dir: &Path, store: &mut TxStore, ops_value: &Value) -> Result<Val
         .map(|(index, op)| (format!("ops[{index}]"), op))
         .collect();
     let mut after_doc = project.doc.clone();
-    let ops: Vec<LineOp> = match ops::desugar_and_validate(
+    let ops: Vec<LineOp> = match ops::desugar_and_validate_all(
         &authored,
         &mut after_doc,
         &project.kinds,
         project.names_map(),
     ) {
         Ok(ops) => ops,
-        Err(reason) => return Ok(invalid(vec![enrich_schema_error(&reason, &project.kinds)])),
+        Err(reasons) => return Ok(invalid(reasons)),
     };
 
     let mut after_names: HashMap<EntityId, String> =
@@ -347,33 +347,6 @@ fn evaluate_solver(doc: &Document) -> Value {
         "status": format!("{:?}", report.status),
         "dof": report.dof,
     })
-}
-
-fn enrich_schema_error(reason: &str, kinds: &KindRegistry) -> String {
-    if let Some(idx) = reason.find("declares no prop `") {
-        // Message format: "... kind `<Kind>` declares no prop `<prop>`"
-        let prefix = &reason[..idx];
-        if let Some(kind_start) = prefix.rfind("kind `") {
-            let after_marker = &prefix[kind_start + "kind `".len()..];
-            if let Some(kind_end) = after_marker.find('`') {
-                let kind_name = &after_marker[..kind_end];
-                if let Some(def) = kinds.kind(kind_name) {
-                    let valid_props: Vec<&str> = def.props.keys().map(String::as_str).collect();
-                    if !valid_props.is_empty() {
-                        return format!(
-                            "{reason} (valid props for `{kind_name}`: {}; see bim://doc/schema)",
-                            valid_props.join(", ")
-                        );
-                    }
-                }
-            }
-        }
-        return format!("{reason} (see bim://doc/schema)");
-    }
-    if reason.contains("unknown kind `") {
-        return format!("{reason} (see bim://doc/schema for valid kinds)");
-    }
-    reason.to_string()
 }
 
 fn dedup_boundary_vertices(boundary: &DocValue) -> Option<Vec<[f64; 2]>> {

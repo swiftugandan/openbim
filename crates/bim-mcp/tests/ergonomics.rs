@@ -288,3 +288,81 @@ fn propose_transaction_emits_wall_type_roof_plane_and_clash_warnings() {
         "expected clash warning, got {clash_warnings:?}"
     );
 }
+
+#[test]
+fn cli_and_mcp_schema_match_and_multi_error_avoids_cascading_misses() {
+    let proj = TempProject::new("create L0 Level\nset L0 elevation num 0\n");
+    proj.add_extension_package();
+    let mut server = Server::new(proj.0.clone());
+
+    // 1. CLI `bim schema <dir> --json` matches MCP `bim://doc/schema` identically.
+    let (mut cli_out, mut cli_err) = (Vec::new(), Vec::new());
+    let code = bim_cli::run(
+        &[
+            "schema".into(),
+            proj.0.as_os_str().to_os_string(),
+            "--json".into(),
+        ],
+        &mut cli_out,
+        &mut cli_err,
+    );
+    assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&cli_err));
+    let cli_schema: Value = serde_json::from_slice(&cli_out).unwrap();
+    let mcp_res = send(
+        &mut server,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "resources/read", "params": { "uri": "bim://doc/schema" } }),
+    );
+    let mcp_schema: Value =
+        serde_json::from_str(mcp_res["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(cli_schema, mcp_schema);
+
+    // 2. Progressive disclosure: `bim://doc/schema/DetailMarker` and `bim schema --kind DetailMarker --json`.
+    let tmpl_res = send(
+        &mut server,
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "resources/templates/list" }),
+    );
+    assert!(tmpl_res["result"]["resourceTemplates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["uriTemplate"] == "bim://doc/schema/{kind}"));
+    let dm_res = send(
+        &mut server,
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": { "uri": "bim://doc/schema/DetailMarker" } }),
+    );
+    let dm_json: Value =
+        serde_json::from_str(dm_res["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(dm_json["name"], "DetailMarker");
+    assert!(dm_json["props"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["name"] == "sheet_ref"));
+
+    // 3. Multi-error validation catches both DetailMarker typo (with Levenshtein hint) and missing Foundation thickness,
+    //    without cascading "entity not found" for a valid create whose inline prop failed.
+    let multi = call_tool(
+        &mut server,
+        "propose_transaction",
+        json!({
+            "ops": [
+                { "op": "create", "id": "DET_1", "kind": "DetailMarker", "props": { "label": "1", "sheet": "A101", "view": "plan:L0@1.2", "x": 0, "y": 0, "w": 2, "h": 2 } },
+                { "op": "create", "id": "BAD_ENT", "kind": "NoSuchKind", "props": { "foo": 1 } },
+                { "op": "create", "id": "W1", "kind": "Wall", "props": { "level": { "ref": "L0" }, "hieght": 3.0 } }
+            ]
+        }),
+    );
+    assert_eq!(multi["structuredContent"]["valid"], false);
+    let reasons: Vec<&str> = multi["structuredContent"]["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r.as_str().unwrap())
+        .collect();
+    assert!(reasons.len() >= 3, "expected all 3 errors in one pass, got {reasons:?}");
+    assert!(reasons.iter().any(|r| r.contains("did you mean `sheet_ref`?")), "reasons={reasons:?}");
+    assert!(reasons.iter().any(|r| r.contains("did you mean `height`?")), "reasons={reasons:?}");
+    assert!(reasons.iter().any(|r| r.contains("NoSuchKind")), "reasons={reasons:?}");
+    assert!(!reasons.iter().any(|r| r.contains("entity `BAD_ENT` not found")), "cascading error leaked: {reasons:?}");
+    assert!(!reasons.iter().any(|r| r.contains("entity `W1` not found")), "cascading error leaked: {reasons:?}");
+}

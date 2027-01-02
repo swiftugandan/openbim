@@ -799,6 +799,200 @@ pub fn desugar_and_validate(
     Ok(out)
 }
 
+/// Two-phase multi-error variant of [`desugar_and_validate`] that collects all schema,
+/// missing-prop, and invariant errors across the batch in one pass while suppressing cascading
+/// "entity not found" errors for entities whose `create` failed.
+pub fn desugar_and_validate_all(
+    authored: &[(String, AuthoredOp)],
+    scratch: &mut Document,
+    kinds: &KindRegistry,
+    existing_names: &HashMap<EntityId, String>,
+) -> Result<Vec<LineOp>, Vec<String>> {
+    // Fast path: if everything is valid, preserve exact desugar behavior.
+    let mut probe = scratch.clone();
+    if let Ok(ops) = desugar_and_validate(authored, &mut probe, kinds, existing_names) {
+        *scratch = probe;
+        return Ok(ops);
+    }
+
+    // Error-collecting two-phase validation pass.
+    let mut names = existing_names.clone();
+    for e in scratch.entities() {
+        if let Some(Value::Text(n)) = e.props.get(NAME_PROP) {
+            names.entry(e.id).or_insert_with(|| n.clone());
+        }
+    }
+    let name_of = |id: EntityId, map: &HashMap<EntityId, String>, doc: &Document| -> String {
+        if let Some(Value::Text(n)) = doc.get(id).and_then(|e| e.props.get(NAME_PROP)) {
+            return n.clone();
+        }
+        map.get(&id).cloned().unwrap_or_else(|| id.to_ulid_string())
+    };
+
+    let mut errors: Vec<String> = Vec::new();
+    let mut failed_creates: BTreeSet<EntityId> = BTreeSet::new();
+    let mut touched: BTreeSet<EntityId> = BTreeSet::new();
+
+    // Phase 1: Register all valid creates so subsequent inline `set` ops validate against them.
+    for (at, op) in authored {
+        if let AuthoredOp::Prim(LineOp::Create { seed, kind }) = op {
+            let id = resolve_id(seed);
+            if let Err(err) = kinds.check_author_create(kind, &[]) {
+                errors.push(format!("{at}: {}", err.display_with_hint(kinds)));
+                failed_creates.insert(id);
+                continue;
+            }
+            let prim = LineOp::Create { seed: seed.clone(), kind: kind.clone() };
+            if let Err(e) = prim.apply_to(scratch) {
+                errors.push(format!("{at}: {}", prim.describe_error(&e)));
+                failed_creates.insert(id);
+                continue;
+            }
+            names.insert(id, seed.clone());
+            touched.insert(id);
+        }
+    }
+
+    // Phase 2: Validate all set / delete ops, suppressing cascading misses on failed creates.
+    for (at, op) in authored {
+        if let Some(key) = op.key().filter(|k| k.starts_with('_')) {
+            errors.push(format!(
+                "{at}: key `{key}` is reserved (keys starting with `_` are set by bim itself)"
+            ));
+            continue;
+        }
+        match op {
+            AuthoredOp::Prim(LineOp::Create { .. }) => {}
+            AuthoredOp::Prim(LineOp::Set { seed, key, value }) => {
+                let id = resolve_id(seed);
+                let Some(entity) = scratch.get(id) else {
+                    if !failed_creates.contains(&id) {
+                        errors.push(format!("{at}: entity `{seed}` not found"));
+                    }
+                    continue;
+                };
+                if kinds.kind(&entity.kind).is_some() {
+                    if let Err(err) = kinds.check_author_set(&entity.kind, key, &value.to_value()) {
+                        errors.push(format!("{at}: {}", err.display_with_hint(kinds)));
+                        continue;
+                    }
+                } else if bim_schema::is_kernel_only(&entity.kind) {
+                    errors.push(format!(
+                        "{at}: kind `{}` is kernel-materialized and cannot be authored",
+                        entity.kind
+                    ));
+                    continue;
+                }
+                let prim = LineOp::Set { seed: seed.clone(), key: key.clone(), value: value.clone() };
+                if let Err(e) = prim.apply_to(scratch) {
+                    errors.push(format!("{at}: {}", prim.describe_error(&e)));
+                    continue;
+                }
+                let mut ref_list = Vec::new();
+                value.ref_names(&mut ref_list);
+                for rn in ref_list {
+                    names.entry(resolve_id(rn)).or_insert_with(|| rn.to_string());
+                }
+                touched.insert(id);
+            }
+            AuthoredOp::Prim(LineOp::Delete { seed }) | AuthoredOp::Delete { seed, mode: DeleteMode::Dangle } => {
+                let id = resolve_id(seed);
+                if failed_creates.contains(&id) {
+                    continue;
+                }
+                if let Some(ent) = scratch.get(id) {
+                    if bim_schema::is_kernel_only(&ent.kind) {
+                        errors.push(format!(
+                            "{at}: kind `{}` is kernel-materialized and cannot be authored",
+                            ent.kind
+                        ));
+                        continue;
+                    }
+                }
+                let prim = LineOp::Delete { seed: seed.clone() };
+                if let Err(e) = prim.apply_to(scratch) {
+                    errors.push(format!("{at}: {}", prim.describe_error(&e)));
+                    continue;
+                }
+                touched.remove(&id);
+            }
+            AuthoredOp::Delete { seed, mode: DeleteMode::Cascade } => {
+                let root = resolve_id(seed);
+                if failed_creates.contains(&root) {
+                    continue;
+                }
+                let Some(ent) = scratch.get(root) else {
+                    errors.push(format!("{at}: entity `{seed}` not found"));
+                    continue;
+                };
+                if bim_schema::is_kernel_only(&ent.kind) {
+                    errors.push(format!(
+                        "{at}: kind `{}` is kernel-materialized and cannot be authored",
+                        ent.kind
+                    ));
+                    continue;
+                }
+                for del_id in scratch.cascade_delete_ids(root) {
+                    let del_seed = if del_id == root {
+                        seed.clone()
+                    } else {
+                        name_of(del_id, &names, scratch)
+                    };
+                    let prim = LineOp::Delete { seed: del_seed };
+                    if let Err(e) = prim.apply_to(scratch) {
+                        errors.push(format!("{at}: {}", prim.describe_error(&e)));
+                    } else {
+                        touched.remove(&del_id);
+                    }
+                }
+            }
+            AuthoredOp::Delete { seed, mode: DeleteMode::Rebind { rebind_to } } => {
+                let del_id = resolve_id(seed);
+                let target_id = resolve_id(rebind_to);
+                if failed_creates.contains(&del_id) || failed_creates.contains(&target_id) {
+                    continue;
+                }
+                if del_id == target_id {
+                    errors.push(format!("{at}: `rebind_to` must differ from `id`"));
+                    continue;
+                }
+                let Some(ent) = scratch.get(del_id) else {
+                    errors.push(format!("{at}: entity `{seed}` not found"));
+                    continue;
+                };
+                if bim_schema::is_kernel_only(&ent.kind) {
+                    errors.push(format!(
+                        "{at}: kind `{}` is kernel-materialized and cannot be authored",
+                        ent.kind
+                    ));
+                    continue;
+                }
+                if scratch.get(target_id).is_none() {
+                    errors.push(format!("{at}: rebind target `{rebind_to}` not found"));
+                }
+            }
+        }
+    }
+
+    // Phase 3: Check entity-level invariants (missing required props, wrong ref kinds).
+    for id in touched {
+        if let Some(entity) = scratch.get(id) {
+            if let Err(err) = kinds.check_entity(scratch, entity) {
+                errors.push(format!(
+                    "{}: {}",
+                    name_of(id, &names, scratch),
+                    err.display_with_hint(kinds)
+                ));
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        errors.push("transaction validation failed".to_string());
+    }
+    Err(errors)
+}
+
 fn check_unique(members: &[(String, Json)], what: &str) -> Result<(), String> {
     for (i, (key, _)) in members.iter().enumerate() {
         if members[..i].iter().any(|(k, _)| k == key) {
