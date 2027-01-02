@@ -216,8 +216,17 @@ fn rigid_level_elevation_shift_skips_booleans_and_matches_fresh_build() {
     for op in &ops {
         doc.apply(op.clone()).unwrap();
     }
-    session.apply(ops);
+    let stats = session.apply(ops);
     let log = session.db().take_log();
+    let shifted_ids: std::collections::BTreeSet<EntityId> =
+        stats.rigid_z_shifts.iter().map(|&(eid, _)| eid).collect();
+    for expected in ["W2_A", "W2_B", "S2", "B2", "RP3_A", "RP3_B"] {
+        assert!(shifted_ids.contains(&id(expected)), "missing rigid_z_shift for {expected}: {:?}", stats.rigid_z_shifts);
+    }
+    assert!(!shifted_ids.contains(&id("C1")), "height-changing column C1 must not be a rigid Z-shift");
+    for &(_, dz) in &stats.rigid_z_shifts {
+        assert!((dz - 0.65).abs() < 1e-12, "unexpected dz: {dz}");
+    }
     let bools_after = poly_bool_calls();
     assert_eq!(bools_after, bools_before, "rigid Z-shift must run zero polygon booleans");
     for e in &log {
