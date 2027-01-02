@@ -17,15 +17,25 @@ import {
   DEFAULT_WALL_TYPE_ID,
   applyOpsToMap,
   buildBeamOps,
+  buildChimneyOps,
   buildColumnOps,
+  buildConstraintOps,
+  buildCurtainWallOps,
+  buildDetailMarkerOps,
   buildDimensionOps,
   buildDoorOps,
+  buildFoundationOps,
   buildFurnitureOps,
   buildGridOps,
   buildLevelOps,
   buildMepSystemOps,
+  buildModelLinkOps,
   buildPortOps,
+  buildRailingOps,
+  buildRoofOpeningOps,
   buildRoofOps,
+  buildRoofPlaneOps,
+  buildSectionMarkerOps,
   buildSegmentOps,
   buildSlabOps,
   buildSpaceOps,
@@ -44,10 +54,14 @@ import {
   serializeEntitiesSnapshot,
   serializeOps,
 } from "./ops";
+import { StudioWorkerBridge } from "./workerBridge";
 import type { PresencePeer } from "../sync/protocol";
 import {
+  type AuthErrorInfo,
+  type BranchInfo,
   type DocOp,
   type Entity,
+  type GeometryDiagnosticEntry,
   type HistoryEntry,
   type InspectorTabId,
   type IssueEntry,
@@ -57,6 +71,8 @@ import {
   type RenderStyle,
   type SectionBoxState,
   type SheetId,
+  type SheetLayoutState,
+  type SyncAuthConfig,
   type SyncStatus,
   type ToolId,
   type ValidationResult,
@@ -64,6 +80,7 @@ import {
   type View2DSelection,
   type ViewMode2D,
   type VisibilityMaskState,
+  type WorkerStatus,
   asNum,
   asRef,
   asText,
@@ -126,6 +143,22 @@ export class StudioStore {
   private inspectorCollapsed = false;
   private lastRouteSummary: string | null = null;
   private tradeCache = new Map<string, { gen: number; hash: string; data: unknown; error: string | null }>();
+  private diagnosticsCache: GeometryDiagnosticEntry[] = [];
+  private diagnosticsCacheGen = -1;
+  private diagnosticsCacheHash = "";
+  private activePhaseId: string | null = null;
+  private activeOptionId: string | null = null;
+  private activeBranch = "main";
+  private branches: BranchInfo[] = [{ name: "main", headRev: "", opCount: 0n }];
+  private onBranchSwitchRequested: ((branch: string) => void) | null = null;
+  private authDialogOpen = false;
+  private authError: AuthErrorInfo | null = null;
+  private syncConfig: SyncAuthConfig | null = null;
+  private checkpointResetNotice: string | null = null;
+  private workerBridge: StudioWorkerBridge | null = null;
+  private workerStatus: WorkerStatus = "idle";
+  private sheetComposerOpen = false;
+  private sheetLayout: SheetLayoutState | null = null;
   private onSnapshotLoaded: (() => void) | null = null;
 
   constructor(modelCtor: WasmModelCtor, opts?: { persist?: boolean; deferSeed?: boolean }) {
@@ -265,7 +298,188 @@ export class StudioStore {
     this.emit();
   }
 
-  solveTrade<T = Record<string, unknown>>(trade: "arch" | "struct" | "mep"): { data: T | null; error: string | null } {
+  private ensureWorkerBridge(): StudioWorkerBridge {
+    if (!this.workerBridge) {
+      this.workerBridge = new StudioWorkerBridge();
+    }
+    return this.workerBridge;
+  }
+
+  private getSnapshotKey(): string {
+    const model = this.getModel();
+    return `${model.generation()}|${model.hash()}|${this.activePhaseId ?? ""}|${this.activeOptionId ?? ""}`;
+  }
+
+  getWorkerStatus(): WorkerStatus {
+    return this.workerStatus;
+  }
+
+  private setWorkerStatus(status: WorkerStatus): void {
+    if (this.workerStatus === status) return;
+    this.workerStatus = status;
+    this.emit();
+  }
+
+  getActivePhaseId(): string | null {
+    return this.activePhaseId;
+  }
+
+  getActiveOptionId(): string | null {
+    return this.activeOptionId;
+  }
+
+  setPhase(phaseId: string | null, optionId: string | null): void {
+    const nextPhase = phaseId && phaseId.length > 0 ? phaseId : null;
+    const nextOption = optionId && optionId.length > 0 ? optionId : null;
+    if (this.activePhaseId === nextPhase && this.activeOptionId === nextOption) return;
+    this.activePhaseId = nextPhase;
+    this.activeOptionId = nextOption;
+    try {
+      this.getModel().setPhase(nextPhase, nextOption);
+    } catch {
+      // Ignore on uninitialized model.
+    }
+    if (this.workerBridge) {
+      this.workerBridge.invalidate();
+      void this.workerBridge
+        .syncPhase(
+          this.getSnapshotKey(),
+          () => serializeEntitiesSnapshot(this.entities),
+          nextPhase,
+          nextOption,
+        )
+        .catch(() => undefined);
+    }
+    this.tradeCache.clear();
+    this.emit();
+  }
+
+  getPhases(): Entity[] {
+    const out: Entity[] = [];
+    for (const e of this.entities.values()) {
+      if (e.kind === "Phase") out.push(e);
+    }
+    out.sort((a, b) => asNum(a.props.order, 0) - asNum(b.props.order, 0) || a.id.localeCompare(b.id));
+    return out;
+  }
+
+  getDesignOptions(): Entity[] {
+    const out: Entity[] = [];
+    for (const e of this.entities.values()) {
+      if (e.kind === "DesignOption") out.push(e);
+    }
+    out.sort((a, b) => {
+      const sa = asText(a.props.set, "");
+      const sb = asText(b.props.set, "");
+      return sa.localeCompare(sb) || a.id.localeCompare(b.id);
+    });
+    return out;
+  }
+
+  getScheduleTasks(): Entity[] {
+    const out: Entity[] = [];
+    for (const e of this.entities.values()) {
+      if (e.kind === "ScheduleTask") out.push(e);
+    }
+    out.sort((a, b) => asNum(a.props.start_day, 0) - asNum(b.props.start_day, 0) || a.id.localeCompare(b.id));
+    return out;
+  }
+
+  getBranches(): readonly BranchInfo[] {
+    return this.branches;
+  }
+
+  getActiveBranch(): string {
+    return this.activeBranch;
+  }
+
+  setBranches(list: readonly BranchInfo[]): void {
+    const normalized: BranchInfo[] = list.length > 0 ? [...list] : [{ name: "main", headRev: "", opCount: 0n }];
+    if (!normalized.some((b) => b.name === this.activeBranch)) {
+      normalized.unshift({ name: this.activeBranch, headRev: "", opCount: 0n });
+    }
+    this.branches = normalized;
+    this.emit();
+  }
+
+  setActiveBranchState(branch: string): void {
+    const name = branch.trim() || "main";
+    if (this.activeBranch === name) return;
+    this.activeBranch = name;
+    if (!this.branches.some((b) => b.name === name)) {
+      this.branches = [...this.branches, { name, headRev: "", opCount: 0n }];
+    }
+    this.emit();
+  }
+
+  setOnBranchSwitchRequested(cb: ((branch: string) => void) | null): void {
+    this.onBranchSwitchRequested = cb;
+  }
+
+  requestBranchSwitch(branch: string): void {
+    const name = branch.trim() || "main";
+    this.setActiveBranchState(name);
+    this.onBranchSwitchRequested?.(name);
+  }
+
+  isAuthDialogOpen(): boolean {
+    return this.authDialogOpen;
+  }
+
+  setAuthDialogOpen(open: boolean): void {
+    if (this.authDialogOpen === open) return;
+    this.authDialogOpen = open;
+    this.emit();
+  }
+
+  getAuthError(): AuthErrorInfo | null {
+    return this.authError;
+  }
+
+  setAuthError(error: AuthErrorInfo | null): void {
+    this.authError = error;
+    this.emit();
+  }
+
+  getSyncConfig(): SyncAuthConfig | null {
+    return this.syncConfig;
+  }
+
+  setSyncConfig(config: SyncAuthConfig | null): void {
+    this.syncConfig = config;
+    this.emit();
+  }
+
+  getCheckpointResetNotice(): string | null {
+    return this.checkpointResetNotice;
+  }
+
+  setCheckpointResetNotice(notice: string | null): void {
+    this.checkpointResetNotice = notice;
+    this.emit();
+  }
+
+  getDiagnostics(): readonly GeometryDiagnosticEntry[] {
+    const model = this.getModel();
+    const gen = model.generation();
+    const hash = model.hash();
+    if (gen === this.diagnosticsCacheGen && hash === this.diagnosticsCacheHash) {
+      return this.diagnosticsCache;
+    }
+    try {
+      const parsed = JSON.parse(model.diagnostics()) as { diagnostics?: GeometryDiagnosticEntry[] };
+      this.diagnosticsCache = Array.isArray(parsed.diagnostics) ? parsed.diagnostics : [];
+    } catch {
+      this.diagnosticsCache = [];
+    }
+    this.diagnosticsCacheGen = gen;
+    this.diagnosticsCacheHash = hash;
+    return this.diagnosticsCache;
+  }
+
+  solveTrade<T = Record<string, unknown>>(
+    trade: "arch" | "struct" | "mep" | "energy" | "carbon" | "cost_schedule",
+  ): { data: T | null; error: string | null } {
     const model = this.getModel();
     const gen = model.generation();
     const hash = model.hash();
@@ -282,6 +496,168 @@ export class StudioStore {
       this.tradeCache.set(trade, { gen, hash, data: null, error: msg });
       return { data: null, error: msg };
     }
+  }
+
+  async solveTradeAsync<T = Record<string, unknown>>(
+    trade: "arch" | "struct" | "mep" | "energy" | "carbon" | "cost_schedule",
+  ): Promise<{ data: T | null; error: string | null }> {
+    const model = this.getModel();
+    const gen = model.generation();
+    const hash = model.hash();
+    const cached = this.tradeCache.get(trade);
+    if (cached && cached.gen === gen && cached.hash === hash) {
+      return { data: cached.data as T | null, error: cached.error };
+    }
+    this.setWorkerStatus("busy");
+    try {
+      const data = await this.ensureWorkerBridge().solve<T>(
+        trade,
+        this.getSnapshotKey(),
+        () => serializeEntitiesSnapshot(this.entities),
+      );
+      this.tradeCache.set(trade, { gen, hash, data, error: null });
+      this.setWorkerStatus("ready");
+      return { data, error: null };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.tradeCache.set(trade, { gen, hash, data: null, error: msg });
+      this.setWorkerStatus("error");
+      return { data: null, error: msg };
+    }
+  }
+
+  async composeSheetAsync(
+    specJson: string,
+    format: "svg" | "dxf" | "pdf",
+    fonts?: Uint8Array[],
+  ): Promise<ArrayBuffer> {
+    this.setWorkerStatus("busy");
+    try {
+      const res = await this.ensureWorkerBridge().composeSheet(
+        specJson,
+        format,
+        this.getSnapshotKey(),
+        () => serializeEntitiesSnapshot(this.entities),
+        fonts ? { fonts } : undefined,
+      );
+      this.setWorkerStatus("ready");
+      return res.buffer;
+    } catch (err) {
+      this.setWorkerStatus("error");
+      throw err;
+    }
+  }
+
+  async exportModelAsync(
+    format: "ifc" | "IFC4X3_ADD2" | "ifcjson" | "gltf" | "glb" | "glb_base64" | "gbxml",
+  ): Promise<ArrayBuffer> {
+    this.setWorkerStatus("busy");
+    try {
+      const res = await this.ensureWorkerBridge().exportModel(
+        format,
+        this.getSnapshotKey(),
+        () => serializeEntitiesSnapshot(this.entities),
+      );
+      this.setWorkerStatus("ready");
+      return res.buffer;
+    } catch (err) {
+      this.setWorkerStatus("error");
+      throw err;
+    }
+  }
+
+  async exportViewAsync(view: string, format: "svg" | "dxf" | "pdf"): Promise<ArrayBuffer> {
+    this.setWorkerStatus("busy");
+    try {
+      const res = await this.ensureWorkerBridge().exportView(
+        view,
+        format,
+        this.getSnapshotKey(),
+        () => serializeEntitiesSnapshot(this.entities),
+      );
+      this.setWorkerStatus("ready");
+      return res.buffer;
+    } catch (err) {
+      this.setWorkerStatus("error");
+      throw err;
+    }
+  }
+
+  async validateAsync(standard = this.validationStandard): Promise<ValidationResult | null> {
+    this.validationStandard = standard;
+    this.setWorkerStatus("busy");
+    try {
+      const raw = await this.ensureWorkerBridge().validate(
+        standard,
+        this.getSnapshotKey(),
+        () => serializeEntitiesSnapshot(this.entities),
+      );
+      const parsed = JSON.parse(raw) as ValidationResult;
+      this.validationResult = parsed;
+      this.validationError = null;
+      this.setWorkerStatus("ready");
+      this.emit();
+      return parsed;
+    } catch (err) {
+      this.validationResult = null;
+      this.validationError = err instanceof Error ? err.message : String(err);
+      this.setWorkerStatus("error");
+      this.emit();
+      return null;
+    }
+  }
+
+  async importIfcAsync(bytes: Uint8Array | ArrayBuffer, format: "auto" | "ifc" | "ifcjson" = "auto"): Promise<boolean> {
+    this.setWorkerStatus("busy");
+    try {
+      const res = await this.ensureWorkerBridge().importIfc(
+        bytes,
+        format,
+        this.getSnapshotKey(),
+        () => serializeEntitiesSnapshot(this.entities),
+      );
+      if (res.opsJson) {
+        const parsed = JSON.parse(res.opsJson) as { ops: DocOp[] };
+        if (parsed.ops.length > 0) {
+          this.commit(`Import IFC (${parsed.ops.length} ops)`, parsed.ops);
+        }
+      }
+      this.setWorkerStatus("ready");
+      return true;
+    } catch (err) {
+      this.setLastError(`IFC import failed: ${err instanceof Error ? err.message : String(err)}`);
+      this.setWorkerStatus("error");
+      return false;
+    }
+  }
+
+  async applySketchBatchAsync(sketchJson: string, dryRun = false): Promise<boolean> {
+    this.setWorkerStatus("busy");
+    try {
+      const res = await this.ensureWorkerBridge().applySketchBatch(
+        sketchJson,
+        this.getSnapshotKey(),
+        () => serializeEntitiesSnapshot(this.entities),
+        dryRun,
+      );
+      if (!dryRun && res.opsJson) {
+        const parsed = JSON.parse(res.opsJson) as { ops: DocOp[] };
+        if (parsed.ops.length > 0) {
+          this.commit("Sketch batch", parsed.ops);
+        }
+      }
+      this.setWorkerStatus("ready");
+      return true;
+    } catch (err) {
+      this.setLastError(`Sketch batch failed: ${err instanceof Error ? err.message : String(err)}`);
+      this.setWorkerStatus("error");
+      return false;
+    }
+  }
+
+  disposeWorker(): void {
+    this.workerBridge?.dispose();
+    this.workerBridge = null;
   }
 
   getStructHeatmapColors(): ReadonlyMap<string, string> {
@@ -378,6 +754,10 @@ export class StudioStore {
       if (this.entities.has(sel.markerId)) return sel;
       return { kind: "plan", levelId: this.activeLevelId };
     }
+    if (sel.kind === "detail") {
+      if (this.entities.has(sel.markerId)) return sel;
+      return { kind: "plan", levelId: this.activeLevelId };
+    }
     return sel;
   }
 
@@ -429,6 +809,19 @@ export class StudioStore {
     const out: Entity[] = [];
     for (const entity of this.entities.values()) {
       if (entity.kind === "SectionMarker") out.push(entity);
+    }
+    out.sort((a, b) => {
+      const la = asText(a.props.label, a.id);
+      const lb = asText(b.props.label, b.id);
+      return la.localeCompare(lb) || a.id.localeCompare(b.id);
+    });
+    return out;
+  }
+
+  getDetailMarkers(): Entity[] {
+    const out: Entity[] = [];
+    for (const entity of this.entities.values()) {
+      if (entity.kind === "DetailMarker") out.push(entity);
     }
     out.sort((a, b) => {
       const la = asText(a.props.label, a.id);
@@ -810,12 +1203,20 @@ export class StudioStore {
         entity.kind === "Beam" ||
         entity.kind === "Roof" ||
         entity.kind === "RoofPlane" ||
+        entity.kind === "RoofOpening" ||
+        entity.kind === "Chimney" ||
         entity.kind === "Stair" ||
         entity.kind === "StairFlight" ||
+        entity.kind === "Railing" ||
+        entity.kind === "CurtainWall" ||
         entity.kind === "Furniture" ||
         entity.kind === "Space" ||
         entity.kind === "Grid" ||
         entity.kind === "Dimension" ||
+        entity.kind === "SectionMarker" ||
+        entity.kind === "DetailMarker" ||
+        entity.kind === "Constraint" ||
+        entity.kind === "ModelLink" ||
         entity.kind === "Foundation" ||
         entity.kind === "Segment" ||
         entity.kind === "Shape" ||
@@ -934,6 +1335,7 @@ export class StudioStore {
       ((prev.kind === "plan" && sel.kind === "plan" && prev.levelId === sel.levelId) ||
         (prev.kind === "elevation" && sel.kind === "elevation" && prev.dir === sel.dir) ||
         (prev.kind === "section" && sel.kind === "section" && prev.markerId === sel.markerId) ||
+        (prev.kind === "detail" && sel.kind === "detail" && prev.markerId === sel.markerId) ||
         (prev.kind === "sheet" && sel.kind === "sheet" && prev.sheetId === sel.sheetId));
     if (same) return;
     this.view2DSelection = sel;
@@ -960,11 +1362,154 @@ export class StudioStore {
       }
       return `section:0,0,10,0,auto_dims=on`;
     }
+    if (sel.kind === "detail") {
+      return `detail:${sel.markerId}`;
+    }
     if (sel.kind === "plan") {
       const lid = this.entities.has(sel.levelId) ? sel.levelId : this.activeLevelId;
       return `plan:${lid}@${this.cutHeight},auto_dims=on`;
     }
     return `plan:${this.activeLevelId}@${this.cutHeight},auto_dims=on`;
+  }
+
+  isSheetComposerOpen(): boolean {
+    return this.sheetComposerOpen;
+  }
+
+  setSheetComposerOpen(open: boolean): void {
+    if (this.sheetComposerOpen === open) return;
+    this.sheetComposerOpen = open;
+    if (open && !this.sheetLayout) {
+      this.sheetLayout = this.createDefaultSheetLayout(
+        this.view2DSelection.kind === "sheet" ? this.view2DSelection.sheetId : "A101",
+      );
+    }
+    this.emit();
+  }
+
+  createDefaultSheetLayout(sheetId: SheetId): SheetLayoutState {
+    const levels = this.getLevels();
+    const activeLvl = this.entities.get(this.activeLevelId) ?? levels[0];
+    const levelId = activeLvl?.id ?? this.activeLevelId;
+    const levelName = activeLvl ? asText(activeLvl.props.name, levelId) : levelId;
+    if (sheetId === "A201") {
+      return {
+        sheetId,
+        size: "A3",
+        scale: "auto",
+        viewports: [
+          { id: "vp-s", view: "elevation:s,auto_dims=on", title: "South Elevation", scale: "auto", x: 15, y: 179, w: 190, h: 104 },
+          { id: "vp-n", view: "elevation:n,auto_dims=on", title: "North Elevation", scale: "auto", x: 215, y: 179, w: 190, h: 104 },
+          { id: "vp-e", view: "elevation:e,auto_dims=on", title: "East Elevation", scale: "auto", x: 15, y: 66, w: 190, h: 103 },
+          { id: "vp-w", view: "elevation:w,auto_dims=on", title: "West Elevation", scale: "auto", x: 215, y: 66, w: 190, h: 103 },
+        ],
+        tables: [],
+      };
+    }
+    return {
+      sheetId,
+      size: "A3",
+      scale: "auto",
+      viewports: [
+        {
+          id: "vp-plan",
+          view: `plan:${levelId}@${this.cutHeight},auto_dims=on`,
+          title: `${levelName} Plan`,
+          scale: "auto",
+          x: 15,
+          y: 72,
+          w: 235,
+          h: 208,
+        },
+      ],
+      tables: [
+        { id: "tbl-rooms", source: "rooms", title: "ROOM SCHEDULE", x: 260, y: 179, w: 145, h: 101 },
+        { id: "tbl-openings", source: "openings", title: "OPENING SCHEDULE", x: 260, y: 72, w: 145, h: 97 },
+      ],
+    };
+  }
+
+  getSheetLayout(): SheetLayoutState {
+    if (!this.sheetLayout) {
+      this.sheetLayout = this.createDefaultSheetLayout(
+        this.view2DSelection.kind === "sheet" ? this.view2DSelection.sheetId : "A101",
+      );
+    }
+    return this.sheetLayout;
+  }
+
+  setSheetScale(scale: string): void {
+    const layout = this.getSheetLayout();
+    layout.scale = scale;
+    for (const vp of layout.viewports) {
+      vp.scale = scale;
+    }
+    this.emit();
+  }
+
+  updateSheetViewport(id: string, patch: Partial<{ x: number; y: number; w: number; h: number; scale: string }>): void {
+    const layout = this.getSheetLayout();
+    const vp = layout.viewports.find((v) => v.id === id);
+    if (!vp) return;
+    if (patch.x !== undefined) vp.x = Math.max(5, Math.min(400, Math.round(patch.x)));
+    if (patch.y !== undefined) vp.y = Math.max(5, Math.min(280, Math.round(patch.y)));
+    if (patch.w !== undefined) vp.w = Math.max(40, Math.min(400, Math.round(patch.w)));
+    if (patch.h !== undefined) vp.h = Math.max(30, Math.min(280, Math.round(patch.h)));
+    if (patch.scale !== undefined) vp.scale = patch.scale;
+    this.emit();
+  }
+
+  updateSheetTable(id: string, patch: Partial<{ x: number; y: number; w: number; h: number }>): void {
+    const layout = this.getSheetLayout();
+    const tbl = layout.tables.find((t) => t.id === id);
+    if (!tbl) return;
+    if (patch.x !== undefined) tbl.x = Math.max(5, Math.min(400, Math.round(patch.x)));
+    if (patch.y !== undefined) tbl.y = Math.max(5, Math.min(280, Math.round(patch.y)));
+    if (patch.w !== undefined) tbl.w = Math.max(40, Math.min(400, Math.round(patch.w)));
+    if (patch.h !== undefined) tbl.h = Math.max(30, Math.min(280, Math.round(patch.h)));
+    this.emit();
+  }
+
+  buildComposerSheetSpecJson(): string {
+    const layout = this.getSheetLayout();
+    const today = new Date().toISOString().slice(0, 10);
+    const encodeScale = (sc: string): string | number => {
+      if (!sc || sc.toLowerCase() === "auto") return "auto";
+      const match = /^1\s*:\s*(\d+(?:\.\d+)?)$/.exec(sc.trim());
+      if (match) return Number.parseFloat(match[1]!);
+      const parsed = Number.parseFloat(sc);
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : "auto";
+    };
+    return JSON.stringify({
+      size: layout.size,
+      viewports: layout.viewports.map((vp) => ({
+        view: vp.view,
+        scale: encodeScale(vp.scale),
+        x: vp.x,
+        y: vp.y,
+        w: vp.w,
+        h: vp.h,
+        title: vp.title,
+      })),
+      tables: layout.tables.map((t) => ({
+        source: t.source,
+        title: t.title,
+        x: t.x,
+        y: t.y,
+        w: t.w,
+        h: t.h,
+      })),
+      title: {
+        project: "OpenBIM Studio",
+        drawing: layout.sheetId === "A201" ? "Elevations & Sections" : "General Arrangement",
+        number: layout.sheetId,
+        revision: "P01",
+        status: "S2",
+        scale: layout.scale === "auto" ? "AUTO" : layout.scale,
+        paper: layout.size,
+        date: today,
+      },
+    });
   }
 
   /** Returns an ISO 19650 A3 sheet specification JSON matching `spec/cli.md` for `composeSheet`. */
@@ -1240,6 +1785,202 @@ export class StudioStore {
     const ops = buildRoofOps(roofId, planeId, this.activeLevelId, points);
     if (this.commit(`Create Roof ${roofId}`, ops)) {
       return this.entities.get(roofId) ?? null;
+    }
+    return null;
+  }
+
+  private ensureRoofEntity(): { roofId: string; ops: DocOp[] } {
+    const sel = this.getSelectedEntity();
+    if (sel?.kind === "Roof") return { roofId: sel.id, ops: [] };
+    if (sel?.kind === "RoofPlane") {
+      const r = asRef(sel.props.roof);
+      if (r && this.entities.has(r)) return { roofId: r, ops: [] };
+    }
+    for (const e of this.entities.values()) {
+      if (e.kind === "Roof") return { roofId: e.id, ops: [] };
+    }
+    const roofId = this.allocateId("R");
+    return {
+      roofId,
+      ops: [
+        {
+          op: "create",
+          id: roofId,
+          kind: "Roof",
+          props: {
+            level: { ref: this.activeLevelId },
+            fascia_depth: 0.2,
+            soffit_width: 0,
+            gutter: false,
+          },
+        },
+      ],
+    };
+  }
+
+  createRoofPlane(points: readonly Point2[], slope = 0.35, angle = 0): Entity | null {
+    if (points.length < 3) return null;
+    const { roofId, ops: roofOps } = this.ensureRoofEntity();
+    const planeId = this.allocateId("RP");
+    const levelElev = asNum(this.entities.get(this.activeLevelId)?.props.elevation, 0);
+    const ops = [...roofOps, ...buildRoofPlaneOps(planeId, roofId, points, levelElev + 3.0, slope, angle)];
+    if (this.commit(`Create RoofPlane ${planeId}`, ops)) {
+      this.setSelection(planeId);
+      return this.entities.get(planeId) ?? null;
+    }
+    return null;
+  }
+
+  createRoofOpening(points: readonly Point2[], hostId?: string): Entity | null {
+    if (points.length < 3) return null;
+    let resolvedHost = hostId ?? null;
+    if (!resolvedHost) {
+      const sel = this.getSelectedEntity();
+      if (sel && (sel.kind === "RoofPlane" || sel.kind === "Roof")) {
+        resolvedHost = sel.id;
+      }
+    }
+    const extraOps: DocOp[] = [];
+    if (!resolvedHost) {
+      for (const e of this.entities.values()) {
+        if (e.kind === "RoofPlane") {
+          resolvedHost = e.id;
+          break;
+        }
+      }
+    }
+    if (!resolvedHost) {
+      const ensured = this.ensureRoofEntity();
+      resolvedHost = ensured.roofId;
+      extraOps.push(...ensured.ops);
+    }
+    const id = this.allocateId("RO");
+    const ops = [...extraOps, ...buildRoofOpeningOps(id, resolvedHost, points)];
+    if (this.commit(`Create RoofOpening ${id}`, ops)) {
+      this.setSelection(id);
+      return this.entities.get(id) ?? null;
+    }
+    return null;
+  }
+
+  private ensureDefaultMaterial(): { materialId: string; ops: DocOp[] } {
+    for (const e of this.entities.values()) {
+      if (e.kind === "Material") return { materialId: e.id, ops: [] };
+    }
+    return { materialId: DEFAULT_MATERIAL_ID, ops: [defaultMaterialOp(DEFAULT_MATERIAL_ID)] };
+  }
+
+  createChimney(pt: Point2): Entity | null {
+    const { materialId, ops: matOps } = this.ensureDefaultMaterial();
+    const id = this.allocateId("CH");
+    const ops = [...matOps, ...buildChimneyOps(id, this.activeLevelId, pt, materialId)];
+    if (this.commit(`Create Chimney ${id}`, ops)) {
+      this.setSelection(id);
+      return this.entities.get(id) ?? null;
+    }
+    return null;
+  }
+
+  createRailing(start: Point2, end: Point2): Entity | null {
+    const len = Math.hypot(end.x - start.x, end.y - start.y);
+    if (len < 0.05) return null;
+    const z = asNum(this.entities.get(this.activeLevelId)?.props.elevation, 0);
+    const id = this.allocateId("RL");
+    const ops = buildRailingOps(id, this.activeLevelId, start, end, z);
+    if (this.commit(`Create Railing ${id}`, ops)) {
+      this.setSelection(id);
+      return this.entities.get(id) ?? null;
+    }
+    return null;
+  }
+
+  createFoundation(hostId: string): Entity | null {
+    const host = this.entities.get(hostId);
+    if (!host || (host.kind !== "Wall" && host.kind !== "Column")) {
+      this.setLastError("Click a Wall or Column to attach a Foundation");
+      return null;
+    }
+    const kind = host.kind === "Column" ? "pad" : "strip";
+    const id = this.allocateId("FND");
+    const ops = buildFoundationOps(id, host.id, kind);
+    if (this.commit(`Create ${kind} Foundation ${id}`, ops)) {
+      this.setSelection(id);
+      return this.entities.get(id) ?? null;
+    }
+    return null;
+  }
+
+  createCurtainWall(start: Point2, end: Point2): Entity | null {
+    const len = Math.hypot(end.x - start.x, end.y - start.y);
+    if (len < 0.1) return null;
+    const id = this.allocateId("CW");
+    const ops = buildCurtainWallOps(id, this.activeLevelId, start, end);
+    if (this.commit(`Create CurtainWall ${id}`, ops)) {
+      this.setSelection(id);
+      return this.entities.get(id) ?? null;
+    }
+    return null;
+  }
+
+  createSectionMarker(start: Point2, end: Point2): Entity | null {
+    const len = Math.hypot(end.x - start.x, end.y - start.y);
+    if (len < 0.1) return null;
+    const count = this.getSectionMarkers().length;
+    const label = String.fromCharCode(65 + (count % 26)) + (count >= 26 ? String(Math.floor(count / 26)) : "");
+    const id = this.allocateId("SEC");
+    const ops = buildSectionMarkerOps(id, label, start, end);
+    if (this.commit(`Create SectionMarker ${label}`, ops)) {
+      this.setSelection(id);
+      return this.entities.get(id) ?? null;
+    }
+    return null;
+  }
+
+  createDetailMarker(center: Point2): Entity | null {
+    const count = this.getDetailMarkers().length;
+    const label = `D${count + 1}`;
+    const id = this.allocateId("DET");
+    const view = `plan:${this.activeLevelId}@${this.cutHeight}`;
+    const ops = buildDetailMarkerOps(id, label, view, center);
+    if (this.commit(`Create DetailMarker ${label}`, ops)) {
+      this.setSelection(id);
+      return this.entities.get(id) ?? null;
+    }
+    return null;
+  }
+
+  createConstraint(aId?: string, bId?: string | null, value?: number): Entity | null {
+    let targetA = aId ?? this.selection ?? null;
+    if (!targetA || !this.entities.has(targetA)) {
+      for (const e of this.entities.values()) {
+        if (e.kind === "Wall" || e.kind === "Column" || e.kind === "Grid" || e.kind === "Slab") {
+          targetA = e.id;
+          break;
+        }
+      }
+    }
+    if (!targetA) {
+      targetA = this.activeLevelId;
+    }
+    let resolvedKind: "distance" | "datum" | "parallel" = bId ? "distance" : "datum";
+    if (!bId && targetA && this.entities.get(targetA)?.kind === "Wall") {
+      resolvedKind = "distance";
+    }
+    const id = this.allocateId("CST");
+    const ops = buildConstraintOps(id, resolvedKind, targetA, bId ?? null, value ?? 3.0);
+    if (this.commit(`Create Constraint ${id}`, ops)) {
+      this.setSelection(id);
+      return this.entities.get(id) ?? null;
+    }
+    return null;
+  }
+
+  createModelLink(path = "linked/context.json", discipline = "arch"): Entity | null {
+    const id = this.allocateId("LNK");
+    const ops = buildModelLinkOps(id, path, discipline, true);
+    if (this.commit(`Create ModelLink ${id}`, ops)) {
+      this.setSelection(id);
+      return this.entities.get(id) ?? null;
     }
     return null;
   }
@@ -1657,6 +2398,45 @@ export class StudioStore {
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : String(err);
       this.emit();
+      return false;
+    }
+  }
+
+  async routeMepSystemAsync(
+    systemId = "all",
+    opts?: { chase?: [number, number]; riser?: [number, number] },
+  ): Promise<boolean> {
+    this.setWorkerStatus("busy");
+    try {
+      const res = await this.ensureWorkerBridge().routeSystem(
+        systemId,
+        this.getSnapshotKey(),
+        () => serializeEntitiesSnapshot(this.entities),
+        opts ? JSON.stringify(opts) : undefined,
+      );
+      if (res.opsJson) {
+        const parsed = JSON.parse(res.opsJson) as { ops: DocOp[] };
+        if (parsed.ops.length > 0) {
+          this.commit(`Route MEP ${systemId} (${parsed.ops.length} ops)`, parsed.ops);
+        }
+      }
+      const raw = new TextDecoder().decode(res.buffer);
+      try {
+        const parsed = JSON.parse(raw) as { routed?: unknown[]; total_clashes?: number };
+        const n = Array.isArray(parsed.routed) ? parsed.routed.length : 0;
+        const c = typeof parsed.total_clashes === "number" ? parsed.total_clashes : 0;
+        this.lastRouteSummary = `${systemId}: ${n} segment${n === 1 ? "" : "s"} routed, ${c} clash${c === 1 ? "" : "es"}`;
+      } catch {
+        this.lastRouteSummary = `${systemId}: routed`;
+      }
+      this.inspectorTab = "analysis";
+      this.inspectorCollapsed = false;
+      this.setWorkerStatus("ready");
+      this.emit();
+      return true;
+    } catch (err) {
+      this.setLastError(`MEP route failed: ${err instanceof Error ? err.message : String(err)}`);
+      this.setWorkerStatus("error");
       return false;
     }
   }

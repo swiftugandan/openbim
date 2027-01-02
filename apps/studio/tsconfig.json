@@ -15,6 +15,7 @@
     "types": [],
     "paths": {
       "bim-wasm": ["../../packages/bim-wasm/pkg-web/bim_wasm.d.ts"],
+      "bim-wasm-client": ["../../packages/bim-wasm/dist/index.d.ts"],
       "web-viewport": ["../../packages/web-viewport/dist/index.d.ts"]
     }
   },

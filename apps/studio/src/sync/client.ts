@@ -1,11 +1,13 @@
-// Persistent WebSocket sync client speaking `bim sync serve`'s BIMS v2 `Live` protocol:
-// - Initial handshake: Hello(Live) -> Delta -> Push -> Ack
-// - Real-time server-pushed OpsBroadcast (no polling)
-// - Ephemeral connection-scoped PresenceUpdate (zero OpLog tombstones)
-// - Automatic CatalogManifest / CatalogBlob arrival populating StudioStore catalogues
+// Persistent WebSocket sync client speaking `bim sync serve`'s BIMS v3 protocol:
+// - Accepts both `wss://` (TLS + in-protocol Hello token auth) and `ws://` (local dev/tests)
+// - Initial handshake: Hello { peer, token?, branch, mode, summary, horizon } -> Delta | CheckpointReset -> Push -> Ack
+// - Handles AuthError (401/403) without retry loop and surfaces it in auth-dialog
+// - Handles CheckpointReset(snapshot, ops) by resetting base state to VV_c and rebasing only post-VV_c local ops
+// - Fetches BranchList / receives BranchRefs to drive branch-picker
+// - Real-time server-pushed OpsBroadcast, ephemeral PresenceUpdate, and CatalogManifest/CatalogBlob
 
 import type { StudioStore } from "../state/store";
-import type { DocOp } from "../state/types";
+import type { DocOp, SyncAuthConfig } from "../state/types";
 import {
   type PresencePeer,
   type StampedOp,
@@ -59,12 +61,17 @@ function pickPeerIdentity(url: string): { peer: number; colorIndex: number; labe
 
 export class SyncClient {
   private readonly url: string;
+  private readonly token: string | null;
+  private readonly branch: string;
+  private readonly mode: "live" | "one-shot";
   private readonly store: StudioStore;
   private readonly benchMode: boolean;
   private readonly identity: { peer: number; colorIndex: number; label: string };
   private readonly opLog = new SyncOpLog();
 
   private initialSynced = false;
+  private checkpointResetPending = false;
+  private authRejected = false;
   private disposed = false;
   private retryTimer = 0;
   private ws: WebSocket | null = null;
@@ -74,23 +81,65 @@ export class SyncClient {
   private connectStartMs = 0;
   private lastLoadMs = 0;
 
-  constructor(url: string, store: StudioStore, benchMode: boolean) {
-    this.url = url;
+  constructor(
+    urlOrConfig: string | SyncAuthConfig,
+    store: StudioStore,
+    benchMode: boolean,
+  ) {
+    if (typeof urlOrConfig === "string") {
+      const params =
+        typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
+      this.url = urlOrConfig;
+      this.token = params?.get("token") || null;
+      this.branch = params?.get("branch")?.trim() || "main";
+      this.mode = params?.get("mode") === "one-shot" ? "one-shot" : "live";
+    } else {
+      this.url = urlOrConfig.url.trim();
+      this.token = urlOrConfig.token?.trim() || null;
+      this.branch = urlOrConfig.branch.trim() || "main";
+      this.mode = urlOrConfig.mode;
+    }
     this.store = store;
     this.benchMode = benchMode;
-    this.identity = pickPeerIdentity(url);
+    this.identity = pickPeerIdentity(this.url);
   }
 
   getLoadMs(): number {
     return this.lastLoadMs;
   }
 
+  getBranch(): string {
+    return this.branch;
+  }
+
+  getUrl(): string {
+    return this.url;
+  }
+
+  requestBranches(): void {
+    if (this.phase === "live" && this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(encodeMessage({ type: "branchList" }));
+    }
+  }
+
   start(): void {
-    if (!this.url.toLowerCase().startsWith("ws://")) {
-      this.store.setSyncStatus("error", `Unsupported sync URL: ${this.url}`);
+    const lower = this.url.toLowerCase();
+    if (!lower.startsWith("wss://") && !lower.startsWith("ws://")) {
+      const msg = `Unsupported sync URL: ${this.url} (expected wss:// or ws://)`;
+      this.store.setAuthError({ message: msg });
+      this.store.setSyncStatus("error", msg);
       return;
     }
 
+    this.authRejected = false;
+    this.store.setAuthError(null);
+    this.store.setActiveBranchState(this.branch);
+    this.store.setSyncConfig({
+      url: this.url,
+      token: this.token ?? undefined,
+      branch: this.branch,
+      mode: this.mode,
+    });
     this.store.setIdTag((this.identity.peer >>> 0).toString(16));
     this.store.setSyncStatus("connecting");
     this.store.setPresence([
@@ -118,7 +167,7 @@ export class SyncClient {
   }
 
   private connect(): void {
-    if (this.disposed) return;
+    if (this.disposed || this.authRejected) return;
     if (this.retryTimer !== 0) {
       window.clearTimeout(this.retryTimer);
       this.retryTimer = 0;
@@ -128,7 +177,15 @@ export class SyncClient {
     this.phase = "delta";
     this.pendingHandshakeOps = [];
 
-    const ws = new WebSocket(this.url);
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(this.url);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.store.setAuthError({ message: msg });
+      this.store.setSyncStatus("error", `Sync error: ${msg}`);
+      return;
+    }
     ws.binaryType = "arraybuffer";
     this.ws = ws;
 
@@ -141,8 +198,11 @@ export class SyncClient {
         encodeMessage({
           type: "hello",
           peer: this.identity.peer,
-          mode: "live",
+          token: this.token,
+          branch: this.branch,
+          mode: this.mode,
           summary: this.opLog.summary(),
+          horizon: this.opLog.horizon,
         }),
       );
     });
@@ -154,13 +214,42 @@ export class SyncClient {
           throw new Error("expected binary WebSocket frame");
         }
         const msg = decodeMessage(new Uint8Array(ev.data));
+
+        if (msg.type === "authError") {
+          this.authRejected = true;
+          this.store.setAuthError({ code: msg.code, message: msg.message });
+          this.store.setSyncStatus("error", `Auth error ${msg.code}: ${msg.message}`);
+          this.store.setAuthDialogOpen(true);
+          try {
+            ws.close();
+          } catch {
+            // Ignore close errors.
+          }
+          return;
+        }
+
         if (msg.type === "error") {
           throw new Error(msg.message);
         }
 
         if (this.phase === "delta") {
+          if (msg.type === "checkpointReset") {
+            const rebasedLocal = this.opLog.resetFromCheckpoint(msg.snapshot, msg.ops);
+            this.checkpointResetPending = true;
+            this.pendingHandshakeOps = [];
+            this.pendingLocalOps = [];
+            this.phase = "ack";
+            ws.send(encodeMessage({ type: "push", ops: rebasedLocal }));
+            const vvText = Array.from(msg.snapshot.vv.entries())
+              .map(([p, c]) => `${p}:${c}`)
+              .join(", ");
+            this.store.setCheckpointResetNotice(
+              `Checkpoint reset applied at horizon VV_c (${vvText || "empty"})`,
+            );
+            return;
+          }
           if (msg.type !== "delta") {
-            throw new Error(`expected Delta, got ${msg.type}`);
+            throw new Error(`expected Delta or CheckpointReset, got ${msg.type}`);
           }
           this.pendingHandshakeOps.push(...msg.ops);
           const pushOps = this.opLog.missingFor(msg.summary.vv);
@@ -178,8 +267,27 @@ export class SyncClient {
           const collected = this.pendingHandshakeOps;
           this.pendingHandshakeOps = [];
           this.phase = "live";
-          this.applyIncomingOps(collected);
+          this.store.setAuthError(null);
+          if (this.checkpointResetPending) {
+            this.checkpointResetPending = false;
+            if (collected.length > 0) this.opLog.insertAll(collected);
+            const { entities } = this.opLog.materialize();
+            this.initialSynced = true;
+            const t0 = performance.now();
+            this.store.replaceFromSnapshot(entities, !this.benchMode);
+            this.lastLoadMs = performance.now() - t0;
+          } else {
+            this.applyIncomingOps(collected);
+          }
           this.store.setSyncStatus("synced");
+
+          if (this.mode === "one-shot") {
+            this.disposed = true;
+            ws.close();
+            return;
+          }
+
+          ws.send(encodeMessage({ type: "branchList" }));
 
           if (!this.benchMode) {
             ws.send(
@@ -217,6 +325,15 @@ export class SyncClient {
           case "presenceUpdate":
             this.applyPresence(msg.peers);
             break;
+          case "branchRefs":
+            this.store.setBranches(
+              msg.branches.map((b) => ({
+                name: b.name,
+                headRev: b.headRev,
+                opCount: b.opCount,
+              })),
+            );
+            break;
           case "catalogManifest":
             // Server follows immediately with CatalogBlob frames.
             break;
@@ -240,7 +357,7 @@ export class SyncClient {
     });
 
     ws.addEventListener("error", () => {
-      if (this.disposed || this.ws !== ws) return;
+      if (this.disposed || this.ws !== ws || this.authRejected) return;
       this.store.setSyncStatus("error", `Sync error: WebSocket connection failed (${this.url})`);
     });
 
@@ -249,7 +366,7 @@ export class SyncClient {
         this.ws = null;
         this.phase = "closed";
       }
-      if (this.disposed) return;
+      if (this.disposed || this.authRejected) return;
       if (this.benchMode && this.initialSynced && this.store.getElementCount() > 0) {
         return;
       }
@@ -258,10 +375,10 @@ export class SyncClient {
   }
 
   private scheduleReconnect(): void {
-    if (this.disposed || this.retryTimer !== 0) return;
+    if (this.disposed || this.authRejected || this.retryTimer !== 0) return;
     this.retryTimer = window.setTimeout(() => {
       this.retryTimer = 0;
-      if (!this.disposed) {
+      if (!this.disposed && !this.authRejected) {
         this.connect();
       }
     }, RETRY_INTERVAL_MS);

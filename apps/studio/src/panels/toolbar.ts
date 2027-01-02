@@ -17,8 +17,20 @@ function toolIconSvg(id: string): string {
       return '<svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3.5" y="4.5" width="13" height="11" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10 4.5v11M3.5 10h13" stroke="currentColor" stroke-width="1.3"/></svg>';
     case "roof":
       return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2.5 11.5L10 4.5l7.5 7M4.5 10v6h11v-6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    case "roof-plane":
+      return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 13.5L17 6.5l-1 8H3v-1z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>';
+    case "roof-opening":
+      return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2.5 12L10 5l7.5 7" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/><rect x="7" y="10" width="6" height="4.5" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>';
+    case "chimney":
+      return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M7 16.5V5h6v11.5M5.5 5h9M5.5 16.5h9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
     case "stair":
       return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 16h4v-3.5h4V9h4V5.5h2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    case "railing":
+      return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 7h14M4 7v9M10 7v9M16 7v9M3 16h14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
+    case "foundation":
+      return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M7 4v8M13 4v8M3 12h14v4H3v-4z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>';
+    case "curtain-wall":
+      return '<svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="4" width="14" height="12" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M7.7 4v12M12.3 4v12M3 10h14" stroke="currentColor" stroke-width="1.2"/></svg>';
     case "column":
       return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 4h10M5 16h10M7.5 4v12M12.5 4v12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
     case "beam":
@@ -31,6 +43,14 @@ function toolIconSvg(id: string): string {
       return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 7h14M3 13h14M7 3v14M13 3v14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-dasharray="2.5 1.5"/></svg>';
     case "dimension":
       return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 6v8M16 6v8M4 10h12M6 8l-2 2 2 2M14 8l2 2-2 2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    case "section-marker":
+      return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 10h14" stroke="currentColor" stroke-width="1.5" stroke-dasharray="3 2"/><path d="M4 10V6l3 2M16 10V6l-3 2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';
+    case "detail-marker":
+      return '<svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="9.5" cy="9.5" r="5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-dasharray="2.5 1.8"/><path d="M13.5 13.5L17 17" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
+    case "constraint":
+      return '<svg viewBox="0 0 20 20" aria-hidden="true"><rect x="6" y="9" width="8" height="7" rx="1" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M7.5 9V6.5a2.5 2.5 0 015 0V9" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>';
+    case "model-link":
+      return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M8.5 11.5l3-3M7 13a3 3 0 010-4.2l1.8-1.8a3 3 0 014.2 0M13 7a3 3 0 010 4.2L11.2 13a3 3 0 01-4.2 0" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
     case "port":
       return '<svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="5" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="10" cy="10" r="1.8" fill="currentColor"/><path d="M10 2.5v2.5M10 15v2.5M2.5 10H5M15 10h2.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>';
     case "segment":
@@ -85,8 +105,12 @@ export class ToolbarPanel {
   private readonly undoBtn: HTMLButtonElement;
   private readonly redoBtn: HTMLButtonElement;
   private readonly levelSelect: HTMLSelectElement;
+  private readonly phaseSelect: HTMLSelectElement;
+  private readonly optionSelect: HTMLSelectElement;
+  private readonly branchSelect: HTMLSelectElement;
   private readonly unitsSelect: HTMLSelectElement;
   private readonly renderStyleSelect: HTMLSelectElement;
+  private readonly authBtn: HTMLButtonElement;
   private readonly presencePanel: PresencePanel;
 
   constructor(
@@ -94,7 +118,7 @@ export class ToolbarPanel {
     onZoomExtents: () => void,
     onMakeComponent: () => void,
     onRouteMep: () => void = () => {
-      store.routeMepSystem();
+      void store.routeMepSystemAsync("all");
     },
   ) {
     this.store = store;
@@ -299,6 +323,73 @@ export class ToolbarPanel {
     levelWrap.append(levelLabel, this.levelSelect, addLevelBtn);
     actions.appendChild(levelWrap);
 
+    // Phase picker
+    const phaseWrap = document.createElement("div");
+    phaseWrap.className = "level-control";
+    const phaseLabel = document.createElement("label");
+    phaseLabel.className = "level-label";
+    phaseLabel.htmlFor = "studio-phase-picker";
+    phaseLabel.textContent = "Phase";
+    this.phaseSelect = document.createElement("select");
+    this.phaseSelect.id = "studio-phase-picker";
+    this.phaseSelect.className = "level-select";
+    this.phaseSelect.dataset.testid = "phase-picker";
+    this.phaseSelect.setAttribute("aria-label", "Active phase");
+    this.phaseSelect.addEventListener("change", () => {
+      this.store.setPhase(this.phaseSelect.value || null, this.store.getActiveOptionId());
+    });
+    phaseWrap.append(phaseLabel, this.phaseSelect);
+    actions.appendChild(phaseWrap);
+
+    // Design option picker
+    const optionWrap = document.createElement("div");
+    optionWrap.className = "level-control";
+    const optionLabel = document.createElement("label");
+    optionLabel.className = "level-label";
+    optionLabel.htmlFor = "studio-option-picker";
+    optionLabel.textContent = "Option";
+    this.optionSelect = document.createElement("select");
+    this.optionSelect.id = "studio-option-picker";
+    this.optionSelect.className = "level-select";
+    this.optionSelect.dataset.testid = "option-picker";
+    this.optionSelect.setAttribute("aria-label", "Active design option");
+    this.optionSelect.addEventListener("change", () => {
+      this.store.setPhase(this.store.getActivePhaseId(), this.optionSelect.value || null);
+    });
+    optionWrap.append(optionLabel, this.optionSelect);
+    actions.appendChild(optionWrap);
+
+    // Branch picker
+    const branchWrap = document.createElement("div");
+    branchWrap.className = "level-control";
+    const branchLabel = document.createElement("label");
+    branchLabel.className = "level-label";
+    branchLabel.htmlFor = "studio-branch-picker";
+    branchLabel.textContent = "Branch";
+    this.branchSelect = document.createElement("select");
+    this.branchSelect.id = "studio-branch-picker";
+    this.branchSelect.className = "level-select";
+    this.branchSelect.dataset.testid = "branch-picker";
+    this.branchSelect.setAttribute("aria-label", "Active branch");
+    this.branchSelect.addEventListener("change", () => {
+      this.store.requestBranchSwitch(this.branchSelect.value || "main");
+    });
+    branchWrap.append(branchLabel, this.branchSelect);
+    actions.appendChild(branchWrap);
+
+    // Sync / auth dialog trigger
+    this.authBtn = document.createElement("button");
+    this.authBtn.type = "button";
+    this.authBtn.className = "icon-btn";
+    this.authBtn.dataset.testid = "open-auth-dialog";
+    this.authBtn.setAttribute("aria-label", "Connect sync server");
+    this.authBtn.title = "Connect to wss:// BIMS v3 sync server";
+    this.authBtn.textContent = "Sync";
+    this.authBtn.addEventListener("click", () => {
+      this.store.setAuthDialogOpen(true);
+    });
+    actions.appendChild(this.authBtn);
+
     header.appendChild(actions);
     this.element = header;
   }
@@ -348,5 +439,74 @@ export class ToolbarPanel {
       }
     }
     this.levelSelect.value = activeLevelId;
+
+    // Sync phase-picker
+    const phases = this.store.getPhases();
+    const activePhase = this.store.getActivePhaseId() ?? "";
+    const phaseKey = phases.map((p) => `${p.id}:${String(p.props.name ?? p.id)}`).join("|");
+    const curPhaseKey = Array.from(this.phaseSelect.options)
+      .slice(1)
+      .map((o) => `${o.value}:${o.textContent}`)
+      .join("|");
+    if (curPhaseKey !== phaseKey || this.phaseSelect.options.length === 0) {
+      this.phaseSelect.innerHTML = "";
+      const allOpt = document.createElement("option");
+      allOpt.value = "";
+      allOpt.textContent = "All Phases";
+      this.phaseSelect.appendChild(allOpt);
+      for (const p of phases) {
+        const opt = document.createElement("option");
+        opt.value = p.id;
+        opt.textContent = typeof p.props.name === "string" && p.props.name ? p.props.name : p.id;
+        this.phaseSelect.appendChild(opt);
+      }
+    }
+    this.phaseSelect.value = activePhase;
+
+    // Sync option-picker
+    const options = this.store.getDesignOptions();
+    const activeOption = this.store.getActiveOptionId() ?? "";
+    const optKey = options.map((o) => `${o.id}:${String(o.props.name ?? o.id)}`).join("|");
+    const curOptKey = Array.from(this.optionSelect.options)
+      .slice(1)
+      .map((o) => `${o.value}:${o.textContent}`)
+      .join("|");
+    if (curOptKey !== optKey || this.optionSelect.options.length === 0) {
+      this.optionSelect.innerHTML = "";
+      const allOpt = document.createElement("option");
+      allOpt.value = "";
+      allOpt.textContent = "Primary";
+      this.optionSelect.appendChild(allOpt);
+      for (const o of options) {
+        const opt = document.createElement("option");
+        opt.value = o.id;
+        opt.textContent = typeof o.props.name === "string" && o.props.name ? o.props.name : o.id;
+        this.optionSelect.appendChild(opt);
+      }
+    }
+    this.optionSelect.value = activeOption;
+
+    // Sync branch-picker
+    const branches = this.store.getBranches();
+    const activeBranch = this.store.getActiveBranch();
+    const brKey = branches.map((b) => `${b.name}:${b.opCount.toString()}`).join("|");
+    const curBrKey = Array.from(this.branchSelect.options)
+      .map((o) => `${o.value}:${o.dataset.ops ?? "0"}`)
+      .join("|");
+    if (curBrKey !== brKey || this.branchSelect.options.length === 0) {
+      this.branchSelect.innerHTML = "";
+      for (const b of branches) {
+        const opt = document.createElement("option");
+        opt.value = b.name;
+        opt.dataset.ops = b.opCount.toString();
+        opt.textContent = b.opCount > 0n ? `${b.name} (${b.opCount.toString()})` : b.name;
+        this.branchSelect.appendChild(opt);
+      }
+    }
+    this.branchSelect.value = activeBranch;
+
+    const syncStatus = this.store.getSyncStatus();
+    this.authBtn.textContent = syncStatus === "synced" ? "Synced" : syncStatus === "connecting" ? "Connecting…" : "Sync";
+    this.authBtn.classList.toggle("is-active", syncStatus === "synced");
   }
 }

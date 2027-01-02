@@ -25,13 +25,23 @@ export type ToolId =
   | "door"
   | "window"
   | "roof"
+  | "roof-plane"
+  | "roof-opening"
+  | "chimney"
   | "stair"
+  | "railing"
+  | "foundation"
+  | "curtain-wall"
   | "column"
   | "beam"
   | "furniture"
   | "space"
   | "grid"
   | "dimension"
+  | "section-marker"
+  | "detail-marker"
+  | "constraint"
+  | "model-link"
   | "port"
   | "segment"
   | "section-box"
@@ -103,9 +113,10 @@ export type View2DSelection =
   | { readonly kind: "plan"; readonly levelId: string }
   | { readonly kind: "elevation"; readonly dir: ElevationDir }
   | { readonly kind: "section"; readonly markerId: string }
+  | { readonly kind: "detail"; readonly markerId: string }
   | { readonly kind: "sheet"; readonly sheetId: SheetId };
 
-export type ExportFormat = "svg" | "pdf" | "dxf" | "ifc" | "glb";
+export type ExportFormat = "svg" | "pdf" | "dxf" | "ifc" | "glb" | "gbxml";
 
 export interface HistoryEntry {
   readonly id: number;
@@ -179,6 +190,62 @@ export interface ValidationResult {
 }
 
 export type SyncStatus = "off" | "connecting" | "synced" | "error";
+
+export type WorkerStatus = "idle" | "busy" | "ready" | "error";
+
+export interface GeometryDiagnosticEntry {
+  readonly entity: string;
+  readonly code: string;
+  readonly prop: string;
+  readonly message: string;
+}
+
+export interface BranchInfo {
+  readonly name: string;
+  readonly headRev: string;
+  readonly opCount: bigint;
+}
+
+export interface SyncAuthConfig {
+  readonly url: string;
+  readonly token?: string;
+  readonly branch: string;
+  readonly mode: "live" | "one-shot";
+}
+
+export interface AuthErrorInfo {
+  readonly code?: number;
+  readonly message: string;
+}
+
+export interface SheetViewportLayout {
+  readonly id: string;
+  readonly view: string;
+  readonly title: string;
+  scale: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface SheetTableLayout {
+  readonly id: string;
+  readonly source: string;
+  readonly title: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface SheetLayoutState {
+  sheetId: SheetId;
+  size: "A3" | "A2" | "A1" | "A4";
+  scale: string;
+  viewports: SheetViewportLayout[];
+  tables: SheetTableLayout[];
+}
 
 export function isRefValue(v: Value | undefined): v is RefValue {
   return (

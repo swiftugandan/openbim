@@ -145,7 +145,7 @@ export class Sheet2DController {
 
   finishSlabTool(): boolean {
     const tool = this.store.getActiveTool();
-    if (tool === "roof") {
+    if (tool === "roof" || tool === "roof-plane" || tool === "roof-opening") {
       return this.finishRoofTool();
     }
     const ok = this.slabTool.finish(this.store);
@@ -154,6 +154,19 @@ export class Sheet2DController {
   }
 
   finishRoofTool(): boolean {
+    const tool = this.store.getActiveTool();
+    if (tool === "roof-opening" && this.roofVertices.length === 1) {
+      const c = this.roofVertices[0]!;
+      this.roofVertices = [];
+      const created = this.store.createRoofOpening([
+        { x: c.x - 0.6, y: c.y - 0.6 },
+        { x: c.x + 0.6, y: c.y - 0.6 },
+        { x: c.x + 0.6, y: c.y + 0.6 },
+        { x: c.x - 0.6, y: c.y + 0.6 },
+      ]);
+      this.scheduleRender();
+      return created !== null;
+    }
     if (this.roofVertices.length < 3) {
       this.roofVertices = [];
       this.scheduleRender();
@@ -161,7 +174,12 @@ export class Sheet2DController {
     }
     const pts = [...this.roofVertices];
     this.roofVertices = [];
-    const created = this.store.createRoof(pts);
+    const created =
+      tool === "roof-plane"
+        ? this.store.createRoofPlane(pts)
+        : tool === "roof-opening"
+          ? this.store.createRoofOpening(pts)
+          : this.store.createRoof(pts);
     this.scheduleRender();
     return created !== null;
   }
@@ -178,6 +196,7 @@ export class Sheet2DController {
     if (sel.kind === "plan") return `plan:${sel.levelId}`;
     if (sel.kind === "elevation") return `elevation:${sel.dir}`;
     if (sel.kind === "section") return `section:${sel.markerId}`;
+    if (sel.kind === "detail") return `detail:${sel.markerId}`;
     return `sheet:${sel.sheetId}`;
   }
 
@@ -248,10 +267,24 @@ export class Sheet2DController {
     if (tool !== "slab" && this.slabTool.vertices.length > 0) {
       this.slabTool.reset();
     }
-    if (tool !== "roof" && this.roofVertices.length > 0) {
+    if (
+      tool !== "roof" &&
+      tool !== "roof-plane" &&
+      tool !== "roof-opening" &&
+      this.roofVertices.length > 0
+    ) {
       this.roofVertices = [];
     }
-    if (tool !== "beam" && tool !== "grid" && tool !== "dimension" && tool !== "stair" && this.twoPtStart) {
+    if (
+      tool !== "beam" &&
+      tool !== "grid" &&
+      tool !== "dimension" &&
+      tool !== "stair" &&
+      tool !== "railing" &&
+      tool !== "curtain-wall" &&
+      tool !== "section-marker" &&
+      this.twoPtStart
+    ) {
       this.twoPtStart = null;
     }
     if (tool !== "segment" && this.segmentStartPortId) {
@@ -278,7 +311,8 @@ export class Sheet2DController {
     const sel = this.store.getView2DSelection();
     const viewStr = this.store.buildView2DSpecString(sel);
     const vis = this.store.getVisibility();
-    const sig = `${model.generation()}|${model.hash()}|${viewStr}|${JSON.stringify(vis)}`;
+    const phaseKey = `${this.store.getActivePhaseId() ?? ""}|${this.store.getActiveOptionId() ?? ""}`;
+    const sig = `${model.generation()}|${model.hash()}|${viewStr}|${JSON.stringify(vis)}|${phaseKey}`;
     if (sig === this.cachedIrSignature) {
       return this.cachedIr;
     }
@@ -299,7 +333,8 @@ export class Sheet2DController {
     const sheetId = sel.kind === "sheet" ? sel.sheetId : "A101";
     const levelId = this.store.getActiveLevelId();
     const cut = this.store.getCutHeight();
-    const sig = `${model.generation()}|${model.hash()}|${sheetId}|${levelId}|${cut}`;
+    const phaseKey = `${this.store.getActivePhaseId() ?? ""}|${this.store.getActiveOptionId() ?? ""}`;
+    const sig = `${model.generation()}|${model.hash()}|${sheetId}|${levelId}|${cut}|${phaseKey}`;
     if (sig === this.lastSheetSignature && this.sheetView) return;
     this.lastSheetSignature = sig;
     try {
@@ -482,7 +517,13 @@ export class Sheet2DController {
     }
 
     if (
-      (tool === "beam" || tool === "grid" || tool === "dimension" || tool === "stair") &&
+      (tool === "beam" ||
+        tool === "grid" ||
+        tool === "dimension" ||
+        tool === "stair" ||
+        tool === "railing" ||
+        tool === "curtain-wall" ||
+        tool === "section-marker") &&
       this.twoPtStart
     ) {
       this.drawSegmentPreview(ctx, pal, this.twoPtStart, this.cursorWorld, units);
@@ -492,7 +533,10 @@ export class Sheet2DController {
       this.drawPolygonPreview(ctx, pal, this.slabTool.vertices, this.slabTool.preview);
     }
 
-    if (tool === "roof" && this.roofVertices.length > 0) {
+    if (
+      (tool === "roof" || tool === "roof-plane" || tool === "roof-opening") &&
+      this.roofVertices.length > 0
+    ) {
       this.drawPolygonPreview(ctx, pal, this.roofVertices, this.cursorWorld);
     }
 
@@ -633,13 +677,20 @@ export class Sheet2DController {
       (tool === "wall" ||
         tool === "slab" ||
         tool === "roof" ||
+        tool === "roof-plane" ||
+        tool === "roof-opening" ||
+        tool === "chimney" ||
         tool === "door" ||
         tool === "window" ||
         tool === "beam" ||
         tool === "column" ||
         tool === "grid" ||
         tool === "dimension" ||
-        tool === "stair")
+        tool === "stair" ||
+        tool === "railing" ||
+        tool === "curtain-wall" ||
+        tool === "section-marker" ||
+        tool === "detail-marker")
     ) {
       const [sx, sy] = this.worldToCss(this.snapPoint);
       ctx.strokeStyle = pal.accent;
@@ -761,13 +812,20 @@ export class Sheet2DController {
       tool === "wall" ||
       tool === "slab" ||
       tool === "roof" ||
+      tool === "roof-plane" ||
+      tool === "roof-opening" ||
+      tool === "chimney" ||
       tool === "door" ||
       tool === "window" ||
       tool === "beam" ||
       tool === "column" ||
       tool === "grid" ||
       tool === "dimension" ||
-      tool === "stair"
+      tool === "stair" ||
+      tool === "railing" ||
+      tool === "curtain-wall" ||
+      tool === "section-marker" ||
+      tool === "detail-marker"
     ) {
       const walls = this.store.getWallsOnLevel(this.store.getActiveLevelId());
       const snapped = findSnapEndpoint(walls, raw, SNAP_RADIUS_PX / this.scale);
@@ -891,7 +949,7 @@ export class Sheet2DController {
       this.scheduleRender();
       return;
     }
-    if (tool === "roof") {
+    if (tool === "roof" || tool === "roof-plane" || tool === "roof-opening") {
       const closeTol = 12 / this.scale;
       if (
         this.roofVertices.length >= 3 &&
@@ -902,6 +960,56 @@ export class Sheet2DController {
         this.roofVertices.push(pt);
         this.scheduleRender();
       }
+      return;
+    }
+    if (tool === "chimney") {
+      this.store.createChimney(pt);
+      this.scheduleRender();
+      return;
+    }
+    if (tool === "detail-marker") {
+      this.store.createDetailMarker(pt);
+      this.scheduleRender();
+      return;
+    }
+    if (tool === "constraint") {
+      const entities = this.store.getEntitiesMap();
+      const walls = this.store.getWallsOnLevel(this.store.getActiveLevelId());
+      const hitWall = hitTestWalls(entities, walls, pt, HIT_EXTRA_PX / this.scale);
+      this.store.createConstraint(hitWall?.wall.id);
+      this.scheduleRender();
+      return;
+    }
+    if (tool === "model-link") {
+      this.store.createModelLink();
+      this.scheduleRender();
+      return;
+    }
+    if (tool === "foundation") {
+      const entities = this.store.getEntitiesMap();
+      const walls = this.store.getWallsOnLevel(this.store.getActiveLevelId());
+      const tolWorld = HIT_EXTRA_PX / this.scale;
+      for (const ent of entities.values()) {
+        if (ent.kind === "Column") {
+          const cx = asNum(ent.props.x);
+          const cy = asNum(ent.props.y);
+          const r = Math.max(asNum(ent.props.section_b, 0.3), asNum(ent.props.section_h, 0.3)) * 0.5 + tolWorld;
+          if (Math.hypot(pt.x - cx, pt.y - cy) <= r) {
+            this.store.createFoundation(ent.id);
+            this.scheduleRender();
+            return;
+          }
+        }
+      }
+      const hitWall = hitTestWalls(entities, walls, pt, tolWorld);
+      if (hitWall) {
+        this.store.createFoundation(hitWall.wall.id);
+      } else if (walls.length > 0) {
+        this.store.createFoundation(walls[0]!.id);
+      } else {
+        this.store.setLastError("Click a Wall or Column to attach a Foundation");
+      }
+      this.scheduleRender();
       return;
     }
     if (tool === "door") {
@@ -959,7 +1067,15 @@ export class Sheet2DController {
       this.scheduleRender();
       return;
     }
-    if (tool === "beam" || tool === "grid" || tool === "dimension" || tool === "stair") {
+    if (
+      tool === "beam" ||
+      tool === "grid" ||
+      tool === "dimension" ||
+      tool === "stair" ||
+      tool === "railing" ||
+      tool === "curtain-wall" ||
+      tool === "section-marker"
+    ) {
       if (!this.twoPtStart) {
         this.twoPtStart = pt;
       } else {
@@ -969,6 +1085,9 @@ export class Sheet2DController {
         else if (tool === "grid") this.store.createGrid(start, pt);
         else if (tool === "dimension") this.store.createDimension(start, pt);
         else if (tool === "stair") this.store.createStair(start, pt);
+        else if (tool === "railing") this.store.createRailing(start, pt);
+        else if (tool === "curtain-wall") this.store.createCurtainWall(start, pt);
+        else if (tool === "section-marker") this.store.createSectionMarker(start, pt);
       }
       this.scheduleRender();
       return;
@@ -1040,9 +1159,14 @@ export class Sheet2DController {
 
   private readonly onDblClick = (ev: MouseEvent): void => {
     const tool = this.store.getActiveTool();
-    if (this.disposed || (tool !== "slab" && tool !== "roof")) return;
+    if (
+      this.disposed ||
+      (tool !== "slab" && tool !== "roof" && tool !== "roof-plane" && tool !== "roof-opening")
+    ) {
+      return;
+    }
     ev.preventDefault();
-    if (tool === "roof") {
+    if (tool === "roof" || tool === "roof-plane" || tool === "roof-opening") {
       this.finishRoofTool();
     } else {
       this.slabTool.finish(this.store);

@@ -70,13 +70,15 @@ function orderedPropSpecs(
     pushSpec("height", "Height", "num", "m");
     pushSpec("host", "Host Wall", "ref");
     if (props.product !== undefined) pushSpec("product", "Product", "ref");
-  } else if (entity.kind === "Roof") {
+  } else if (entity.kind === "Roof" || entity.kind === "RoofPlane") {
     pushSpec("slope", "Slope", "num");
     pushSpec("angle", "Angle", "num");
     pushSpec("thickness", "Thickness", "num", "m");
-    pushSpec("base", "Base", "num", "m");
+    if (props.eave_elevation !== undefined) pushSpec("eave_elevation", "Eave Elevation", "num", "m");
+    else if (props.base !== undefined) pushSpec("base", "Base", "num", "m");
     pushSpec("boundary", "Boundary", "list", "m");
-    pushSpec("level", "Level", "ref");
+    if (entity.kind === "Roof") pushSpec("level", "Level", "ref");
+    if (entity.kind === "RoofPlane") pushSpec("roof", "Roof", "ref");
     if (props.covering !== undefined) pushSpec("covering", "Covering", "ref");
   } else if (entity.kind === "Furniture") {
     pushSpec("x", "X", "num", "m");

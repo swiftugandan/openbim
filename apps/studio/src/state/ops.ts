@@ -436,7 +436,276 @@ export function buildRoofOps(
         slope: roundCoord(slope),
         angle: 0,
         thickness: roundCoord(thickness),
-        base: roundCoord(baseHeight),
+        eave_elevation: roundCoord(baseHeight),
+      },
+    },
+  ];
+}
+
+export function buildRoofPlaneOps(
+  planeId: string,
+  roofId: string,
+  points: readonly Point2[],
+  eaveElevation = DEFAULT_WALL_HEIGHT,
+  slope = 0.35,
+  angle = 0,
+  thickness = 0.2,
+): DocOp[] {
+  const ccw = ensureCounterClockwise(points);
+  const boundary: number[] = [];
+  for (const p of ccw) {
+    boundary.push(roundCoord(p.x), roundCoord(p.y));
+  }
+  return [
+    {
+      op: "create",
+      id: planeId,
+      kind: "RoofPlane",
+      props: {
+        roof: { ref: roofId },
+        boundary,
+        slope: roundCoord(Math.max(0, slope)),
+        angle: roundCoord(angle),
+        thickness: roundCoord(Math.max(0.05, thickness)),
+        eave_elevation: roundCoord(eaveElevation),
+      },
+    },
+  ];
+}
+
+export function buildRoofOpeningOps(
+  id: string,
+  hostId: string,
+  points: readonly Point2[],
+): DocOp[] {
+  const ccw = ensureCounterClockwise(points);
+  const boundary: number[] = [];
+  for (const p of ccw) {
+    boundary.push(roundCoord(p.x), roundCoord(p.y));
+  }
+  return [
+    {
+      op: "create",
+      id,
+      kind: "RoofOpening",
+      props: {
+        host: { ref: hostId },
+        boundary,
+      },
+    },
+  ];
+}
+
+export function buildChimneyOps(
+  id: string,
+  levelId: string,
+  pt: Point2,
+  materialId: string,
+  width = 0.8,
+  depth = 0.8,
+  height = 4.6,
+): DocOp[] {
+  return [
+    {
+      op: "create",
+      id,
+      kind: "Chimney",
+      props: {
+        level: { ref: levelId },
+        x: roundCoord(pt.x),
+        y: roundCoord(pt.y),
+        width: roundCoord(Math.max(0.2, width)),
+        depth: roundCoord(Math.max(0.2, depth)),
+        height: roundCoord(Math.max(0.5, height)),
+        coping_overhang: 0.06,
+        flue_count: 1,
+        flashing: true,
+        material: { ref: materialId },
+      },
+    },
+  ];
+}
+
+export function buildRailingOps(
+  id: string,
+  levelId: string,
+  start: Point2,
+  end: Point2,
+  z = 0,
+  height = 1.0,
+): DocOp[] {
+  return [
+    {
+      op: "create",
+      id,
+      kind: "Railing",
+      props: {
+        level: { ref: levelId },
+        path: [
+          roundCoord(start.x),
+          roundCoord(start.y),
+          roundCoord(z),
+          roundCoord(end.x),
+          roundCoord(end.y),
+          roundCoord(z),
+        ],
+        height: roundCoord(Math.max(0.3, height)),
+        post_spacing: 1.0,
+        rail_radius: 0.025,
+      },
+    },
+  ];
+}
+
+export function buildFoundationOps(
+  id: string,
+  hostId: string,
+  kind: "strip" | "pad",
+  width?: number,
+  depth = 0.6,
+  thickness = 0.35,
+): DocOp[] {
+  const w = width ?? (kind === "pad" ? 1.2 : 0.6);
+  return [
+    {
+      op: "create",
+      id,
+      kind: "Foundation",
+      props: {
+        kind,
+        host: { ref: hostId },
+        width: roundCoord(Math.max(0.2, w)),
+        depth: roundCoord(Math.max(0, depth)),
+        thickness: roundCoord(Math.max(0.1, thickness)),
+      },
+    },
+  ];
+}
+
+export function buildCurtainWallOps(
+  id: string,
+  levelId: string,
+  start: Point2,
+  end: Point2,
+  height = DEFAULT_WALL_HEIGHT,
+  uSpacing = 1.5,
+  vSpacing = 1.5,
+): DocOp[] {
+  return [
+    {
+      op: "create",
+      id,
+      kind: "CurtainWall",
+      props: {
+        level: { ref: levelId },
+        x1: roundCoord(start.x),
+        y1: roundCoord(start.y),
+        x2: roundCoord(end.x),
+        y2: roundCoord(end.y),
+        height: roundCoord(Math.max(0.5, height)),
+        u_spacing: roundCoord(Math.max(0.3, uSpacing)),
+        v_spacing: roundCoord(Math.max(0.3, vSpacing)),
+        mullion_width: 0.06,
+        mullion_depth: 0.14,
+        panel_thickness: 0.028,
+      },
+    },
+  ];
+}
+
+export function buildSectionMarkerOps(
+  id: string,
+  label: string,
+  start: Point2,
+  end: Point2,
+  direction: "left" | "right" = "left",
+): DocOp[] {
+  return [
+    {
+      op: "create",
+      id,
+      kind: "SectionMarker",
+      props: {
+        label,
+        x1: roundCoord(start.x),
+        y1: roundCoord(start.y),
+        x2: roundCoord(end.x),
+        y2: roundCoord(end.y),
+        direction,
+      },
+    },
+  ];
+}
+
+export function buildDetailMarkerOps(
+  id: string,
+  label: string,
+  view: string,
+  center: Point2,
+  w = 2.0,
+  h = 2.0,
+  scale = 10,
+): DocOp[] {
+  return [
+    {
+      op: "create",
+      id,
+      kind: "DetailMarker",
+      props: {
+        label,
+        view,
+        x: roundCoord(center.x - w * 0.5),
+        y: roundCoord(center.y - h * 0.5),
+        w: roundCoord(Math.max(0.2, w)),
+        h: roundCoord(Math.max(0.2, h)),
+        scale: roundCoord(Math.max(1, scale)),
+      },
+    },
+  ];
+}
+
+export function buildConstraintOps(
+  id: string,
+  kind: "coincident" | "parallel" | "perpendicular" | "distance" | "angle" | "datum" | "align_grid" | "expr",
+  aId: string,
+  bId?: string | null,
+  value?: number,
+): DocOp[] {
+  const props: Record<string, Value> = {
+    kind,
+    a: { ref: aId },
+  };
+  if (bId) {
+    props.b = { ref: bId };
+  }
+  if (value !== undefined && Number.isFinite(value)) {
+    props.value = roundCoord(value);
+  }
+  return [
+    {
+      op: "create",
+      id,
+      kind: "Constraint",
+      props,
+    },
+  ];
+}
+
+export function buildModelLinkOps(
+  id: string,
+  path: string,
+  discipline = "arch",
+  active = true,
+): DocOp[] {
+  return [
+    {
+      op: "create",
+      id,
+      kind: "ModelLink",
+      props: {
+        path: path.trim() || "linked/site.json",
+        discipline: discipline.trim() || "arch",
+        active,
       },
     },
   ];
@@ -753,7 +1022,7 @@ export function computeBounds(entities: ReadonlyMap<string, Entity>): ModelBound
       const roofEnt = roofRef ? entities.get(roofRef) : entity;
       const level = roofEnt ? asRef(roofEnt.props.level) : null;
       const levelElev = level ? asNum(entities.get(level)?.props.elevation, 0) : 0;
-      const baseElev = levelElev + asNum(entity.props.base, 0);
+      const baseElev = levelElev + asNum(entity.props.eave_elevation ?? entity.props.base, 0);
       const slope = asNum(entity.props.slope, 0);
       const angle = asNum(entity.props.angle, 0);
       const thickness = asNum(entity.props.thickness, 0.2);
@@ -838,6 +1107,29 @@ export function computeBounds(entities: ReadonlyMap<string, Entity>): ModelBound
       include(asNum(entity.props.x), asNum(entity.props.y), z);
     } else if (entity.kind === "Port") {
       include(asNum(entity.props.x), asNum(entity.props.y), asNum(entity.props.z));
+    } else if (entity.kind === "Chimney") {
+      const level = asRef(entity.props.level);
+      const z0 = level ? asNum(entities.get(level)?.props.elevation, 0) : 0;
+      const h = asNum(entity.props.height, 4.6);
+      const hw = asNum(entity.props.width, 0.8) * 0.5;
+      const hd = asNum(entity.props.depth, 0.8) * 0.5;
+      const cx = asNum(entity.props.x);
+      const cy = asNum(entity.props.y);
+      include(cx - hw, cy - hd, z0);
+      include(cx + hw, cy + hd, z0 + h);
+    } else if (entity.kind === "CurtainWall") {
+      const level = asRef(entity.props.level);
+      const z0 = level ? asNum(entities.get(level)?.props.elevation, 0) : 0;
+      const h = asNum(entity.props.height, DEFAULT_WALL_HEIGHT);
+      include(Math.min(asNum(entity.props.x1), asNum(entity.props.x2)), Math.min(asNum(entity.props.y1), asNum(entity.props.y2)), z0);
+      include(Math.max(asNum(entity.props.x1), asNum(entity.props.x2)), Math.max(asNum(entity.props.y1), asNum(entity.props.y2)), z0 + h);
+    } else if (entity.kind === "Railing") {
+      const path = asNumList(entity.props.path);
+      const h = asNum(entity.props.height, 1.0);
+      for (let i = 0; i + 2 < path.length; i += 3) {
+        include(path[i]!, path[i + 1]!, path[i + 2]!);
+        include(path[i]!, path[i + 1]!, path[i + 2]! + h);
+      }
     }
   }
 
