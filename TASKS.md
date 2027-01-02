@@ -773,7 +773,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
 
 ## M19 OpenBIM Studio v3 pro workspace
 
-- [ ] T19.1: `bim-wasm` `composeSheet`/`exportModel`/`routeSystem` & Studio multi-view 2D switcher + export menu
+- [x] T19.1: `bim-wasm` `composeSheet`/`exportModel`/`routeSystem` & Studio multi-view 2D switcher + export menu
   - Files: crates/bim-wasm/, packages/bim-wasm/, packages/web-viewport/, apps/studio/, judges/T7.1.sh, judges/T19.1.sh
   - Opens: T16.2, T17.3, T18.3
   - Needs: .oracles/node/node_modules/playwright-core
