@@ -40,6 +40,40 @@ pub use edb::DocumentEdb;
 pub use eval::{check, run, Checked};
 pub use syntax::{parse_atom, parse_program, Atom, Literal, Program, Rule, Term};
 
+/// Documentation metadata for one built-in Datalog extensional relation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelationDoc {
+    pub name: &'static str,
+    pub arity: usize,
+    pub signature: &'static str,
+    pub description: &'static str,
+}
+
+/// Canonical metadata for all 21 built-in Datalog relations (matches `DocumentEdb::relation`).
+pub const BUILTIN_RELATIONS: &[RelationDoc] = &[
+    RelationDoc { name: "entity", arity: 2, signature: "entity(Id, Kind)", description: "Every live entity, extension kinds included." },
+    RelationDoc { name: "prop", arity: 3, signature: "prop(Id, Key, Value)", description: "Every Num/Text/Bool prop on live entities." },
+    RelationDoc { name: "ref", arity: 3, signature: "ref(Id, Key, Target)", description: "Every Ref prop (and each Ref inside a List)." },
+    RelationDoc { name: "room", arity: 2, signature: "room(Room, Level)", description: "Rooms derived by the arch engine (<level>/<n>)." },
+    RelationDoc { name: "adjacent", arity: 2, signature: "adjacent(RoomA, RoomB)", description: "Rooms sharing a wall segment (symmetric)." },
+    RelationDoc { name: "bounds", arity: 2, signature: "bounds(Wall, Room)", description: "Wall bounds room." },
+    RelationDoc { name: "material", arity: 2, signature: "material(Id, Mat)", description: "Entity (or wall layer/face) uses Material Mat." },
+    RelationDoc { name: "grid", arity: 2, signature: "grid(Label, Axis)", description: "Structural gridline label and axis." },
+    RelationDoc { name: "foundation", arity: 2, signature: "foundation(Fnd, Host)", description: "Foundation supporting Host wall or column." },
+    RelationDoc { name: "bears_on", arity: 2, signature: "bears_on(Upper, Lower)", description: "Structural load path transfer relation." },
+    RelationDoc { name: "feeds", arity: 2, signature: "feeds(A, B)", description: "MEP directed flow from port A to port B." },
+    RelationDoc { name: "opening_tag", arity: 2, signature: "opening_tag(Opening, Tag)", description: "Resolved door/window tag (D01, W01, ...)." },
+    RelationDoc { name: "chimney", arity: 1, signature: "chimney(Id)", description: "Chimney entity." },
+    RelationDoc { name: "section_marker", arity: 2, signature: "section_marker(Id, Label)", description: "SectionMarker entity and its label." },
+    RelationDoc { name: "diagnostic", arity: 2, signature: "diagnostic(Entity, Code)", description: "Materialized GeometryDiagnostic for an entity." },
+    RelationDoc { name: "penetrates", arity: 2, signature: "penetrates(Penetrator, Host)", description: "Intentional penetration edge from HostInterfaceGraph." },
+    RelationDoc { name: "phase", arity: 3, signature: "phase(Entity, Created, Demolished)", description: "Entity phase lifecycle (\"\" when unset)." },
+    RelationDoc { name: "linked_entity", arity: 3, signature: "linked_entity(Link, Entity, Kind)", description: "Entity mounted read-only from an active ModelLink." },
+    RelationDoc { name: "assembly", arity: 2, signature: "assembly(Instance, Definition)", description: "AssemblyInstance bound to AssemblyDefinition." },
+    RelationDoc { name: "panel_feeds", arity: 2, signature: "panel_feeds(Panel, Circuit)", description: "Panelboard feeding an electrical Circuit." },
+    RelationDoc { name: "schedule_task", arity: 2, signature: "schedule_task(Entity, Task)", description: "Physical entity bound to a 4D ScheduleTask." },
+];
+
 /// The built-in relations and their arities.
 pub const BUILTINS: &[(&str, usize)] = &[
     ("entity", 2),
@@ -215,3 +249,14 @@ pub fn query(program: &str, query: &str, edb: &dyn Edb, mode: Mode) -> Result<Ve
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod relation_doc_tests {
+    use super::*;
+
+    #[test]
+    fn builtin_relations_match_builtins_exactly() {
+        let got: Vec<(&str, usize)> = BUILTIN_RELATIONS.iter().map(|r| (r.name, r.arity)).collect();
+        assert_eq!(got, BUILTINS);
+    }
+}
