@@ -1,11 +1,17 @@
 import initWasm, { Model } from "bim-wasm";
+import { AuthDialog } from "./panels/authDialog";
+import { CarbonPanel } from "./panels/carbonPanel";
 import { CatalogPanel } from "./panels/catalogPanel";
+import { DiagnosticsPanel } from "./panels/diagnosticsPanel";
+import { EnergyPanel } from "./panels/energyPanel";
 import { HistoryPanel } from "./panels/historyPanel";
 import { IssuesPanel } from "./panels/issuesPanel";
 import { MepPanel } from "./panels/mepPanel";
 import { PropsPanel } from "./panels/propsPanel";
 import { ScenesPanel } from "./panels/scenesPanel";
+import { Schedule4DPanel } from "./panels/schedule4dPanel";
 import { SchedulesPanel } from "./panels/schedulesPanel";
+import { SheetComposer } from "./panels/sheetComposer";
 import { StatusBarPanel } from "./panels/statusBar";
 import { StructPanel } from "./panels/structPanel";
 import { ToolbarPanel } from "./panels/toolbar";
@@ -17,6 +23,7 @@ import {
   type ExportFormat,
   type InspectorTabId,
   type SheetId,
+  type SyncAuthConfig,
   type View2DSelection,
   asText,
 } from "./state/types";
@@ -25,16 +32,6 @@ import { SyncClient } from "./sync/client";
 import { Sheet2DController } from "./views/sheet2d";
 import { Viewport3DController } from "./views/viewport3d";
 import "./styles.css";
-
-function base64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
-  const bin = atob(b64);
-  const buf = new ArrayBuffer(bin.length);
-  const out = new Uint8Array(buf);
-  for (let i = 0; i < bin.length; i++) {
-    out[i] = bin.charCodeAt(i);
-  }
-  return out;
-}
 
 function triggerDownload(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
@@ -52,6 +49,7 @@ function encodeView2DValue(sel: View2DSelection): string {
   if (sel.kind === "plan") return `plan:${sel.levelId}`;
   if (sel.kind === "elevation") return `elevation:${sel.dir}`;
   if (sel.kind === "section") return `section:${sel.markerId}`;
+  if (sel.kind === "detail") return `detail:${sel.markerId}`;
   return `sheet:${sel.sheetId}`;
 }
 
@@ -64,6 +62,7 @@ function decodeView2DValue(raw: string): View2DSelection | null {
     }
   }
   if (raw.startsWith("section:")) return { kind: "section", markerId: raw.slice(8) };
+  if (raw.startsWith("detail:")) return { kind: "detail", markerId: raw.slice(7) };
   if (raw.startsWith("sheet:")) {
     const sheetId = raw.slice(6) as SheetId;
     if (sheetId === "A101" || sheetId === "A201") {
@@ -118,7 +117,39 @@ async function bootstrap(): Promise<void> {
   const schedulesPanel = new SchedulesPanel(store);
   const structPanel = new StructPanel(store);
   const mepPanel = new MepPanel(store);
+  const energyPanel = new EnergyPanel(store);
+  const carbonPanel = new CarbonPanel(store);
+  const schedule4DPanel = new Schedule4DPanel(store);
+  const diagnosticsPanel = new DiagnosticsPanel(store);
+  const sheetComposer = new SheetComposer(store);
   const catalogPanel = new CatalogPanel(store);
+
+  let syncClient: SyncClient | null = null;
+  const connectSync = (cfg: SyncAuthConfig): void => {
+    syncClient?.dispose();
+    syncClient = new SyncClient(cfg, store, benchMode);
+    syncClient.start();
+  };
+  const disconnectSync = (): void => {
+    syncClient?.dispose();
+    syncClient = null;
+    store.setSyncStatus("off");
+    store.setAuthError(null);
+    store.setCheckpointResetNotice(null);
+  };
+  store.setOnBranchSwitchRequested((branch) => {
+    const cfg = store.getSyncConfig();
+    if (!cfg) return;
+    connectSync({ ...cfg, branch });
+  });
+  const authDialog = new AuthDialog(store, {
+    onConnect: (cfg) => {
+      connectSync(cfg);
+    },
+    onDisconnect: () => {
+      disconnectSync();
+    },
+  });
   const scenesPanel = new ScenesPanel(store, {
     onSaveScene: () => {
       const cam = viewport3D.getCamera();
@@ -239,16 +270,16 @@ async function bootstrap(): Promise<void> {
     ["svg", "SVG"],
     ["pdf", "PDF"],
     ["dxf", "DXF"],
-    ["ifc", "IFC4"],
+    ["ifc", "IFC4X3_ADD2"],
     ["glb", "GLB"],
+    ["gbxml", "gbXML"],
   ] as const) {
     const opt = document.createElement("option");
     opt.value = val;
     opt.textContent = label;
     exportMenu.appendChild(opt);
   }
-  const runClientExport = (fmt: ExportFormat): void => {
-    const model = store.getModel();
+  const runClientExport = async (fmt: ExportFormat): Promise<void> => {
     const sel = store.getView2DSelection();
     const stem =
       sel.kind === "sheet"
@@ -257,44 +288,60 @@ async function bootstrap(): Promise<void> {
           ? `elevation-${sel.dir}`
           : sel.kind === "section"
             ? `section-${sel.markerId}`
-            : `plan-${sel.levelId}`;
+            : sel.kind === "detail"
+              ? `detail-${sel.markerId}`
+              : `plan-${sel.levelId}`;
     try {
       if (fmt === "svg") {
-        const text =
+        const buf =
           sel.kind === "sheet"
-            ? new TextDecoder().decode(model.composeSheet(store.buildSheetSpecJson(sel.sheetId), "svg"))
-            : model.exportView(store.buildView2DSpecString(sel), "svg");
-        triggerDownload(new Blob([text], { type: "image/svg+xml" }), `${stem}.svg`);
+            ? await store.composeSheetAsync(store.buildSheetSpecJson(sel.sheetId), "svg")
+            : await store.exportViewAsync(store.buildView2DSpecString(sel), "svg");
+        triggerDownload(new Blob([buf], { type: "image/svg+xml" }), `${stem}.svg`);
       } else if (fmt === "dxf") {
-        const text =
+        const buf =
           sel.kind === "sheet"
-            ? new TextDecoder().decode(model.composeSheet(store.buildSheetSpecJson(sel.sheetId), "dxf"))
-            : model.exportView(store.buildView2DSpecString(sel), "dxf");
-        triggerDownload(new Blob([text], { type: "application/dxf" }), `${stem}.dxf`);
+            ? await store.composeSheetAsync(store.buildSheetSpecJson(sel.sheetId), "dxf")
+            : await store.exportViewAsync(store.buildView2DSpecString(sel), "dxf");
+        triggerDownload(new Blob([buf], { type: "application/dxf" }), `${stem}.dxf`);
       } else if (fmt === "pdf") {
-        const pdfBytes =
+        const buf =
           sel.kind === "sheet"
-            ? new Uint8Array(model.composeSheet(store.buildSheetSpecJson(sel.sheetId), "pdf"))
-            : base64ToBytes(model.exportView(store.buildView2DSpecString(sel), "pdf_base64"));
-        triggerDownload(new Blob([pdfBytes], { type: "application/pdf" }), `${stem}.pdf`);
+            ? await store.composeSheetAsync(store.buildSheetSpecJson(sel.sheetId), "pdf")
+            : await store.exportViewAsync(store.buildView2DSpecString(sel), "pdf");
+        triggerDownload(new Blob([buf], { type: "application/pdf" }), `${stem}.pdf`);
       } else if (fmt === "ifc") {
-        const text = model.exportModel("ifc");
-        triggerDownload(new Blob([text], { type: "application/x-step" }), "model.ifc");
+        const buf = await store.exportModelAsync("IFC4X3_ADD2");
+        triggerDownload(new Blob([buf], { type: "application/x-step" }), "model.ifc");
       } else if (fmt === "glb") {
-        const b64 = model.exportModel("glb_base64");
-        triggerDownload(new Blob([base64ToBytes(b64)], { type: "model/gltf-binary" }), "model.glb");
+        const buf = await store.exportModelAsync("glb");
+        triggerDownload(new Blob([buf], { type: "model/gltf-binary" }), "model.glb");
+      } else if (fmt === "gbxml") {
+        const buf = await store.exportModelAsync("gbxml");
+        triggerDownload(new Blob([buf], { type: "application/xml" }), "model.xml");
       }
       store.clearError();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      console.error(`[openbim-export] ${fmt} failed:`, msg);
+      store.setLastError(`Export ${fmt} failed: ${msg}`);
     }
   };
   exportMenu.addEventListener("change", () => {
     const val = exportMenu.value as ExportFormat | "";
     exportMenu.value = "";
     if (!val) return;
-    runClientExport(val);
+    void runClientExport(val);
+  });
+
+  const composerToggleBtn = document.createElement("button");
+  composerToggleBtn.type = "button";
+  composerToggleBtn.className = "pane-btn";
+  composerToggleBtn.dataset.testid = "toggle-sheet-composer";
+  composerToggleBtn.setAttribute("aria-label", "Toggle Sheet Composer");
+  composerToggleBtn.title = "Open interactive Sheet Composer";
+  composerToggleBtn.textContent = "Composer";
+  composerToggleBtn.addEventListener("click", () => {
+    store.setSheetComposerOpen(!store.isSheetComposerOpen());
   });
 
   const fit2DBtn = document.createElement("button");
@@ -305,7 +352,7 @@ async function bootstrap(): Promise<void> {
   fit2DBtn.title = "Fit 2D view to model";
   fit2DBtn.textContent = "Fit";
 
-  actions2D.append(view2DPicker, exportMenu, fit2DBtn);
+  actions2D.append(view2DPicker, composerToggleBtn, exportMenu, fit2DBtn);
   bar2D.append(title2DGroup, actions2D);
 
   const host2D = document.createElement("div");
@@ -501,7 +548,19 @@ async function bootstrap(): Promise<void> {
     { id: "properties", label: "Properties", nodes: [propsPanel.element] },
     { id: "visibility", label: "Visibility", nodes: [visibilityPanel.element] },
     { id: "schedules", label: "Schedules", nodes: [schedulesPanel.element] },
-    { id: "analysis", label: "Analysis", nodes: [structPanel.element, mepPanel.element, validatePanel.element] },
+    {
+      id: "analysis",
+      label: "Analysis",
+      nodes: [
+        structPanel.element,
+        mepPanel.element,
+        energyPanel.element,
+        carbonPanel.element,
+        schedule4DPanel.element,
+        validatePanel.element,
+        diagnosticsPanel.element,
+      ],
+    },
     { id: "catalogues", label: "Catalogues", nodes: [catalogPanel.element, scenesPanel.element] },
     { id: "collab", label: "Collab", nodes: [collabPresenceSection, issuesPanel.element, historyPanel.element] },
   ];
@@ -587,8 +646,8 @@ async function bootstrap(): Promise<void> {
     applyLayoutVars();
   };
 
-  workspace.append(pane3D, splitterViews, pane2D, splitterInspector, inspector);
-  shell.append(toolbar.element, workspace, statusBar.element);
+  workspace.append(pane3D, splitterViews, pane2D, splitterInspector, inspector, sheetComposer.element);
+  shell.append(toolbar.element, workspace, statusBar.element, authDialog.element);
   root.replaceChildren(shell);
   applyLayoutVars();
 
@@ -646,10 +705,13 @@ async function bootstrap(): Promise<void> {
   const syncView2DPicker = (): void => {
     const levels = store.getLevels();
     const markers = store.getSectionMarkers();
+    const details = store.getDetailMarkers();
     const sig = [
       ...levels.map((l) => `${l.id}=${asText(l.props.name, l.id)}`),
       "|",
       ...markers.map((m) => `${m.id}=${asText(m.props.label, m.id)}`),
+      "|",
+      ...details.map((d) => `${d.id}=${asText(d.props.label, d.id)}`),
     ].join(";");
     if (sig !== lastPickerSig) {
       lastPickerSig = sig;
@@ -694,6 +756,19 @@ async function bootstrap(): Promise<void> {
         frag.appendChild(secGroup);
       }
 
+      if (details.length > 0) {
+        const detGroup = document.createElement("optgroup");
+        detGroup.label = "Details";
+        for (const det of details) {
+          const opt = document.createElement("option");
+          opt.value = `detail:${det.id}`;
+          const label = asText(det.props.label, "").trim() || det.id;
+          opt.textContent = `Detail: ${label}`;
+          detGroup.appendChild(opt);
+        }
+        frag.appendChild(detGroup);
+      }
+
       const sheetGroup = document.createElement("optgroup");
       sheetGroup.label = "Sheets";
       for (const sheetId of ["A101", "A201"] as const) {
@@ -724,6 +799,11 @@ async function bootstrap(): Promise<void> {
       const label = m ? asText(m.props.label, "").trim() || m.id : sel.markerId;
       title2D.textContent = `Section ${label}`;
       cutBadge.hidden = true;
+    } else if (sel.kind === "detail") {
+      const d = store.getEntity(sel.markerId);
+      const label = d ? asText(d.props.label, "").trim() || d.id : sel.markerId;
+      title2D.textContent = `Detail ${label}`;
+      cutBadge.hidden = true;
     } else {
       title2D.textContent = "2D Plan";
       cutBadge.hidden = false;
@@ -746,12 +826,19 @@ async function bootstrap(): Promise<void> {
       schedulesPanel.sync();
       structPanel.sync();
       mepPanel.sync();
+      energyPanel.sync();
+      carbonPanel.sync();
+      schedule4DPanel.sync();
+      diagnosticsPanel.sync();
+      sheetComposer.sync();
     }
+    composerToggleBtn.classList.toggle("is-active", store.isSheetComposerOpen());
     catalogPanel.sync();
     scenesPanel.sync();
     issuesPanel.sync();
     validatePanel.sync();
     historyPanel.sync();
+    authDialog.sync();
     statusBar.sync();
     viewport3D.syncFromStore();
     if (!benchMode) {
@@ -778,10 +865,13 @@ async function bootstrap(): Promise<void> {
     autoFrameBoth();
   }
 
-  let syncClient: SyncClient | null = null;
   if (syncUrl) {
-    syncClient = new SyncClient(syncUrl, store, benchMode);
-    syncClient.start();
+    connectSync({
+      url: syncUrl,
+      token: params.get("token") || undefined,
+      branch: params.get("branch")?.trim() || "main",
+      mode: params.get("mode") === "one-shot" ? "one-shot" : "live",
+    });
   }
   maybeStartBench();
 
@@ -883,7 +973,10 @@ async function bootstrap(): Promise<void> {
       store.setTool("paint");
     } else if (
       key === "enter" &&
-      (store.getActiveTool() === "slab" || store.getActiveTool() === "roof")
+      (store.getActiveTool() === "slab" ||
+        store.getActiveTool() === "roof" ||
+        store.getActiveTool() === "roof-plane" ||
+        store.getActiveTool() === "roof-opening")
     ) {
       ev.preventDefault();
       sheet2D.finishSlabTool();
@@ -907,6 +1000,7 @@ async function bootstrap(): Promise<void> {
     window.removeEventListener("keydown", onKeyDown);
     window.removeEventListener("keyup", onKeyUp);
     syncClient?.dispose();
+    store.disposeWorker();
     statusBar.dispose();
     viewport3D.dispose();
     sheet2D.dispose();

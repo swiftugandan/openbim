@@ -81,6 +81,19 @@ export class Viewport3DController {
       return viewport.backend;
     }
     this.viewport = viewport;
+    // Ensure abbreviated view-cube buttons satisfy WCAG 2.5.3 (label-content-name-mismatch).
+    const host = this.canvas.parentElement;
+    if (host) {
+      host.querySelectorAll<HTMLButtonElement>("button[data-face]").forEach((btn) => {
+        const text = (btn.textContent ?? "").trim();
+        const face = btn.dataset.face ?? text;
+        const current = btn.getAttribute("aria-label") ?? "";
+        const wordRe = new RegExp(`\\b${text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i");
+        if (text && !wordRe.test(current)) {
+          btn.setAttribute("aria-label", `${text} — Orient camera to ${face} view`);
+        }
+      });
+    }
     this.applyCamera();
     this.syncSectionBox();
     this.syncRenderStyle();
@@ -193,6 +206,7 @@ export class Viewport3DController {
     this.syncSectionBox();
     this.syncRenderStyle();
     this.syncVisibility();
+    this.syncPhase();
     this.viewport.refresh();
     this.directModel.render();
   }
@@ -291,6 +305,17 @@ export class Viewport3DController {
       hideKinds: [...vis.hideKinds],
       hideLevels: [...vis.hideLevels],
     });
+  }
+
+  private lastPhaseKey = "";
+  private syncPhase(): void {
+    if (!this.viewport) return;
+    const p = this.store.getActivePhaseId();
+    const o = this.store.getActiveOptionId();
+    const key = `${p ?? ""}|${o ?? ""}`;
+    if (key === this.lastPhaseKey) return;
+    this.lastPhaseKey = key;
+    this.viewport.setPhase(p, o);
   }
 
   private syncCameraAttr(): void {

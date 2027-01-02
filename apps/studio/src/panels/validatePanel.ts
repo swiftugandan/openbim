@@ -49,7 +49,7 @@ export class ValidatePanel {
     btn.dataset.testid = "validate";
     btn.textContent = "Validate";
     btn.addEventListener("click", () => {
-      this.store.runValidation(this.packSelect.value);
+      void this.store.validateAsync(this.packSelect.value);
     });
 
     controls.append(this.packSelect, btn);

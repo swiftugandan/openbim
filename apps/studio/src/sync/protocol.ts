@@ -7,7 +7,7 @@ export const MAGIC_0 = 0x42; // 'B'
 export const MAGIC_1 = 0x49; // 'I'
 export const MAGIC_2 = 0x4d; // 'M'
 export const MAGIC_3 = 0x53; // 'S'
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 3;
 
 const TAG_HELLO = 1;
 const TAG_DELTA = 2;
@@ -18,6 +18,10 @@ const TAG_OPS_BROADCAST = 6;
 const TAG_PRESENCE_UPDATE = 7;
 const TAG_CATALOG_MANIFEST = 8;
 const TAG_CATALOG_BLOB = 9;
+const TAG_AUTH_ERROR = 10;
+const TAG_CHECKPOINT_RESET = 11;
+const TAG_BRANCH_LIST = 12;
+const TAG_BRANCH_REFS = 13;
 
 const MODE_ONE_SHOT = 0;
 const MODE_LIVE = 1;
@@ -86,8 +90,31 @@ export interface CatalogEntry {
   readonly size: bigint;
 }
 
+export interface CheckpointSnapshot {
+  readonly vv: Map<number, bigint>;
+  readonly contentHash: bigint;
+  readonly ops: StampedOp[];
+  readonly publicKey: Uint8Array;
+  readonly sha256: Uint8Array;
+  readonly signature: Uint8Array;
+}
+
+export interface BranchRefInfo {
+  readonly name: string;
+  readonly headRev: string;
+  readonly opCount: bigint;
+}
+
 export type SyncMessage =
-  | { readonly type: "hello"; readonly peer: number; readonly mode: SessionMode; readonly summary: Summary }
+  | {
+      readonly type: "hello";
+      readonly peer: number;
+      readonly token?: string | null;
+      readonly branch: string;
+      readonly mode: SessionMode;
+      readonly summary: Summary;
+      readonly horizon: Map<number, bigint>;
+    }
   | { readonly type: "delta"; readonly summary: Summary; readonly ops: StampedOp[] }
   | { readonly type: "push"; readonly ops: StampedOp[] }
   | { readonly type: "ack"; readonly ops: StampedOp[] }
@@ -95,7 +122,11 @@ export type SyncMessage =
   | { readonly type: "opsBroadcast"; readonly ops: StampedOp[] }
   | { readonly type: "presenceUpdate"; readonly peers: PresencePeer[] }
   | { readonly type: "catalogManifest"; readonly entries: CatalogEntry[] }
-  | { readonly type: "catalogBlob"; readonly name: string; readonly data: Uint8Array };
+  | { readonly type: "catalogBlob"; readonly name: string; readonly data: Uint8Array }
+  | { readonly type: "authError"; readonly code: number; readonly message: string }
+  | { readonly type: "checkpointReset"; readonly snapshot: CheckpointSnapshot; readonly ops: StampedOp[] }
+  | { readonly type: "branchList" }
+  | { readonly type: "branchRefs"; readonly branches: BranchRefInfo[] };
 
 class ByteWriter {
   private buf = new Uint8Array(256);
@@ -116,6 +147,12 @@ class ByteWriter {
   u8(x: number): void {
     this.ensure(1);
     this.buf[this.pos++] = x & 0xff;
+  }
+
+  u16(x: number): void {
+    this.ensure(2);
+    this.view.setUint16(this.pos, x & 0xffff, true);
+    this.pos += 2;
   }
 
   u32(x: number): void {
@@ -142,6 +179,24 @@ class ByteWriter {
     this.ensure(bytes.length);
     this.buf.set(bytes, this.pos);
     this.pos += bytes.length;
+  }
+
+  optStr(s: string | null | undefined): void {
+    if (s === null || s === undefined) {
+      this.u8(0);
+    } else {
+      this.u8(1);
+      this.str(s);
+    }
+  }
+
+  vv(vec: ReadonlyMap<number, bigint>): void {
+    const peers = Array.from(vec.keys()).sort((a, b) => a - b);
+    this.u32(peers.length);
+    for (const peer of peers) {
+      this.u32(peer);
+      this.u64(vec.get(peer)!);
+    }
   }
 
   bytes(b: Uint8Array): void {
@@ -180,6 +235,13 @@ class ByteReader {
     return this.take(1)[0]!;
   }
 
+  u16(): number {
+    if (this.remaining < 2) throw new Error("truncated u16");
+    const v = this.view.getUint16(this.pos, true);
+    this.pos += 2;
+    return v;
+  }
+
   u32(): number {
     if (this.remaining < 4) throw new Error("truncated u32");
     const v = this.view.getUint32(this.pos, true);
@@ -205,6 +267,36 @@ class ByteReader {
     const len = this.u32();
     const raw = this.take(len);
     return textDecoder.decode(raw);
+  }
+
+  optStr(): string | null {
+    const tag = this.u8();
+    if (tag === 0) return null;
+    if (tag === 1) return this.str();
+    throw new Error(`an optional string tag is ${tag}, not 0 or 1`);
+  }
+
+  fixed(n: number): Uint8Array {
+    return this.take(n).slice();
+  }
+
+  vv(): Map<number, bigint> {
+    const n = this.count(12);
+    const out = new Map<number, bigint>();
+    let lastPeer: number | null = null;
+    for (let i = 0; i < n; i++) {
+      const peer = this.u32();
+      if (lastPeer !== null && lastPeer >= peer) {
+        throw new Error("version vector peers not strictly ascending");
+      }
+      lastPeer = peer;
+      const counter = this.u64();
+      if (counter === 0n || counter > MAX_COUNTER) {
+        throw new Error(`version vector counter out of range: ${counter}`);
+      }
+      out.set(peer, counter);
+    }
+    return out;
   }
 
   bytes(): Uint8Array {
@@ -407,8 +499,11 @@ export function encodeMessage(msg: SyncMessage): Uint8Array {
     case "hello":
       w.u8(TAG_HELLO);
       w.u32(msg.peer);
+      w.optStr(msg.token);
+      w.str(msg.branch);
       w.u8(msg.mode === "live" ? MODE_LIVE : MODE_ONE_SHOT);
       writeSummary(w, msg.summary);
+      w.vv(msg.horizon);
       break;
     case "delta":
       w.u8(TAG_DELTA);
@@ -455,6 +550,33 @@ export function encodeMessage(msg: SyncMessage): Uint8Array {
       w.u32(msg.data.length);
       w.bytes(msg.data);
       break;
+    case "authError":
+      w.u8(TAG_AUTH_ERROR);
+      w.u16(msg.code);
+      w.str(msg.message);
+      break;
+    case "checkpointReset":
+      w.u8(TAG_CHECKPOINT_RESET);
+      w.vv(msg.snapshot.vv);
+      w.u64(msg.snapshot.contentHash);
+      writeOps(w, msg.snapshot.ops);
+      w.bytes(msg.snapshot.publicKey);
+      w.bytes(msg.snapshot.sha256);
+      w.bytes(msg.snapshot.signature);
+      writeOps(w, msg.ops);
+      break;
+    case "branchList":
+      w.u8(TAG_BRANCH_LIST);
+      break;
+    case "branchRefs":
+      w.u8(TAG_BRANCH_REFS);
+      w.u32(msg.branches.length);
+      for (const b of msg.branches) {
+        w.str(b.name);
+        w.str(b.headRev);
+        w.u64(b.opCount);
+      }
+      break;
   }
   return w.finish();
 }
@@ -474,11 +596,23 @@ export function decodeMessage(frame: Uint8Array): SyncMessage {
   switch (tag) {
     case TAG_HELLO: {
       const peer = r.u32();
+      const token = r.optStr();
+      const branch = r.str();
       const modeByte = r.u8();
       if (modeByte !== MODE_ONE_SHOT && modeByte !== MODE_LIVE) {
         throw new Error(`unknown session mode ${modeByte}`);
       }
-      msg = { type: "hello", peer, mode: modeByte === MODE_LIVE ? "live" : "one-shot", summary: r.summary() };
+      const summary = r.summary();
+      const horizon = r.vv();
+      msg = {
+        type: "hello",
+        peer,
+        token,
+        branch,
+        mode: modeByte === MODE_LIVE ? "live" : "one-shot",
+        summary,
+        horizon,
+      };
       break;
     }
     case TAG_DELTA:
@@ -523,6 +657,39 @@ export function decodeMessage(frame: Uint8Array): SyncMessage {
     case TAG_CATALOG_BLOB:
       msg = { type: "catalogBlob", name: r.str(), data: r.bytes() };
       break;
+    case TAG_AUTH_ERROR:
+      msg = { type: "authError", code: r.u16(), message: r.str() };
+      break;
+    case TAG_CHECKPOINT_RESET: {
+      const vv = r.vv();
+      const contentHash = r.u64();
+      const ckptOps = r.ops();
+      const publicKey = r.fixed(32);
+      const sha256 = r.fixed(32);
+      const signature = r.fixed(64);
+      const ops = r.ops();
+      msg = {
+        type: "checkpointReset",
+        snapshot: { vv, contentHash, ops: ckptOps, publicKey, sha256, signature },
+        ops,
+      };
+      break;
+    }
+    case TAG_BRANCH_LIST:
+      msg = { type: "branchList" };
+      break;
+    case TAG_BRANCH_REFS: {
+      const n = r.count(16);
+      const branches: BranchRefInfo[] = new Array(n);
+      for (let i = 0; i < n; i++) {
+        const name = r.str();
+        const headRev = r.str();
+        const opCount = r.u64();
+        branches[i] = { name, headRev, opCount };
+      }
+      msg = { type: "branchRefs", branches };
+      break;
+    }
     default:
       throw new Error(`unknown sync message tag ${tag}`);
   }
@@ -580,9 +747,43 @@ interface PeerBucket {
 export class SyncOpLog {
   private readonly peers = new Map<number, PeerBucket>();
   private clockVal = 0n;
+  private horizonVal = new Map<number, bigint>();
 
   get clock(): bigint {
     return this.clockVal;
+  }
+
+  get horizon(): Map<number, bigint> {
+    return new Map(this.horizonVal);
+  }
+
+  clear(): void {
+    this.peers.clear();
+    this.clockVal = 0n;
+    this.horizonVal.clear();
+  }
+
+  resetFromCheckpoint(snapshot: CheckpointSnapshot, postOps: readonly StampedOp[]): StampedOp[] {
+    const localPost: StampedOp[] = [];
+    for (const [peer, bucket] of this.peers) {
+      const h = snapshot.vv.get(peer) ?? 0n;
+      for (const e of bucket.entries) {
+        if (e.counter > h) {
+          localPost.push({ stamp: { counter: e.counter, peer }, op: e.op });
+        }
+      }
+    }
+    this.peers.clear();
+    this.clockVal = 0n;
+    this.horizonVal = new Map(snapshot.vv);
+    this.insertAll(snapshot.ops);
+    this.insertAll(postOps);
+    this.insertAll(localPost);
+    // Advance clock past horizon counters so subsequent local ops are strictly above VV_c.
+    for (const counter of snapshot.vv.values()) {
+      if (counter > this.clockVal) this.clockVal = counter;
+    }
+    return localPost;
   }
 
   get vv(): Map<number, bigint> {

@@ -10,11 +10,15 @@ export default defineConfig({
   resolve: {
     alias: {
       "bim-wasm": path.resolve(repoRoot, "packages/bim-wasm/pkg-web/bim_wasm.js"),
+      "bim-wasm-client": path.resolve(repoRoot, "packages/bim-wasm/dist/index.js"),
       "web-viewport": path.resolve(repoRoot, "packages/web-viewport/dist/index.js"),
     },
   },
+  worker: {
+    format: "es",
+  },
   optimizeDeps: {
-    exclude: ["bim-wasm"],
+    exclude: ["bim-wasm", "bim-wasm-client"],
   },
   server: {
     fs: {

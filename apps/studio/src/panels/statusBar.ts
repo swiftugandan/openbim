@@ -9,6 +9,7 @@ export class StatusBarPanel {
   private readonly backendEl: HTMLSpanElement;
   private readonly fpsEl: HTMLSpanElement;
   private readonly tierEl: HTMLSpanElement;
+  private readonly workerEl: HTMLSpanElement;
   private readonly p95El: HTMLSpanElement;
   private readonly countEl: HTMLSpanElement;
   private readonly hintEl: HTMLSpanElement;
@@ -59,6 +60,11 @@ export class StatusBarPanel {
     this.tierEl.className = "status-metric status-tier";
     this.tierEl.textContent = "realistic";
 
+    this.workerEl = document.createElement("span");
+    this.workerEl.className = "status-metric";
+    this.workerEl.dataset.testid = "worker-status";
+    this.workerEl.textContent = "worker: idle";
+
     this.p95El = document.createElement("span");
     this.p95El.className = "status-metric";
     this.p95El.hidden = true;
@@ -67,7 +73,7 @@ export class StatusBarPanel {
     this.countEl.className = "status-metric status-count";
     this.countEl.textContent = "0 elements";
 
-    left.append(backendWrap, this.fpsEl, this.tierEl, this.p95El, this.countEl);
+    left.append(backendWrap, this.fpsEl, this.tierEl, this.workerEl, this.p95El, this.countEl);
 
     this.hintEl = document.createElement("span");
     this.hintEl.className = "status-hint";
@@ -156,6 +162,7 @@ export class StatusBarPanel {
     const count = this.store.getElementCount();
     this.countEl.textContent = `${count} element${count === 1 ? "" : "s"}`;
     this.tierEl.textContent = this.store.getRenderStyle();
+    this.workerEl.textContent = `worker: ${this.store.getWorkerStatus()}`;
     this.measureInput.placeholder = this.store.getDisplayUnits();
     if (this.lastCursor) {
       this.cursorEl.textContent = formatCoords(
