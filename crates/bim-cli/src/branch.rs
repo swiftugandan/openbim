@@ -36,15 +36,18 @@ use crate::CliError;
 
 type Outcome = Result<u8, CliError>;
 
-/// `bim branch <dir> [name] [--json]`: lists branches sorted alphabetically when `name` is
-/// omitted; creates a named branch from the active branch's current state/`HEAD` otherwise.
+/// `bim branch <dir> [name] [-c|--checkout] [--json]`: lists branches sorted alphabetically when
+/// `name` is omitted; creates a named branch from the active branch's current state/`HEAD` otherwise.
 pub(crate) fn branch(args: &[OsString], out: &mut dyn Write) -> Outcome {
-    let usage = |what: &str| CliError::Usage(format!("`bim branch <dir> [name] [--json]`: {what}"));
+    let usage = |what: &str| CliError::Usage(format!("`bim branch <dir> [name] [-c|--checkout] [--json]`: {what}"));
     let mut positional: Vec<OsString> = Vec::new();
     let mut as_json = false;
+    let mut switch = false;
     for arg in args {
         if arg == "--json" {
             as_json = true;
+        } else if arg == "-c" || arg == "--checkout" {
+            switch = true;
         } else if arg.to_str().is_some_and(|s| s.starts_with('-')) {
             return Err(usage(&format!("unknown flag `{}`", arg.to_string_lossy())));
         } else {
@@ -52,12 +55,13 @@ pub(crate) fn branch(args: &[OsString], out: &mut dyn Write) -> Outcome {
         }
     }
     match positional.as_slice() {
-        [dir] => list_branches(Path::new(dir), as_json, out),
+        [dir] if !switch => list_branches(Path::new(dir), as_json, out),
+        [_dir] => Err(usage("`-c`/`--checkout` requires a branch name")),
         [dir, name] => {
             let name = name
                 .to_str()
                 .ok_or_else(|| CliError::Input(format!("branch name `{}` is not valid UTF-8", name.to_string_lossy())))?;
-            create_branch(Path::new(dir), name, as_json, out)
+            create_branch(Path::new(dir), name, switch, as_json, out)
         }
         _ => Err(usage(&format!("expected 1 or 2 operands, got {}", positional.len()))),
     }
@@ -154,7 +158,7 @@ fn list_branches(dir: &Path, as_json: bool, out: &mut dyn Write) -> Outcome {
     Ok(0)
 }
 
-fn create_branch(dir: &Path, name: &str, as_json: bool, out: &mut dyn Write) -> Outcome {
+fn create_branch(dir: &Path, name: &str, switch: bool, as_json: bool, out: &mut dyn Write) -> Outcome {
     validate_branch_name(name).map_err(|e| store_error(dir, e))?;
     let project = Project::open(dir)?;
     let active = active_branch_name(dir)?;
@@ -226,10 +230,16 @@ fn create_branch(dir: &Path, name: &str, as_json: bool, out: &mut dyn Write) -> 
         txn.set_branch_peer(name, new_peer).map_err(fail)?;
         txn.commit().map_err(fail)?;
     }
+    drop(db);
+
+    if switch {
+        let mut sink = std::io::sink();
+        checkout(&[dir.as_os_str().to_os_string(), OsString::from(name)], &mut sink)?;
+    }
 
     if as_json {
         let mut s = String::new();
-        write_branch_json(&mut s, &created, false);
+        write_branch_json(&mut s, &created, switch);
         emit(out, &s)?;
     } else {
         emit(out, &created.name)?;

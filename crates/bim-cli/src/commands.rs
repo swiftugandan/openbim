@@ -24,8 +24,9 @@ type Outcome = Result<u8, CliError>;
 /// an empty store, unless it exists. The store also records the project's CRDT peer id, a random
 /// 32-bit number drawn once (a copy of the directory shares it). Records no revision. Prints
 /// nothing. Running it again on a set-up project writes nothing.
-pub(crate) fn init(args: &[OsString], _out: &mut dyn Write) -> Outcome {
-    let [dir] = operands::<1>(args, "init <dir>")?;
+pub(crate) fn init(args: &[OsString], out: &mut dyn Write) -> Outcome {
+    let (positional, as_json) = split_json_flag(args);
+    let [dir] = operands::<1>(&positional, "init <dir> [--json]")?;
     let dir = Path::new(dir);
     // Refuse before creating anything if something that is not a file stands where the store goes.
     let store = dir.join(STORE_FILE);
@@ -36,6 +37,15 @@ pub(crate) fn init(args: &[OsString], _out: &mut dyn Write) -> Outcome {
     Store::open_or_create(dir).map_err(|e| store_error(dir, e))?;
     let unusable = |e| CliError::Input(format!("{}: {e}", store.display()));
     SyncDb::open_or_create(&store_path(dir)).map_err(unusable)?.ensure_peer().map_err(unusable)?;
+    if as_json {
+        let hash = format!("{:016x}", Project::open(dir)?.doc.content_hash());
+        let payload = serde_json::json!({
+            "ok": true,
+            "dir": dir.to_string_lossy(),
+            "hash": hash,
+        });
+        emit(out, &serde_json::to_string(&payload).map_err(|e| CliError::Internal(e.to_string()))?)?;
+    }
     Ok(0)
 }
 
@@ -201,26 +211,68 @@ fn parse_steps_args<'a>(args: &'a [OsString], cmd: &str) -> Result<(&'a OsString
 /// the project's kind registry (55 core kinds plus `<dir>/plugins`), delete modes
 /// (`cascade`/`rebind`) are desugared into concrete primitive `Set`/`Delete` ops against a copy of
 /// the live document, and only when every op passes are the journal and store written atomically.
-pub(crate) fn apply(args: &[OsString], _out: &mut dyn Write) -> Outcome {
-    let [dir, file] = operands::<2>(args, "apply <dir> <ops-file|->")?;
+pub(crate) fn apply(args: &[OsString], out: &mut dyn Write) -> Outcome {
+    let (positional, as_json) = split_json_flag(args);
+    let [dir, file] = operands::<2>(&positional, "apply <dir> <ops-file|-> [--json]")?;
     let (dir, file) = (Path::new(dir), Path::new(file));
-    let parsed = read_ops_input(file)?;
-    let project = Project::open(dir)?;
+    let parsed = match read_ops_input(file) {
+        Ok(p) => p,
+        Err(e) => {
+            if as_json {
+                emit_json_errors(out, &[e.to_string()])?;
+            }
+            return Err(e);
+        }
+    };
+    let project = match Project::open(dir) {
+        Ok(p) => p,
+        Err(e) => {
+            if as_json {
+                emit_json_errors(out, &[e.to_string()])?;
+            }
+            return Err(e);
+        }
+    };
     let mut scratch = project.doc.clone();
     let authored: Vec<(String, AuthoredOp)> = parsed.into_iter().map(|fo| (fo.at, fo.op)).collect();
-    let ops = ops::desugar_and_validate_all(&authored, &mut scratch, &project.kinds, project.names_map())
-        .map_err(|errs| CliError::Input(errs.join("\n  ")))?;
+    let ops = match ops::desugar_and_validate_all(&authored, &mut scratch, &project.kinds, project.names_map()) {
+        Ok(ops) => ops,
+        Err(errs) => {
+            if as_json {
+                emit_json_errors(out, &errs)?;
+            }
+            return Err(CliError::Input(errs.join("\n  ")));
+        }
+    };
     project.apply_ops(&ops, &scratch)?;
+    if as_json {
+        let payload = serde_json::json!({
+            "ok": true,
+            "ops_applied": ops.len(),
+            "hash": format!("{:016x}", scratch.content_hash()),
+        });
+        emit(out, &serde_json::to_string(&payload).map_err(|e| CliError::Internal(e.to_string()))?)?;
+    }
     Ok(0)
 }
 
-/// `bim sketch <dir> <file.json>`: applies the direct-modelling commands of the file
+fn emit_json_errors(out: &mut dyn Write, errors: &[String]) -> Result<(), CliError> {
+    let payload = serde_json::json!({
+        "ok": false,
+        "error": errors.first().map(String::as_str).unwrap_or(""),
+        "errors": errors,
+    });
+    emit(out, &serde_json::to_string(&payload).map_err(|e| CliError::Internal(e.to_string()))?)
+}
+
+/// `bim sketch <dir> <file.json> [--json]`: applies the direct-modelling commands of the file
 /// (spec/sketch.md) through `bim_sketch::apply`, which turns the whole file into document ops or
 /// rejects it (exit 2, nothing changed): a malformed file, an unknown or unimplemented op, a
 /// command naming a face, edge or vertex the Shape does not have, a field constraint broken. The
 /// ops are journalled like those of `bim apply`, naming each Shape by the name the file gave it.
-pub(crate) fn sketch(args: &[OsString], _out: &mut dyn Write) -> Outcome {
-    let [dir, file] = operands::<2>(args, "sketch <dir> <file.json>")?;
+pub(crate) fn sketch(args: &[OsString], out: &mut dyn Write) -> Outcome {
+    let (positional, as_json) = split_json_flag(args);
+    let [dir, file] = operands::<2>(&positional, "sketch <dir> <file.json> [--json]")?;
     let (dir, file) = (Path::new(dir), Path::new(file));
     let shown = file.display();
     let bytes = fs::read(file).map_err(|e| CliError::Input(format!("{shown}: {e}")))?;
@@ -241,6 +293,21 @@ pub(crate) fn sketch(args: &[OsString], _out: &mut dyn Write) -> Outcome {
         op.apply_to(&mut scratch).map_err(|e| CliError::Input(format!("{shown}: {}", op.describe_error(&e))))?;
     }
     project.apply_ops(&ops, &scratch)?;
+    if as_json {
+        let mut shapes: Vec<String> = scratch
+            .entities()
+            .filter(|e| e.kind == "Shape")
+            .map(|e| project.written_name(e.id).map(str::to_string).unwrap_or_else(|| name(e.id)))
+            .collect();
+        shapes.sort();
+        let payload = serde_json::json!({
+            "ok": true,
+            "hash": format!("{:016x}", scratch.content_hash()),
+            "ops_applied": ops.len(),
+            "shapes": shapes,
+        });
+        emit(out, &serde_json::to_string(&payload).map_err(|e| CliError::Internal(e.to_string()))?)?;
+    }
     Ok(0)
 }
 
@@ -403,16 +470,54 @@ fn write_strings<'a>(out: &mut String, items: impl IntoIterator<Item = &'a str>)
     out.push(']');
 }
 
-/// `bim list <dir> [--json]`: lists all live entities in the project.
-/// With `--json`, prints `{"entities":[{"id","kind"},...]}` in deterministic id order;
-/// without `--json`, prints one `<id> <kind>` line per entity.
+/// `bim list <dir> [--kind <K>] [--props] [--json]`: lists live entities in the project.
+/// With `--json`, prints `{"entities":[{"id","kind"},...]}` (adding `"props":{...}` when `--props`
+/// is set) in deterministic id order; without `--json`, prints one `<id> <kind>` (or `<id> <kind>
+/// {<props>}` with `--props`) line per entity.
 pub(crate) fn list(args: &[OsString], out: &mut dyn Write) -> Outcome {
-    let (operands_only, as_json) = split_json_flag(args);
-    let [dir] = operands::<1>(&operands_only, "list <dir> [--json]")?;
+    let form = "list <dir> [--kind <K>] [--props] [--json]";
+    let usage = |what: String| CliError::Usage(format!("`bim {form}`: {what}"));
+    let mut as_json = false;
+    let mut with_props = false;
+    let mut kind_filter: Option<&str> = None;
+    let mut positional = Vec::new();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.to_str() {
+            Some("--json") => {
+                if as_json {
+                    return Err(usage("`--json` given twice".into()));
+                }
+                as_json = true;
+            }
+            Some("--props") => {
+                if with_props {
+                    return Err(usage("`--props` given twice".into()));
+                }
+                with_props = true;
+            }
+            Some("--kind") => {
+                let val = it.next().ok_or_else(|| usage("`--kind` needs a kind name".into()))?;
+                let val = val.to_str().ok_or_else(|| usage("`--kind` must be valid UTF-8".into()))?;
+                if kind_filter.replace(val).is_some() {
+                    return Err(usage("`--kind` given twice".into()));
+                }
+            }
+            Some(s) if s.starts_with("--") => return Err(usage(format!("unknown option `{s}`"))),
+            _ => positional.push(arg),
+        }
+    }
+    let [dir] = positional[..] else {
+        return Err(usage(format!("takes one directory, got {} operand(s)", positional.len())));
+    };
     let project = Project::open(Path::new(dir))?;
+    let entities = project
+        .doc
+        .entities()
+        .filter(|e| kind_filter.is_none_or(|k| e.kind == k));
     if as_json {
         let mut text = String::from("{\"entities\":[");
-        for (i, entity) in project.doc.entities().enumerate() {
+        for (i, entity) in entities.enumerate() {
             if i > 0 {
                 text.push(',');
             }
@@ -420,13 +525,23 @@ pub(crate) fn list(args: &[OsString], out: &mut dyn Write) -> Outcome {
             json::write_str(&mut text, &project.name(entity.id));
             text.push_str(",\"kind\":");
             json::write_str(&mut text, &entity.kind);
+            if with_props {
+                text.push_str(",\"props\":");
+                write_entity_props(&project, entity, &mut text);
+            }
             text.push('}');
         }
         text.push_str("]}");
         emit(out, &text)?;
     } else {
-        for entity in project.doc.entities() {
-            emit(out, &format!("{} {}", project.name(entity.id), entity.kind))?;
+        for entity in entities {
+            if with_props {
+                let mut props = String::new();
+                write_entity_props(&project, entity, &mut props);
+                emit(out, &format!("{} {} {props}", project.name(entity.id), entity.kind))?;
+            } else {
+                emit(out, &format!("{} {}", project.name(entity.id), entity.kind))?;
+            }
         }
     }
     Ok(0)
@@ -448,22 +563,29 @@ pub(crate) fn show(args: &[OsString], out: &mut dyn Write) -> Outcome {
     json::write_str(&mut text, &project.name(id));
     text.push_str(",\"kind\":");
     json::write_str(&mut text, &entity.kind);
-    text.push_str(",\"props\":{");
-    for (i, (key, value)) in entity.props.iter().enumerate() {
-        if i > 0 {
-            text.push(',');
-        }
-        json::write_str(&mut text, key);
-        text.push(':');
-        if entity.kind == "Shape" && key == "faces" {
-            write_shape_indices(&project, value, &mut text);
-        } else {
-            project.value_json(value, &mut text);
-        }
-    }
-    text.push_str("}}");
+    text.push_str(",\"props\":");
+    write_entity_props(&project, entity, &mut text);
+    text.push('}');
     emit(out, &text)?;
     Ok(0)
+}
+
+/// Writes an entity's props as a JSON object in key order, keeping `Shape.faces` as integer arrays.
+fn write_entity_props(project: &Project, entity: &bim_doc::Entity, out: &mut String) {
+    out.push('{');
+    for (i, (key, value)) in entity.props.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        json::write_str(out, key);
+        out.push(':');
+        if entity.kind == "Shape" && key == "faces" {
+            write_shape_indices(project, value, out);
+        } else {
+            project.value_json(value, out);
+        }
+    }
+    out.push('}');
 }
 
 /// Writes `Shape.faces` vertex indices as plain JSON integers (keeping non-integers and `-0.0`

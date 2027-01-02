@@ -22,34 +22,68 @@ use crate::json;
 use crate::project::Project;
 use crate::CliError;
 
-/// `bim query <dir> <program-file> <atom> [--json] [--naive]`.
+/// `bim query <dir> (<program-file|-> <atom> | --atom <atom>) [--json] [--naive]`.
 pub(crate) fn query(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliError> {
-    let form = "query <dir> <program-file> <atom> [--json] [--naive]";
+    let form = "query <dir> (<program-file|-> <atom> | --atom <atom>) [--json] [--naive]";
     let usage = |what: String| CliError::Usage(format!("`bim {form}`: {what}"));
     let (mut as_json, mut naive) = (false, false);
+    let mut inline_atom: Option<&OsString> = None;
     let mut positional = Vec::new();
-    for arg in args {
-        let flag = match arg.to_str() {
-            Some("--json") => &mut as_json,
-            Some("--naive") => &mut naive,
-            Some(s) if s.starts_with("--") => return Err(usage(format!("unknown option `{s}`"))),
-            _ => {
-                positional.push(arg);
-                continue;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.to_str() {
+            Some("--json") => {
+                if as_json {
+                    return Err(usage("`--json` given twice".into()));
+                }
+                as_json = true;
             }
-        };
-        if *flag {
-            return Err(usage(format!("`{}` given twice", arg.to_string_lossy())));
+            Some("--naive") => {
+                if naive {
+                    return Err(usage("`--naive` given twice".into()));
+                }
+                naive = true;
+            }
+            Some("--atom") => {
+                let val = it.next().ok_or_else(|| usage("`--atom` needs an atom".into()))?;
+                if inline_atom.replace(val).is_some() {
+                    return Err(usage("`--atom` given twice".into()));
+                }
+            }
+            Some(s) if s.starts_with("--") => return Err(usage(format!("unknown option `{s}`"))),
+            _ => positional.push(arg),
         }
-        *flag = true;
     }
-    let [dir, file, atom] = positional[..] else {
-        return Err(usage(format!("takes 3 operands, got {}", positional.len())));
+
+    let (dir, program_src, atom_os) = if let Some(atom_val) = inline_atom {
+        let [dir] = positional[..] else {
+            return Err(usage(format!("with `--atom`, takes 1 directory operand, got {}", positional.len())));
+        };
+        (dir, None, atom_val)
+    } else {
+        let [dir, file, atom_val] = positional[..] else {
+            return Err(usage(format!("takes 3 operands (or <dir> --atom <atom>), got {}", positional.len())));
+        };
+        (dir, Some(file), atom_val)
     };
-    let atom = atom.to_str().ok_or_else(|| CliError::Input("the query atom is not valid UTF-8".into()))?;
-    let file = Path::new(file);
-    let bytes = fs::read(file).map_err(|e| CliError::Input(format!("{}: {e}", file.display())))?;
-    let program = String::from_utf8(bytes).map_err(|_| CliError::Input(format!("{}: not valid UTF-8", file.display())))?;
+
+    let atom = atom_os.to_str().ok_or_else(|| CliError::Input("the query atom is not valid UTF-8".into()))?;
+    let program = match program_src {
+        None => String::new(),
+        Some(f) if f == "-" => {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            std::io::stdin()
+                .read_to_end(&mut buf)
+                .map_err(|e| CliError::Input(format!("stdin: {e}")))?;
+            String::from_utf8(buf).map_err(|_| CliError::Input("stdin: not valid UTF-8".into()))?
+        }
+        Some(f) => {
+            let file = Path::new(f);
+            let bytes = fs::read(file).map_err(|e| CliError::Input(format!("{}: {e}", file.display())))?;
+            String::from_utf8(bytes).map_err(|_| CliError::Input(format!("{}: not valid UTF-8", file.display())))?
+        }
+    };
 
     let program = bim_query::parse_program(&program).map_err(query_error)?;
     let atom = bim_query::parse_atom(atom).map_err(query_error)?;

@@ -1069,7 +1069,6 @@ fn usage_errors_exit_2() {
     let cases: Vec<Vec<&dyn AsRef<OsStr>>> = vec![
         vec![],
         vec![&"frobnicate"],
-        vec![&"--help"],
         vec![&"init"],
         vec![&"init", &dir, &dir],
         vec![&"apply"],

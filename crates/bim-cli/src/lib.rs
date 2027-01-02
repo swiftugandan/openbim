@@ -55,9 +55,11 @@ mod bench;
 mod branch;
 mod catalog;
 mod clash;
+pub mod cli_spec;
 mod commands;
 mod engines;
 mod geometry;
+mod inspect;
 pub mod json;
 mod links;
 pub mod ops;
@@ -188,10 +190,25 @@ fn dispatch(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> Resu
     let Some((command, operands)) = args.split_first() else {
         return Err(CliError::Usage("no command given".to_string()));
     };
+    if matches!(command.to_str(), Some("--help") | Some("-h")) {
+        return cli_spec::help_command(&[], out);
+    }
+    if command == "help" {
+        return cli_spec::help_command(operands, out);
+    }
+    if let Some(cmd_name) = command.to_str() {
+        if cli_spec::find_command(cmd_name).is_some()
+            && operands.iter().any(|a| matches!(a.to_str(), Some("--help") | Some("-h")))
+        {
+            let help_args = [command.clone()];
+            return cli_spec::help_command(&help_args, out);
+        }
+    }
     match command.to_str() {
         Some("init") => commands::init(operands, out),
         Some("apply") => commands::apply(operands, out),
         Some("schema") => schema_doc::schema_command(operands, out),
+        Some("inspect") => inspect::inspect_command(operands, out),
         Some("hash") => commands::hash(operands, out),
         Some("list") => commands::list(operands, out),
         Some("show") => commands::show(operands, out),
@@ -224,12 +241,21 @@ fn dispatch(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> Resu
     }
 }
 
-/// Prints `error` to `err`, followed by the usage text for a usage error. A failure to write to
-/// `err` is ignored: there is nowhere left to report it.
+/// Prints `error` to `err`, followed by a concise subcommand usage line (when recognized) or the
+/// global usage text. Always contains `usage:` for `CliError::Usage`.
 fn report(err: &mut dyn Write, error: &CliError) {
     let _ = writeln!(err, "bim: {error}");
-    if let CliError::Usage(_) = error {
-        let _ = writeln!(err, "{USAGE}");
+    if let CliError::Usage(msg) = error {
+        if let Some(after) = msg.strip_prefix("`bim ") {
+            if let Some(cmd) = after.split(|c: char| c.is_whitespace() || c == '`').next() {
+                if let Some(spec) = cli_spec::find_command(cmd) {
+                    let _ = writeln!(err, "usage: {}", spec.synopsis);
+                    let _ = writeln!(err, "Run `bim {cmd} --help` for details.");
+                    return;
+                }
+            }
+        }
+        let _ = writeln!(err, "{}", cli_spec::format_global_help());
     }
 }
 
@@ -300,10 +326,9 @@ mod tests {
 
     #[test]
     fn usage_errors_exit_2_with_usage_on_stderr_only() {
-        let cases: [&[&str]; 52] = [
+        let cases: [&[&str]; 51] = [
             &[],
             &["frobnicate"],
-            &["--help"],
             &["init"],
             &["init", "a", "b"],
             &["apply"],
