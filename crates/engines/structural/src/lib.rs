@@ -127,6 +127,7 @@ mod engine;
 mod frame2d;
 mod frame3d;
 mod linalg;
+mod slab_fem;
 #[cfg(feature = "engine")]
 mod span;
 #[cfg(feature = "engine")]

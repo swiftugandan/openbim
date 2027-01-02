@@ -911,7 +911,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Upgrade `bim route` with `--all` coordinated multi-system corridor/pipe-rack allocation (automatic vertical chase discovery, inter-system clearance spacing, zero cross-system clashes). Enforce minimum gravity fall `slope` and `invert_start`/`invert_end` on `drainage` segments; evaluate explicit `fittings` via a standard K-factor minor-loss library; and implement electrical `Panelboard` load schedules, demand factors, breaker sizing, and fault checks.
   - Details: `judges/T25.1.sh` verifies zero clashes across simultaneously routed cold water, hot water, drainage, HVAC, and electrical systems, exact gravity fall slopes on drainage runs, analytical Darcy-Weisbach + K-factor agreement against `WNTR`, and `Panelboard` demand amp / breaker sizing accuracy.
 
-- [ ] T25.2: Mindlin–Reissner 2D slab plate FEM, punching shear & lateral shear-wall distribution
+- [x] T25.2: Mindlin–Reissner 2D slab plate FEM, punching shear & lateral shear-wall distribution
   - Files: crates/engines/structural/, judges/T25.2.sh
   - Opens: T22.1
   - Needs: .oracles/py/bin/python
