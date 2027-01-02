@@ -970,7 +970,7 @@ fn stray_files_and_dot_directories_in_plugins_are_not_packages() {
     fs::create_dir_all(plugins.join(".git")).unwrap();
     fs::write(plugins.join("README.md"), "notes").unwrap();
     let run = bim(&[&"plugin", &"list", &dir, &"--json"]).expect(0);
-    assert_eq!(run.out, format!("{{\"packages\":[],\"core_kinds\":{},\"trades\":[\"arch\",\"mep\",\"struct\"]}}\n", core_kinds_json()));
+    assert_eq!(run.out, format!("{{\"packages\":[],\"core_kinds\":{},\"trades\":[\"arch\",\"carbon\",\"cost_schedule\",\"energy\",\"mep\",\"struct\"]}}\n", core_kinds_json()));
     bim(&[&"hash", &dir]).expect(0);
 }
 
