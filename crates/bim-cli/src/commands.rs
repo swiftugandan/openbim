@@ -39,18 +39,20 @@ pub(crate) fn init(args: &[OsString], _out: &mut dyn Write) -> Outcome {
     Ok(0)
 }
 
-/// `bim sync serve <dir> --port <p>` serves the project over WebSocket (it prints `listening
-/// <port>` first and runs until killed); `bim sync <dir> <ws-url>` exchanges state with such a
-/// server until both sides hold the same edits, prints nothing and exits 0. If the server cannot
-/// be reached, or anything else goes wrong, the command exits 2 and `<dir>` is as it was (see
-/// [`crate::sync`]).
-///
-/// The serve form is the one that has `--port`: `serve`, `<dir>` and `--port <p>` with `<p>` a port
-/// number from 0 to 65535 (0 picks a free one), the flag before or after the directory.
+/// `bim sync serve <dir> --port <p> [--tls-cert <pem> --tls-key <pem>] [--auth-config <json>]`
+/// serves the project over async `BIMS` WebSocket (`ws://` or `wss://`).
+/// `bim sync <dir> <ws-url> [--token <tok>] [--branch <name>] [--tls-ca <pem>]` exchanges state.
 pub(crate) fn sync(args: &[OsString], out: &mut dyn Write) -> Outcome {
-    let usage = |what: &str| CliError::Usage(format!("`bim sync serve <dir> --port <p>` or `bim sync <dir> <ws-url>`: {what}"));
-    if args.iter().any(|arg| arg == "--port") {
+    let usage = |what: &str| {
+        CliError::Usage(format!(
+            "`bim sync serve <dir> --port <p> [--tls-cert <pem> --tls-key <pem>] [--auth-config <json>]` or \
+             `bim sync <dir> <ws-url> [--token <tok>] [--branch <name>]`: {what}"
+        ))
+    };
+    let is_serve = args.iter().any(|arg| arg == "--port" || arg == "serve" || arg == "--tls-cert" || arg == "--tls-key" || arg == "--auth-config");
+    if is_serve {
         let (mut dir, mut port, mut serve) = (None, None, false);
+        let (mut tls_cert, mut tls_key, mut auth_config) = (None, None, None);
         let mut rest = args.iter();
         while let Some(arg) = rest.next() {
             if arg == "--port" {
@@ -60,21 +62,135 @@ pub(crate) fn sync(args: &[OsString], out: &mut dyn Write) -> Outcome {
                 if port.replace(value).is_some() {
                     return Err(usage("`--port` given twice"));
                 }
+            } else if arg == "--tls-cert" {
+                let value = rest.next().ok_or_else(|| usage("`--tls-cert` needs a PEM path"))?;
+                if tls_cert.replace(value).is_some() {
+                    return Err(usage("`--tls-cert` given twice"));
+                }
+            } else if arg == "--tls-key" {
+                let value = rest.next().ok_or_else(|| usage("`--tls-key` needs a PEM path"))?;
+                if tls_key.replace(value).is_some() {
+                    return Err(usage("`--tls-key` given twice"));
+                }
+            } else if arg == "--auth-config" {
+                let value = rest.next().ok_or_else(|| usage("`--auth-config` needs a JSON path"))?;
+                if auth_config.replace(value).is_some() {
+                    return Err(usage("`--auth-config` given twice"));
+                }
             } else if arg == "serve" && !serve {
                 serve = true;
             } else if dir.replace(arg).is_some() {
                 return Err(usage("takes one directory"));
             }
         }
-        return match (serve, dir, port) {
-            (true, Some(dir), Some(port)) => sync::serve(Path::new(dir), port, out),
-            _ => Err(usage("`--port` goes with `serve <dir>`")),
+        let (true, Some(dir), Some(port)) = (serve, dir, port) else {
+            return Err(usage("`--port` goes with `serve <dir>`"));
         };
+        let tls = match (tls_cert, tls_key) {
+            (None, None) => None,
+            (Some(cert), Some(key)) => Some(
+                bim_sync::tls::load_server_config(Path::new(cert), Path::new(key))
+                    .map_err(|e| CliError::Input(e.to_string()))?,
+            ),
+            _ => return Err(usage("`--tls-cert` and `--tls-key` must be provided together")),
+        };
+        let auth = match auth_config {
+            None => None,
+            Some(path) => Some(std::sync::Arc::new(
+                bim_sync::AuthConfig::load(Path::new(path)).map_err(|e| CliError::Input(e.to_string()))?,
+            )),
+        };
+        let cfg = bim_sync::ServerConfig {
+            limits: bim_sync::Limits::default(),
+            tls,
+            auth,
+        };
+        return sync::serve(Path::new(dir), port, cfg, out);
     }
-    let [dir, url] = operands::<2>(args, "sync <dir> <ws-url>")?;
+
+    let (mut positional, mut token, mut branch, mut tls_ca) = (Vec::new(), None, None, None);
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        if arg == "--token" {
+            let value = rest.next().ok_or_else(|| usage("`--token` needs a value"))?;
+            let value = value.to_str().ok_or_else(|| usage("`--token` must be valid UTF-8"))?;
+            if token.replace(value.to_string()).is_some() {
+                return Err(usage("`--token` given twice"));
+            }
+        } else if arg == "--branch" {
+            let value = rest.next().ok_or_else(|| usage("`--branch` needs a branch name"))?;
+            let value = value.to_str().ok_or_else(|| usage("`--branch` must be valid UTF-8"))?;
+            if branch.replace(value.to_string()).is_some() {
+                return Err(usage("`--branch` given twice"));
+            }
+        } else if arg == "--tls-ca" {
+            let value = rest.next().ok_or_else(|| usage("`--tls-ca` needs a PEM path"))?;
+            if tls_ca.replace(std::path::PathBuf::from(value)).is_some() {
+                return Err(usage("`--tls-ca` given twice"));
+            }
+        } else {
+            positional.push(arg.clone());
+        }
+    }
+    let [dir, url] = operands::<2>(&positional, "sync <dir> <ws-url>")?;
     let url = url.to_str().ok_or_else(|| CliError::Usage(format!("url `{}` is not valid UTF-8", url.to_string_lossy())))?;
-    bim_sync::parse_ws_url(url).map_err(|e| CliError::Usage(e.to_string()))?;
-    sync::client(Path::new(dir), url)
+    bim_sync::parse_sync_url(url).map_err(|e| CliError::Usage(e.to_string()))?;
+    let cfg = bim_sync::ClientConfig {
+        limits: bim_sync::Limits::default(),
+        token,
+        branch: branch.unwrap_or_else(|| "main".to_string()),
+        tls_ca,
+    };
+    sync::client(Path::new(dir), url, &cfg)
+}
+
+/// `bim compact <dir> [--json]`: creates a signed checkpoint snapshot recording compaction horizon
+/// `VV_c` and compacts superseded oplog entries and tombstones while preserving `content_hash`.
+pub(crate) fn compact(args: &[OsString], out: &mut dyn Write) -> Outcome {
+    let (positional, as_json) = split_json_flag(args);
+    let [dir] = operands::<1>(&positional, "compact <dir> [--json]")?;
+    sync::compact(Path::new(dir), as_json, out)
+}
+
+/// `bim undo <dir> [--steps <n>]`: reverts the last `n` (default 1) transactions via compensating
+/// forward ops grouped by `tx_id` (never truncating `doc.oplog`).
+pub(crate) fn undo(args: &[OsString], _out: &mut dyn Write) -> Outcome {
+    let (dir, steps) = parse_steps_args(args, "undo")?;
+    Project::open(Path::new(dir))?.undo(steps)?;
+    Ok(0)
+}
+
+/// `bim redo <dir> [--steps <n>]`: re-applies the last `n` (default 1) undone transactions via
+/// compensating forward ops grouped by `tx_id` (never truncating `doc.oplog`).
+pub(crate) fn redo(args: &[OsString], _out: &mut dyn Write) -> Outcome {
+    let (dir, steps) = parse_steps_args(args, "redo")?;
+    Project::open(Path::new(dir))?.redo(steps)?;
+    Ok(0)
+}
+
+fn parse_steps_args<'a>(args: &'a [OsString], cmd: &str) -> Result<(&'a OsString, usize), CliError> {
+    let usage = |what: &str| CliError::Usage(format!("`bim {cmd} <dir> [--steps <n>]`: {what}"));
+    let (mut dir, mut steps) = (None, None);
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        if arg == "--steps" {
+            let value = rest.next().ok_or_else(|| usage("`--steps` needs a positive integer"))?;
+            let n = value
+                .to_str()
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| usage("`--steps` must be a positive integer"))?;
+            if steps.replace(n).is_some() {
+                return Err(usage("`--steps` given twice"));
+            }
+        } else if dir.replace(arg).is_some() {
+            return Err(usage("takes one directory"));
+        }
+    }
+    let Some(dir) = dir else {
+        return Err(usage("needs a directory"));
+    };
+    Ok((dir, steps.unwrap_or(1)))
 }
 
 /// `bim apply <dir> <ops-file|->`: appends the file's (or stdin's) ops to the journal and the store,

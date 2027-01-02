@@ -33,6 +33,10 @@ const MIN_STAMPED_BYTES: usize = 8 + 4 + 1 + 4;
 /// Bytes of one summary entry: peer, greatest counter, digest.
 const SUMMARY_ENTRY_BYTES: usize = 4 + 8 + 8;
 
+pub(crate) fn put_u16(out: &mut Vec<u8>, x: u16) {
+    out.extend_from_slice(&x.to_le_bytes());
+}
+
 pub(crate) fn put_u32(out: &mut Vec<u8>, x: u32) {
     out.extend_from_slice(&x.to_le_bytes());
 }
@@ -52,9 +56,27 @@ pub(crate) fn put_str(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(s.as_bytes());
 }
 
+pub(crate) fn put_opt_str(out: &mut Vec<u8>, s: Option<&str>) {
+    match s {
+        None => out.push(0),
+        Some(text) => {
+            out.push(1);
+            put_str(out, text);
+        }
+    }
+}
+
 pub(crate) fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
     put_len(out, b.len());
     out.extend_from_slice(b);
+}
+
+pub(crate) fn put_vv(out: &mut Vec<u8>, vv: &crate::log::VersionVector) {
+    put_len(out, vv.len());
+    for (&peer, &counter) in vv {
+        put_u32(out, peer);
+        put_u64(out, counter);
+    }
 }
 
 fn put_value(out: &mut Vec<u8>, v: &SyncValue) {
@@ -176,6 +198,11 @@ impl<'a> Reader<'a> {
         Ok(self.take(1)?[0])
     }
 
+    pub(crate) fn u16(&mut self) -> Result<u16, String> {
+        let bytes: [u8; 2] = self.take(2)?.try_into().map_err(|_| "truncated".to_string())?;
+        Ok(u16::from_le_bytes(bytes))
+    }
+
     pub(crate) fn u32(&mut self) -> Result<u32, String> {
         let bytes: [u8; 4] = self.take(4)?.try_into().map_err(|_| "truncated".to_string())?;
         Ok(u32::from_le_bytes(bytes))
@@ -186,15 +213,47 @@ impl<'a> Reader<'a> {
         Ok(u64::from_le_bytes(bytes))
     }
 
+    pub(crate) fn fixed<const N: usize>(&mut self) -> Result<[u8; N], String> {
+        self.take(N)?.try_into().map_err(|_| "truncated".to_string())
+    }
+
     pub(crate) fn str(&mut self) -> Result<String, String> {
         let len = self.u32()? as usize;
         let bytes = self.take(len)?;
         std::str::from_utf8(bytes).map(str::to_owned).map_err(|_| "a string is not valid UTF-8".to_string())
     }
 
+    pub(crate) fn opt_str(&mut self) -> Result<Option<String>, String> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.str()?)),
+            other => Err(format!("an optional string tag is {other}, not 0 or 1")),
+        }
+    }
+
     pub(crate) fn bytes(&mut self) -> Result<Vec<u8>, String> {
         let len = self.u32()? as usize;
         Ok(self.take(len)?.to_vec())
+    }
+
+    pub(crate) fn vv(&mut self) -> Result<crate::log::VersionVector, String> {
+        const VV_ENTRY_BYTES: usize = 4 + 8;
+        let n = self.count(VV_ENTRY_BYTES)?;
+        let mut vv = crate::log::VersionVector::new();
+        let mut last: Option<u32> = None;
+        for _ in 0..n {
+            let peer = self.u32()?;
+            if last.is_some_and(|l| l >= peer) {
+                return Err("a version vector is not in strictly ascending peer order".to_string());
+            }
+            last = Some(peer);
+            let counter = self.u64()?;
+            if counter == 0 || counter > crate::op::MAX_COUNTER {
+                return Err(format!("a version vector holds the out-of-range counter {counter}"));
+            }
+            vv.insert(peer, counter);
+        }
+        Ok(vv)
     }
 
     /// A count of items that each take at least `min_bytes`, checked against the bytes left.

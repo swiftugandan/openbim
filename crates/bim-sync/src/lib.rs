@@ -23,11 +23,14 @@
 //! is idempotent: repeating an exchange, or interleaving exchanges in any order, changes nothing
 //! but what is missing.
 //!
-//! **Trust.** There is no authentication or encryption: the server believes every peer, and a peer
-//! can forge edits under any peer id. Run it on a network you trust.
+//! **Trust.** When TLS (`--tls-cert`/`--tls-key`) and auth (`--auth-config`) are configured,
+//! connections are encrypted with `rustls` (`ring` provider) and authenticated via the single
+//! in-protocol `Hello { token?, branch, mode }` frame with discipline-scoped RBAC write checks.
 
 #![forbid(unsafe_code)]
 
+pub mod auth;
+pub mod checkpoint;
 pub mod client;
 pub mod codec;
 pub mod db;
@@ -37,17 +40,26 @@ mod net;
 pub mod op;
 pub mod proto;
 pub mod server;
+pub mod tls;
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub use db::{SyncDb, SyncTxn, PEER_KEY};
+pub use auth::{AuthConfig, Principal, Role};
+pub use checkpoint::Checkpoint;
+pub use client::{ClientConfig, SyncOutcome};
+pub use db::{SyncDb, SyncTxn, CHECKPOINT_KEY_META, PEER_KEY};
 pub use error::SyncError;
-pub use log::{materialize_ops, same_state, same_value, vv_max, Materialized, OpLog, Summary, VersionVector};
-pub use net::{parse_ws_url, Limits};
+pub use log::{
+    materialize_ops, same_state, same_value, vv_dominates, vv_max, CompactResult, Materialized, OpLog, Summary,
+    VersionVector,
+};
+pub use net::{parse_sync_url, parse_ws_url, Limits, WsUrl};
 pub use op::{Stamp, StampedOp, SyncOp, SyncValue, MAX_COUNTER, MAX_VALUE_DEPTH};
 pub use proto::{CatalogEntry, Message, PresenceEntry, SessionMode, PROTOCOL_VERSION};
+pub use server::ServerConfig;
+pub use tls::TLS_CA_ENV;
 
 /// A random, nonzero peer id. Mixes the operating system's per-process random keys (the ones
 /// `HashMap` is seeded with) with the clock and the process id, so projects initialised in quick

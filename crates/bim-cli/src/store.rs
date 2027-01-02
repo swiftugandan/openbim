@@ -31,8 +31,9 @@ use std::path::Path;
 use bim_doc::{Document, EntityId};
 use bim_store::{bytes_hash, JournalMark, Store, StoreError, Txn, STORE_FILE};
 
-use crate::ops::{resolve_id, LineOp};
+use crate::ops::{self, resolve_id, LineOp};
 use crate::project::{io_error, replace_journal, shown_name, Project, OPLOG};
+use crate::sync::{diff_ops_for_ids, stamp_pending_local};
 use crate::CliError;
 
 /// The error a command reports for a store failure: always an input error (exit 2), never an
@@ -132,10 +133,30 @@ impl Project {
         }
         self.ensure_journal_writable()?;
         let fail = |e| store_error(&self.dir, e);
+        let ids = touched(ops);
+        let name = |id: EntityId| -> String {
+            after
+                .get(id)
+                .and_then(|e| e.props.get(ops::NAME_PROP))
+                .and_then(|v| match v {
+                    bim_doc::Value::Text(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .or_else(|| self.doc.get(id).map(shown_name))
+                .or_else(|| self.written_name(id).map(str::to_string))
+                .unwrap_or_else(|| id.to_ulid_string())
+        };
+        let undo_lines = diff_ops_for_ids(after, &self.doc, &ids, &name);
+        let redo_lines = diff_ops_for_ids(&self.doc, after, &ids, &name);
         let mut store = self.open_store()?;
         let txn = self.begin(&mut store)?;
-        txn.append_tx_ops(canonical_lines(ops).iter().map(String::as_str), "apply", None).map_err(fail)?;
-        self.write_entities(&txn, after, touched(ops))?;
+        let tx_id = txn
+            .append_tx_ops(canonical_lines(ops).iter().map(String::as_str), "apply", None)
+            .map_err(fail)?;
+        if let Some(tx_id) = tx_id {
+            txn.set_tx_delta(tx_id, &join_lines(&undo_lines), &join_lines(&redo_lines)).map_err(fail)?;
+        }
+        self.write_entities(&txn, after, ids)?;
         let text = self.appended(ops);
         txn.set_journal_mark(JournalMark::of(text.as_bytes(), (self.ops.len() + ops.len()) as u64)).map_err(fail)?;
         let path = self.dir.join(OPLOG);
@@ -146,6 +167,147 @@ impl Project {
             return Err(fail(e));
         }
         Ok(())
+    }
+
+    /// Reverts the last `steps` active transactions by appending compensating forward ops (never
+    /// truncating `doc.oplog`) and recording `"undo"` `tx_groups` entries in `bim.sqlite`.
+    pub fn undo(&self, steps: usize) -> Result<(), CliError> {
+        self.apply_stack_steps(steps, false)
+    }
+
+    /// Re-applies the last `steps` undone transactions by appending compensating forward ops (never
+    /// truncating `doc.oplog`) and recording `"redo"` `tx_groups` entries in `bim.sqlite`.
+    pub fn redo(&self, steps: usize) -> Result<(), CliError> {
+        self.apply_stack_steps(steps, true)
+    }
+
+    fn apply_stack_steps(&self, steps: usize, is_redo: bool) -> Result<(), CliError> {
+        if steps == 0 {
+            return Err(CliError::Usage("`--steps` must be at least 1".to_string()));
+        }
+        self.ensure_journal_writable()?;
+        let fail = |e| store_error(&self.dir, e);
+        let mut store = self.open_store()?;
+        let txn = self.begin(&mut store)?;
+        let (mut undo_stack, mut redo_stack) = txn.tx_stack().map_err(fail)?;
+        let verb = if is_redo { "redo" } else { "undo" };
+        let available = if is_redo { redo_stack.len() } else { undo_stack.len() };
+        if available < steps {
+            return Err(CliError::Input(format!("cannot {verb} {steps} step(s); only {available} available")));
+        }
+
+        let mut scratch = self.doc.clone();
+        let mut all_emitted: Vec<LineOp> = Vec::new();
+        let mut all_touched: BTreeSet<EntityId> = BTreeSet::new();
+        for _ in 0..steps {
+            let target_tx = if is_redo {
+                redo_stack.pop().unwrap()
+            } else {
+                undo_stack.pop().unwrap()
+            };
+            let script = match txn.tx_delta(target_tx).map_err(fail)? {
+                Some((u, r)) => if is_redo { r } else { u },
+                None => self.derive_tx_script_from_oplog(&txn, target_tx, is_redo)?,
+            };
+            let parsed = ops::parse_text(&script)
+                .map_err(|e| CliError::Input(format!("stored {verb} delta for tx {target_tx}: {}", e.reason)))?;
+            let step_lines: Vec<LineOp> = parsed.into_iter().map(|loc| loc.op).collect();
+            let mut normalized = Vec::new();
+            for op in step_lines {
+                match &op {
+                    LineOp::Delete { seed } if scratch.get(resolve_id(seed)).is_none() => continue,
+                    LineOp::Create { seed, kind } => {
+                        let id = resolve_id(seed);
+                        if let Some(existing) = scratch.get(id) {
+                            if existing.kind == *kind {
+                                continue;
+                            }
+                            let del = LineOp::Delete { seed: seed.clone() };
+                            del.apply_to(&mut scratch)
+                                .map_err(|e| CliError::Input(format!("{verb} failed: {}", del.describe_error(&e))))?;
+                            all_touched.insert(id);
+                            normalized.push(del);
+                        }
+                    }
+                    _ => {}
+                }
+                op.apply_to(&mut scratch)
+                    .map_err(|e| CliError::Input(format!("{verb} failed: {}", op.describe_error(&e))))?;
+                all_touched.insert(resolve_id(op.seed()));
+                normalized.push(op);
+            }
+            if !normalized.is_empty() {
+                txn.append_tx_ops(canonical_lines(&normalized).iter().map(String::as_str), verb, Some(target_tx))
+                    .map_err(fail)?;
+                all_emitted.extend(normalized);
+            }
+        }
+
+        if all_emitted.is_empty() {
+            txn.commit().map_err(fail)?;
+            return Ok(());
+        }
+        self.write_entities(&txn, &scratch, all_touched)?;
+        let text = self.appended(&all_emitted);
+        txn.set_journal_mark(JournalMark::of(text.as_bytes(), (self.ops.len() + all_emitted.len()) as u64))
+            .map_err(fail)?;
+        let path = self.dir.join(OPLOG);
+        replace_journal(&self.dir, text.as_bytes()).map_err(|e| io_error(&path, &e))?;
+        if let Err(e) = txn.commit() {
+            let _ = replace_journal(&self.dir, self.journal.as_bytes());
+            return Err(fail(e));
+        }
+        drop(store);
+        // If this project already tracks a sync OpLog, stamp the compensating forward ops immediately
+        // so both doc.oplog and sync_ops carry them with strictly preserved prefix digests.
+        stamp_pending_local(&self.dir)?;
+        Ok(())
+    }
+
+    fn derive_tx_script_from_oplog(
+        &self,
+        txn: &Txn<'_>,
+        target_tx: bim_store::TxId,
+        is_redo: bool,
+    ) -> Result<String, CliError> {
+        let fail = |e| store_error(&self.dir, e);
+        let Some((created_seq, end_seq)) = txn.tx_bounds(target_tx).map_err(fail)? else {
+            return Err(CliError::Input(format!("transaction {target_tx} has no recorded ops")));
+        };
+        let before_lines = txn.oplog_lines_up_to(created_seq).map_err(fail)?;
+        let after_lines = txn.oplog_lines_up_to(end_seq).map_err(fail)?;
+        let replay = |lines: &[String]| -> Result<(Document, BTreeSet<EntityId>), CliError> {
+            let text = lines.iter().map(|l| format!("{l}\n")).collect::<String>();
+            let parsed = ops::parse_text(&text).map_err(|e| CliError::Input(format!("corrupt stored oplog: {}", e.reason)))?;
+            let mut doc = Document::new();
+            let mut ids = BTreeSet::new();
+            for loc in parsed {
+                loc.op
+                    .apply_to(&mut doc)
+                    .map_err(|e| CliError::Input(format!("corrupt stored oplog: {}", loc.op.describe_error(&e))))?;
+                ids.insert(resolve_id(loc.op.seed()));
+            }
+            Ok((doc, ids))
+        };
+        let (before_doc, _) = replay(&before_lines)?;
+        let (after_doc, _) = replay(&after_lines)?;
+        let tx_text = after_lines[before_lines.len()..].iter().map(|l| format!("{l}\n")).collect::<String>();
+        let tx_parsed = ops::parse_text(&tx_text).map_err(|e| CliError::Input(format!("corrupt stored oplog: {}", e.reason)))?;
+        let ids: BTreeSet<EntityId> = tx_parsed.into_iter().map(|loc| resolve_id(loc.op.seed())).collect();
+        let name = |id: EntityId| -> String {
+            after_doc
+                .get(id)
+                .or_else(|| before_doc.get(id))
+                .map(shown_name)
+                .or_else(|| self.written_name(id).map(str::to_string))
+                .unwrap_or_else(|| id.to_ulid_string())
+        };
+        let lines = if is_redo {
+            diff_ops_for_ids(&before_doc, &after_doc, &ids, &name)
+        } else {
+            diff_ops_for_ids(&after_doc, &before_doc, &ids, &name)
+        };
+        Ok(join_lines(&lines))
     }
 
     /// Brings `bim.sqlite` in step with the journal after `bim sync` appended to it: the same
@@ -174,6 +336,15 @@ impl Project {
 /// The entities `ops` act on.
 fn touched(ops: &[LineOp]) -> BTreeSet<EntityId> {
     ops.iter().map(|op| resolve_id(op.seed())).collect()
+}
+
+fn join_lines(ops: &[LineOp]) -> String {
+    let mut out = String::new();
+    for op in ops {
+        out.push_str(&op.to_string());
+        out.push('\n');
+    }
+    out
 }
 
 #[cfg(test)]

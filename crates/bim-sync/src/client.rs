@@ -1,69 +1,168 @@
-//! The client end of an exchange.
+//! Async client end of a `BIMS` exchange (supports `ws://`, `wss://`, in-protocol `Hello` auth,
+//! and `CheckpointReset` rebasing).
 
+use std::path::PathBuf;
+
+use crate::checkpoint::Checkpoint;
 use crate::error::SyncError;
-use crate::log::OpLog;
-use crate::net::{self, Deadlined, Limits};
+use crate::log::{OpLog, VersionVector};
+use crate::net::{self, Limits};
 use crate::op::StampedOp;
-use crate::proto::{self, Message, SessionMode, Socket};
+use crate::proto::{self, Message, SessionMode};
+use crate::tls;
 
-/// Runs one full exchange with the server at `url` (`ws://host[:port][/path]`) and returns every
-/// edit the server sent that this client may lack: its `Delta` and its `Ack`. **Writes nothing
-/// locally**: the caller stores the result, and until it has, a failure at any point loses
-/// nothing (the next exchange re-sends whatever the server did not get).
-///
-/// `local` is everything the client holds, its own new edits included. The exchange is:
-/// `Hello { peer, local.summary() }`, then the server's `Delta` (its summary and the edits `local`
-/// lacks), then `Push` of the edits the server's vector does not cover, then the server's `Ack`,
-/// which it sends only after the push is durable on its side. If the two sides hold different
-/// edits under the same stamps the exchange stops before anything is pushed
-/// ([`SyncError::Diverged`]).
-///
-/// Any failure is an error: nobody listens, the handshake or a deadline fails, the server sends
-/// an `Error`, a frame is out of turn.
+/// Client configuration for `ws://` / `wss://` sync exchanges.
+#[derive(Debug, Clone)]
+pub struct ClientConfig {
+    /// Per-message and close handshake deadlines.
+    pub limits: Limits,
+    /// Optional auth token transmitted inside the first `Hello` frame (encrypted under TLS when `wss://`).
+    pub token: Option<String>,
+    /// Target branch name (defaults to `"main"`).
+    pub branch: String,
+    /// Optional custom CA PEM bundle path for `wss://` (falls back to `BIMS_TLS_CA` env var, then Mozilla roots).
+    pub tls_ca: Option<PathBuf>,
+}
+
+impl Default for ClientConfig {
+    fn default() -> ClientConfig {
+        ClientConfig {
+            limits: Limits::default(),
+            token: None,
+            branch: "main".to_string(),
+            tls_ca: None,
+        }
+    }
+}
+
+/// Result of a completed sync exchange.
+#[derive(Debug, Clone)]
+pub struct SyncOutcome {
+    /// Ops to merge into local state (when `checkpoint_reset` is `None`), or strictly-post-`VV_c`
+    /// server + ack ops (when `checkpoint_reset` is `Some`).
+    pub ops: Vec<StampedOp>,
+    /// If the server sent `CheckpointReset`, the verified signed checkpoint snapshot at `VV_c`.
+    /// Callers must replace their base log with `snapshot` + strictly-post-`VV_c` local ops + `ops`
+    /// so compacted tombstones cannot be resurrected.
+    pub checkpoint_reset: Option<Checkpoint>,
+}
+
+/// Runs one full exchange with `url` using default config (backward-compatible helper).
 pub fn exchange(url: &str, peer: u32, local: &OpLog) -> Result<Vec<StampedOp>, SyncError> {
     exchange_with(url, peer, local, Limits::default())
 }
 
-/// [`exchange`] with explicit waiting limits.
+/// [`exchange`] with explicit waiting limits (backward-compatible helper).
 pub fn exchange_with(url: &str, peer: u32, local: &OpLog, limits: Limits) -> Result<Vec<StampedOp>, SyncError> {
-    let (host, port) = net::parse_ws_url(url)?;
-    let mut stream = Deadlined::new(net::connect(&host, port)?);
-    // Small frames in a request/response protocol: do not wait for Nagle.
-    stream.nodelay();
-    stream.set_limit(limits.message);
-    let (mut ws, _response): (Socket, _) = tungstenite::client::client_with_config(url, stream, Some(net::ws_config()))
-        .map_err(|e| SyncError::Net(format!("WebSocket handshake with {url} failed: {e}")))?;
+    let outcome = exchange_with_config(
+        url,
+        peer,
+        local,
+        &ClientConfig { limits, ..ClientConfig::default() },
+    )?;
+    if outcome.checkpoint_reset.is_some() {
+        return Err(SyncError::Protocol(
+            "server required CheckpointReset; use exchange_with_config to handle compaction resets".to_string(),
+        ));
+    }
+    Ok(outcome.ops)
+}
 
-    ws.get_mut().set_limit(limits.message);
-    proto::send(&mut ws, &Message::Hello { peer, mode: SessionMode::OneShot, summary: local.summary() })?;
-    ws.get_mut().set_limit(limits.message);
-    let (server, mut received) = match proto::recv(&mut ws)? {
-        Some(Message::Delta { summary, ops }) => (summary, ops),
+/// Runs one full exchange with `url` (`ws://` or `wss://`) and returns a [`SyncOutcome`].
+/// **Writes nothing locally**: the caller persists the result atomically.
+pub fn exchange_with_config(
+    url: &str,
+    peer: u32,
+    local: &OpLog,
+    config: &ClientConfig,
+) -> Result<SyncOutcome, SyncError> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| SyncError::Net(format!("failed to start async runtime: {e}")))?;
+    rt.block_on(exchange_async(url, peer, local, config))
+}
+
+/// Async version of [`exchange_with_config`].
+pub async fn exchange_async(
+    url: &str,
+    peer: u32,
+    local: &OpLog,
+    config: &ClientConfig,
+) -> Result<SyncOutcome, SyncError> {
+    let parsed = net::parse_sync_url(url)?;
+    let tls_cfg = if parsed.tls {
+        Some(tls::load_client_config(config.tls_ca.as_deref())?)
+    } else {
+        None
+    };
+    let mut ws = net::connect_ws(url, &parsed, tls_cfg, config.limits.message).await?;
+    let limits = config.limits;
+
+    proto::send_async(
+        &mut ws,
+        &Message::Hello {
+            peer,
+            token: config.token.clone(),
+            branch: config.branch.clone(),
+            mode: SessionMode::OneShot,
+            summary: local.summary(),
+            horizon: local.horizon().clone(),
+        },
+        limits.message,
+    )
+    .await?;
+
+    let (checkpoint_reset, push_ops, mut received) = match proto::recv_async(&mut ws, limits.message).await? {
+        Some(Message::Delta { summary: server, ops }) => {
+            local.check_prefixes(&server)?;
+            (None, local.missing_for(&server.vv), ops)
+        }
+        Some(Message::CheckpointReset { snapshot, ops: server_post_ops }) => {
+            snapshot
+                .verify()
+                .map_err(|e| SyncError::Protocol(format!("invalid server checkpoint: {e}")))?;
+            // Build server's post-VV_c version vector so we only push strictly-post-VV_c local ops
+            // that the server does not already hold.
+            let mut server_vv: VersionVector = snapshot.vv.clone();
+            for op in &server_post_ops {
+                let held = server_vv.entry(op.stamp.peer).or_insert(0);
+                *held = (*held).max(op.stamp.counter);
+            }
+            let push_ops: Vec<StampedOp> = local
+                .ops_after(&snapshot.vv)
+                .into_iter()
+                .filter(|op| op.stamp.counter > server_vv.get(&op.stamp.peer).copied().unwrap_or(0))
+                .collect();
+            (Some(snapshot), push_ops, server_post_ops)
+        }
+        Some(Message::AuthError { code, message }) => return Err(SyncError::Auth { code, message }),
         Some(Message::Error { message }) => return Err(SyncError::Remote(message)),
-        Some(_) => return Err(SyncError::Protocol("the server answered Hello with something other than Delta".to_string())),
+        Some(_) => {
+            return Err(SyncError::Protocol(
+                "the server answered Hello with something other than Delta or CheckpointReset".to_string(),
+            ));
+        }
         None => return Err(SyncError::Net("the server closed the connection before answering".to_string())),
     };
 
-    // Before anything moves: do we agree on the edits we both hold?
-    local.check_prefixes(&server)?;
-    ws.get_mut().set_limit(limits.message);
-    proto::send(&mut ws, &Message::Push { ops: local.missing_for(&server.vv) })?;
-    ws.get_mut().set_limit(limits.message);
-    match proto::recv(&mut ws)? {
+    proto::send_async(&mut ws, &Message::Push { ops: push_ops }, limits.message).await?;
+    match proto::recv_async(&mut ws, limits.message).await? {
         Some(Message::Ack { ops }) => received.extend(ops),
+        Some(Message::AuthError { code, message }) => return Err(SyncError::Auth { code, message }),
         Some(Message::Error { message }) => return Err(SyncError::Remote(message)),
-        Some(_) => return Err(SyncError::Protocol("the server answered Push with something other than Ack".to_string())),
-        None => return Err(SyncError::Net("the server closed the connection before acknowledging the push".to_string())),
-    }
-
-    // The exchange is complete; closing politely is a courtesy whose failure changes nothing.
-    ws.get_mut().set_limit(limits.close);
-    if ws.close(None).is_ok() {
-        for _ in 0..8 {
-            if ws.read().is_err() {
-                break;
-            }
+        Some(_) => {
+            return Err(SyncError::Protocol(
+                "the server answered Push with something other than Ack".to_string(),
+            ));
+        }
+        None => {
+            return Err(SyncError::Net(
+                "the server closed the connection before acknowledging the push".to_string(),
+            ));
         }
     }
-    Ok(received)
+
+    proto::close_async(&mut ws, limits.close).await;
+    Ok(SyncOutcome { ops: received, checkpoint_reset })
 }

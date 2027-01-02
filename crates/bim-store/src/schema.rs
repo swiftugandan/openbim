@@ -5,6 +5,7 @@
 //!   only ever gains rows, which is what keeps a revision's stretch of it (`last_seq`) valid for good;
 //! * `tx_groups`: one row per grouped authoring/undo/redo transaction (`tx_id`, `kind`, optional
 //!   `target_tx_id`, `created_seq`) for compensating forward-op undo/redo without truncating `doc.oplog`;
+//! * `tx_deltas`: compensating forward-op lines (`undo_ops`, `redo_ops`) keyed by `tx_id`;
 //! * `state_entities` / `state_props`: the live document;
 //! * `revisions`: one row per recorded revision, `last_seq` the last `oplog.seq` it covers;
 //! * `snap_entities` / `snap_props`: the document as of a revision id, written once per distinct id.
@@ -25,6 +26,11 @@ CREATE TABLE IF NOT EXISTS tx_groups(
     kind TEXT NOT NULL,
     target_tx_id INTEGER,
     created_seq INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tx_deltas(
+    tx_id INTEGER PRIMARY KEY,
+    undo_ops TEXT NOT NULL,
+    redo_ops TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS state_entities(
     entity TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL) WITHOUT ROWID;
@@ -48,6 +54,11 @@ CREATE TABLE IF NOT EXISTS tx_groups(
     kind TEXT NOT NULL,
     target_tx_id INTEGER,
     created_seq INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tx_deltas(
+    tx_id INTEGER PRIMARY KEY,
+    undo_ops TEXT NOT NULL,
+    redo_ops TEXT NOT NULL
 );
 UPDATE meta SET value = '2' WHERE key = 'schema';
 ";
@@ -79,7 +90,26 @@ pub(crate) fn ensure(conn: &mut Connection) -> Result<(), StoreError> {
     let found: Option<String> =
         optional_value(conn, "SELECT value FROM meta WHERE key = 'schema'")?;
     match found.as_deref() {
-        Some(SCHEMA_VERSION) => Ok(()),
+        Some(SCHEMA_VERSION) => {
+            // Check without writing so opening an up-to-date store leaves bim.sqlite untouched byte-for-byte.
+            let has_tx_deltas: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tx_deltas')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !has_tx_deltas {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                tx.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS tx_deltas(
+                        tx_id INTEGER PRIMARY KEY,
+                        undo_ops TEXT NOT NULL,
+                        redo_ops TEXT NOT NULL
+                    );",
+                )?;
+                tx.commit()?;
+            }
+            Ok(())
+        }
         Some("1") => {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let has_tx_col: bool = {
