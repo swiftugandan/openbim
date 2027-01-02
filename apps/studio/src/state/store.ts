@@ -23,7 +23,10 @@ import {
   buildFurnitureOps,
   buildGridOps,
   buildLevelOps,
+  buildMepSystemOps,
+  buildPortOps,
   buildRoofOps,
+  buildSegmentOps,
   buildSlabOps,
   buildSpaceOps,
   buildStairOps,
@@ -46,6 +49,7 @@ import {
   type DocOp,
   type Entity,
   type HistoryEntry,
+  type InspectorTabId,
   type IssueEntry,
   type ModelBounds,
   type PersistedState,
@@ -118,6 +122,9 @@ export class StudioStore {
     hideLevels: [],
   };
   private structHeatmap = false;
+  private inspectorTab: InspectorTabId = "properties";
+  private inspectorCollapsed = false;
+  private lastRouteSummary: string | null = null;
   private tradeCache = new Map<string, { gen: number; hash: string; data: unknown; error: string | null }>();
   private onSnapshotLoaded: (() => void) | null = null;
 
@@ -820,10 +827,51 @@ export class StudioStore {
     return count;
   }
 
+  getInspectorTab(): InspectorTabId {
+    return this.inspectorTab;
+  }
+
+  setInspectorTab(tab: InspectorTabId): void {
+    const changed = this.inspectorTab !== tab || this.inspectorCollapsed;
+    this.inspectorTab = tab;
+    this.inspectorCollapsed = false;
+    if (changed) this.emit();
+  }
+
+  isInspectorCollapsed(): boolean {
+    return this.inspectorCollapsed;
+  }
+
+  setInspectorCollapsed(collapsed: boolean): void {
+    if (this.inspectorCollapsed === collapsed) return;
+    this.inspectorCollapsed = collapsed;
+    this.emit();
+  }
+
+  toggleInspectorCollapsed(): void {
+    this.inspectorCollapsed = !this.inspectorCollapsed;
+    this.emit();
+  }
+
+  getLastRouteSummary(): string | null {
+    return this.lastRouteSummary;
+  }
+
   setSelection(id: string | null): void {
     const validId = id && this.entities.has(id) ? id : null;
-    if (this.selection === validId) return;
+    if (this.selection === validId) {
+      if (validId !== null && (this.inspectorTab !== "properties" || this.inspectorCollapsed)) {
+        this.inspectorTab = "properties";
+        this.inspectorCollapsed = false;
+        this.emit();
+      }
+      return;
+    }
     this.selection = validId;
+    if (validId !== null) {
+      this.inspectorTab = "properties";
+      this.inspectorCollapsed = false;
+    }
     this.emit();
   }
 
@@ -1310,6 +1358,307 @@ export class StudioStore {
       return this.entities.get(dimId) ?? null;
     }
     return null;
+  }
+
+  getMepSystems(): Entity[] {
+    const out: Entity[] = [];
+    for (const ent of this.entities.values()) {
+      if (ent.kind === "MepSystem") out.push(ent);
+    }
+    out.sort((a, b) => a.id.localeCompare(b.id));
+    return out;
+  }
+
+  getPorts(): Entity[] {
+    const out: Entity[] = [];
+    for (const ent of this.entities.values()) {
+      if (ent.kind === "Port") out.push(ent);
+    }
+    out.sort((a, b) => a.id.localeCompare(b.id));
+    return out;
+  }
+
+  getSegments(): Entity[] {
+    const out: Entity[] = [];
+    for (const ent of this.entities.values()) {
+      if (ent.kind === "Segment") out.push(ent);
+    }
+    out.sort((a, b) => a.id.localeCompare(b.id));
+    return out;
+  }
+
+  /**
+   * Returns hydraulic/air `Port` entities not connected to any `Segment`.
+   * Skips ports belonging to `medium === "electricity"` systems and ports referenced by a `Circuit`.
+   */
+  getDisconnectedPorts(): Array<{ id: string; system: string; kind: string }> {
+    const connected = new Set<string>();
+    const circuitPorts = new Set<string>();
+    for (const ent of this.entities.values()) {
+      if (ent.kind === "Segment") {
+        const fromId = asRef(ent.props.from);
+        const toId = asRef(ent.props.to);
+        if (fromId) connected.add(fromId);
+        if (toId) connected.add(toId);
+      } else if (ent.kind === "Circuit") {
+        const panelId = asRef(ent.props.panel);
+        if (panelId) circuitPorts.add(panelId);
+        if (Array.isArray(ent.props.loads)) {
+          for (const item of ent.props.loads) {
+            const lid = asRef(item);
+            if (lid) circuitPorts.add(lid);
+          }
+        }
+      }
+    }
+
+    const out: Array<{ id: string; system: string; kind: string }> = [];
+    for (const port of this.getPorts()) {
+      if (connected.has(port.id) || circuitPorts.has(port.id)) continue;
+      const sysId = asRef(port.props.system) ?? "";
+      const sys = sysId ? this.entities.get(sysId) : undefined;
+      const medium = sys ? asText(sys.props.medium, "").toLowerCase() : "";
+      if (medium === "electricity") continue;
+      out.push({
+        id: port.id,
+        system: sysId,
+        kind: asText(port.props.kind, "port"),
+      });
+    }
+    return out;
+  }
+
+  getActiveMepSystemId(): string | null {
+    const sel = this.getSelectedEntity();
+    if (sel?.kind === "MepSystem") return sel.id;
+    if (sel?.kind === "Port") {
+      const sys = asRef(sel.props.system);
+      if (sys && this.entities.has(sys)) return sys;
+    }
+    if (sel?.kind === "Segment") {
+      const fromId = asRef(sel.props.from);
+      const fromPort = fromId ? this.entities.get(fromId) : undefined;
+      const sys = fromPort ? asRef(fromPort.props.system) : null;
+      if (sys && this.entities.has(sys)) return sys;
+    }
+    const disconnected = this.getDisconnectedPorts();
+    if (disconnected.length > 0 && disconnected[0]!.system && this.entities.has(disconnected[0]!.system)) {
+      return disconnected[0]!.system;
+    }
+    const systems = this.getMepSystems();
+    return systems[0]?.id ?? null;
+  }
+
+  private ensureMepSystem(): { systemId: string; medium: string; service: string; ops: DocOp[] } {
+    const existingId = this.getActiveMepSystemId();
+    if (existingId) {
+      const sys = this.entities.get(existingId)!;
+      return {
+        systemId: existingId,
+        medium: asText(sys.props.medium, "water"),
+        service: asText(sys.props.service, "cold_water"),
+        ops: [],
+      };
+    }
+    const id = this.entities.has("SYS_CW") ? this.allocateId("SYS") : "SYS_CW";
+    return {
+      systemId: id,
+      medium: "water",
+      service: "cold_water",
+      ops: buildMepSystemOps(id, "Cold Water", "cold_water", "water"),
+    };
+  }
+
+  createPort(
+    pt: Point2,
+    kindOverride?: "source" | "sink" | "junction",
+    zOverride?: number,
+  ): Entity | null {
+    const { systemId, medium, ops: sysOps } = this.ensureMepSystem();
+    let hasSource = false;
+    for (const p of this.getPorts()) {
+      if (asRef(p.props.system) === systemId && asText(p.props.kind, "") === "source") {
+        hasSource = true;
+        break;
+      }
+    }
+    const kind = kindOverride ?? (hasSource ? "sink" : "source");
+    const levelEnt = this.entities.get(this.activeLevelId);
+    const levelElev = levelEnt ? asNum(levelEnt.props.elevation, 0) : 0;
+    const z = zOverride !== undefined ? zOverride : levelElev + 1.0;
+    const id = this.allocateId("P");
+    const ops = [...sysOps, ...buildPortOps(id, systemId, pt, z, kind, medium)];
+    if (this.commit(`Create Port ${id} (${kind})`, ops)) {
+      this.setSelection(id);
+      return this.entities.get(id) ?? null;
+    }
+    return null;
+  }
+
+  createSegment(fromPortId: string, toPortId: string): Entity | null {
+    if (fromPortId === toPortId) {
+      this.setLastError("Select two distinct ports to connect with a segment");
+      return null;
+    }
+    const fromPort = this.entities.get(fromPortId);
+    const toPort = this.entities.get(toPortId);
+    if (!fromPort || fromPort.kind !== "Port" || !toPort || toPort.kind !== "Port") {
+      this.setLastError("Segment tool requires two Port entities");
+      return null;
+    }
+    const sysId = asRef(fromPort.props.system) ?? asRef(toPort.props.system);
+    const sys = sysId ? this.entities.get(sysId) : undefined;
+    const service = sys ? asText(sys.props.service, "") || null : null;
+    const medium = sys ? asText(sys.props.medium, "water") : "water";
+    const id = this.allocateId("SEG");
+    const ops = buildSegmentOps(id, fromPortId, toPortId, service, medium);
+    if (this.commit(`Create Segment ${id} (${fromPortId} → ${toPortId})`, ops)) {
+      this.setSelection(id);
+      return this.entities.get(id) ?? null;
+    }
+    return null;
+  }
+
+  /**
+   * Calls `model.routeSystem(systemId, opts)` to synthesize missing MEP `Segment` trees or
+   * re-route existing `waypoints`, synchronizing exact entity state from `ifcjson` into
+   * `this.entities`, `this.history`, IndexedDB, and live sync atomically.
+   */
+  routeMepSystem(
+    systemId?: string,
+    opts?: { chase?: [number, number]; riser?: [number, number] },
+  ): boolean {
+    const targetSysId = systemId ?? this.getActiveMepSystemId();
+    if (!targetSysId || !this.entities.has(targetSysId)) {
+      this.setLastError("Place MEP ports with the Port tool before routing");
+      return false;
+    }
+
+    const model = this.getModel();
+    const optsJson = opts ? JSON.stringify(opts) : undefined;
+    let routeJson: string;
+    try {
+      routeJson = model.routeSystem(targetSysId, optsJson);
+    } catch (err) {
+      this.setLastError(`MEP route failed: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+
+    interface RouteResultPayload {
+      system: string;
+      synthesized_ports: string[];
+      synthesized_segments: string[];
+      routed: Array<{ id: string; waypoints: number[]; synthesized: boolean }>;
+      total_clashes: number;
+    }
+    const result = JSON.parse(routeJson) as RouteResultPayload;
+
+    const touchedCreateIds = new Set<string>([
+      ...(result.synthesized_ports ?? []),
+      ...(result.synthesized_segments ?? []),
+    ]);
+    const reroutedSegs = (result.routed ?? []).filter((r) => !r.synthesized);
+
+    if (touchedCreateIds.size === 0 && reroutedSegs.length === 0) {
+      this.lastRouteSummary = `No routable changes for ${targetSysId}`;
+      this.lastError = null;
+      this.inspectorTab = "analysis";
+      this.inspectorCollapsed = false;
+      this.emit();
+      return true;
+    }
+
+    const forwardOps: DocOp[] = [];
+    if (touchedCreateIds.size > 0) {
+      try {
+        const ifcJson = JSON.parse(model.exportModel("ifcjson")) as {
+          data?: Array<{
+            globalId?: string;
+            openbimEntity?: { kind: string; name?: string; props?: Record<string, unknown> };
+          }>;
+        };
+        const uuidToName = new Map<string, string>();
+        const byName = new Map<string, { kind: string; props: Record<string, unknown> }>();
+        for (const item of ifcJson.data ?? []) {
+          const ent = item.openbimEntity;
+          if (!ent?.name) continue;
+          if (item.globalId) uuidToName.set(item.globalId, ent.name);
+          byName.set(ent.name, { kind: ent.kind, props: ent.props ?? {} });
+        }
+        const decodeVal = (raw: unknown): Value => {
+          if (Array.isArray(raw)) return raw.map((x) => decodeVal(x));
+          if (raw && typeof raw === "object" && "ref" in raw && typeof (raw as { ref: unknown }).ref === "string") {
+            const refUuid = (raw as { ref: string }).ref;
+            return { ref: uuidToName.get(refUuid) ?? refUuid };
+          }
+          return raw as Value;
+        };
+        // Emit Ports before Segments so references always resolve in order.
+        const orderedIds = [
+          ...(result.synthesized_ports ?? []),
+          ...(result.synthesized_segments ?? []),
+        ];
+        for (const id of orderedIds) {
+          if (this.entities.has(id)) continue;
+          const rec = byName.get(id);
+          if (!rec) continue;
+          const props: Record<string, Value> = {};
+          for (const [k, v] of Object.entries(rec.props)) {
+            if (k.startsWith("_")) continue;
+            props[k] = decodeVal(v);
+          }
+          forwardOps.push({ op: "create", id, kind: rec.kind, props });
+        }
+      } catch (err) {
+        this.setLastError(`MEP route sync failed: ${err instanceof Error ? err.message : String(err)}`);
+        return false;
+      }
+    }
+
+    for (const seg of reroutedSegs) {
+      if (this.entities.has(seg.id)) {
+        forwardOps.push({ op: "set", id: seg.id, key: "waypoints", value: [...seg.waypoints] });
+      }
+    }
+
+    try {
+      const inverseOps = computeInverseOps(this.entities, forwardOps);
+      applyOpsToMap(this.entities, forwardOps);
+      if (this.historyIndex < this.history.length - 1) {
+        this.history = this.history.slice(0, this.historyIndex + 1);
+      }
+      const segCount = result.routed.length;
+      const synthCount = result.synthesized_segments.length;
+      const label =
+        synthCount > 0
+          ? `Route MEP ${targetSysId} (${synthCount} synthesized)`
+          : `Route MEP ${targetSysId} (${segCount} rerouted)`;
+      this.history.push({
+        id: this.nextHistoryId++,
+        label,
+        timestamp: Date.now(),
+        forwardOps,
+        inverseOps,
+      });
+      this.historyIndex = this.history.length - 1;
+      this.issuesCacheGen = -1;
+      this.lastError = null;
+      this.lastRouteSummary =
+        `${targetSysId}: ${result.routed.length} segment${result.routed.length === 1 ? "" : "s"} routed, ${result.total_clashes} clash${result.total_clashes === 1 ? "" : "es"}`;
+      this.inspectorTab = "analysis";
+      this.inspectorCollapsed = false;
+      if (this.sectionBoxEnabled) {
+        this.recomputeSectionBox();
+      }
+      this.persist();
+      this.emit();
+      this.onCommitHook?.(forwardOps);
+      return true;
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : String(err);
+      this.emit();
+      return false;
+    }
   }
 
   getCatalogs(): Catalog[] {

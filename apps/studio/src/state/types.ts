@@ -32,6 +32,8 @@ export type ToolId =
   | "space"
   | "grid"
   | "dimension"
+  | "port"
+  | "segment"
   | "section-box"
   | "line"
   | "rect"
@@ -48,6 +50,14 @@ export type ToolId =
   | "paint"
   | "orbit"
   | "pan";
+
+export type InspectorTabId =
+  | "properties"
+  | "visibility"
+  | "schedules"
+  | "analysis"
+  | "catalogues"
+  | "collab";
 
 export type RenderStyle = "realistic" | "clay" | "technical";
 

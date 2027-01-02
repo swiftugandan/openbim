@@ -31,6 +31,10 @@ function toolIconSvg(id: string): string {
       return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 7h14M3 13h14M7 3v14M13 3v14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-dasharray="2.5 1.5"/></svg>';
     case "dimension":
       return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 6v8M16 6v8M4 10h12M6 8l-2 2 2 2M14 8l2 2-2 2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    case "port":
+      return '<svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="5" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="10" cy="10" r="1.8" fill="currentColor"/><path d="M10 2.5v2.5M10 15v2.5M2.5 10H5M15 10h2.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>';
+    case "segment":
+      return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 14V8a2 2 0 012-2h10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="4" cy="15" r="2" fill="currentColor"/><circle cx="16" cy="6" r="2" fill="currentColor"/></svg>';
     case "line":
       return '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 16L16 4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="4" cy="16" r="1.6" fill="currentColor"/><circle cx="16" cy="4" r="1.6" fill="currentColor"/></svg>';
     case "rect":
@@ -76,6 +80,7 @@ export class ToolbarPanel {
   private readonly store: StudioStore;
   private readonly toolButtons = new Map<string, HTMLButtonElement>();
   private readonly makeComponentBtn: HTMLButtonElement;
+  private readonly routeMepBtn: HTMLButtonElement;
   private readonly zoomExtentsBtn: HTMLButtonElement;
   private readonly undoBtn: HTMLButtonElement;
   private readonly redoBtn: HTMLButtonElement;
@@ -84,7 +89,14 @@ export class ToolbarPanel {
   private readonly renderStyleSelect: HTMLSelectElement;
   private readonly presencePanel: PresencePanel;
 
-  constructor(store: StudioStore, onZoomExtents: () => void, onMakeComponent: () => void) {
+  constructor(
+    store: StudioStore,
+    onZoomExtents: () => void,
+    onMakeComponent: () => void,
+    onRouteMep: () => void = () => {
+      store.routeMepSystem();
+    },
+  ) {
     this.store = store;
 
     const header = document.createElement("header");
@@ -100,6 +112,16 @@ export class ToolbarPanel {
     toolbar.className = "toolbar-group";
     toolbar.setAttribute("role", "toolbar");
     toolbar.setAttribute("aria-label", "Modelling tools");
+
+    this.routeMepBtn = document.createElement("button");
+    this.routeMepBtn.type = "button";
+    this.routeMepBtn.className = "tool-btn tool-btn-accent";
+    this.routeMepBtn.dataset.testid = "route-mep";
+    this.routeMepBtn.setAttribute("aria-label", "Route MEP system");
+    this.routeMepBtn.title = "Synthesize or re-route MEP segments for the active system";
+    this.routeMepBtn.innerHTML =
+      '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3.5 14.5H9V5.5h5.5M12.5 3.5l2.5 2-2.5 2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><circle cx="3.5" cy="14.5" r="1.8" fill="currentColor"/><circle cx="16.5" cy="5.5" r="1.8" fill="currentColor"/></svg><span class="tool-label">Route MEP</span>';
+    this.routeMepBtn.addEventListener("click", onRouteMep);
 
     for (const def of TOOL_DEFS) {
       const btn = document.createElement("button");
@@ -119,6 +141,9 @@ export class ToolbarPanel {
       });
       toolbar.appendChild(btn);
       this.toolButtons.set(def.id, btn);
+      if (def.id === "segment") {
+        toolbar.appendChild(this.routeMepBtn);
+      }
     }
 
     this.makeComponentBtn = document.createElement("button");

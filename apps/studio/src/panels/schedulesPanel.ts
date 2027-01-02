@@ -4,19 +4,26 @@ import { formatArea, formatLength } from "../state/units";
 interface ArchRoomRow {
   id?: string;
   name?: string;
+  space?: string | null;
+  space_name?: string | null;
   level?: string;
   area?: number;
   net_area?: number;
-  volume?: number;
+  volume?: number | null;
+  glazing_ratio?: number | null;
 }
 
 interface ArchOpeningRow {
   id?: string;
+  tag?: string;
   kind?: string;
   host?: string;
   width?: number;
   height?: number;
+  area?: number;
   sill?: number;
+  product?: string | null;
+  u_value?: number | null;
 }
 
 interface ArchBoqRow {
@@ -35,6 +42,11 @@ interface ArchSolveResult {
 }
 
 type ScheduleTab = "rooms" | "openings" | "boq";
+
+function formatGlazingRatio(ratio: number | null | undefined): string {
+  if (typeof ratio !== "number" || !Number.isFinite(ratio)) return "—";
+  return `${(ratio * 100).toFixed(1)}%`;
+}
 
 export class SchedulesPanel {
   readonly element: HTMLElement;
@@ -70,6 +82,7 @@ export class SchedulesPanel {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = id === this.activeTab ? "pane-btn is-active" : "pane-btn";
+      btn.dataset.testid = `schedules-tab-${id}`;
       btn.setAttribute("aria-pressed", id === this.activeTab ? "true" : "false");
       btn.textContent = label;
       btn.addEventListener("click", () => {
@@ -104,7 +117,8 @@ export class SchedulesPanel {
     this.lastKey = key;
 
     if (this.store.getElementCount() > 500) {
-      this.body.innerHTML = '<p class="empty-hint">Large model — switch tabs or filter levels to compute schedules.</p>';
+      this.body.innerHTML =
+        '<p class="empty-hint">Large model — switch tabs or filter levels to compute schedules.</p>';
       return;
     }
 
@@ -125,59 +139,88 @@ export class SchedulesPanel {
         this.body.innerHTML = '<p class="empty-hint">No enclosed rooms detected yet.</p>';
         return;
       }
-      const table = this.createTable(["Room", "Level", "Net Area"]);
-      const tbody = table.querySelector("tbody")!;
+      const { wrap, tbody } = this.createTable(["Room", "Level", "Net Area", "Glazing"]);
       for (const r of rooms) {
         const tr = document.createElement("tr");
-        const area = typeof r.net_area === "number" ? r.net_area : typeof r.area === "number" ? r.area : 0;
-        const name = r.name || r.id || "Room";
-        tr.innerHTML = `<td>${escapeHtml(name)}</td><td>${escapeHtml(r.level || "")}</td><td class="num-cell">${escapeHtml(formatArea(area, units))}</td>`;
+        const area =
+          typeof r.net_area === "number" ? r.net_area : typeof r.area === "number" ? r.area : 0;
+        const name = (r.space_name || r.name || r.id || "Room").trim() || "Room";
+        const glazing = formatGlazingRatio(r.glazing_ratio);
+        const glazingClass =
+          typeof r.glazing_ratio === "number" && r.glazing_ratio >= 1.0
+            ? "num-cell util-high"
+            : "num-cell";
+        tr.innerHTML = [
+          `<td title="${escapeHtml(name)}">${escapeHtml(name)}</td>`,
+          `<td>${escapeHtml(r.level || "")}</td>`,
+          `<td class="num-cell">${escapeHtml(formatArea(area, units))}</td>`,
+          `<td class="${glazingClass}">${escapeHtml(glazing)}</td>`,
+        ].join("");
         tbody.appendChild(tr);
       }
-      this.body.appendChild(table);
+      this.body.appendChild(wrap);
     } else if (this.activeTab === "openings") {
       const openings = data?.openings ?? [];
       if (openings.length === 0) {
         this.body.innerHTML = '<p class="empty-hint">No doors or windows placed.</p>';
         return;
       }
-      const table = this.createTable(["ID", "Kind", "W × H"]);
-      const tbody = table.querySelector("tbody")!;
+      const { wrap, tbody } = this.createTable(["Tag", "Kind", "W × H", "Host"]);
       for (const op of openings) {
         const tr = document.createElement("tr");
+        const tag = (op.tag || "").trim() || op.id || "—";
         const w = typeof op.width === "number" ? formatLength(op.width, units) : "—";
         const h = typeof op.height === "number" ? formatLength(op.height, units) : "—";
-        tr.innerHTML = `<td class="mono-cell">${escapeHtml(op.id || "")}</td><td>${escapeHtml(op.kind || "")}</td><td class="num-cell">${escapeHtml(`${w} × ${h}`)}</td>`;
+        const host = op.host || "";
+        tr.innerHTML = [
+          `<td class="mono-cell" title="${escapeHtml(op.id || tag)}">${escapeHtml(tag)}</td>`,
+          `<td>${escapeHtml(op.kind || "")}</td>`,
+          `<td class="num-cell">${escapeHtml(`${w} × ${h}`)}</td>`,
+          `<td class="mono-cell">${escapeHtml(host)}</td>`,
+        ].join("");
         tbody.appendChild(tr);
       }
-      this.body.appendChild(table);
+      this.body.appendChild(wrap);
     } else {
       const boq = data?.boq ?? [];
       if (boq.length === 0) {
         this.body.innerHTML = '<p class="empty-hint">No BOQ quantities yet.</p>';
         return;
       }
-      const table = this.createTable(["Material", "Qty"]);
-      const tbody = table.querySelector("tbody")!;
+      const { wrap, tbody } = this.createTable(["Material", "Category", "Qty", "Unit"]);
       for (const row of boq) {
         const tr = document.createElement("tr");
         const label = row.material || row.category || "Item";
-        const qty =
-          typeof row.quantity === "number"
-            ? `${row.quantity.toFixed(2)} ${row.unit || ""}`.trim()
-            : typeof row.volume === "number"
-              ? `${row.volume.toFixed(2)} m³`
-              : typeof row.area === "number"
-                ? formatArea(row.area, units)
-                : "—";
-        tr.innerHTML = `<td>${escapeHtml(label)}</td><td class="num-cell">${escapeHtml(qty)}</td>`;
+        const category = row.category || "—";
+        let qty = "—";
+        let unit = (row.unit || "").trim();
+        if (typeof row.quantity === "number" && Number.isFinite(row.quantity)) {
+          qty = unit === "count" ? String(Math.round(row.quantity)) : row.quantity.toFixed(2);
+        } else if (typeof row.volume === "number" && Number.isFinite(row.volume)) {
+          qty = row.volume.toFixed(2);
+          unit = unit || "m3";
+        } else if (typeof row.area === "number" && Number.isFinite(row.area)) {
+          qty = row.area.toFixed(2);
+          unit = unit || "m2";
+        }
+        tr.innerHTML = [
+          `<td>${escapeHtml(label)}</td>`,
+          `<td>${escapeHtml(category)}</td>`,
+          `<td class="num-cell">${escapeHtml(qty)}</td>`,
+          `<td class="mono-cell unit-cell">${escapeHtml(unit || "—")}</td>`,
+        ].join("");
         tbody.appendChild(tr);
       }
-      this.body.appendChild(table);
+      this.body.appendChild(wrap);
     }
   }
 
-  private createTable(headers: readonly string[]): HTMLTableElement {
+  private createTable(headers: readonly string[]): {
+    wrap: HTMLDivElement;
+    tbody: HTMLTableSectionElement;
+  } {
+    const wrap = document.createElement("div");
+    wrap.className = "trade-table-wrap";
     const table = document.createElement("table");
     table.className = "trade-table";
     const thead = document.createElement("thead");
@@ -191,7 +234,8 @@ export class SchedulesPanel {
     thead.appendChild(tr);
     const tbody = document.createElement("tbody");
     table.append(thead, tbody);
-    return table;
+    wrap.appendChild(table);
+    return { wrap, tbody };
   }
 }
 

@@ -380,7 +380,7 @@ try {
   const noise = diff(before, await shot(page, "viewport-3d"));
   await key(page, "p");
   await clickAt(page, v, fpI.p);
-  await hover(page, v, add(fpI.p, [0, 0, 1]));
+  await hover(page, v, add(fpI.p, [0, 0, 2.5]));
   await typeValue(page, "1000", "push/pull on a component instance");
   const csNow = await changed("cs", csPre, "push/pull on instance ci2 (the definition's Shape cs)");
   expectCli(csNow, { show: csPre }, [{ op: "pushpull", shape: "cs", face: ciTop, distance: 1 }], "push/pull 1000 on instance ci2");

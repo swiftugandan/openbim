@@ -119,9 +119,9 @@ canvas:focus-visible {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px 12px;
-  min-height: 48px;
-  padding: 6px 12px;
+  gap: 5px 10px;
+  min-height: 44px;
+  padding: 5px 10px;
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border);
   min-width: 0;
@@ -163,8 +163,8 @@ canvas:focus-visible {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 3px;
-  padding: 3px;
+  gap: 2px;
+  padding: 2px;
   border-radius: var(--radius-md);
   background: var(--bg-subtle);
   border: 1px solid var(--border);
@@ -175,23 +175,23 @@ canvas:focus-visible {
 .tool-btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  height: 28px;
-  padding: 0 7px;
+  gap: 4px;
+  height: 26px;
+  padding: 0 5px;
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--text-primary);
   font-weight: 500;
-  font-size: 12px;
+  font-size: 11px;
   cursor: pointer;
   white-space: nowrap;
   transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 
 .tool-btn svg {
-  width: 15px;
-  height: 15px;
+  width: 14px;
+  height: 14px;
   flex-shrink: 0;
 }
 
@@ -310,11 +310,51 @@ canvas:focus-visible {
 
 .studio-workspace {
   display: grid;
-  grid-template-columns: minmax(0, 1.45fr) minmax(0, 0.9fr) 260px;
-  gap: 1px;
+  grid-template-columns: minmax(0, var(--split-3d, 58fr)) 6px minmax(0, var(--split-2d, 42fr)) 6px var(--inspector-width, 400px);
+  gap: 0;
   min-height: 0;
   min-width: 0;
   background: var(--border);
+}
+
+.studio-workspace[data-inspector-collapsed="true"] {
+  grid-template-columns: minmax(0, var(--split-3d, 58fr)) 6px minmax(0, var(--split-2d, 42fr)) 38px;
+}
+
+.pane-splitter {
+  position: relative;
+  width: 6px;
+  background: var(--bg-app);
+  cursor: col-resize;
+  touch-action: none;
+  z-index: 4;
+  transition: background-color 120ms ease;
+}
+
+.pane-splitter::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 2px;
+  background: var(--border);
+  transition: background-color 120ms ease;
+}
+
+.pane-splitter:hover::before,
+.pane-splitter:focus-visible::before,
+.pane-splitter.is-dragging::before {
+  background: var(--accent);
+}
+
+.pane-splitter:focus-visible {
+  outline: none;
+  box-shadow: inset var(--shadow-focus);
+}
+
+.pane-splitter[hidden] {
+  display: none !important;
 }
 
 .view-pane {
@@ -322,6 +362,7 @@ canvas:focus-visible {
   grid-template-rows: 34px minmax(0, 1fr);
   min-width: 0;
   min-height: 0;
+  overflow: hidden;
   background: var(--bg-surface);
 }
 
@@ -329,18 +370,21 @@ canvas:focus-visible {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 0 10px;
+  gap: 6px;
+  padding: 0 8px;
   background: var(--bg-subtle);
   border-bottom: 1px solid var(--border);
   min-width: 0;
+  overflow: hidden;
 }
 
 .pane-title-group {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
+  flex-shrink: 1;
+  overflow: hidden;
 }
 
 .pane-title {
@@ -351,6 +395,7 @@ canvas:focus-visible {
   letter-spacing: 0.06em;
   color: var(--text-secondary);
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .pane-badge {
@@ -358,17 +403,22 @@ canvas:focus-visible {
   font-size: 11px;
   color: var(--text-muted);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
 }
 
 .pane-actions {
   display: flex;
   align-items: center;
   gap: 4px;
+  min-width: 0;
+  flex: 0 1 auto;
 }
 
 .pane-btn {
   height: 22px;
-  padding: 0 8px;
+  padding: 0 7px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--bg-surface);
@@ -377,6 +427,7 @@ canvas:focus-visible {
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .pane-btn:hover {
@@ -389,15 +440,12 @@ canvas:focus-visible {
   border-color: var(--accent-text);
 }
 
-.pane-actions {
-  min-width: 0;
-  flex-shrink: 1;
-}
-
 .pane-select {
   height: 22px;
-  max-width: 148px;
-  padding: 0 6px;
+  min-width: 0;
+  max-width: 136px;
+  flex: 1 1 auto;
+  padding: 0 5px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--bg-surface);
@@ -414,7 +462,8 @@ canvas:focus-visible {
 }
 
 .export-select {
-  max-width: 82px;
+  max-width: 78px;
+  flex: 0 0 auto;
 }
 
 .canvas-host {
@@ -479,6 +528,8 @@ canvas:focus-visible {
 .viewport-canvas[data-tool="space"],
 .viewport-canvas[data-tool="grid"],
 .viewport-canvas[data-tool="dimension"],
+.viewport-canvas[data-tool="port"],
+.viewport-canvas[data-tool="segment"],
 .viewport-canvas[data-tool="line"],
 .viewport-canvas[data-tool="rect"],
 .viewport-canvas[data-tool="circle"],
@@ -500,7 +551,19 @@ canvas:focus-visible {
   cursor: grab;
 }
 
-/* ---------------------------------------------------------------- Inspector Sidebar */
+.tool-btn-accent {
+  color: var(--accent-text);
+  border-color: var(--border);
+  background: var(--accent-soft);
+}
+
+.tool-btn-accent:hover {
+  background: var(--accent);
+  color: var(--accent-ink);
+  border-color: var(--accent);
+}
+
+/* ---------------------------------------------------------------- Inspector Tabbed Dock */
 
 .studio-inspector {
   display: flex;
@@ -508,8 +571,128 @@ canvas:focus-visible {
   min-width: 0;
   min-height: 0;
   background: var(--bg-surface);
+  overflow: hidden;
+}
+
+.studio-inspector[data-collapsed="true"] {
+  align-items: center;
+  background: var(--bg-subtle);
+}
+
+.inspector-dock-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 2px;
+  min-height: 36px;
+  padding: 0 4px;
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+  width: 100%;
+}
+
+.studio-inspector[data-collapsed="true"] .inspector-dock-header {
+  justify-content: center;
+  border-bottom: none;
+  padding: 4px 0;
+}
+
+.inspector-tabs {
+  display: flex;
+  align-items: stretch;
+  gap: 1px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.inspector-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.inspector-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 35px;
+  padding: 0 8px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 120ms ease, background-color 120ms ease, border-color 120ms ease;
+}
+
+.inspector-tab:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.inspector-tab.is-active {
+  color: var(--accent-text);
+  border-bottom-color: var(--accent);
+  background: var(--bg-surface);
+}
+
+.inspector-collapse-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.inspector-collapse-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.inspector-collapse-btn svg {
+  width: 14px;
+  height: 14px;
+  transition: transform 140ms ease;
+}
+
+.studio-inspector[data-collapsed="true"] .inspector-collapse-btn svg {
+  transform: rotate(180deg);
+}
+
+.inspector-dock-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
   overflow-y: auto;
   overflow-x: hidden;
+}
+
+.inspector-tabpanel {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+}
+
+.inspector-tabpanel:focus-visible {
+  outline: none;
+  box-shadow: inset var(--shadow-focus);
 }
 
 .inspector-section {
@@ -519,6 +702,10 @@ canvas:focus-visible {
   min-width: 0;
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
+}
+
+.inspector-section:last-child {
+  border-bottom: none;
 }
 
 .history-section {
@@ -546,7 +733,7 @@ canvas:focus-visible {
 }
 
 .props-body {
-  max-height: 36vh;
+  max-height: none;
 }
 
 .empty-hint {
@@ -616,7 +803,7 @@ canvas:focus-visible {
 
 .prop-row {
   display: grid;
-  grid-template-columns: 92px minmax(0, 1fr);
+  grid-template-columns: 112px minmax(0, 1fr);
   align-items: center;
   gap: 8px;
 }
@@ -624,9 +811,7 @@ canvas:focus-visible {
 .prop-label {
   font-size: 12px;
   color: var(--text-secondary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: break-word;
 }
 
 .prop-field {
@@ -1302,13 +1487,13 @@ canvas:focus-visible {
 }
 
 .trade-body {
-  max-height: 22vh;
-  overflow-x: auto;
-  overflow-y: auto;
+  max-height: none;
+  overflow-x: visible;
+  overflow-y: visible;
 }
 
 .trade-subheading {
-  margin: 8px 0 4px;
+  margin: 10px 0 4px;
   font-size: 10px;
   font-weight: 700;
   text-transform: uppercase;
@@ -1320,21 +1505,27 @@ canvas:focus-visible {
   margin-top: 0;
 }
 
+.trade-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
 .trade-table {
   width: 100%;
   border-collapse: collapse;
   font-size: 11px;
-  table-layout: fixed;
+  table-layout: auto;
 }
 
 .trade-table th,
 .trade-table td {
-  padding: 3px 4px;
+  padding: 5px 6px;
   border-bottom: 1px solid var(--border);
   text-align: left;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  vertical-align: top;
+  overflow-wrap: break-word;
+  white-space: normal;
 }
 
 .trade-table th {
@@ -1343,6 +1534,12 @@ canvas:focus-visible {
   text-transform: uppercase;
   letter-spacing: 0.04em;
   color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.trade-table .num-cell,
+.trade-table .unit-cell {
+  white-space: nowrap;
 }
 
 .trade-table .num-cell {
@@ -1355,13 +1552,38 @@ canvas:focus-visible {
   font-family: var(--font-mono);
 }
 
+.mep-warning-box {
+  margin-bottom: 8px;
+  padding: 7px 9px;
+  border: 1px solid #d97706;
+  border-radius: var(--radius-sm);
+  background: #fffbeb;
+  color: #78350f;
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: break-word;
+}
+
+.mep-warning-hint {
+  margin-top: 2px;
+  color: #92400e;
+}
+
+.mep-route-note,
+.mep-residual {
+  margin: 0 0 6px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
 .util-ok {
   color: var(--ok);
   font-weight: 600;
 }
 
 .util-mid {
-  color: #b45309;
+  color: #92400e;
   font-weight: 600;
 }
 
@@ -1373,6 +1595,16 @@ canvas:focus-visible {
 @media (prefers-color-scheme: dark) {
   .util-mid {
     color: #fbbf24;
+  }
+
+  .mep-warning-box {
+    background: #2b2112;
+    border-color: #b45309;
+    color: #fde68a;
+  }
+
+  .mep-warning-hint {
+    color: #fcd34d;
   }
 }
 
@@ -1401,20 +1633,32 @@ canvas:focus-visible {
 /* ---------------------------------------------------------------- Responsive (390 px & narrow) */
 
 @media (max-width: 1080px) {
-  .studio-workspace {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  .studio-workspace,
+  .studio-workspace[data-inspector-collapsed="true"] {
+    grid-template-columns: minmax(0, 1fr) 6px minmax(0, 1fr);
     grid-template-rows: minmax(280px, 1fr) auto;
+  }
+
+  .pane-splitter[data-testid="splitter-inspector"] {
+    display: none !important;
   }
 
   .studio-inspector {
     grid-column: 1 / -1;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    overflow-y: visible;
+    border-top: 1px solid var(--border);
   }
 
-  .inspector-section {
-    border-right: 1px solid var(--border);
+  .studio-inspector[data-collapsed="true"] {
+    align-items: stretch;
+  }
+
+  .studio-inspector[data-collapsed="true"] .inspector-dock-header {
+    justify-content: flex-end;
+    padding: 0 8px;
+  }
+
+  .inspector-dock-body {
+    max-height: 46vh;
   }
 }
 
@@ -1475,14 +1719,34 @@ canvas:focus-visible {
     font-size: 11px;
   }
 
-  .studio-workspace {
+  .studio-workspace,
+  .studio-workspace[data-inspector-collapsed="true"] {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: 260px 260px auto;
   }
 
+  .pane-splitter {
+    display: none !important;
+  }
+
   .studio-inspector {
-    display: flex;
-    flex-direction: column;
+    width: 100%;
+    max-width: 100vw;
+    overflow: hidden;
+  }
+
+  .inspector-tabs {
+    flex-wrap: wrap;
+    overflow-x: hidden;
+  }
+
+  .inspector-tab {
+    min-height: 32px;
+    padding: 0 7px;
+  }
+
+  .inspector-dock-body {
+    max-height: none;
   }
 
   .inspector-section {

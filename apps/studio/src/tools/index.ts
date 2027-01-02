@@ -102,6 +102,20 @@ export const TOOL_DEFS: readonly ToolDef[] = [
     hint: "Click two points on the plan to place an associative dimension · Esc to cancel",
   },
   {
+    id: "port",
+    testId: "tool-port",
+    label: "Port",
+    shortcut: "",
+    hint: "Click on the plan to place an MEP port (first is source, subsequent are sinks) · Esc to cancel",
+  },
+  {
+    id: "segment",
+    testId: "tool-segment",
+    label: "Segment",
+    shortcut: "",
+    hint: "Click two MEP ports on the plan to connect them with a segment · Esc to cancel",
+  },
+  {
     id: "line",
     testId: "tool-line",
     label: "Line",

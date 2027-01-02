@@ -84,9 +84,10 @@ export class Sheet2DController {
   private rafId = 0;
   private disposed = false;
 
-  // Two-point and polygon tool states for v2 parametric tools.
+  // Two-point and polygon tool states for v2/v3 parametric tools.
   private twoPtStart: Point2 | null = null;
   private roofVertices: Point2[] = [];
+  private segmentStartPortId: string | null = null;
 
   // Plan camera in world metres (origin centered; +y up). Never reframed on incremental edits.
   private scale = DEFAULT_SCALE_PX_PER_M;
@@ -137,6 +138,7 @@ export class Sheet2DController {
     this.slabTool.reset();
     this.twoPtStart = null;
     this.roofVertices = [];
+    this.segmentStartPortId = null;
     this.snapPoint = null;
     this.scheduleRender();
   }
@@ -251,6 +253,9 @@ export class Sheet2DController {
     }
     if (tool !== "beam" && tool !== "grid" && tool !== "dimension" && tool !== "stair" && this.twoPtStart) {
       this.twoPtStart = null;
+    }
+    if (tool !== "segment" && this.segmentStartPortId) {
+      this.segmentStartPortId = null;
     }
 
     if (isSheet) {
@@ -533,6 +538,92 @@ export class Sheet2DController {
         ctx.lineWidth = 1.6;
         ctx.fillRect(c0[0], c1[1], c1[0] - c0[0], c0[1] - c1[1]);
         ctx.strokeRect(c0[0], c1[1], c1[0] - c0[0], c0[1] - c1[1]);
+        ctx.restore();
+      }
+    }
+
+    if (tool === "port" && this.cursorWorld) {
+      const [cx, cy] = this.worldToCss(this.cursorWorld);
+      ctx.save();
+      ctx.strokeStyle = pal.accent;
+      ctx.fillStyle = pal.accentFill;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 7, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Draw interactive MEP Port nodes on plan so users can target them with tool-segment & select.
+    const ports = this.store.getPorts();
+    if (ports.length > 0 && this.store.getView2DSelection().kind === "plan") {
+      const selId = this.store.getSelection();
+      ctx.save();
+      // Draw subtle segment centerlines for existing segments connecting visible ports.
+      const portMap = new Map(ports.map((p) => [p.id, p]));
+      for (const seg of this.store.getSegments()) {
+        const fromId = typeof seg.props.from === "object" && seg.props.from && "ref" in seg.props.from ? (seg.props.from as { ref: string }).ref : "";
+        const toId = typeof seg.props.to === "object" && seg.props.to && "ref" in seg.props.to ? (seg.props.to as { ref: string }).ref : "";
+        const a = portMap.get(fromId);
+        const b = portMap.get(toId);
+        if (!a || !b) continue;
+        const pts: Point2[] = [{ x: asNum(a.props.x), y: asNum(a.props.y) }];
+        const wp = asNumList(seg.props.waypoints);
+        for (let i = 0; i + 2 < wp.length; i += 3) {
+          pts.push({ x: wp[i]!, y: wp[i + 1]! });
+        }
+        pts.push({ x: asNum(b.props.x), y: asNum(b.props.y) });
+        ctx.beginPath();
+        pts.forEach((p, idx) => {
+          const [sx, sy] = this.worldToCss(p);
+          if (idx === 0) ctx.moveTo(sx, sy);
+          else ctx.lineTo(sx, sy);
+        });
+        ctx.strokeStyle = seg.id === selId ? pal.accent : "#0284c7";
+        ctx.lineWidth = seg.id === selId ? 3 : 2;
+        ctx.stroke();
+      }
+
+      for (const p of ports) {
+        const [px, py] = this.worldToCss({ x: asNum(p.props.x), y: asNum(p.props.y) });
+        const kind = typeof p.props.kind === "string" ? p.props.kind : "";
+        const isStart = this.segmentStartPortId === p.id;
+        const isSel = selId === p.id;
+        const color = kind === "source" ? "#0f766e" : kind === "sink" ? "#1d4ed8" : "#64748b";
+        ctx.beginPath();
+        ctx.arc(px, py, isStart || isSel ? 8 : 6, 0, Math.PI * 2);
+        ctx.fillStyle = isStart ? pal.accent : color;
+        ctx.fill();
+        ctx.lineWidth = isStart || isSel ? 2.5 : 1.5;
+        ctx.strokeStyle = pal.bg;
+        ctx.stroke();
+        ctx.font = '600 10px ui-monospace, "SFMono-Regular", monospace';
+        ctx.fillStyle = pal.badgeText;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        const ch = kind === "source" ? "S" : kind === "sink" ? "D" : "J";
+        ctx.fillText(ch, px, py + 0.5);
+        if (tool === "port" || tool === "segment" || isSel || isStart) {
+          this.drawBadge(ctx, pal, px, py - 16, p.id);
+        }
+      }
+      ctx.restore();
+    }
+
+    if (tool === "segment" && this.segmentStartPortId && this.cursorWorld) {
+      const startPort = this.store.getEntity(this.segmentStartPortId);
+      if (startPort) {
+        const [x1, y1] = this.worldToCss({ x: asNum(startPort.props.x), y: asNum(startPort.props.y) });
+        const [x2, y2] = this.worldToCss(this.cursorWorld);
+        ctx.save();
+        ctx.setLineDash([6, 4]);
+        ctx.strokeStyle = pal.accent;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
+        ctx.stroke();
         ctx.restore();
       }
     }
@@ -838,6 +929,36 @@ export class Sheet2DController {
       this.scheduleRender();
       return;
     }
+    if (tool === "port") {
+      this.store.createPort(pt);
+      this.scheduleRender();
+      return;
+    }
+    if (tool === "segment") {
+      const tolWorld = Math.max(16 / this.scale, 0.25);
+      let bestPort: { id: string; d: number } | null = null;
+      for (const p of this.store.getPorts()) {
+        const d = Math.hypot(pt.x - asNum(p.props.x), pt.y - asNum(p.props.y));
+        if (d <= tolWorld && (!bestPort || d < bestPort.d)) {
+          bestPort = { id: p.id, d };
+        }
+      }
+      if (!bestPort) {
+        this.store.setLastError("Click near an existing MEP Port to start or finish a Segment");
+        this.scheduleRender();
+        return;
+      }
+      if (!this.segmentStartPortId) {
+        this.segmentStartPortId = bestPort.id;
+        this.store.setSelection(bestPort.id);
+      } else if (this.segmentStartPortId !== bestPort.id) {
+        const fromId = this.segmentStartPortId;
+        this.segmentStartPortId = null;
+        this.store.createSegment(fromId, bestPort.id);
+      }
+      this.scheduleRender();
+      return;
+    }
     if (tool === "beam" || tool === "grid" || tool === "dimension" || tool === "stair") {
       if (!this.twoPtStart) {
         this.twoPtStart = pt;
@@ -868,6 +989,13 @@ export class Sheet2DController {
       const slabs = this.store.getSlabsOnLevel(levelId);
       const tolWorld = HIT_EXTRA_PX / this.scale;
 
+      // Hit-test MEP ports first since they are small targets drawn above walls.
+      for (const p of this.store.getPorts()) {
+        if (Math.hypot(pt.x - asNum(p.props.x), pt.y - asNum(p.props.y)) <= Math.max(12 / this.scale, 0.2)) {
+          this.store.setSelection(p.id);
+          return;
+        }
+      }
       const hitOpening = hitTestOpenings(entities, openings, pt, tolWorld);
       if (hitOpening) {
         this.store.setSelection(hitOpening.id);
