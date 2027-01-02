@@ -444,6 +444,7 @@ def build_model() -> ProjectBuilder:
         grid_a=None,
         grid_b=None,
         arc_bulge: float | None = None,
+        top_profile: list[tuple[float, float]] | None = None,
         phase=ph_existing,
         option=None,
         task=t_frame,
@@ -457,6 +458,7 @@ def build_model() -> ProjectBuilder:
             grid_a=grid_a,
             grid_b=grid_b,
             arc_bulge=arc_bulge,
+            top_profile=top_profile,
             finish_left="oakridge:fin-plaster",
             finish_right=None if is_ext else "oakridge:fin-plaster",
             fire_rating=fire_rating,
@@ -568,11 +570,55 @@ def build_model() -> ProjectBuilder:
 
     # ------------------------------------------------------------------ Extension: Curved Arc Wall, Sloped Slab & Barrel-Vault Roof
     # Positioned east of main roof eaves (x >= 12.80 > 12.20) for zero clash.
+    # Exact circular-arc apse for W_EXT_ARC_E: chord (16.40, 2.20) -> (16.40, 6.80), bulge = -0.35 (bows east).
+    ext_y0, ext_y1 = 2.20, 6.80
+    ext_x0, ext_x1 = 12.80, 16.40
+    ext_bulge = -0.35
+    ext_c = 0.5 * (ext_y1 - ext_y0)
+    ext_abs_b = abs(ext_bulge)
+    ext_r = (ext_c * ext_c + ext_abs_b * ext_abs_b) / (2.0 * ext_abs_b)
+    ext_cx = ext_x1 - (ext_c * ext_c - ext_abs_b * ext_abs_b) / (2.0 * ext_abs_b)
+    ext_cy = 0.5 * (ext_y0 + ext_y1)
+    ext_a0 = math.atan2(ext_y0 - ext_cy, ext_x1 - ext_cx)
+    ext_theta = 4.0 * math.atan(ext_abs_b / ext_c)
+
+    def ext_arc_pt(t: float, r_offset: float = 0.0) -> tuple[float, float]:
+        ang = ext_a0 + t * ext_theta
+        rr = ext_r + r_offset
+        return (ext_cx + rr * math.cos(ang), ext_cy + rr * math.sin(ang))
+
+    # Matching curved east edge for SLAB_GARDEN
+    garden_slab_pts: list[tuple[float, float]] = [(ext_x0, ext_y0)]
+    for k in range(17):
+        garden_slab_pts.append(ext_arc_pt(k / 16.0))
+    garden_slab_pts.append((ext_x0, ext_y1))
     b.slab(
-        "SLAB_GARDEN", l0, rect_boundary(12.80, 2.20, 16.40, 6.80), 0.22,
+        "SLAB_GARDEN", l0, garden_slab_pts, 0.22,
         slope=0.02, slope_angle=math.pi / 2.0,
         material=m_concrete,
     ).phase_created(ph_ext).design_option(opt_garden).wbs_task(t_roof)
+
+    # N-S barrel-vault zinc roof overhanging all four walls (including curved east apse)
+    vault_y0, vault_y1 = 1.92, 7.08
+    vault_x0 = 12.55
+    vault_r = 4.50
+    vault_eave = 2.65
+    vault_mid = 0.5 * (vault_y0 + vault_y1)
+    vault_half = 0.5 * (vault_y1 - vault_y0)
+    vault_h_spring = math.sqrt(vault_r * vault_r - vault_half * vault_half)
+
+    def vault_z_under(y: float) -> float:
+        dy = max(-vault_r, min(vault_r, y - vault_mid))
+        return vault_eave + math.sqrt(max(0.0, vault_r * vault_r - dy * dy)) - vault_h_spring
+
+    roof_r = ext_r + 0.45  # +0.15 m outer wall face + 0.30 m eave overhang
+    ra0 = math.asin(max(-1.0, min(1.0, (vault_y0 - ext_cy) / roof_r)))
+    ra1 = math.asin(max(-1.0, min(1.0, (vault_y1 - ext_cy) / roof_r)))
+    vault_poly: list[tuple[float, float]] = [(vault_x0, vault_y0)]
+    for k in range(17):
+        ang = ra0 + (ra1 - ra0) * (k / 16.0)
+        vault_poly.append((ext_cx + roof_r * math.cos(ang), ext_cy + roof_r * math.sin(ang)))
+    vault_poly.append((vault_x0, vault_y1))
 
     roof_vault = b.roof(
         "ROOF_VAULT", l0,
@@ -586,16 +632,31 @@ def build_model() -> ProjectBuilder:
     ).phase_created(ph_ext).design_option(opt_garden).wbs_task(t_roof)
     b.roof_plane(
         "RP_VAULT", roof_vault,
-        boundary=rect_boundary(12.60, 2.00, 16.60, 7.00),
-        slope=0.18, angle=0.0, thickness=0.18,
-        eave_elevation=2.80,
-        vault_radius=3.80,
+        boundary=vault_poly,
+        slope=0.0, angle=math.pi / 2.0, thickness=0.18,
+        eave_elevation=vault_eave,
+        vault_radius=vault_r,
     ).phase_created(ph_ext).design_option(opt_garden).wbs_task(t_roof)
 
-    wg_ext_s = add_wall("W_EXT_SOUTH", l0, (12.80, 2.20), (16.40, 2.20), 2.80, wt_ext, is_ext=True, phase=ph_ext, option=opt_garden, task=t_roof)
-    add_wall("W_EXT_ARC_E", l0, (16.40, 2.20), (16.40, 6.80), 2.80, wt_ext, is_ext=True, arc_bulge=-0.55, phase=ph_ext, option=opt_garden, task=t_roof)
-    wg_ext_n = add_wall("W_EXT_NORTH", l0, (16.40, 6.80), (12.80, 6.80), 2.80, wt_ext, is_ext=True, phase=ph_ext, option=opt_garden, task=t_roof)
-    add_wall("W_EXT_WEST", l0, (12.80, 6.80), (12.80, 2.20), 2.80, wt_ext, is_ext=True, phase=ph_ext, option=opt_garden, task=t_roof)
+    # Profiled lunette tops tuck cleanly beneath the barrel-vault soffit (zero gaps, zero clash).
+    west_profile = [
+        (k / 24.0, vault_z_under(ext_y1 + (ext_y0 - ext_y1) * (k / 24.0)) - 0.030)
+        for k in range(25)
+    ]
+    arc_profile = [
+        (k / 24.0, vault_z_under(ext_arc_pt(k / 24.0)[1]) - 0.040)
+        for k in range(25)
+    ]
+    wg_ext_s = add_wall("W_EXT_SOUTH", l0, (ext_x0, ext_y0), (ext_x1, ext_y0), 2.69, wt_ext, is_ext=True, phase=ph_ext, option=opt_garden, task=t_roof)
+    add_wall(
+        "W_EXT_ARC_E", l0, (ext_x1, ext_y0), (ext_x1, ext_y1), 2.80, wt_ext, is_ext=True,
+        arc_bulge=ext_bulge, top_profile=arc_profile, phase=ph_ext, option=opt_garden, task=t_roof,
+    )
+    wg_ext_n = add_wall("W_EXT_NORTH", l0, (ext_x1, ext_y1), (ext_x0, ext_y1), 2.69, wt_ext, is_ext=True, phase=ph_ext, option=opt_garden, task=t_roof)
+    add_wall(
+        "W_EXT_WEST", l0, (ext_x0, ext_y1), (ext_x0, ext_y0), 2.80, wt_ext, is_ext=True,
+        top_profile=west_profile, phase=ph_ext, option=opt_garden, task=t_roof,
+    )
     add_opening("DOOR_GARDEN", "D12", wg_ext_s, OpeningKind.DOOR, 0.80, 0.05, 1.00, 2.10, "oakridge:door-front",
                 swing=Swing.RIGHT_IN, open_angle=0.0, panel_style=PanelStyle.FULL_GLAZED, glazing_ratio=0.75,
                 phase=ph_ext, option=opt_garden)
@@ -611,7 +672,32 @@ def build_model() -> ProjectBuilder:
         mullion_material=m_frame, glass_material=m_glass,
     ).phase_created(ph_ext).design_option(opt_conserv)
 
-    # ------------------------------------------------------------------ Repeated AssemblyInstances (Patio Pergola Posts)
+    # ------------------------------------------------------------------ Repeated AssemblyInstances (Patio Pergola)
+    # Posts use Column templates; header beam and rafters use closed timber Shape templates
+    # so the primary building frame solver in bim-struct stays strictly stable.
+    def timber_box_shape(sid: str, x0: float, y0: float, z0: float, x1: float, y1: float, z1: float, level):
+        verts = [
+            (x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0),
+            (x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1),
+        ]
+        faces = [
+            [[0, 3, 2, 1]],  # -Z
+            [[4, 5, 6, 7]],  # +Z
+            [[0, 1, 5, 4]],  # -Y
+            [[2, 3, 7, 6]],  # +Y
+            [[0, 4, 7, 3]],  # -X
+            [[1, 2, 6, 5]],  # +X
+        ]
+        edges = [
+            (0, 1), (1, 2), (2, 3), (3, 0),
+            (4, 5), (5, 6), (6, 7), (7, 4),
+            (0, 4), (1, 5), (2, 6), (3, 7),
+        ]
+        return b.shape(
+            sid, verts, faces, list(range(6)), edges,
+            level=level, face_materials=[m_timber] * 6,
+        )
+
     post_tpl = b.column(
         "PERG_POST_TPL", (0.0, 0.0), l0, l1,
         section_b=0.16, section_h=0.16, material=m_timber,
@@ -620,6 +706,17 @@ def build_model() -> ProjectBuilder:
     for idx, px in enumerate((1.20, 4.20, 7.20), start=1):
         b.assembly_instance(
             f"PERG_INST_{idx}", asm_perg, translation_mat4(px, 10.90, 0.0), level=l0,
+        ).phase_created(ph_ext).wbs_task(t_fin)
+    hdr_tpl = timber_box_shape("PERG_HEADER_TPL", 0.90, 10.82, 0.00, 7.50, 10.98, 0.22, l1)
+    asm_hdr = b.assembly_definition("ASM_PERGOLA_HEADER", "Patio Timber Pergola Header", [hdr_tpl])
+    b.assembly_instance(
+        "PERG_HDR_INST", asm_hdr, translation_mat4(0.0, 0.0, 0.0), level=l1,
+    ).phase_created(ph_ext).wbs_task(t_fin)
+    raf_tpl = timber_box_shape("PERG_RAFTER_TPL", -0.04, 8.785, 0.22, 0.04, 11.20, 0.36, l1)
+    asm_raf = b.assembly_definition("ASM_PERGOLA_RAFTER", "Patio Timber Pergola Rafter", [raf_tpl])
+    for idx, rx in enumerate((1.20, 2.40, 3.60, 4.80, 6.00, 7.20), start=1):
+        b.assembly_instance(
+            f"PERG_RAF_INST_{idx}", asm_raf, translation_mat4(rx, 0.0, 0.0), level=l1,
         ).phase_created(ph_ext).wbs_task(t_fin)
 
     # ------------------------------------------------------------------ Single Straight Stair & Railing
