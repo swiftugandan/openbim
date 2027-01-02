@@ -48,6 +48,9 @@ pub(crate) fn run(pack: &Pack, ctx: &EngineContext<'_>) -> Vec<Violation> {
         struct_utils: OnceCell::new(),
         mep_data: OnceCell::new(),
         mep_graph: OnceCell::new(),
+        nav_egress: OnceCell::new(),
+        carbon_kgco2e_per_m2: OnceCell::new(),
+        energy_heating_kwh_m2: OnceCell::new(),
     };
     let levels: Vec<(EntityId, f64)> =
         run.ents.iter().filter(|(_, e)| e.kind == "Level").filter_map(|(_, e)| Some((e.id, run.num(e, "elevation")?))).collect();
@@ -93,9 +96,12 @@ fn breach(check: Check, limit: Limit, measured: f64) -> Option<(f64, bool)> {
             | Check::GuardHeightMin
             | Check::EgressClearAreaMin
             | Check::DaylightRatioMin
+            | Check::TurningCircleMin
+            | Check::FireCompartmentIntegrity
             | Check::MepPressureMin,
             Limit::Value(x),
         ) => (measured < x).then_some((x, true)),
+        (Check::DrainageSlopeMin, Limit::Value(x)) => (measured + 1e-12 < x).then_some((x, true)),
         (
             Check::RiserMax
             | Check::EgressSillMax
@@ -104,13 +110,17 @@ fn breach(check: Check, limit: Limit, measured: f64) -> Option<(f64, bool)> {
             | Check::RoofUValueMax
             | Check::SlopeMax
             | Check::EgressDistanceMax
+            | Check::NavigableEgressMax
             | Check::UtilizationMax
+            | Check::PunchingShearMax
             | Check::WallBearingMax
             | Check::FoundationBearingMax
             | Check::MepDisconnectedPort
             | Check::MepContinuityMax
             | Check::MepVelocityMax
-            | Check::CircuitVoltageDropMax,
+            | Check::CircuitVoltageDropMax
+            | Check::EmbodiedCarbonMax
+            | Check::HeatingDemandMax,
             Limit::Value(x),
         ) => (measured > x).then_some((x, false)),
         _ => None, // a limit of the wrong shape for its check: Pack::parse never makes one
@@ -148,11 +158,19 @@ struct StructUtils {
     members_and_lintels: HashMap<String, f64>,
     walls: HashMap<String, f64>,
     foundations: HashMap<String, f64>,
+    punching_slabs: HashMap<String, f64>,
+    punching_columns: HashMap<String, f64>,
 }
 
 struct MepGraph {
     connected_ports: HashSet<EntityId>,
     circuit_ports: HashSet<EntityId>,
+}
+
+struct NavEgress {
+    /// Per room index in `layout().rooms`, the max over its boundary vertices of the shortest
+    /// navigable path to any ground-level exterior exit door (`None` if unreachable).
+    by_room: Vec<Option<f64>>,
 }
 
 struct Run<'c, 'a> {
@@ -166,6 +184,9 @@ struct Run<'c, 'a> {
     struct_utils: OnceCell<StructUtils>,
     mep_data: OnceCell<MepSolution>,
     mep_graph: OnceCell<MepGraph>,
+    nav_egress: OnceCell<NavEgress>,
+    carbon_kgco2e_per_m2: OnceCell<Option<f64>>,
+    energy_heating_kwh_m2: OnceCell<Option<f64>>,
 }
 
 impl<'a> Run<'_, 'a> {
@@ -295,14 +316,25 @@ impl<'a> Run<'_, 'a> {
             Check::RoofUValueMax => self.roof_u_value(e),
             Check::SlopeMax => self.slope(e),
             Check::EgressDistanceMax => self.egress(e),
+            Check::NavigableEgressMax => self.navigable_egress(e),
+            Check::TurningCircleMin => self.turning_circle(e),
+            Check::FireCompartmentIntegrity => self.fire_compartment_integrity(e),
             Check::UtilizationMax => self.struct_utils().members_and_lintels.get(name).copied(),
+            Check::PunchingShearMax => match e.kind.as_str() {
+                "Slab" => self.struct_utils().punching_slabs.get(name).copied(),
+                "Column" => self.struct_utils().punching_columns.get(name).copied(),
+                _ => None,
+            },
             Check::WallBearingMax => self.struct_utils().walls.get(name).copied(),
             Check::FoundationBearingMax => self.struct_utils().foundations.get(name).copied(),
             Check::MepDisconnectedPort => self.mep_disconnected_port(e),
             Check::MepContinuityMax => self.mep_continuity_max(name, e),
             Check::MepVelocityMax => self.mep_velocity_max(name),
             Check::MepPressureMin => self.mep_pressure_min(name, e),
+            Check::DrainageSlopeMin => self.drainage_slope(e),
             Check::CircuitVoltageDropMax => self.circuit_voltage_drop_max(name),
+            Check::EmbodiedCarbonMax => self.embodied_carbon_per_m2(),
+            Check::HeatingDemandMax => self.heating_demand_kwh_m2(),
         }
     }
 
@@ -710,6 +742,25 @@ impl<'a> Run<'_, 'a> {
             insert_from("lintels", "opening", &mut out.members_and_lintels);
             insert_from("walls", "id", &mut out.walls);
             insert_from("foundations", "id", &mut out.foundations);
+            if let Some(rows) = res.get("punching_shear").and_then(Json::as_array) {
+                for row in rows {
+                    let Some(u) = row.get("utilization").and_then(Json::as_f64).filter(|x| x.is_finite()) else {
+                        continue;
+                    };
+                    if let Some(slab_id) = row.get("slab").and_then(Json::as_str) {
+                        out.punching_slabs
+                            .entry(slab_id.to_string())
+                            .and_modify(|prev| *prev = prev.max(u))
+                            .or_insert(u);
+                    }
+                    if let Some(col_id) = row.get("column").and_then(Json::as_str) {
+                        out.punching_columns
+                            .entry(col_id.to_string())
+                            .and_modify(|prev| *prev = prev.max(u))
+                            .or_insert(u);
+                    }
+                }
+            }
             out
         })
     }
@@ -929,6 +980,486 @@ impl<'a> Run<'_, 'a> {
         }
         geom::egress_distance(&room.boundary, &doors)
     }
+
+    // ---------------------------------------------------------------- spatial & performance checks
+
+    fn room_index_of(&self, space: &'a Entity) -> Option<usize> {
+        let level = self.target(space, "level", "Level")?.id;
+        let at = [self.num(space, "x")?, self.num(space, "y")?];
+        self.rooms()
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.level == level && contains(&r.boundary, at))
+            .min_by(|a, b| a.1.area.total_cmp(&b.1.area))
+            .map(|(i, _)| i)
+    }
+
+    fn level_z_of(&self, level_id: EntityId) -> Option<f64> {
+        self.levels.iter().find(|(id, _)| *id == level_id).map(|(_, z)| *z)
+    }
+
+    /// Multi-room navigable shortest-path egress across doors, corridors, landings, and stairs
+    /// to any ground-level exterior exit door.
+    fn navigable_egress(&self, space: &'a Entity) -> Option<f64> {
+        let ri = self.room_index_of(space)?;
+        self.nav_egress_graph().by_room.get(ri).copied().flatten()
+    }
+
+    fn nav_egress_graph(&self) -> &NavEgress {
+        self.nav_egress.get_or_init(|| {
+            let rooms = self.rooms();
+            let nr = rooms.len();
+            if nr == 0 {
+                return NavEgress { by_room: Vec::new() };
+            }
+            let min_z = self.levels.iter().map(|(_, z)| *z).min_by(f64::total_cmp).unwrap_or(0.0);
+
+            // Graph portals: each portal belongs to one room and sits at a boundary point.
+            struct Portal {
+                point: [f64; 2],
+                is_exit: bool,
+            }
+            let mut portals: Vec<Portal> = Vec::new();
+            let mut room_portals: Vec<Vec<usize>> = vec![Vec::new(); nr];
+            let mut edges: Vec<Vec<(usize, f64)>> = Vec::new();
+            let add_portal = |portals: &mut Vec<Portal>, room_portals: &mut [Vec<usize>], edges: &mut Vec<Vec<(usize, f64)>>, room: usize, point: [f64; 2], is_exit: bool| -> usize {
+                let idx = portals.len();
+                portals.push(Portal { point, is_exit });
+                room_portals[room].push(idx);
+                edges.push(Vec::new());
+                idx
+            };
+
+            // 1. Doors: attach each door to every room whose wall span overlaps the door midpoint.
+            for &(_, opening) in &self.ents {
+                if opening.kind != "Opening" || !matches!(self.prop(opening, "kind"), Some(Value::Text(k)) if k == "door") {
+                    continue;
+                }
+                let Some(host) = self.target(opening, "host", "Wall") else { continue };
+                let Some(host_lvl) = self.target(host, "level", "Level") else { continue };
+                let (Some(offset), Some(width)) = (self.num(opening, "offset"), self.num(opening, "width")) else { continue };
+                let (Some(x1), Some(y1), Some(x2), Some(y2)) =
+                    (self.num(host, "x1"), self.num(host, "y1"), self.num(host, "x2"), self.num(host, "y2"))
+                else {
+                    continue;
+                };
+                let (dx, dy) = (x2 - x1, y2 - y1);
+                let len = dx.hypot(dy);
+                if !(len > 0.0) {
+                    continue;
+                }
+                let along = offset + width * 0.5;
+                let mid = [x1 + along * (dx / len), y1 + along * (dy / len)];
+                let is_ground = self.level_z_of(host_lvl.id).is_some_and(|z| (z - min_z).abs() <= 0.5);
+
+                let mut attached: Vec<(usize, [f64; 2], bool)> = Vec::new();
+                for (ri, room) in rooms.iter().enumerate() {
+                    if room.level != host_lvl.id {
+                        continue;
+                    }
+                    let matching_span = room.wall_spans.iter().find(|sp| {
+                        sp.wall == host.id && along >= sp.start.min(sp.end) - 0.15 && along <= sp.start.max(sp.end) + 0.15
+                    });
+                    let Some(sp) = matching_span else { continue };
+                    if let Some((pt, _)) = geom::nearest_on_boundary(&room.boundary, mid) {
+                        attached.push((ri, pt, sp.exterior && is_ground));
+                    }
+                }
+                if attached.is_empty() {
+                    continue;
+                }
+                let mut p_ids = Vec::with_capacity(attached.len());
+                for (ri, pt, is_exit) in attached {
+                    p_ids.push(add_portal(&mut portals, &mut room_portals, &mut edges, ri, pt, is_exit));
+                }
+                // Connect opposite sides of interior doors.
+                for i in 0..p_ids.len() {
+                    for j in (i + 1)..p_ids.len() {
+                        let a = p_ids[i];
+                        let b = p_ids[j];
+                        let d = (portals[a].point[0] - portals[b].point[0])
+                            .hypot(portals[a].point[1] - portals[b].point[1]);
+                        edges[a].push((b, d));
+                        edges[b].push((a, d));
+                    }
+                }
+            }
+
+            // 2. Stairs: connect base-level room to top-level room along flight/landing travel length.
+            let nearest_room_on_level = |level_id: EntityId, pt: [f64; 2]| -> Option<(usize, [f64; 2])> {
+                if let Some((ri, _)) = rooms
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.level == level_id && contains(&r.boundary, pt))
+                    .min_by(|a, b| a.1.area.total_cmp(&b.1.area))
+                {
+                    return Some((ri, pt));
+                }
+                rooms
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.level == level_id)
+                    .filter_map(|(ri, r)| {
+                        let (q, d) = geom::nearest_on_boundary(&r.boundary, pt)?;
+                        Some((ri, q, d))
+                    })
+                    .min_by(|a, b| a.2.total_cmp(&b.2))
+                    .map(|(ri, q, _)| (ri, q))
+            };
+
+            for &(_, stair) in &self.ents {
+                if stair.kind != "Stair" {
+                    continue;
+                }
+                let (Some(base_lvl), Some(top_lvl)) =
+                    (self.target(stair, "base", "Level"), self.target(stair, "top", "Level"))
+                else {
+                    continue;
+                };
+                let (Some(base_z), Some(top_z)) = (self.level_z_of(base_lvl.id), self.level_z_of(top_lvl.id)) else {
+                    continue;
+                };
+                let flights = self.flights_of(stair);
+                let (start_xy, end_xy, travel_len) = if !flights.is_empty() {
+                    let mut ordered: Vec<(f64, [f64; 2], [f64; 2], f64)> = Vec::new();
+                    for f in flights {
+                        let (Some(rc), Some(tread), Some(x), Some(y)) = (
+                            self.num(f, "riser_count").filter(|&r| r > 0.0),
+                            self.num(f, "tread").filter(|&t| t > 0.0),
+                            self.num(f, "x"),
+                            self.num(f, "y"),
+                        ) else {
+                            continue;
+                        };
+                        let rh = self.flight_riser(f).unwrap_or((top_z - base_z).abs() / rc);
+                        let ang = self.num(f, "angle").unwrap_or(0.0);
+                        let run = rc * tread;
+                        let rise = rc * rh;
+                        let fz = self.num(f, "z").unwrap_or(base_z);
+                        let end = [x + run * ang.cos(), y + run * ang.sin()];
+                        ordered.push((fz, [x, y], end, run.hypot(rise)));
+                    }
+                    if ordered.is_empty() {
+                        continue;
+                    }
+                    ordered.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    let mut total = ordered.iter().map(|o| o.3).sum::<f64>();
+                    for w in ordered.windows(2) {
+                        total += (w[1].1[0] - w[0].2[0]).hypot(w[1].1[1] - w[0].2[1]);
+                    }
+                    (ordered.first().unwrap().1, ordered.last().unwrap().2, total)
+                } else {
+                    let (Some(rc), Some(tread), Some(x), Some(y)) = (
+                        self.num(stair, "riser_count").filter(|&r| r > 0.0),
+                        self.num(stair, "tread").filter(|&t| t > 0.0),
+                        self.num(stair, "x"),
+                        self.num(stair, "y"),
+                    ) else {
+                        continue;
+                    };
+                    let ang = self.num(stair, "angle").unwrap_or(0.0);
+                    let run = rc * tread;
+                    let rise = (top_z - base_z).abs();
+                    ([x, y], [x + run * ang.cos(), y + run * ang.sin()], run.hypot(rise))
+                };
+
+                if let (Some((br, bp)), Some((tr, tp))) =
+                    (nearest_room_on_level(base_lvl.id, start_xy), nearest_room_on_level(top_lvl.id, end_xy))
+                {
+                    let pa = add_portal(&mut portals, &mut room_portals, &mut edges, br, bp, false);
+                    let pb = add_portal(&mut portals, &mut room_portals, &mut edges, tr, tp, false);
+                    edges[pa].push((pb, travel_len));
+                    edges[pb].push((pa, travel_len));
+                }
+            }
+
+            // 3. Intra-room geodesic edges between portals and from room vertices to portals.
+            let mut vertex_to_portals: Vec<Vec<Vec<f64>>> = vec![Vec::new(); nr];
+            for ri in 0..nr {
+                if room_portals[ri].is_empty() {
+                    continue;
+                }
+                let pts: Vec<[f64; 2]> = room_portals[ri].iter().map(|&pi| portals[pi].point).collect();
+                let (p2p, v2p) = geom::portal_distances(&rooms[ri].boundary, &pts);
+                for (i, &pa) in room_portals[ri].iter().enumerate() {
+                    for (j, &pb) in room_portals[ri].iter().enumerate() {
+                        if i != j && p2p[i][j].is_finite() {
+                            edges[pa].push((pb, p2p[i][j]));
+                        }
+                    }
+                }
+                vertex_to_portals[ri] = v2p;
+            }
+
+            // 4. Multi-source Dijkstra backward from all ground-level exterior exit doors.
+            let np = portals.len();
+            let mut dist_to_exit = vec![f64::INFINITY; np];
+            let mut done = vec![false; np];
+            for (i, p) in portals.iter().enumerate() {
+                if p.is_exit {
+                    dist_to_exit[i] = 0.0;
+                }
+            }
+            while let Some(u) =
+                (0..np).filter(|&i| !done[i] && dist_to_exit[i].is_finite()).min_by(|&i, &j| dist_to_exit[i].total_cmp(&dist_to_exit[j]))
+            {
+                done[u] = true;
+                for &(v, w) in &edges[u] {
+                    let cand = dist_to_exit[u] + w;
+                    if cand < dist_to_exit[v] {
+                        dist_to_exit[v] = cand;
+                    }
+                }
+            }
+
+            // 5. For each room, find the farthest reachable vertex distance to an exit.
+            let mut by_room = Vec::with_capacity(nr);
+            for ri in 0..nr {
+                if room_portals[ri].is_empty() || vertex_to_portals[ri].is_empty() {
+                    by_room.push(None);
+                    continue;
+                }
+                let mut worst: Option<f64> = None;
+                for v_dists in &vertex_to_portals[ri] {
+                    let best_v = room_portals[ri]
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(j, &pi)| {
+                            let d = v_dists[j] + dist_to_exit[pi];
+                            d.is_finite().then_some(d)
+                        })
+                        .min_by(f64::total_cmp);
+                    if let Some(bv) = best_v {
+                        worst = Some(worst.map_or(bv, |prev| prev.max(bv)));
+                    }
+                }
+                by_room.push(worst);
+            }
+            NavEgress { by_room }
+        })
+    }
+
+    /// Maximum inscribed unobstructed horizontal circle diameter inside the net room polygon,
+    /// excluding floor-level fixed furniture footprints and `SlabOpening` voids.
+    fn turning_circle(&self, space: &'a Entity) -> Option<f64> {
+        let room = self.room_of(space)?;
+        let (mut rmin_x, mut rmin_y) = (f64::INFINITY, f64::INFINITY);
+        let (mut rmax_x, mut rmax_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for &p in &room.boundary {
+            rmin_x = rmin_x.min(p[0]);
+            rmin_y = rmin_y.min(p[1]);
+            rmax_x = rmax_x.max(p[0]);
+            rmax_y = rmax_y.max(p[1]);
+        }
+
+        let mut obstacles: Vec<Vec<[f64; 2]>> = Vec::new();
+        for &(_, e) in &self.ents {
+            match e.kind.as_str() {
+                "Furniture" => {
+                    let Some(lvl) = self.target(e, "level", "Level") else { continue };
+                    if lvl.id != room.level {
+                        continue;
+                    }
+                    // Ignore ceiling-mounted fixtures/luminaires above wheelchair head height.
+                    let z_off = self.num(e, "z_offset").unwrap_or(0.0);
+                    if z_off > 1.8 {
+                        continue;
+                    }
+                    let (Some(cx), Some(cy)) = (self.num(e, "x"), self.num(e, "y")) else { continue };
+                    let (w, d) = match self.num_list(e, "size") {
+                        Some(sz) if sz.len() >= 2 && sz[0] > 0.0 && sz[1] > 0.0 => (sz[0], sz[1]),
+                        _ => (0.6, 0.6),
+                    };
+                    let ang = self.num(e, "angle").unwrap_or(0.0);
+                    let (ca, sa) = (ang.cos(), ang.sin());
+                    let (hw, hd) = (w * 0.5, d * 0.5);
+                    let poly: Vec<[f64; 2]> = [[-hw, -hd], [hw, -hd], [hw, hd], [-hw, hd]]
+                        .iter()
+                        .map(|&[lx, ly]| [cx + lx * ca - ly * sa, cy + lx * sa + ly * ca])
+                        .collect();
+                    let overlaps = poly.iter().any(|p| p[0] >= rmin_x && p[0] <= rmax_x && p[1] >= rmin_y && p[1] <= rmax_y);
+                    if overlaps {
+                        obstacles.push(poly);
+                    }
+                }
+                "SlabOpening" => {
+                    let Some(host_slab) = self.target(e, "host", "Slab") else { continue };
+                    let Some(slab_lvl) = self.target(host_slab, "level", "Level") else { continue };
+                    if slab_lvl.id != room.level {
+                        continue;
+                    }
+                    if let Some(poly) = self.polygon(e, "boundary") {
+                        if contains(&room.boundary, poly_centroid(&poly)) {
+                            obstacles.push(poly);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        geom::max_inscribed_circle_diameter(&room.boundary, &obstacles)
+    }
+
+    /// Parse fire-resistance minutes from text such as `"REI60"`, `"EI30"`, `"FD30"`, `"FD60S"`.
+    fn parse_fire_minutes(&self, e: &'a Entity) -> Option<u32> {
+        let Some(Value::Text(s)) = self.prop(e, "fire_rating") else { return None };
+        let trimmed = s.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+            return None;
+        }
+        let start = trimmed.find(|c: char| c.is_ascii_digit())?;
+        let digits: String = trimmed[start..].chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse::<u32>().ok().filter(|&m| m > 0)
+    }
+
+    fn host_fire_intact(&self, host_id: EntityId, req_mins: u32) -> bool {
+        // 1. All Openings hosted by this wall must carry a fire_rating >= req_mins.
+        for &(_, op) in &self.ents {
+            if op.kind != "Opening" {
+                continue;
+            }
+            if !self.target(op, "host", "Wall").is_some_and(|w| w.id == host_id) {
+                continue;
+            }
+            match self.parse_fire_minutes(op) {
+                Some(m) if m >= req_mins => {}
+                _ => return false,
+            }
+        }
+        // 2. All penetrations recorded in HostInterfaceGraph into this host must be fire-stopped >= req_mins.
+        let hig = &self.ctx.model().host_interface_graph;
+        for pen_id in hig.penetrations_of_host(host_id) {
+            let rated_ok = self
+                .doc
+                .get(pen_id)
+                .and_then(|pen| self.parse_fire_minutes(pen))
+                .is_some_and(|m| m >= req_mins);
+            if !rated_ok {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Continuity of `fire_rating` across bounding walls, slabs, doors, and unsealed penetrations
+    /// recorded in `HostInterfaceGraph`. Returns `None` when no fire rating is declared (so normal
+    /// unrated residential buildings are never falsely flagged), `1.0` when intact, `0.0` on breach.
+    fn fire_compartment_integrity(&self, e: &'a Entity) -> Option<f64> {
+        match e.kind.as_str() {
+            "Wall" => {
+                let req = self.parse_fire_minutes(e)?;
+                Some(if self.host_fire_intact(e.id, req) { 1.0 } else { 0.0 })
+            }
+            "Space" => {
+                let room = self.room_of(e)?;
+                let mut any_rated = false;
+                for &wid in &room.walls {
+                    if let Some(wall) = self.doc.get(wid) {
+                        if let Some(req) = self.parse_fire_minutes(wall) {
+                            any_rated = true;
+                            if !self.host_fire_intact(wall.id, req) {
+                                return Some(0.0);
+                            }
+                        }
+                    }
+                }
+                // Also inspect any rated Slab covering the room centroid on its level or next level above.
+                let floor_z = self.level_elevation(e, "level");
+                let next_z = floor_z.and_then(|fz| self.levels.iter().map(|l| l.1).filter(|&z| z > fz).min_by(f64::total_cmp));
+                for &(_, slab) in &self.ents {
+                    if slab.kind != "Slab" {
+                        continue;
+                    }
+                    let Some(req) = self.parse_fire_minutes(slab) else { continue };
+                    let Some(sz) = self.level_elevation(slab, "level") else { continue };
+                    let relevant_level = floor_z.is_some_and(|fz| (sz - fz).abs() <= 0.5)
+                        || next_z.is_some_and(|nz| (sz - nz).abs() <= 0.5);
+                    if !relevant_level {
+                        continue;
+                    }
+                    if let Some(poly) = self.polygon(slab, "boundary") {
+                        if contains(&poly, room.centroid) {
+                            any_rated = true;
+                            if !self.host_fire_intact(slab.id, req) {
+                                return Some(0.0);
+                            }
+                        }
+                    }
+                }
+                any_rated.then_some(1.0)
+            }
+            _ => None,
+        }
+    }
+
+    /// Actual downward fall slope on a `Segment` whose effective service is `"drainage"`.
+    fn drainage_slope(&self, seg: &'a Entity) -> Option<f64> {
+        let service = match self.prop(seg, "service") {
+            Some(Value::Text(s)) if !s.is_empty() => Some(s.as_str()),
+            _ => self
+                .target(seg, "from", "Port")
+                .and_then(|p| self.target(p, "system", "MepSystem"))
+                .and_then(|s| match self.prop(s, "service") {
+                    Some(Value::Text(sv)) if !sv.is_empty() => Some(sv.as_str()),
+                    _ => None,
+                }),
+        };
+        if service != Some("drainage") {
+            return None;
+        }
+        let port_xyz = |key: &str| -> Option<[f64; 3]> {
+            let p = self.target(seg, key, "Port")?;
+            Some([self.num(p, "x")?, self.num(p, "y")?, self.num(p, "z")?])
+        };
+        let a = port_xyz("from")?;
+        let b = port_xyz("to")?;
+        let mut pts = vec![a];
+        if let Some(coords) = self.num_list(seg, "waypoints") {
+            if coords.len() % 3 == 0 {
+                for c in coords.chunks_exact(3) {
+                    pts.push([c[0], c[1], c[2]]);
+                }
+            }
+        }
+        pts.push(b);
+        let req_slope = self.num(seg, "slope");
+        let inv_start = self.num(seg, "invert_start");
+        let inv_end = self.num(seg, "invert_end");
+        let (slope, invert_ok) = bim_mep::evaluate_drainage_slope(&pts, service, req_slope, inv_start, inv_end);
+        let mut measured = slope?;
+        // If any interior waypoint rises uphill (backfall/trap), report the worst leg slope so the rule catches it.
+        if !invert_ok && pts.len() > 2 && !(inv_start.is_some() && inv_end.is_some()) {
+            for w in pts.windows(2) {
+                let h = (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+                if h > 1e-6 {
+                    measured = measured.min((w[0][2] - w[1][2]) / h);
+                }
+            }
+        }
+        Some(measured)
+    }
+
+    /// Building A1–A3 embodied carbon intensity (`kgco2e_per_m2`) from `bim-carbon`.
+    fn embodied_carbon_per_m2(&self) -> Option<f64> {
+        *self.carbon_kgco2e_per_m2.get_or_init(|| {
+            bim_carbon::CarbonEngine::new()
+                .solve(self.ctx)
+                .ok()
+                .and_then(|v| v.get("kgco2e_per_m2").and_then(Json::as_f64))
+                .filter(|x| x.is_finite())
+        })
+    }
+
+    /// Annual heating demand (`heating_kwh_m2`) from `bim-energy`.
+    fn heating_demand_kwh_m2(&self) -> Option<f64> {
+        *self.energy_heating_kwh_m2.get_or_init(|| {
+            bim_energy::EnergyEngine::new()
+                .solve(self.ctx)
+                .ok()
+                .and_then(|v| v.get("heating_kwh_m2").and_then(Json::as_f64))
+                .filter(|x| x.is_finite())
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1039,6 +1570,122 @@ mod tests {
         assert_eq!(found[0].measured, 3.2 / 17.0);
         assert_eq!(found[3].measured, 0.27);
         assert_eq!(found[3].limit, 0.2794);
+    }
+
+    #[test]
+    fn navigable_egress_multi_room_and_stair() {
+        let mut doc = base_doc();
+        create(&mut doc, "L1", "Level", vec![("elevation", num(3.0))]);
+        // Ground: Room A (0..4, 0..4) connected by door on x=4 to Corridor B (4..8, 0..4), exterior exit on y=0 in B.
+        let wall = |doc: &mut Document, id: &str, lvl: &str, a: [f64; 2], b: [f64; 2]| {
+            create(doc, id, "Wall", vec![
+                ("level", reference(lvl)), ("type", reference("T")),
+                ("x1", num(a[0])), ("y1", num(a[1])), ("x2", num(b[0])), ("y2", num(b[1])), ("height", num(3.0)),
+            ]);
+        };
+        wall(&mut doc, "WS", "L0", [0.0, 0.0], [8.0, 0.0]);
+        wall(&mut doc, "WE", "L0", [8.0, 0.0], [8.0, 4.0]);
+        wall(&mut doc, "WN", "L0", [8.0, 4.0], [0.0, 4.0]);
+        wall(&mut doc, "WW", "L0", [0.0, 4.0], [0.0, 0.0]);
+        wall(&mut doc, "WM", "L0", [4.0, 0.0], [4.0, 4.0]);
+        create(&mut doc, "D_INT", "Opening", vec![("host", reference("WM")), ("kind", text("door")), ("offset", num(1.5)), ("width", num(1.0)), ("height", num(2.1)), ("sill", num(0.0))]);
+        create(&mut doc, "D_EXT", "Opening", vec![("host", reference("WS")), ("kind", text("door")), ("offset", num(5.5)), ("width", num(1.0)), ("height", num(2.1)), ("sill", num(0.0))]);
+        create(&mut doc, "SP_A", "Space", vec![("level", reference("L0")), ("x", num(2.0)), ("y", num(2.0)), ("name", text("A"))]);
+        create(&mut doc, "SP_B", "Space", vec![("level", reference("L0")), ("x", num(6.0)), ("y", num(2.0)), ("name", text("B"))]);
+
+        // Loose limit passes; tight limit flags SP_A (must traverse through D_INT + B to D_EXT).
+        assert!(check(&doc, pack(vec![rule("NE", "Space", "navigable_egress_max", json!(20.0))])).is_empty());
+        let viols = check(&doc, pack(vec![rule("NE", "Space", "navigable_egress_max", json!(6.0))]));
+        assert!(viols.iter().any(|v| v.entity == "SP_A" && v.measured > 6.0), "{viols:?}");
+    }
+
+    #[test]
+    fn turning_circle_excludes_floor_furniture_and_ignores_ceiling_lights() {
+        let mut doc = base_doc();
+        rect_room(&mut doc, "r", "L0", 0.0, 0.0, 4.0, 4.0); // inner 3.8 x 3.8
+        create(&mut doc, "SP", "Space", vec![("level", reference("L0")), ("x", num(2.0)), ("y", num(2.0)), ("name", text("R"))]);
+        // Ceiling luminaire above 1.8m must NOT shrink turning circle.
+        create(&mut doc, "LUM", "Furniture", vec![
+            ("level", reference("L0")), ("x", num(2.0)), ("y", num(2.0)), ("angle", num(0.0)), ("z_offset", num(2.4)),
+            ("size", nums(&[0.6, 0.6, 0.2])),
+        ]);
+        assert!(check(&doc, pack(vec![rule("TC", "Space", "turning_circle_min", json!(3.5))])).is_empty());
+
+        // Floor obstacle placed right in the centre shrinks corner max clear diameter to ~1.406 m < 1.5 m.
+        create(&mut doc, "TBL", "Furniture", vec![
+            ("level", reference("L0")), ("x", num(2.0)), ("y", num(2.0)), ("angle", num(0.0)), ("z_offset", num(0.0)),
+            ("size", nums(&[1.4, 1.4, 0.75])),
+        ]);
+        let viols = check(&doc, pack(vec![rule("TC", "Space", "turning_circle_min", json!(1.5))]));
+        assert_eq!(keys(&viols), [("TC", "SP")]);
+        assert!(viols[0].measured < 1.5, "{}", viols[0].measured);
+    }
+
+    #[test]
+    fn fire_compartment_integrity_checks_ratings_and_skips_unrated_walls() {
+        let mut doc = base_doc();
+        rect_room(&mut doc, "r", "L0", 0.0, 0.0, 5.0, 4.0);
+        create(&mut doc, "SP", "Space", vec![("level", reference("L0")), ("x", num(2.5)), ("y", num(2.0)), ("name", text("R"))]);
+        // Unrated room produces no violation.
+        assert!(check(&doc, pack(vec![rule("F", "Space", "fire_compartment_integrity", json!(1.0))])).is_empty());
+        assert!(check(&doc, pack(vec![rule("FW", "Wall", "fire_compartment_integrity", json!(1.0))])).is_empty());
+
+        // Mark r-w0 as REI60 and place an unrated door in it -> breach!
+        doc.apply(bim_doc::Op::Set { id: id("r-w0"), key: "fire_rating".into(), value: text("REI60") }).unwrap();
+        create(&mut doc, "D1", "Opening", vec![("host", reference("r-w0")), ("kind", text("door")), ("offset", num(1.0)), ("width", num(0.9)), ("height", num(2.1))]);
+        assert_eq!(keys(&check(&doc, pack(vec![rule("FW", "Wall", "fire_compartment_integrity", json!(1.0))]))), [("FW", "r-w0")]);
+        assert_eq!(keys(&check(&doc, pack(vec![rule("FS", "Space", "fire_compartment_integrity", json!(1.0))]))), [("FS", "SP")]);
+
+        // Upgrade door to FD60 -> passes!
+        doc.apply(bim_doc::Op::Set { id: id("D1"), key: "fire_rating".into(), value: text("FD60") }).unwrap();
+        assert!(check(&doc, pack(vec![rule("FW", "Wall", "fire_compartment_integrity", json!(1.0))])).is_empty());
+        assert!(check(&doc, pack(vec![rule("FS", "Space", "fire_compartment_integrity", json!(1.0))])).is_empty());
+    }
+
+    #[test]
+    fn drainage_slope_min_handles_exact_rounding_and_catches_flat_or_uphill() {
+        let mut doc = base_doc();
+        create(&mut doc, "DR", "MepSystem", vec![("name", text("DR")), ("service", text("drainage")), ("medium", text("water")), ("density", num(1000.0)), ("viscosity", num(0.001))]);
+        create(&mut doc, "P1", "Port", vec![("system", reference("DR")), ("x", num(0.0)), ("y", num(0.0)), ("z", num(1.0)), ("kind", text("source")), ("pressure", num(101325.0))]);
+        create(&mut doc, "P2", "Port", vec![("system", reference("DR")), ("x", num(10.0)), ("y", num(0.0)), ("z", num(1.0)), ("kind", text("sink")), ("flow", num(0.001))]);
+        // Exact 0.0125 fall via inverts (IEEE-754 rounding tolerance).
+        create(&mut doc, "S_OK", "Segment", vec![
+            ("from", reference("P1")), ("to", reference("P2")), ("service", text("drainage")), ("shape", text("round")), ("diameter", num(0.1)), ("roughness", num(0.00015)),
+            ("invert_start", num(0.1)), ("invert_end", num(0.09375)), ("waypoints", nums(&[0.5, 0.0, 1.0])),
+        ]);
+        // Replace with shorter exact segment and a flat segment.
+        create(&mut doc, "P3", "Port", vec![("system", reference("DR")), ("x", num(0.5)), ("y", num(0.0)), ("z", num(0.1)), ("kind", text("sink")), ("flow", num(0.001))]);
+        doc.apply(bim_doc::Op::Set { id: id("S_OK"), key: "to".into(), value: reference("P3") }).unwrap();
+        doc.apply(bim_doc::Op::Set { id: id("S_OK"), key: "waypoints".into(), value: nums(&[]) }).unwrap();
+        create(&mut doc, "S_FLAT", "Segment", vec![
+            ("from", reference("P1")), ("to", reference("P2")), ("service", text("drainage")), ("shape", text("round")), ("diameter", num(0.1)), ("roughness", num(0.00015)),
+        ]);
+        let found = check(&doc, pack(vec![rule("DS", "Segment", "drainage_slope_min", json!(0.0125))]));
+        assert_eq!(keys(&found), [("DS", "S_FLAT")]);
+        assert_eq!(found[0].measured, 0.0);
+    }
+
+    #[test]
+    fn site_carbon_and_energy_checks() {
+        let mut doc = base_doc();
+        create(&mut doc, "SITE", "Site", vec![("name", text("Site")), ("latitude", num(51.5)), ("longitude", num(-0.1))]);
+        create(&mut doc, "MC", "Material", vec![("name", text("Concrete")), ("density", num(2400.0)), ("embodied_carbon", num(0.15)), ("conductivity", num(0.05))]);
+        create(&mut doc, "S1", "Slab", vec![
+            ("level", reference("L0")), ("material", reference("MC")), ("thickness", num(0.2)),
+            ("boundary", nums(&[0.0, 0.0, 5.0, 0.0, 5.0, 4.0, 0.0, 4.0])),
+        ]);
+        // Slab: 4m3 * 2400 * 0.15 = 1440 kgCO2e / 20 m2 = 72 kgCO2e/m2
+        assert!(check(&doc, pack(vec![rule("EC", "Site", "embodied_carbon_max", json!(80.0))])).is_empty());
+        let cv = check(&doc, pack(vec![rule("EC", "Site", "embodied_carbon_max", json!(50.0))]));
+        assert_eq!(keys(&cv), [("EC", "SITE")]);
+        assert!((cv[0].measured - 72.0).abs() < 1e-6);
+
+        // Add enclosed room so heating_demand_max > 0.
+        rect_room(&mut doc, "rm", "L0", 0.0, 0.0, 5.0, 4.0);
+        let hv = check(&doc, pack(vec![rule("HD", "Site", "heating_demand_max", json!(1.0))]));
+        assert_eq!(keys(&hv), [("HD", "SITE")]);
+        assert!(hv[0].measured > 1.0);
+        assert!(check(&doc, pack(vec![rule("HD", "Site", "heating_demand_max", json!(5000.0))])).is_empty());
     }
 
     #[test]

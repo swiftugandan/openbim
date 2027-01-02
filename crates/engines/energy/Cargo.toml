@@ -1,0 +1,18 @@
+[package]
+name = "bim-energy"
+description = "Quasi-steady energy & thermal balance engine: U-values, solar gain with true north/latitude/shading, linear thermal bridges (psi-values), heating/cooling demand and peak loads"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["parallel"]
+parallel = ["bim-arch/parallel", "bim-model/parallel", "bim-plugin/parallel"]
+
+[dependencies]
+bim-arch = { path = "../arch", default-features = false }
+bim-doc = { path = "../../bim-doc" }
+bim-model = { path = "../../bim-model", default-features = false }
+bim-plugin = { path = "../../bim-plugin", default-features = false }
+serde_json = { version = "=1.0.140", features = ["preserve_order"] }

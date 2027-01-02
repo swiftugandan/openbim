@@ -970,7 +970,7 @@ fn stray_files_and_dot_directories_in_plugins_are_not_packages() {
     fs::create_dir_all(plugins.join(".git")).unwrap();
     fs::write(plugins.join("README.md"), "notes").unwrap();
     let run = bim(&[&"plugin", &"list", &dir, &"--json"]).expect(0);
-    assert_eq!(run.out, format!("{{\"packages\":[],\"core_kinds\":{},\"trades\":[\"arch\",\"mep\",\"struct\"]}}\n", core_kinds_json()));
+    assert_eq!(run.out, format!("{{\"packages\":[],\"core_kinds\":{},\"trades\":[\"arch\",\"carbon\",\"cost_schedule\",\"energy\",\"mep\",\"struct\"]}}\n", core_kinds_json()));
     bim(&[&"hash", &dir]).expect(0);
 }
 
@@ -987,7 +987,7 @@ fn plugins_that_is_not_a_directory_exits_2() {
 fn plugin_list_reports_the_packages_and_the_core_kinds() {
     let s = Scratch::new();
     let dir = s.project("p", A_OPS);
-    let empty = format!("{{\"packages\":[],\"core_kinds\":{},\"trades\":[\"arch\",\"mep\",\"struct\"]}}\n", core_kinds_json());
+    let empty = format!("{{\"packages\":[],\"core_kinds\":{},\"trades\":[\"arch\",\"carbon\",\"cost_schedule\",\"energy\",\"mep\",\"struct\"]}}\n", core_kinds_json());
     let run = bim(&[&"plugin", &"list", &dir, &"--json"]).expect(0);
     assert_eq!((run.out.as_str(), run.err.as_str()), (empty.as_str(), ""));
 
@@ -997,7 +997,7 @@ fn plugin_list_reports_the_packages_and_the_core_kinds() {
         concat!(
             r#"{{"packages":[{{"name":"acoustic","version":"2.1.0","abi":"openbim:trade@0.1.0","kinds":["acoustic:Baffle","acoustic:Panel"],"engine":null}},"#,
             r#"{{"name":"fire","version":"0.1.0","abi":"openbim:trade@0.1.0","kinds":["fire:Sprinkler","fire:Zone"],"engine":"plugins/fire/fire.wasm"}}],"#,
-            r#""core_kinds":{},"trades":["arch","fire","mep","struct"]}}"#,
+            r#""core_kinds":{},"trades":["arch","carbon","cost_schedule","energy","fire","mep","struct"]}}"#,
             "\n"
         ),
         core_kinds_json()

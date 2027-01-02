@@ -162,6 +162,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "bim-carbon"
+version = "0.1.0"
+dependencies = [
+ "bim-arch",
+ "bim-doc",
+ "bim-model",
+ "bim-plugin",
+ "serde_json",
+]
+
+[[package]]
 name = "bim-catalog"
 version = "0.1.0"
 dependencies = [
@@ -175,10 +186,13 @@ dependencies = [
  "bim-arch",
  "bim-bcf",
  "bim-bench",
+ "bim-carbon",
  "bim-catalog",
  "bim-codes",
+ "bim-cost-schedule",
  "bim-doc",
  "bim-draw",
+ "bim-energy",
  "bim-ifc",
  "bim-mep",
  "bim-model",
@@ -198,11 +212,24 @@ name = "bim-codes"
 version = "0.1.0"
 dependencies = [
  "bim-arch",
+ "bim-carbon",
  "bim-doc",
+ "bim-energy",
  "bim-mep",
  "bim-model",
  "bim-plugin",
  "bim-struct",
+ "serde_json",
+]
+
+[[package]]
+name = "bim-cost-schedule"
+version = "0.1.0"
+dependencies = [
+ "bim-arch",
+ "bim-doc",
+ "bim-model",
+ "bim-plugin",
  "serde_json",
 ]
 
@@ -234,6 +261,17 @@ dependencies = [
  "serde_json",
  "subsetter",
  "unicode-bidi",
+]
+
+[[package]]
+name = "bim-energy"
+version = "0.1.0"
+dependencies = [
+ "bim-arch",
+ "bim-doc",
+ "bim-model",
+ "bim-plugin",
+ "serde_json",
 ]
 
 [[package]]
