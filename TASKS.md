@@ -791,7 +791,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
 
 ## M20 Oakridge House v3 golden gate
 
-- [ ] T20.1: Rebuild Oakridge House v3 & golden visual/engineering/interop/sheet/Studio gate
+- [x] T20.1: Rebuild Oakridge House v3 & golden visual/engineering/interop/sheet/Studio gate
   - Files: examples/oakridge-house/, judges/T20.1.sh, judges/T20.1/
   - Opens: T15.2, T16.1, T16.2, T16.3, T17.3, T18.2, T18.3, T19.2
   - Needs: .oracles/py/bin/python, .oracles/node/node_modules/playwright-core, .oracles/node/node_modules/gltf-validator
