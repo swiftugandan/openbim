@@ -183,7 +183,7 @@ def drive(bim, tmp):
         "op": "create", "id": pid, "kind": "Product",
         "props": {"catalog": "paints", "catalog_version": "2026.1", "sku": sku, "category": "wall_finish",
                   "name": name, "manufacturer": "Judge Paints Ltd", "colour": colour, "coats": 2}}
-    run("apply", P, write("ops0.json", {"schema": 2, "ops": [
+    run("apply", P, write("ops0.json", {"schema": 3, "ops": [
         {"op": "create", "id": ids["L0"], "kind": "Level", "props": {"elevation": 0.0}},
         prod(RED, "EM-RED", "Matt emulsion, red", "red"),
         prod(BLUE, "EM-BLU", "Matt emulsion, blue", "blue")]}))
@@ -226,7 +226,7 @@ def drive(bim, tmp):
     ])
 
     # Phase 4: classifications, transforms and a second instance of D1 (core kinds: plain ops).
-    run("apply", P, write("ops4.json", {"schema": 2, "ops": [
+    run("apply", P, write("ops4.json", {"schema": 3, "ops": [
         {"op": "set", "id": ids["BOX2"], "key": "classification", "value": "IfcColumn"},
         {"op": "set", "id": ids["CSH2"], "key": "classification", "value": "IfcFurniture"},
         {"op": "set", "id": ids["BOX1"], "key": "transform", "value": T_BOX1},

@@ -27,6 +27,7 @@ export interface ResolvedStyle {
   fontStyle: string;
   textAnchor: "start" | "middle" | "end";
   dominantBaseline: string;
+  paintOrder: string;
   clipRule: CanvasFillRule;
   dataEntity: string | null;
   layer: string | null;
@@ -113,7 +114,7 @@ export interface ParsedSheet {
   endpoints: Float64Array;
 }
 
-const LAYERS = new Set(["CUT", "PROJECTION", "HIDDEN", "HATCH", "DIMENSION", "ANNOTATION"]);
+const LAYERS = new Set(["CUT", "PROJECTION", "HIDDEN", "HATCH", "DIMENSION", "ANNOTATION", "GRID", "SYMBOL"]);
 
 const MM_PER_UNIT: Record<string, number> = {
   mm: 1,
@@ -167,6 +168,7 @@ const STYLE_KEYS = new Set([
   "text-anchor",
   "dominant-baseline",
   "alignment-baseline",
+  "paint-order",
 ]);
 
 const INHERITED_KEYS = new Set([
@@ -190,6 +192,7 @@ const INHERITED_KEYS = new Set([
   "text-anchor",
   "dominant-baseline",
   "alignment-baseline",
+  "paint-order",
 ]);
 
 const NUM_RE = /[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/g;
@@ -501,6 +504,7 @@ function resolveStyleProps(
     fontStyle: props["font-style"] ?? "normal",
     textAnchor: normalizeTextAnchor(props["text-anchor"]),
     dominantBaseline: props["dominant-baseline"] ?? props["alignment-baseline"] ?? "alphabetic",
+    paintOrder: props["paint-order"] ?? "normal",
     clipRule: normalizeFillRule(props["clip-rule"]),
     dataEntity,
     layer,

@@ -672,14 +672,14 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
 
 ## M15 Schema v3 and core assembly geometry
 
-- [ ] T15.0: `"schema": 3` atomic clean break, `bim-schema` v3 kinds/props & `Session` indices
+- [x] T15.0: `"schema": 3` atomic clean break, `bim-schema` v3 kinds/props & `Session` indices
   - Files: crates/bim-doc/, crates/bim-schema/, crates/bim-store/, crates/bim-model/src/query.rs, crates/bim-model/src/session.rs, crates/bim-sketch/, crates/bim-cli/, crates/bim-mcp/, crates/bim-wasm/, crates/standards/ifc/, packages/bim-wasm/, apps/studio/src/state/, apps/studio/src/sync/protocol.ts, examples/oakridge-house/, judges/
   - Opens: T14.3
   - Verification: bash judges/T15.0.sh
   - Spec: Pure atomic `"schema": 3` (`_schema = 3`, zero v1/v2 migration shims or dual-reads) cutover across the entire workspace, example model, and fixtures (rejecting `"schema": 2` with exit 2). Register all v3 core kinds (`RoofOpening`, `Chimney`, `SectionMarker`) and props (`Material.join_priority/fc/bearing_capacity/texture/texture_scale`, `Level.name`, `WallType.layer_role`, `Opening.*`, `Roof.*`, `StairLanding.support`, `Grid.bubbles`, `Site.earth_depth`, `MepSystem.service = "electrical"` with optional `density`/`viscosity`) in `bim-schema`. Wire `SectionMarker` into `Session` `GLOBAL_KINDS`, add `RoofOpeningsOfInput`, and register `Chimney` in `levels`/`ELEMENT_KINDS`/`DRAWN_KINDS` while preserving `T3.1` strict cross-level view isolation.
   - Details: Updates `"schema": 2` → `3` across affected prior judges (`T1`–`T14`) so all 74 existing executable judges stay green on `"schema": 3`. `judges/T15.0.sh` verifies `"schema": 2` rejection (exit 2), `"schema": 3` acceptance across CLI/WASM/Studio/MCP, new kind acceptance, and `T3.1` isolation invariance.
 
-- [ ] T15.1: Priority wall–slab layer trimming, `RoofOpening`, `Chimney` geometry & symmetric IFC4
+- [x] T15.1: Priority wall–slab layer trimming, `RoofOpening`, `Chimney` geometry & symmetric IFC4
   - Files: crates/bim-model/, crates/standards/ifc/, judges/T5.3.sh, judges/T5.5.sh, judges/T15.1.sh
   - Opens: T15.0
   - Needs: .oracles/py/bin/python
@@ -687,7 +687,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Implement priority-based Wall–Slab layer trimming per `spec/schema.md` using the corrected priority ladder (structural steel/concrete `800`, cladding/facing brick `750`, insulation/cavity `700`, floor slabs `600`, masonry/blockwork core `500`, interior finishes/gypsum `200`, earth `100`) and acyclic `bim-incr` query decomposition (`SlabRawFootprint` and `WallOuterLeafFootprint` with zero dependency cycles): layers with `layer_role` ∈ `{"cladding","cavity","insulation"}` (or `join_priority > slab.join_priority`) run continuously past slabs while the `Slab` subtracts those outer-leaf footprints in 2D; `core`/`finish_int` layers stop cleanly at `z_slab_bottom` when `slab.join_priority ≥ layer.join_priority`. Subtract `RoofOpening` 2D holes from `RoofPlane` polygons prior to extrusion, compile `Chimney` (masonry shaft, stone coping, clay flue pots, lead step-flashing collar; flush wall contact excluded from hard clashes), and support symmetric IFC4 export/import (`IfcOpeningElement` voiding `IfcSlab.ROOF`, `IfcChimney`, `Level.name`, `Opening.tag`/`panel_style`, `Material` psets, `SectionMarker`, `"electrical"` `IfcDistributionSystem`).
   - Details: `judges/T15.1.sh` verifies zero wall–slab clashes & unbroken brick outer leaves, acyclic incremental recomputation, `RoofOpening` hole volume subtraction, `Chimney` flashing/coping manifold closure, and `ifcopenshell` round-trip fidelity within `1e-4`.
 
-- [ ] T15.2: Roof detailing & attic framing, glazed `Opening` styles, supported `StairLanding` & solid-skirt `Site`
+- [x] T15.2: Roof detailing & attic framing, glazed `Opening` styles, supported `StairLanding` & solid-skirt `Site`
   - Files: crates/bim-model/src/roof_stair.rs, crates/bim-model/src/fenestration.rs, crates/bim-model/src/build.rs, crates/bim-model/src/material.rs, crates/bim-model/src/clash.rs, crates/standards/ifc/, judges/T15.2.sh
   - Opens: T15.1
   - Needs: .oracles/py/bin/python
@@ -697,7 +697,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
 
 ## M16 Multi-trade engineering correctness
 
-- [ ] T16.1: Exact per-room host-wall glazing attribution & complete multi-element BOQ
+- [x] T16.1: Exact per-room host-wall glazing attribution & complete multi-element BOQ
   - Files: crates/engines/arch/, crates/bim-model/src/arch.rs, crates/standards/codes/, judges/T4.2.sh, judges/T4.3.sh, judges/T13.1.sh, judges/T16.1.sh
   - Opens: T15.1
   - Needs: .oracles/py/bin/python
@@ -705,7 +705,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Replace whole-wall opening attribution with exact host-wall interval projection (clipping each `Opening` span `[offset, offset + width]` onto each room's shared boundary edge along the host wall) across `bim-arch` (`rooms[].glazing_ratio`) and `bim-codes` (`daylight_ratio_min`, `egress_clear_area_min`, `egress_sill_max`). Populate `openings[].tag` (`D01`/`W01`… matching `bim-draw`). Expand `boq[]` (`{"material","category","unit","quantity"}`) to cover wall layers, slabs, roofs & coverings/eaves, foundations, columns/beams, chimneys, stairs/railings, openings (`count` + glazing `m2`), finishes (`m2`), and MEP segments (`m` by service & DN size).
   - Details: Updates `judges/T4.2.sh`, `T4.3.sh`, `T13.1.sh` for the expanded BOQ/tag schema and exact glazing ratios. `judges/T16.1.sh` cross-checks a multi-room wall sharing 3 rooms against `shapely`, confirming zero double-counting (e.g. small WC glazing ratio reflects only its own window) and full BOQ conservation across every element kind (including `Chimney` and conduit `Segment`s).
 
-- [ ] T16.2: Pure `bim-mep` auto-synthesizing router, velocity sizing, `"electrical"` service & MEP code checks
+- [x] T16.2: Pure `bim-mep` auto-synthesizing router, velocity sizing, `"electrical"` service & MEP code checks
   - Files: crates/engines/mep/src/route.rs, crates/engines/mep/, crates/bim-cli/src/route.rs, crates/standards/codes/, crates/bim-mcp/src/tools.rs, judges/T4.6.sh, judges/T4.7.sh, judges/T13.3.sh, judges/T13.4.sh, judges/T16.2.sh
   - Opens: T15.0
   - Needs: .oracles/py/bin/python
@@ -713,7 +713,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Support `"electrical"` (`medium: "electricity"`, optional `density`/`viscosity`) in `MepSystem` across `bim-mep` and `bim route`: hydraulic Darcy-Weisbach solving and `mep_continuity_max`/`mep_disconnected_port` skip `medium == "electricity"` systems (circuits are solved via voltage drop; conduit/tray `Segment`s remain in 3D geometry, clash detection, BOQ linear metres, and routing). Place the pure document-level MEP synthesizer & orthogonal router (zero `std::fs`) in `crates/engines/mep/src/route.rs`, called by `bim-cli`, `bim-mcp`, and later `bim-wasm`: when a system has `source` and `sink` `Port`s lacking connecting `Segment`s, automatically synthesize an orthogonal trunk-and-branch `Segment` tree via `--chase`/`--riser`/ceiling voids with velocity-based nominal sizing, committing synthesized `Segment`s and collision-free `waypoints` atomically (unless `--dry-run`). Add `mep_disconnected_port`, `mep_continuity_max`, `mep_velocity_max`, `mep_pressure_min`, and `circuit_voltage_drop_max` checks to `bim-codes` and wire them into `ibc`, `eurocode`, and `uk-regs` packs per `spec/plugins.md`.
   - Details: Updates `T4.6`/`T4.7`/`T13.3`/`T13.4` fixtures for v3 MEP rules. `judges/T16.2.sh` creates a multi-storey port-only project (including an `"electrical"` system without `density`/`viscosity`), runs `bim route`, verifies nonzero synthesized `Segment`s, zero hard clashes, positive sink pressures, zero continuity residual against `WNTR`, and confirms `bim validate` catches deliberately disconnected hydronic ports and excessive voltage drops while skipping electrical systems in hydraulic continuity checks.
 
-- [ ] T16.3: Structural self-weight, top-of-column snapping, masonry wall & foundation bearing checks
+- [x] T16.3: Structural self-weight, top-of-column snapping, masonry wall & foundation bearing checks
   - Files: crates/engines/structural/, crates/bim-mcp/src/tools.rs, judges/T4.5.sh, judges/T13.2.sh, judges/T16.3.sh
   - Opens: T15.0
   - Needs: .oracles/py/bin/python
@@ -723,7 +723,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
 
 ## M17 Pro 2D drawings and ISO 19650 sheets
 
-- [ ] T17.1: Elevation/section `Opening` HLR occlusion, material/earth hatches, `Level.name` datums & `SectionMarker`
+- [x] T17.1: Elevation/section `Opening` HLR occlusion, material/earth hatches, `Level.name` datums & `SectionMarker`
   - Files: crates/bim-model/src/drawing/mod.rs, crates/bim-model/src/drawing/symbology.rs, crates/bim-model/src/drawing/svg.rs, crates/bim-draw/src/pdf.rs, crates/bim-draw/src/dxf.rs, judges/T2.6.sh, judges/T2.8.sh, judges/T11.1.sh, judges/T17.1.sh
   - Opens: T15.1, T15.2
   - Needs: .oracles/py/bin/python
@@ -731,7 +731,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Remove the legacy `e.kind == "Opening"` skip for Elevation and Section views in `drawing/mod.rs`; include v3 `Opening` solids in HLR with opaque exterior glazing occlusion when `hidden=off` (zero interior stairs/furniture/walls X-raying through facades), emitting crisp frames, sills, mullions, door panels, and glazing reflection ticks. Exclude `Site` from elevation projection HLR except for its dedicated ISO diagonal earth-cut hatching beneath grade in sections/elevations. Add subtle facade/roof material hatching in elevations, `Level.name` labels on level datums (`Ground Floor +0.000`), upper-floor stairwell descending treads + `DN` arrow + void cross, and `SectionMarker` cut lines/arrows/callout bubbles (`A / A201`) on plans.
   - Details: Updates `T2.6`/`T2.8`/`T11.1` assertions where v3 elevation HLR occlusion intentionally hides interior lines behind exterior openings. `judges/T17.1.sh` inspects exported SVGs/DXFs/PDFs proving zero interior geometry leaks through closed exterior windows/doors, mullions & sills render cleanly, `Site` emits earth-cut hatch only (no projected solid box clutter), `Level.name` appears in datums, and `DN` + `SectionMarker` render accurately.
 
-- [ ] T17.2: Smart annotation layout solver, text halos, `D01`/`W01` opening tags, `auto_dims` & grey dual-bubble `GRID`
+- [x] T17.2: Smart annotation layout solver, text halos, `D01`/`W01` opening tags, `auto_dims` & grey dual-bubble `GRID`
   - Files: crates/bim-model/src/drawing/layout.rs, crates/bim-model/src/drawing/auto_dim.rs, crates/bim-model/src/drawing/symbology.rs, crates/bim-model/src/drawing/svg.rs, crates/bim-draw/src/pdf.rs, crates/bim-draw/src/dxf.rs, judges/T11.2.sh, judges/T17.2.sh
   - Opens: T16.1, T17.1
   - Needs: .oracles/py/bin/python
@@ -739,7 +739,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Implement a deterministic annotation layout solver (`drawing/layout.rs`) that computes exact paper-mm bounding boxes for `Space` tags, `Opening` tags (`D01`/`W01` bubbles), `Dimension` values, and `Stair` `UP`/`DN` labels; scores room label candidates (pole-of-inaccessibility / clearance grid avoiding walls, furniture, stairs, and grid lines) with elbow leader fallback for tight rooms; emits white text background halos/masks across SVG, PDF, and Canvas2D; adds `auto_dims=on|off` (default **`off`** on raw `ViewSpec`, opted into via `--auto-dims on` / `auto_dims=on` in sheet viewports and Studio's default 2D view) generating 3-tier exterior plan chains on every level + vertical storey/sill/ridge elevation/section chains offset strictly outside maximum exterior projections (chimneys, porch footings, eaves); and styles `GRID` in light drafting grey (`#8a94a0`, `0.13 mm`) with `Grid.bubbles` (`both`/`start`/`end`).
   - Details: `judges/T17.2.sh` parses rendered SVG text/obstacle bounding boxes across multi-room floor plans and elevations asserting zero label-on-wall/furniture/dimension collisions, presence of `D01`/`W01` tags matching `bim solve --trade arch`, text halo elements, dual-end grid bubbles, `auto_dims=off` default behavior, and complete exterior + vertical chains when `auto_dims=on`.
 
-- [ ] T17.3: ISO 19650 sheet composer: conditional North arrow, ISO 5455 scales, resolved title block & `tables[]`
+- [x] T17.3: ISO 19650 sheet composer: conditional North arrow, ISO 5455 scales, resolved title block & `tables[]`
   - Files: crates/bim-draw/src/sheet.rs, crates/bim-mcp/src/tools.rs, judges/T7.4.sh, judges/T11.3.sh, judges/T17.3.sh
   - Opens: T16.1, T16.3, T17.2
   - Needs: .oracles/py/bin/python
@@ -749,21 +749,21 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
 
 ## M18 Photorealistic PBR parity (`wgpu` and WebGL2/WebGPU)
 
-- [ ] T18.1: Native `wgpu` triplanar procedural PBR textures, ACES tone mapping, bounce lighting & terrain horizon fade
+- [x] T18.1: Native `wgpu` triplanar procedural PBR textures, ACES tone mapping, bounce lighting & terrain horizon fade
   - Files: crates/bim-render/src/lib.rs, crates/bim-render/src/gpu.rs, judges/T7.3.sh, judges/T10.2.sh, judges/T18.1.sh
   - Opens: T15.0
   - Verification: bash judges/T18.1.sh
   - Spec: Pack `Material.texture` (`texture_id`) and `texture_scale` into `bim-render`'s material uniform buffer (auto-inferred from `name`/`hatch_pattern` when unset). Evaluate zero-asset deterministic world-space triplanar procedural PBR albedo, normal perturbation, and roughness variation (`brick`, `slate`, `wood`, `concrete`, `plaster`, `grass`, `tile`) in `gpu.rs`, disabled (`texture_id = 0`) in `Clay` and `Technical` styles. Add ACES Filmic tone mapping, balanced indirect sky/ground bounce lighting, subtle warm fills from `luminaire` fixtures in `presentation` tier (eliminating clipped `#FFFFFF` sunlit walls and pitch-black attics), and smooth terrain horizon fade.
   - Details: `judges/T18.1.sh` renders multi-material stills verifying distinct pixel variance across brick/slate/wood/grass in `Realistic` (flat uniform shading in `Clay`/`Technical`), bounded highlight roll-off on sunlit plaster walls, legible interior shadow detail, and preserves `T7.3`/`T10.2` picking/SSAO/glass/style assertions.
 
-- [ ] T18.2: Native `wgpu` material-faithful & lazy per-layer `WallLayer(i)` section-box caps
+- [x] T18.2: Native `wgpu` material-faithful & lazy per-layer `WallLayer(i)` section-box caps
   - Files: crates/bim-render/src/gpu.rs, judges/T18.2.sh
   - Opens: T15.1, T18.1
   - Verification: bash judges/T18.2.sh
   - Spec: Remove the forced `0.65 * (1 - sat)` terracotta blend from `cap_tint_srgb` in `gpu.rs`: use `Material.cut_color` if specified, otherwise a darkened tint of each material's own linear albedo (concrete → dark warm grey, porcelain/gypsum → cool light grey, steel → dark charcoal, brick → deep terracotta, timber → warm brown, earth → dark soil). Build and upload lazy per-layer closed `WallLayer(i)` cap meshes **only** for walls actively intersected by `--section-box` (preserving `T7.5`'s 1-instance-per-element 100k budget) so 3D cutaways expose distinct brick, insulation, blockwork, and plaster cross-sections.
   - Details: `judges/T18.2.sh` renders a `--section-box` cutting concrete slab, porcelain WC, gypsum wall, steel column, brick cavity wall, and `Site` earth skirt; asserts distinct cap RGB clusters per material (zero forced terracotta on neutral solids), intact opaque stencil masking, and zero extra per-layer GPU buffers when `--section-box` is unset.
 
-- [ ] T18.3: `bim-wasm` 12-float material buffer & `web-viewport` ACES, linear→sRGB gamma, sky dome, triplanar PBR & progressive shadows
+- [x] T18.3: `bim-wasm` 12-float material buffer & `web-viewport` ACES, linear→sRGB gamma, sky dome, triplanar PBR & progressive shadows
   - Files: crates/bim-wasm/, packages/bim-wasm/, packages/web-viewport/src/viewport/shaders.ts, packages/web-viewport/src/viewport/webgl2.ts, packages/web-viewport/src/viewport/webgpu.ts, packages/web-viewport/src/viewport/math.ts, judges/T7.1.sh, judges/T8.1.sh, judges/T10.3.sh, judges/T18.3.sh
   - Opens: T15.0, T18.1
   - Needs: .oracles/node/node_modules/playwright-core
@@ -773,7 +773,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
 
 ## M19 OpenBIM Studio v3 pro workspace
 
-- [ ] T19.1: `bim-wasm` `composeSheet`/`exportModel`/`routeSystem` & Studio multi-view 2D switcher + export menu
+- [x] T19.1: `bim-wasm` `composeSheet`/`exportModel`/`routeSystem` & Studio multi-view 2D switcher + export menu
   - Files: crates/bim-wasm/, packages/bim-wasm/, packages/web-viewport/, apps/studio/, judges/T7.1.sh, judges/T19.1.sh
   - Opens: T16.2, T17.3, T18.3
   - Needs: .oracles/node/node_modules/playwright-core
@@ -781,7 +781,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Add `composeSheet(specJson, format)`, `exportModel(format)`, and `routeSystem(systemId, optsJson?)` (calling the pure `wasm32`-compatible router in `crates/engines/mep/src/route.rs`) to `bim-wasm` matching CLI outputs (`"schema": 3` and 12-float `materials()` already landed in `T15.0` and `T18.3`). Replace Studio's `Plan | Sheet` toggle with `view-2d-picker` (`Plan: <level>`, `Elevation: N/S/E/W`, `Section: <marker>`, `Sheet: <id>`) and add `export-menu` triggering client-side downloads for `SVG`, `PDF`, `DXF`, `IFC4`, and `GLB`.
   - Details: `judges/T19.1.sh` verifies zero-copy WASM views, parity of `composeSheet`/`exportModel`/`routeSystem` against CLI, switching between Plan/Elevation/Section/Sheet in Playwright, and valid downloaded `SVG`/`PDF`/`DXF`/`IFC`/`GLB` payloads.
 
-- [ ] T19.2: Studio tabbed resizable dock, `SchedulesPanel` fix, MEP authoring/routing tools & `tool-paint` parity
+- [x] T19.2: Studio tabbed resizable dock, `SchedulesPanel` fix, MEP authoring/routing tools & `tool-paint` parity
   - Files: apps/studio/, judges/T8.2.sh, judges/T8.3.sh, judges/T8.7.sh, judges/T14.2.sh, judges/T19.2.sh
   - Opens: T16.1, T16.2, T16.3, T19.1
   - Needs: .oracles/node/node_modules/playwright-core, .oracles/node/node_modules/@axe-core/playwright
@@ -791,7 +791,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
 
 ## M20 Oakridge House v3 golden gate
 
-- [ ] T20.1: Rebuild Oakridge House v3 & golden visual/engineering/interop/sheet/Studio gate
+- [x] T20.1: Rebuild Oakridge House v3 & golden visual/engineering/interop/sheet/Studio gate
   - Files: examples/oakridge-house/, judges/T20.1.sh, judges/T20.1/
   - Opens: T15.2, T16.1, T16.2, T16.3, T17.3, T18.2, T18.3, T19.2
   - Needs: .oracles/py/bin/python, .oracles/node/node_modules/playwright-core, .oracles/node/node_modules/gltf-validator

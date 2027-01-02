@@ -899,6 +899,8 @@ struct Importer<'a> {
     walls: HashMap<u64, WallFrame>,
     wall_records: Vec<WallRecord>,
     slabs: HashMap<u64, SlabFrame>,
+    roofs: HashMap<u64, EntityId>,
+    roof_planes: HashMap<u64, (EntityId, f64, f64)>,
     mep_systems: HashMap<u64, EntityId>,
     mep_ports: HashMap<u64, EntityId>,
     /// IFC elements already handled parametrically (skip generic Shape fallback).
@@ -936,9 +938,14 @@ fn is_internal_openbim_pset(name: &str) -> bool {
         "openbim_Material"
             | "openbim_Site"
             | "openbim_Grid"
+            | "openbim_Wall"
+            | "openbim_Slab"
             | "openbim_Opening"
             | "openbim_Roof"
             | "openbim_RoofPlane"
+            | "openbim_RoofOpening"
+            | "openbim_Chimney"
+            | "openbim_SectionMarker"
             | "openbim_Stair"
             | "openbim_StairFlight"
             | "openbim_StairLanding"
@@ -1002,6 +1009,8 @@ impl<'a> Importer<'a> {
             walls: HashMap::new(),
             wall_records: Vec::new(),
             slabs: HashMap::new(),
+            roofs: HashMap::new(),
+            roof_planes: HashMap::new(),
             mep_systems: HashMap::new(),
             mep_ports: HashMap::new(),
             handled: HashSet::new(),
@@ -1870,14 +1879,20 @@ impl<'a> Importer<'a> {
                 None => st.get_f64("Elevation").unwrap_or(0.0) * self.length,
             };
             self.levels.insert(st.id(), LevelInfo { id, elevation });
-            self.emit_object(&st, id, "Level", vec![("elevation".into(), Value::Num(clean(elevation)))], &[]);
+            let mut lprops = vec![("elevation".into(), Value::Num(clean(elevation)))];
+            if let Some(name) = st.get_str("Name").filter(|s| !s.is_empty()) {
+                lprops.push(("name".into(), Value::Text(name.to_string())));
+            }
+            self.emit_object(&st, id, "Level", lprops, &[]);
         }
 
-        // 4. Grids.
+        // 4. Grids and SectionMarkers.
         self.import_grids();
+        self.import_section_markers();
 
-        // 5. Parametric multi-part Roof/RoofPlane, Stair/StairFlight/StairLanding, Railing.
+        // 5. Parametric multi-part Roof/RoofPlane, Chimney, Stair/StairFlight/StairLanding, Railing.
         self.import_roofs();
+        self.import_chimneys();
         self.import_stairs();
         self.import_railings();
 
@@ -2102,6 +2117,9 @@ impl<'a> Importer<'a> {
             .unwrap_or(0.0);
         props.push(("true_north_angle".into(), Value::Num(clean(true_north))));
 
+        if let Some(Value::Num(ed)) = ps.as_ref().and_then(|m| m.get("earth_depth")) {
+            props.push(("earth_depth".into(), Value::Num(clean(*ed))));
+        }
         if let Some(Value::Text(du)) = ps.as_ref().and_then(|m| m.get("display_units")) {
             props.push(("display_units".into(), Value::Text(du.clone())));
         }
@@ -2209,6 +2227,11 @@ impl<'a> Importer<'a> {
                 let Some(ce) = self.f.entity(*cid) else { continue };
                 if let Some(rp_ps) = self.read_pset_raw(ce.id(), "openbim_RoofPlane") {
                     planes.push((ce, rp_ps));
+                } else if matches!(
+                    ce.get_str("ObjectType"),
+                    Some("RidgeCap" | "Downpipe" | "RoofFraming" | "RoofDetailing")
+                ) {
+                    self.handled.insert(ce.id());
                 }
             }
             if planes.is_empty() {
@@ -2221,14 +2244,26 @@ impl<'a> Importer<'a> {
                 rprops.push(("material".into(), Value::Ref(mid)));
             }
             if let Some(ps) = self.read_pset_raw(roof.id(), "openbim_Roof") {
-                for key in ["fascia_depth", "soffit_width", "gutter"] {
+                for key in [
+                    "fascia_depth",
+                    "soffit_width",
+                    "bargeboard_depth",
+                    "gutter",
+                    "ridge_cap",
+                    "downpipe",
+                    "framing",
+                    "rafter_spacing",
+                    "rafter_depth",
+                ] {
                     if let Some(v) = ps.get(key) {
                         rprops.push((key.into(), v.clone()));
                     }
                 }
             }
             self.handled.insert(roof.id());
+            self.roofs.insert(roof.id(), roof_id);
             self.emit_object(&roof, roof_id, "Roof", rprops, &[]);
+            let roof_elev = self.level_of(roof.id()).map(|l| l.elevation).unwrap_or(0.0);
             for (pe, rp_ps) in planes {
                 self.handled.insert(pe.id());
                 let Some(pid) = self.product_id(&pe) else { continue };
@@ -2238,8 +2273,93 @@ impl<'a> Importer<'a> {
                         pprops.push((key.into(), v.clone()));
                     }
                 }
+                let base_z = rp_ps.get("base").and_then(|v| match v { Value::Num(x) => Some(*x), _ => None }).unwrap_or(0.0);
+                let thick = rp_ps.get("thickness").and_then(|v| match v { Value::Num(x) => Some(*x), _ => None }).unwrap_or(0.2);
+                let z0 = roof_elev + base_z;
+                self.roof_planes.insert(pe.id(), (pid, z0, z0 + thick + 2.0));
                 self.emit_object(&pe, pid, "RoofPlane", pprops, &[]);
             }
+        }
+    }
+
+    fn import_section_markers(&mut self) {
+        let anns: Vec<Entity> = self.f.entities_of("IfcAnnotation").collect();
+        for ann in anns {
+            let Some(ps) = self.read_pset_raw(ann.id(), "openbim_SectionMarker") else { continue };
+            self.handled.insert(ann.id());
+            let Some(id) = self.product_id(&ann) else { continue };
+            let mut props = Vec::new();
+            for key in ["label", "direction", "sheet_ref", "view", "x1", "y1", "x2", "y2"] {
+                if let Some(v) = ps.get(key) {
+                    props.push((key.into(), v.clone()));
+                }
+            }
+            if !props.iter().any(|(k, _)| k == "label") {
+                if let Some(name) = ann.get_str("Name").filter(|s| !s.is_empty()) {
+                    props.push(("label".into(), Value::Text(name.to_string())));
+                }
+            }
+            self.emit_object(&ann, id, "SectionMarker", props, &[]);
+        }
+    }
+
+    fn import_chimneys(&mut self) {
+        let chimneys: Vec<Entity> = self.f.entities_of("IfcChimney").collect();
+        for ch in chimneys {
+            let ps = self.read_pset_raw(ch.id(), "openbim_Chimney");
+            let level = self.level_of(ch.id()).map(|l| (l.id, l.elevation));
+            let (Some(level_id), Some(level_elev)) = (level.map(|l| l.0), level.map(|l| l.1)) else {
+                continue;
+            };
+            let Some(id) = self.product_id(&ch) else { continue };
+            let mut props = vec![("level".into(), Value::Ref(level_id))];
+            if let Some(ps) = ps.as_ref() {
+                if let Some(top_id) = Self::guid_ref(ps, "top_guid") {
+                    props.push(("top".into(), Value::Ref(top_id)));
+                }
+                for key in ["height", "x", "y", "width", "depth", "coping_overhang", "flue_count", "flashing"] {
+                    if let Some(v) = ps.get(key) {
+                        props.push((key.into(), v.clone()));
+                    }
+                }
+                if let Some(cm_id) = Self::guid_ref(ps, "coping_material_guid") {
+                    props.push(("coping_material".into(), Value::Ref(cm_id)));
+                }
+            } else {
+                // External IfcChimney without openbim_Chimney pset: infer shaft bounds from body.
+                let world = self.object_xf(&ch);
+                let Ok(Some(items)) = self.body_items(&ch) else { continue };
+                let mut set = FaceSet::default();
+                let mut approx = false;
+                for (xf, item) in &items {
+                    let _ = self.item_faces(item, &world.then(xf), &mut set, &mut approx);
+                }
+                if set.vertices.is_empty() {
+                    continue;
+                }
+                let mut lo = [f64::INFINITY; 3];
+                let mut hi = [f64::NEG_INFINITY; 3];
+                for v in &set.vertices {
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(v[k]);
+                        hi[k] = hi[k].max(v[k]);
+                    }
+                }
+                let (w, d, h) = (hi[0] - lo[0], hi[1] - lo[1], hi[2] - level_elev);
+                if !(w > LEN_TOL && d > LEN_TOL && h > LEN_TOL) {
+                    continue;
+                }
+                props.push(("x".into(), Value::Num(clean(0.5 * (lo[0] + hi[0])))));
+                props.push(("y".into(), Value::Num(clean(0.5 * (lo[1] + hi[1])))));
+                props.push(("width".into(), Value::Num(clean(w))));
+                props.push(("depth".into(), Value::Num(clean(d))));
+                props.push(("height".into(), Value::Num(clean(h))));
+            }
+            if let Some(mid) = self.material_of(ch.id()) {
+                props.push(("material".into(), Value::Ref(mid)));
+            }
+            self.handled.insert(ch.id());
+            self.emit_object(&ch, id, "Chimney", props, &[]);
         }
     }
 
@@ -2302,7 +2422,7 @@ impl<'a> Importer<'a> {
                 self.handled.insert(le.id());
                 let Some(lid) = self.product_id(&le) else { continue };
                 let mut lprops = vec![("stair".into(), Value::Ref(stair_id))];
-                for key in ["boundary", "elevation", "thickness"] {
+                for key in ["boundary", "elevation", "thickness", "support"] {
                     if let Some(v) = ln_ps.get(key) {
                         lprops.push((key.into(), v.clone()));
                     }
@@ -2407,6 +2527,7 @@ impl<'a> Importer<'a> {
                     Some("VENTILATION" | "AIRCONDITIONING") => "supply_air".into(),
                     Some("EXHAUST") => "return_air".into(),
                     Some("HEATING") => "heating".into(),
+                    Some("ELECTRICAL") => "electrical".into(),
                     _ => "cold_water".into(),
                 });
             let med = ps
@@ -2416,32 +2537,36 @@ impl<'a> Importer<'a> {
                     _ => None,
                 })
                 .unwrap_or_else(|| {
-                    if matches!(svc.as_str(), "supply_air" | "return_air") {
+                    if svc == "electrical" {
+                        "electricity".into()
+                    } else if matches!(svc.as_str(), "supply_air" | "return_air") {
                         "air".into()
                     } else {
                         "water".into()
                     }
                 });
-            let density = ps
-                .as_ref()
-                .and_then(|m| match m.get("density") {
-                    Some(Value::Num(x)) => Some(*x),
-                    _ => None,
-                })
-                .unwrap_or(if med == "air" { 1.2 } else { 998.0 });
-            let viscosity = ps
-                .as_ref()
-                .and_then(|m| match m.get("viscosity") {
-                    Some(Value::Num(x)) => Some(*x),
-                    _ => None,
-                })
-                .unwrap_or(if med == "air" { 1.81e-5 } else { 1.002e-3 });
-            let props = vec![
+            let mut props = vec![
                 ("service".into(), Value::Text(svc)),
-                ("medium".into(), Value::Text(med)),
-                ("density".into(), Value::Num(density)),
-                ("viscosity".into(), Value::Num(viscosity)),
+                ("medium".into(), Value::Text(med.clone())),
             ];
+            if med != "electricity" {
+                let density = ps
+                    .as_ref()
+                    .and_then(|m| match m.get("density") {
+                        Some(Value::Num(x)) => Some(*x),
+                        _ => None,
+                    })
+                    .unwrap_or(if med == "air" { 1.2 } else { 998.0 });
+                let viscosity = ps
+                    .as_ref()
+                    .and_then(|m| match m.get("viscosity") {
+                        Some(Value::Num(x)) => Some(*x),
+                        _ => None,
+                    })
+                    .unwrap_or(if med == "air" { 1.81e-5 } else { 1.002e-3 });
+                props.push(("density".into(), Value::Num(density)));
+                props.push(("viscosity".into(), Value::Num(viscosity)));
+            }
             self.mep_systems.insert(sys.id(), id);
             self.emit_object(&sys, id, "MepSystem", props, &[]);
         }
@@ -2624,6 +2749,14 @@ impl<'a> Importer<'a> {
         let level = self.level_of(e.id()).map(|l| (l.id, l.elevation));
         // Columns and Beams have no openings: one with voids is a Shape with the voids cut.
         let voided = self.hosted.get(&e.id()).is_some_and(|v| !v.is_empty());
+        if let Some(level) = level {
+            if e.is_a("IfcWall") && self.wall_from_openbim_pset(e, id, &world, level) {
+                return;
+            }
+            if e.is_a("IfcSlab") && self.slab_from_openbim_pset(e, id, level) {
+                return;
+            }
+        }
         if let (Some(p), Some(level)) = (self.single_prism(&items, &world), level) {
             let done = if e.is_a("IfcWall") {
                 self.wall(e, id, &p, &world, level)
@@ -2974,6 +3107,111 @@ impl<'a> Importer<'a> {
         }
     }
 
+    fn wall_from_openbim_pset(&mut self, e: &Entity, id: EntityId, world: &Xf, level: (EntityId, f64)) -> bool {
+        let Some(ps) = self.read_pset_raw(e.id(), "openbim_Wall") else { return false };
+        let num_of = |k: &str| match ps.get(k) {
+            Some(Value::Num(x)) if x.is_finite() => Some(*x),
+            _ => None,
+        };
+        let (Some(x1), Some(y1), Some(x2), Some(y2), Some(h)) =
+            (num_of("x1"), num_of("y1"), num_of("x2"), num_of("y2"), num_of("height"))
+        else {
+            return false;
+        };
+        let base_offset = num_of("base_offset").unwrap_or(0.0);
+        let len = ((x2 - x1).powi(2) + (y2 - y1).powi(2)).sqrt();
+        if !(len > LEN_TOL && h > LEN_TOL) {
+            return false;
+        }
+        let u = [(x2 - x1) / len, (y2 - y1) / len];
+        let p1 = [x1, y1];
+        let p2 = [x2, y2];
+        let z0 = level.1 + base_offset;
+        let t = self.material_thickness(e).unwrap_or(0.0);
+        if !(t > LEN_TOL) {
+            return false;
+        }
+        let frame = WallFrame { id, p1, u, z0, len, height: h, thickness: t };
+        for o in self.hosted.get(&e.id()).cloned().unwrap_or_default() {
+            let Some(oe) = self.f.entity(o) else { continue };
+            if self.wall_void(&frame, &oe).is_err() {
+                return false;
+            }
+        }
+        let (layers, set_name) = self.wall_layers(e, world, perp(u), t);
+        let roles = match ps.get("layer_role") {
+            Some(Value::List(items)) if items.len() == layers.len() => Some(items.as_slice()),
+            _ => None,
+        };
+        let wt = self.wall_type(&layers, set_name, roles);
+        let props = vec![
+            ("level".into(), Value::Ref(level.0)),
+            ("x1".into(), Value::Num(clean(p1[0]))),
+            ("y1".into(), Value::Num(clean(p1[1]))),
+            ("x2".into(), Value::Num(clean(p2[0]))),
+            ("y2".into(), Value::Num(clean(p2[1]))),
+            ("height".into(), Value::Num(h)),
+            ("type".into(), Value::Ref(wt)),
+            ("base_offset".into(), Value::Num(clean(base_offset))),
+        ];
+        self.walls.insert(e.id(), frame);
+        let out_idx = self.out.len();
+        self.emit_object(e, id, "Wall", props, &[]);
+        self.wall_records.push(WallRecord {
+            ifc_id: e.id(),
+            out_idx,
+            level: level.0,
+            has_axis: true,
+            end_edges: None,
+        });
+        true
+    }
+
+    fn slab_from_openbim_pset(&mut self, e: &Entity, id: EntityId, level: (EntityId, f64)) -> bool {
+        let Some(ps) = self.read_pset_raw(e.id(), "openbim_Slab") else { return false };
+        let Some(Value::List(boundary)) = ps.get("boundary") else { return false };
+        let Some(Value::Num(th)) = ps.get("thickness") else { return false };
+        if boundary.len() < 6 || boundary.len() % 2 != 0 || !(th.is_finite() && *th > LEN_TOL) {
+            return false;
+        }
+        let z1 = level.1;
+        let z0 = z1 - *th;
+        let mut props = vec![
+            ("level".into(), Value::Ref(level.0)),
+            ("boundary".into(), Value::List(boundary.clone())),
+            ("thickness".into(), Value::Num(*th)),
+        ];
+        if let Some(mid) = self.material_of(e.id()) {
+            props.push(("material".into(), Value::Ref(mid)));
+        }
+        self.slabs.insert(e.id(), SlabFrame { id, z0, z1 });
+        self.emit_object(e, id, "Slab", props, &[]);
+        let ulid = id.to_ulid_string();
+        let mut idx = 0usize;
+        while let Some(Value::List(ob)) = ps.get(&format!("opening_{idx}")) {
+            if ob.len() >= 6 && ob.len() % 2 == 0 {
+                let (seed, hid) = match ps.get(&format!("opening_{idx}_guid")) {
+                    Some(Value::Text(gs)) => match guid::expand(gs) {
+                        Some(u) => (EntityId(u).to_ulid_string(), EntityId(u)),
+                        None => {
+                            let s = format!("{ulid}/void-{}", idx + 1);
+                            let h = EntityId::derive(&s);
+                            (s, h)
+                        }
+                    },
+                    _ => {
+                        let s = format!("{ulid}/void-{}", idx + 1);
+                        let h = EntityId::derive(&s);
+                        (s, h)
+                    }
+                };
+                self.emit(seed, hid, "SlabOpening", vec![("host".into(), Value::Ref(id)), ("boundary".into(), Value::List(ob.clone()))]);
+            }
+            idx += 1;
+        }
+        true
+    }
+
     fn wall(&mut self, e: &Entity, id: EntityId, p: &Prism, world: &Xf, level: (EntityId, f64)) -> bool {
         let Some((plan, holes, z0, z1)) = p.vertical() else { return false };
         if !holes.is_empty() {
@@ -3006,7 +3244,7 @@ impl<'a> Importer<'a> {
             }
         }
         let (layers, set_name) = self.wall_layers(e, world, v, t);
-        let wt = self.wall_type(&layers, set_name);
+        let wt = self.wall_type(&layers, set_name, None);
         let props = vec![
             ("level".into(), Value::Ref(level.0)),
             ("x1".into(), Value::Num(clean(p1[0]))),
@@ -3077,8 +3315,15 @@ impl<'a> Importer<'a> {
     }
 
     /// The WallType with these layers (one per distinct layer list), emitted on first use.
-    fn wall_type(&mut self, layers: &[(f64, String, Option<u64>)], name: String) -> EntityId {
-        let key: Vec<String> = layers.iter().map(|(t, m, _)| format!("{}:{}", format_real(*t).unwrap_or_default(), m)).collect();
+    fn wall_type(&mut self, layers: &[(f64, String, Option<u64>)], name: String, layer_roles: Option<&[Value]>) -> EntityId {
+        let mut key: Vec<String> = layers.iter().map(|(t, m, _)| format!("{}:{}", format_real(*t).unwrap_or_default(), m)).collect();
+        if let Some(rs) = layer_roles {
+            for r in rs {
+                if let Value::Text(s) = r {
+                    key.push(format!("role={s}"));
+                }
+            }
+        }
         let seed = format!("ifc-walltype/{}", key.join("|"));
         let id = EntityId::derive(&seed);
         if !self.emitted.contains(&id) {
@@ -3096,6 +3341,9 @@ impl<'a> Importer<'a> {
                 ("layer_thickness".into(), Value::List(layers.iter().map(|l| Value::Num(l.0)).collect())),
                 ("layer_material".into(), Value::List(mats)),
             ];
+            if let Some(rs) = layer_roles {
+                props.push(("layer_role".into(), Value::List(rs.to_vec())));
+            }
             if !name.is_empty() {
                 props.insert(0, ("name".into(), Value::Text(name)));
             }
@@ -3291,6 +3539,45 @@ impl<'a> Importer<'a> {
             self.warn(msg);
             return;
         };
+        // Check RoofOpening first (voiding IfcSlab.ROOF or IfcRoof, or carrying openbim_RoofOpening pset).
+        if let Some(ro_ps) = self.read_pset_raw(o.id(), "openbim_RoofOpening") {
+            let Some(id) = self.product_id(o) else { return };
+            let target_host = Self::guid_ref(&ro_ps, "host_guid")
+                .or_else(|| self.roof_planes.get(&host).map(|r| r.0))
+                .or_else(|| self.roofs.get(&host).copied());
+            let Some(target_host) = target_host else { return };
+            let mut props = vec![("host".into(), Value::Ref(target_host))];
+            if let Some(b) = ro_ps.get("boundary") {
+                props.push(("boundary".into(), b.clone()));
+            } else if let Ok(p) = self.opening_prism(o) {
+                if let Some((plan, _, _, _)) = p.vertical() {
+                    props.push(("boundary".into(), Value::List(flat(&plan))));
+                }
+            }
+            self.handled.insert(o.id());
+            self.emit_object(o, id, "RoofOpening", props, &[]);
+            return;
+        }
+        if self.roof_planes.contains_key(&host) || self.roofs.contains_key(&host) {
+            let Some(id) = self.product_id(o) else { return };
+            let target_host = self
+                .roof_planes
+                .get(&host)
+                .map(|r| r.0)
+                .or_else(|| self.roofs.get(&host).copied())
+                .unwrap();
+            match self.opening_prism(o).ok().and_then(|p| p.vertical()) {
+                Some((plan, _, _, _)) => {
+                    let props = vec![("host".into(), Value::Ref(target_host)), ("boundary".into(), Value::List(flat(&plan)))];
+                    self.emit_object(o, id, "RoofOpening", props, &[]);
+                }
+                None => {
+                    let msg = format!("{}: roof opening body is not a vertical extrusion; skipped", Importer::describe(o));
+                    self.warn(msg);
+                }
+            }
+            return;
+        }
         if self.cut.contains(&host) {
             let msg = format!("{}: cut into its host's Shape (host #{host}); not imported on its own", Importer::describe(o));
             self.warn(msg);
@@ -3345,6 +3632,7 @@ impl<'a> Importer<'a> {
                 ("width".into(), Value::Num(width)),
                 ("height".into(), Value::Num(height)),
             ];
+            let mut has_tag = false;
             if let Some(fl) = filling.as_ref() {
                 let op_ps = self.read_pset_raw(fl.id(), "openbim_Opening");
                 let swing = op_ps
@@ -3370,16 +3658,35 @@ impl<'a> Importer<'a> {
                     props.push(("swing".into(), Value::Text(sw)));
                 }
                 if let Some(m) = op_ps.as_ref() {
-                    for key in ["open_angle", "mullions_x", "mullions_y", "frame_width", "frame_depth", "sill_projection"] {
+                    for key in ["tag", "panel_style"] {
+                        if let Some(v) = m.get(key) {
+                            if key == "tag" {
+                                has_tag = true;
+                            }
+                            props.push((key.into(), v.clone()));
+                        }
+                    }
+                    for key in ["open_angle", "glazing_ratio", "mullions_x", "mullions_y", "frame_width", "frame_depth", "sill_projection", "lintel_height", "casement_sash", "lintel"] {
                         if let Some(v) = m.get(key) {
                             props.push((key.into(), v.clone()));
                         }
                     }
-                    for key in ["frame_material", "leaf_material", "glass_material"] {
+                    for key in ["frame_material", "leaf_material", "glass_material", "sill_material", "lintel_material"] {
                         if let Some(mid) = Self::guid_ref(m, key) {
                             props.push((key.into(), Value::Ref(mid)));
                         }
                     }
+                }
+                if !has_tag {
+                    if let Some(t) = fl.get_str("Tag").filter(|s| !s.is_empty()) {
+                        props.push(("tag".into(), Value::Text(t.to_string())));
+                        has_tag = true;
+                    }
+                }
+            }
+            if !has_tag {
+                if let Some(t) = o.get_str("Tag").filter(|s| !s.is_empty()) {
+                    props.push(("tag".into(), Value::Text(t.to_string())));
                 }
             }
             self.emit_object(o, id, "Opening", props, &extra);

@@ -519,7 +519,7 @@ impl<'a> Exporter<'a> {
             }
             if let Some(site_el) = model.element(se.id) {
                 let world_frame = Frame { o: [0.0; 3], u: [1.0, 0.0] };
-                if let Some(body) = styled_brep_of(&site_el.mesh, &world_frame, &model.materials, false) {
+                if let Some(body) = styled_brep_of(&site_el.mesh, &world_frame, &model.materials, site_el.mesh.is_closed()) {
                     let rep = self.shape(body);
                     site_attrs.push(("Representation", Param::Ref(rep)));
                 }
@@ -531,6 +531,9 @@ impl<'a> Exporter<'a> {
             let mut sprops = Vec::new();
             let ge = num(doc, se, "ground_elevation").unwrap_or(0.0);
             sprops.push(self.add("IfcPropertySingleValue", &[("Name", Param::string("ground_elevation")), ("NominalValue", Param::typed("IfcReal", Param::Real(ge)))]));
+            if let Some(ed) = num(doc, se, "earth_depth") {
+                sprops.push(self.add("IfcPropertySingleValue", &[("Name", Param::string("earth_depth")), ("NominalValue", Param::typed("IfcReal", Param::Real(ed)))]));
+            }
             if let Some(du) = text(doc, se, "display_units") {
                 sprops.push(self.add("IfcPropertySingleValue", &[("Name", Param::string("display_units")), ("NominalValue", scalar_text_param(du))]));
             }
@@ -563,10 +566,12 @@ impl<'a> Exporter<'a> {
             let elev = num(doc, e, "elevation");
             let z = elev.unwrap_or(0.0);
             let pl = self.placement(Some(bld_pl), [0.0, 0.0, z], [1.0, 0.0]);
+            let fallback_name = entity_name(e);
+            let storey_name = text(doc, e, "name").filter(|s| !s.is_empty()).unwrap_or(&fallback_name);
             let st = self.add_rooted(
                 "IfcBuildingStorey",
                 entity_guid(e.id),
-                &entity_name(e),
+                storey_name,
                 vec![
                     ("ObjectPlacement", Param::Ref(pl)),
                     ("CompositionType", Param::enumeration("ELEMENT")),
@@ -661,7 +666,43 @@ impl<'a> Exporter<'a> {
                         self.pset(e.id, ifc, pset, props);
                     }
                     match el.kind.as_str() {
-                        "Slab" => self.coverings(e, ifc, pl, level, &[("finish_top", "FLOORING"), ("finish_bottom", "CEILING")], None, Some(&el.mesh), &mut type_occurrences),
+                        "Slab" => {
+                            let is_brep = self.storeys.get(&level).is_some_and(|s| {
+                                slab_prism(doc, e, &el.mesh, &Frame { o: [0.0, 0.0, s.elevation], u: [1.0, 0.0] }).is_none()
+                            });
+                            if is_brep {
+                                let mut s_props = Vec::new();
+                                if let Some(b) = e.props.get("boundary") {
+                                    if let Some(pid) = self.property_of("boundary", b) {
+                                        s_props.push(pid);
+                                    }
+                                }
+                                if let Some(th) = num(doc, e, "thickness") {
+                                    s_props.push(self.add("IfcPropertySingleValue", &[("Name", Param::string("thickness")), ("NominalValue", Param::typed("IfcReal", Param::Real(th)))]));
+                                }
+                                let mut sos: Vec<&Entity> = doc
+                                    .entities()
+                                    .filter(|o| o.kind == "SlabOpening" && target(doc, o, "host", "Slab").map(|s| s.id) == Some(e.id))
+                                    .collect();
+                                sos.sort_by_key(|o| o.id);
+                                for (idx, so) in sos.iter().enumerate() {
+                                    if let Some(b) = so.props.get("boundary") {
+                                        if let Some(pid) = self.property_of(&format!("opening_{idx}"), b) {
+                                            s_props.push(pid);
+                                            s_props.push(self.add(
+                                                "IfcPropertySingleValue",
+                                                &[
+                                                    ("Name", Param::string(format!("opening_{idx}_guid"))),
+                                                    ("NominalValue", Param::typed("IfcIdentifier", Param::string(entity_guid(so.id)))),
+                                                ],
+                                            ));
+                                        }
+                                    }
+                                }
+                                self.pset_ids(e.id, ifc, "openbim_Slab", s_props);
+                            }
+                            self.coverings(e, ifc, pl, level, &[("finish_top", "FLOORING"), ("finish_bottom", "CEILING")], None, Some(&el.mesh), &mut type_occurrences);
+                        }
                         "Furniture" => {
                             if let Some(p) = target(doc, e, "product", "Product") {
                                 type_occurrences.entry(p.id).or_default().push(ifc);
@@ -770,13 +811,54 @@ impl<'a> Exporter<'a> {
                         self.pset_ids(e.id, ifc, "openbim_Railing", rprops);
                     }
                 }
+                "Chimney" => {
+                    let level = target(doc, e, "level", "Level").map(|l| l.id).or(default_level);
+                    let Some(level) = level else { continue };
+                    if let Some((ifc, _)) = self.simple_element_typed(e, "IfcChimney", "NOTDEFINED", level, &el.mesh, Some(&model.materials)) {
+                        if let Some(m) = target(doc, e, "material", "Material") {
+                            by_material.entry(m.id).or_default().push(ifc);
+                        }
+                        let mut cprops = Vec::new();
+                        if let Some(top_lvl) = target(doc, e, "top", "Level") {
+                            cprops.push(self.add("IfcPropertySingleValue", &[("Name", Param::string("top_guid")), ("NominalValue", Param::typed("IfcIdentifier", Param::string(entity_guid(top_lvl.id))))]));
+                        }
+                        for key in ["height", "x", "y", "width", "depth", "coping_overhang", "flue_count"] {
+                            if let Some(v) = num(doc, e, key) {
+                                cprops.push(self.add("IfcPropertySingleValue", &[("Name", Param::string(key)), ("NominalValue", Param::typed("IfcReal", Param::Real(v)))]));
+                            }
+                        }
+                        if let Some(Value::Bool(fl)) = e.props.get("flashing") {
+                            cprops.push(self.add("IfcPropertySingleValue", &[("Name", Param::string("flashing")), ("NominalValue", Param::typed("IfcBoolean", Param::boolean(*fl)))]));
+                        }
+                        if let Some(cm) = target(doc, e, "coping_material", "Material") {
+                            cprops.push(self.add("IfcPropertySingleValue", &[("Name", Param::string("coping_material_guid")), ("NominalValue", Param::typed("IfcIdentifier", Param::string(entity_guid(cm.id))))]));
+                        }
+                        self.pset_ids(e.id, ifc, "openbim_Chimney", cprops);
+                    }
+                }
                 "Shape" => self.shape_element(e),
                 "ComponentInstance" => self.component_instance(e, &comp_defs, &mut comp_occurrences),
                 _ => {}
             }
         }
 
-        // v2 Roof + RoofPlane (aggregated as IfcSlab with PredefinedType = .ROOF.).
+        // v3 Roof + RoofPlane (aggregated as IfcSlab with PredefinedType = .ROOF.) + RoofOpening.
+        struct RoofExport {
+            ifc: u64,
+            placement: u64,
+            elev: f64,
+            planes: Vec<EntityId>,
+        }
+        struct RoofPlaneExport {
+            ifc: u64,
+            placement: u64,
+            elev: f64,
+            z_lo: f64,
+            z_hi: f64,
+            bbox: [f64; 4],
+        }
+        let mut roof_exports: BTreeMap<EntityId, RoofExport> = BTreeMap::new();
+        let mut rp_exports: BTreeMap<EntityId, RoofPlaneExport> = BTreeMap::new();
         for (roof_id, planes) in &roof_planes {
             let Some(roof_ent) = doc.get(*roof_id) else { continue };
             let Some(level) = target(doc, roof_ent, "level", "Level").map(|l| l.id).or(default_level) else { continue };
@@ -799,20 +881,39 @@ impl<'a> Exporter<'a> {
                 by_material.entry(m.id).or_default().push(roof_ifc);
             }
             let mut rprops = Vec::new();
-            for key in ["fascia_depth", "soffit_width"] {
+            for key in ["fascia_depth", "soffit_width", "bargeboard_depth", "rafter_spacing", "rafter_depth"] {
                 if let Some(v) = num(doc, roof_ent, key) {
                     rprops.push(self.add("IfcPropertySingleValue", &[("Name", Param::string(key)), ("NominalValue", Param::typed("IfcReal", Param::Real(v)))]));
                 }
             }
-            if let Some(Value::Bool(g)) = roof_ent.props.get("gutter") {
-                rprops.push(self.add("IfcPropertySingleValue", &[("Name", Param::string("gutter")), ("NominalValue", Param::typed("IfcBoolean", Param::boolean(*g)))]));
+            for key in ["gutter", "ridge_cap", "downpipe"] {
+                if let Some(Value::Bool(b)) = roof_ent.props.get(key) {
+                    rprops.push(self.add("IfcPropertySingleValue", &[("Name", Param::string(key)), ("NominalValue", Param::typed("IfcBoolean", Param::boolean(*b)))]));
+                }
+            }
+            if let Some(fr) = text(doc, roof_ent, "framing") {
+                rprops.push(self.add("IfcPropertySingleValue", &[("Name", Param::string("framing")), ("NominalValue", scalar_text_param(fr))]));
+            }
+            for key in ["fascia_material", "soffit_material", "gutter_material", "framing_material"] {
+                if let Some(m) = target(doc, roof_ent, key, "Material") {
+                    rprops.push(self.add(
+                        "IfcPropertySingleValue",
+                        &[("Name", Param::string(key)), ("NominalValue", Param::typed("IfcIdentifier", Param::string(entity_guid(m.id))))],
+                    ));
+                }
             }
             self.pset_ids(roof_ent.id, roof_ifc, "openbim_Roof", rprops);
             let frame = Frame { o: [0.0, 0.0, elev], u: [1.0, 0.0] };
             let mut children = Vec::new();
+            let mut child_ids = Vec::new();
             for rp in planes {
                 let Some(rp_el) = model.element(rp.id) else { continue };
-                let Some(body) = body_of(&rp_el.mesh, &frame) else { continue };
+                let body_opt = if rp_el.mesh.parts.len() > 1 {
+                    styled_brep_of(&rp_el.mesh, &frame, &model.materials, rp_el.mesh.is_closed())
+                } else {
+                    body_of(&rp_el.mesh, &frame)
+                };
+                let Some(body) = body_opt else { continue };
                 let pl = self.placement(Some(roof_pl), [0.0; 3], [1.0, 0.0]);
                 let shape = self.shape(body);
                 let rp_ifc = self.add_rooted(
@@ -838,13 +939,117 @@ impl<'a> Exporter<'a> {
                     }
                 }
                 self.pset_ids(rp.id, rp_ifc, "openbim_RoofPlane", rp_props);
+                if let Some((lo, hi)) = rp_el.mesh.bounds() {
+                    rp_exports.insert(rp.id, RoofPlaneExport {
+                        ifc: rp_ifc,
+                        placement: pl,
+                        elev,
+                        z_lo: lo.z,
+                        z_hi: hi.z,
+                        bbox: [lo.x, lo.y, hi.x, hi.y],
+                    });
+                }
                 children.push(rp_ifc);
+                child_ids.push(rp.id);
+            }
+            // Export parent Roof shared detailing (ridge caps, downpipes, attic framing) as IfcMember children.
+            if let Some(roof_el) = model.element(roof_ent.id) {
+                for (pi, part) in roof_el.mesh.parts.iter().enumerate() {
+                    let Some(pm) = roof_el.mesh.part_mesh(pi) else { continue };
+                    let Some(body) = styled_brep_of(&pm, &frame, &model.materials, pm.is_closed()) else { continue };
+                    let (obj_type, predef, tag_suffix) = match part.role {
+                        bim_model::PartRole::RoofCover => ("RidgeCap", "NOTDEFINED", "ridge_cap"),
+                        bim_model::PartRole::Gutter => ("Downpipe", "NOTDEFINED", "downpipe"),
+                        _ => ("RoofFraming", "RAFTER", "framing"),
+                    };
+                    let pl = self.placement(Some(roof_pl), [0.0; 3], [1.0, 0.0]);
+                    let shape = self.shape(body);
+                    let mem_name = format!("{}_{}", entity_name(roof_ent), tag_suffix);
+                    let mem_ifc = self.add_rooted(
+                        "IfcMember",
+                        derived_guid(&format!("IfcMember/roof/{tag_suffix}/{pi}"), roof_ent.id.0),
+                        &mem_name,
+                        vec![
+                            ("ObjectType", Param::string(obj_type)),
+                            ("ObjectPlacement", Param::Ref(pl)),
+                            ("Representation", Param::Ref(shape)),
+                            ("PredefinedType", Param::enumeration(predef)),
+                        ],
+                    );
+                    children.push(mem_ifc);
+                }
             }
             if !children.is_empty() {
                 self.aggregate(derived_guid("IfcRelAggregates/roof", roof_ent.id.0), roof_ifc, children);
             }
+            roof_exports.insert(roof_ent.id, RoofExport { ifc: roof_ifc, placement: roof_pl, elev, planes: child_ids });
             let first_mesh = planes.first().and_then(|rp| model.element(rp.id)).map(|el| &el.mesh);
             self.coverings(roof_ent, roof_ifc, roof_pl, level, &[("covering", "ROOFING")], None, first_mesh, &mut type_occurrences);
+        }
+
+        // RoofOpening -> IfcOpeningElement voiding IfcSlab.ROOF (or IfcRoof if no overlapping plane).
+        for ro in doc.entities().filter(|e| e.kind == "RoofOpening") {
+            let Some(Value::Ref(host_id)) = ro.props.get("host") else { continue };
+            let Some(Value::List(bvals)) = ro.props.get("boundary") else { continue };
+            let flat: Vec<f64> = bvals.iter().filter_map(|v| match v { Value::Num(x) if x.is_finite() => Some(*x), _ => None }).collect();
+            if flat.len() < 6 || flat.len() % 2 != 0 {
+                continue;
+            }
+            let mut poly: Vec<[f64; 2]> = flat.chunks(2).map(|c| [c[0], c[1]]).collect();
+            if ring_area(&poly) < 0.0 {
+                poly.reverse();
+            }
+            if ring_area(&poly) <= PRISM_TOL {
+                continue;
+            }
+            let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for &[x, y] in &poly {
+                x0 = x0.min(x); y0 = y0.min(y); x1 = x1.max(x); y1 = y1.max(y);
+            }
+            let (target_ifc, parent_pl, elev, z_lo, z_hi) = if let Some(rp) = rp_exports.get(host_id) {
+                (rp.ifc, rp.placement, rp.elev, rp.z_lo, rp.z_hi)
+            } else if let Some(rx) = roof_exports.get(host_id) {
+                let hit_rp = rx.planes.iter().filter_map(|pid| rp_exports.get(pid)).find(|rp| {
+                    x0 <= rp.bbox[2] + 1e-4 && x1 >= rp.bbox[0] - 1e-4 && y0 <= rp.bbox[3] + 1e-4 && y1 >= rp.bbox[1] - 1e-4
+                });
+                if let Some(rp) = hit_rp {
+                    (rp.ifc, rp.placement, rp.elev, rp.z_lo, rp.z_hi)
+                } else {
+                    (rx.ifc, rx.placement, rx.elev, rx.elev, rx.elev + 4.0)
+                }
+            } else {
+                continue;
+            };
+            let m = 1.0;
+            let z0_loc = (z_lo - elev) - m;
+            let depth = (z_hi - z_lo) + 2.0 * m;
+            let op_pl = self.placement(Some(parent_pl), [0.0; 3], [1.0, 0.0]);
+            let shape = self.shape(Body::Prism { poly, z0: z0_loc, depth });
+            let op_ifc = self.add_rooted(
+                "IfcOpeningElement",
+                entity_guid(ro.id),
+                &entity_name(ro),
+                vec![
+                    ("ObjectType", Param::string("RoofOpening")),
+                    ("ObjectPlacement", Param::Ref(op_pl)),
+                    ("Representation", Param::Ref(shape)),
+                    ("PredefinedType", Param::enumeration("OPENING")),
+                ],
+            );
+            self.add_rooted(
+                "IfcRelVoidsElement",
+                derived_guid("IfcRelVoidsElement", ro.id.0),
+                "",
+                vec![("RelatingBuildingElement", Param::Ref(target_ifc)), ("RelatedOpeningElement", Param::Ref(op_ifc))],
+            );
+            let mut ro_props = Vec::new();
+            ro_props.push(self.add("IfcPropertySingleValue", &[("Name", Param::string("host_guid")), ("NominalValue", Param::typed("IfcIdentifier", Param::string(entity_guid(*host_id))))]));
+            if let Some(b) = ro.props.get("boundary") {
+                if let Some(pid) = self.property_of("boundary", b) {
+                    ro_props.push(pid);
+                }
+            }
+            self.pset_ids(ro.id, op_ifc, "openbim_RoofOpening", ro_props);
         }
 
         // v2 Stair + StairFlight + StairLanding (IfcSlab with PredefinedType = .LANDING.).
@@ -924,7 +1129,12 @@ impl<'a> Exporter<'a> {
             if let Some(landings) = stair_landings.get(&stair_id) {
                 for ln in landings {
                     let Some(ln_el) = model.element(ln.id) else { continue };
-                    let Some(body) = body_of(&ln_el.mesh, &frame) else { continue };
+                    let body_opt = if ln_el.mesh.parts.len() > 1 {
+                        styled_brep_of(&ln_el.mesh, &frame, &model.materials, ln_el.mesh.is_closed())
+                    } else {
+                        body_of(&ln_el.mesh, &frame)
+                    };
+                    let Some(body) = body_opt else { continue };
                     let pl = self.placement(Some(stair_pl), [0.0; 3], [1.0, 0.0]);
                     let shape = self.shape(body);
                     let ln_ifc = self.add_rooted(
@@ -948,6 +1158,9 @@ impl<'a> Exporter<'a> {
                         if let Some(v) = num(doc, ln, key) {
                             ln_props.push(self.add("IfcPropertySingleValue", &[("Name", Param::string(key)), ("NominalValue", Param::typed("IfcReal", Param::Real(v)))]));
                         }
+                    }
+                    if let Some(sup) = text(doc, ln, "support") {
+                        ln_props.push(self.add("IfcPropertySingleValue", &[("Name", Param::string("support")), ("NominalValue", scalar_text_param(sup))]));
                     }
                     self.pset_ids(ln.id, ln_ifc, "openbim_StairLanding", ln_props);
                     children.push(ln_ifc);
@@ -999,6 +1212,58 @@ impl<'a> Exporter<'a> {
 
         // Spaces (3D IfcExtrudedAreaSolid + Qto_SpaceBaseQuantities subtracting SlabOpenings).
         self.export_spaces();
+
+        // SectionMarkers -> IfcAnnotation with cut-line curve and openbim_SectionMarker pset.
+        let mut annotations = Vec::new();
+        for sm in doc.entities().filter(|e| e.kind == "SectionMarker") {
+            let label = text(doc, sm, "label").map(str::to_string).unwrap_or_else(|| entity_name(sm));
+            let pl = self.placement(Some(bld_pl), [0.0; 3], [1.0, 0.0]);
+            let mut attrs = vec![
+                ("ObjectType", Param::string("SectionMarker")),
+                ("ObjectPlacement", Param::Ref(pl)),
+            ];
+            if let (Some(x1), Some(y1), Some(x2), Some(y2)) =
+                (num(doc, sm, "x1"), num(doc, sm, "y1"), num(doc, sm, "x2"), num(doc, sm, "y2"))
+            {
+                let p0 = self.point2([x1, y1]);
+                let p1 = self.point2([x2, y2]);
+                let line = self.add("IfcPolyline", &[("Points", Param::refs([p0, p1]))]);
+                let ctx = self.axis_ctx;
+                let rep = self.add(
+                    "IfcShapeRepresentation",
+                    &[
+                        ("ContextOfItems", Param::Ref(ctx)),
+                        ("RepresentationIdentifier", Param::string("Axis")),
+                        ("RepresentationType", Param::string("Curve2D")),
+                        ("Items", Param::refs([line])),
+                    ],
+                );
+                let shape = self.add("IfcProductDefinitionShape", &[("Representations", Param::refs([rep]))]);
+                attrs.push(("Representation", Param::Ref(shape)));
+            }
+            let ann = self.add_rooted("IfcAnnotation", entity_guid(sm.id), &label, attrs);
+            let mut sm_props = Vec::new();
+            for key in ["label", "direction", "sheet_ref", "view"] {
+                if let Some(s) = text(doc, sm, key) {
+                    sm_props.push(self.add("IfcPropertySingleValue", &[("Name", Param::string(key)), ("NominalValue", scalar_text_param(s))]));
+                }
+            }
+            for key in ["x1", "y1", "x2", "y2"] {
+                if let Some(v) = num(doc, sm, key) {
+                    sm_props.push(self.add("IfcPropertySingleValue", &[("Name", Param::string(key)), ("NominalValue", Param::typed("IfcReal", Param::Real(v)))]));
+                }
+            }
+            self.pset_ids(sm.id, ann, "openbim_SectionMarker", sm_props);
+            annotations.push(ann);
+        }
+        if !annotations.is_empty() {
+            self.add_rooted(
+                "IfcRelContainedInSpatialStructure",
+                derived_guid("IfcRelContainedInSpatialStructure/annotations", key),
+                "",
+                vec![("RelatedElements", Param::refs(annotations)), ("RelatingStructure", Param::Ref(building))],
+            );
+        }
 
         // Extension entities (with or without geometry templates).
         for e in doc.entities() {
@@ -1129,7 +1394,7 @@ impl<'a> Exporter<'a> {
                 "IfcPropertySingleValue",
                 &[("Name", Param::string("name")), ("NominalValue", scalar_text_param(&name))],
             ));
-            for key in ["density", "conductivity", "E", "G", "fy", "roughness", "metallic", "transmission"] {
+            for key in ["density", "conductivity", "E", "G", "fy", "fc", "bearing_capacity", "join_priority", "roughness", "metallic", "transmission", "texture_scale"] {
                 if let Some(v) = num(doc, m, key) {
                     prop_ids.push(self.add(
                         "IfcPropertySingleValue",
@@ -1137,7 +1402,7 @@ impl<'a> Exporter<'a> {
                     ));
                 }
             }
-            for key in ["hatch_pattern", "cut_color"] {
+            for key in ["texture", "hatch_pattern", "cut_color"] {
                 if let Some(s) = text(doc, m, key) {
                     prop_ids.push(self.add(
                         "IfcPropertySingleValue",
@@ -1174,6 +1439,7 @@ impl<'a> Exporter<'a> {
                 "drainage" => "DRAINAGE",
                 "supply_air" | "return_air" => "VENTILATION",
                 "heating" => "HEATING",
+                "electrical" => "ELECTRICAL",
                 _ => "NOTDEFINED",
             }
         };
@@ -1242,7 +1508,7 @@ impl<'a> Exporter<'a> {
             let sys_ent = target(doc, p, "system", "MepSystem");
             let svc = sys_ent.and_then(|s| text(doc, s, "service")).unwrap_or("");
             let med = sys_ent.and_then(|s| text(doc, s, "medium")).unwrap_or("");
-            let is_elec = circuit_ports.contains(&p.id);
+            let is_elec = circuit_ports.contains(&p.id) || svc == "electrical" || med == "electricity";
             let port_predef = if is_elec {
                 "CABLE"
             } else if med == "air" || matches!(svc, "supply_air" | "return_air") {
@@ -2027,6 +2293,7 @@ impl<'a> Exporter<'a> {
                 points.iter().map(|p| p[2]).fold(f64::NEG_INFINITY, f64::max),
             ),
         };
+        let is_brep = matches!(body, Body::Brep { .. } | Body::Faces { .. });
         let pl = self.placement(Some(st_pl), [x1, y1, zb - elev], u);
         let shape = self.wall_shape(body, len);
         let ifc = self.add_rooted(
@@ -2042,6 +2309,25 @@ impl<'a> Exporter<'a> {
         );
         self.storeys.get_mut(&level)?.contained.push(ifc);
         self.pset(e.id, ifc, "Pset_WallCommon", vec![("Reference", Param::typed("IfcIdentifier", Param::string(entity_name(wt))))]);
+        if is_brep || wt.props.contains_key("layer_role") {
+            let mut w_props = Vec::new();
+            for (key, val) in [
+                ("x1", x1),
+                ("y1", y1),
+                ("x2", x2),
+                ("y2", y2),
+                ("height", num(doc, e, "height").unwrap_or(height)),
+                ("base_offset", num(doc, e, "base_offset").unwrap_or(0.0)),
+            ] {
+                w_props.push(self.add("IfcPropertySingleValue", &[("Name", Param::string(key)), ("NominalValue", Param::typed("IfcReal", Param::Real(val)))]));
+            }
+            if let Some(lr) = wt.props.get("layer_role") {
+                if let Some(pid) = self.property_of("layer_role", lr) {
+                    w_props.push(pid);
+                }
+            }
+            self.pset_ids(e.id, ifc, "openbim_Wall", w_props);
+        }
         Some(WallOut { ifc, placement: pl, frame, thickness, s_range, height, level })
     }
 
@@ -2124,6 +2410,10 @@ impl<'a> Exporter<'a> {
                 attrs.push(("OperationType", Param::enumeration(op_type)));
             }
         }
+        let tag_opt = text(doc, e, "tag").filter(|s| !s.is_empty());
+        if let Some(tag) = tag_opt {
+            attrs.push(("Tag", Param::string(tag)));
+        }
         let fill = self.add_rooted(class, derived_guid(class, e.id.0), &name, attrs);
         self.add_rooted(
             "IfcRelFillsElement",
@@ -2139,17 +2429,24 @@ impl<'a> Exporter<'a> {
             _ => name.clone(),
         };
         self.pset(e.id, fill, pset, vec![("Reference", Param::typed("IfcIdentifier", Param::string(reference)))]);
-        // Parametric opening props (swing, open_angle, mullions, frame/sill dims, materials).
+        // Parametric opening props (tag, swing, panel_style, open_angle, mullions, frame/sill/lintel dims, materials).
         let mut oprops = Vec::new();
-        if let Some(sw) = text(doc, e, "swing") {
-            oprops.push(self.add("IfcPropertySingleValue", &[("Name", Param::string("swing")), ("NominalValue", scalar_text_param(sw))]));
+        for key in ["tag", "swing", "panel_style"] {
+            if let Some(s) = text(doc, e, key) {
+                oprops.push(self.add("IfcPropertySingleValue", &[("Name", Param::string(key)), ("NominalValue", scalar_text_param(s))]));
+            }
         }
-        for key in ["open_angle", "mullions_x", "mullions_y", "frame_width", "frame_depth", "sill_projection"] {
+        for key in ["open_angle", "glazing_ratio", "mullions_x", "mullions_y", "frame_width", "frame_depth", "sill_projection", "lintel_height"] {
             if let Some(v) = num(doc, e, key) {
                 oprops.push(self.add("IfcPropertySingleValue", &[("Name", Param::string(key)), ("NominalValue", Param::typed("IfcReal", Param::Real(v)))]));
             }
         }
-        for key in ["frame_material", "leaf_material", "glass_material"] {
+        for key in ["casement_sash", "lintel"] {
+            if let Some(Value::Bool(b)) = prop(doc, e, key) {
+                oprops.push(self.add("IfcPropertySingleValue", &[("Name", Param::string(key)), ("NominalValue", Param::typed("IfcBoolean", Param::boolean(*b)))]));
+            }
+        }
+        for key in ["frame_material", "leaf_material", "glass_material", "sill_material", "lintel_material"] {
             if let Some(m) = target(doc, e, key, "Material") {
                 oprops.push(self.add(
                     "IfcPropertySingleValue",
@@ -2658,8 +2955,9 @@ mod tests {
             ("M_BLOCK", "Material", vec![("name", t("Block"))]),
             ("WT", "WallType", vec![("layer_thickness", list(&[0.1, 0.2])), ("layer_material", Value::List(vec![r("M_BRICK"), r("M_BLOCK")]))]),
             ("M", "Material", vec![("name", t("Steel"))]),
-            ("W1", "Wall", vec![("level", r("L0")), ("type", r("WT")), ("x1", n(0.0)), ("y1", n(0.0)), ("x2", n(5.0)), ("y2", n(0.0)), ("height", n(3.0))]),
-            ("W2", "Wall", vec![("level", r("L0")), ("type", r("WT")), ("x1", n(5.0)), ("y1", n(0.0)), ("x2", n(5.0)), ("y2", n(4.0)), ("height", n(3.0))]),
+            // Walls stop at L1 slab soffit (2.8 m) so this fixture exercises parametric SweptSolid/voided slab export without T15.1 priority trimming.
+            ("W1", "Wall", vec![("level", r("L0")), ("type", r("WT")), ("x1", n(0.0)), ("y1", n(0.0)), ("x2", n(5.0)), ("y2", n(0.0)), ("height", n(2.8))]),
+            ("W2", "Wall", vec![("level", r("L0")), ("type", r("WT")), ("x1", n(5.0)), ("y1", n(0.0)), ("x2", n(5.0)), ("y2", n(4.0)), ("height", n(2.8))]),
             ("D", "Opening", vec![("host", r("W1")), ("kind", t("door")), ("offset", n(1.0)), ("sill", n(0.0)), ("width", n(0.9)), ("height", n(2.1))]),
             ("N", "Opening", vec![("host", r("W2")), ("kind", t("window")), ("offset", n(1.0)), ("sill", n(1.0)), ("width", n(1.0)), ("height", n(1.0))]),
             ("S", "Slab", vec![("level", r("L1")), ("boundary", list(&[0.0, 0.0, 5.0, 0.0, 5.0, 4.0, 0.0, 4.0])), ("thickness", n(0.2))]),
@@ -2768,7 +3066,7 @@ mod tests {
         let rep = w1.get_entity("Representation").unwrap().get_entities("Representations")[0];
         let solid = rep.get_entities("Items")[0];
         assert!(solid.is_a("IfcExtrudedAreaSolid"));
-        assert_eq!(solid.get_f64("Depth"), Some(3.0));
+        assert_eq!(solid.get_f64("Depth"), Some(2.8));
         let line = solid.get_entity("SweptArea").unwrap().get_entity("OuterCurve").unwrap();
         let pts: Vec<Vec<f64>> = line.get_entities("Points").iter().map(|p| p.get_f64s("Coordinates")).collect();
         assert_eq!(pts.first(), pts.last());
@@ -2779,7 +3077,7 @@ mod tests {
             bare.apply(Op::Delete { id: EntityId::derive(id) }).unwrap();
         }
         let v = Model::compile(&bare).walls.iter().find(|w| w.name == "W1").unwrap().volume;
-        assert!((area * 3.0 - v).abs() < 1e-9, "{area} {v}");
+        assert!((area * 2.8 - v).abs() < 1e-9, "{area} {v}");
         assert!(model.walls.iter().find(|w| w.name == "W1").unwrap().volume < v);
     }
 

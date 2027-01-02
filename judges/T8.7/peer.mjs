@@ -32,7 +32,7 @@ export function cli(BIM, tmp) {
       fs.mkdirSync(path.join(d, "catalogs", c), { recursive: true });
       fs.writeFileSync(path.join(d, "catalogs", c, "catalog.json"), JSON.stringify(json));
     }
-    if (ops.length) out(["apply", d, file(`${name}-ops`, { schema: 2, ops })]);
+    if (ops.length) out(["apply", d, file(`${name}-ops`, { schema: 3, ops })]);
     for (const cmds of sketches) out(["sketch", d, file(`${name}-sk`, { schema: 1, commands: cmds })]);
     return d;
   }
@@ -84,7 +84,7 @@ export function cli(BIM, tmp) {
   function replay(pre, cmds, ids, { setup = null } = {}) {
     const d = project("replay");
     if (setup) setup(d);
-    if (pre.length) out(["apply", d, file("replay-ops", { schema: 2, ops: pre.map(createOp) })]);
+    if (pre.length) out(["apply", d, file("replay-ops", { schema: 3, ops: pre.map(createOp) })]);
     out(["sketch", d, file("replay-sk", { schema: 1, commands: cmds })]);
     return Object.fromEntries(ids.map((id) => [id, show(d, id)]));
   }

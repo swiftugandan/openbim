@@ -12,11 +12,66 @@ import { ToolbarPanel } from "./panels/toolbar";
 import { ValidatePanel } from "./panels/validatePanel";
 import { VisibilityPanel } from "./panels/visibilityPanel";
 import { StudioStore } from "./state/store";
+import {
+  type ElevationDir,
+  type ExportFormat,
+  type InspectorTabId,
+  type SheetId,
+  type View2DSelection,
+  asText,
+} from "./state/types";
 import { formatLength } from "./state/units";
 import { SyncClient } from "./sync/client";
 import { Sheet2DController } from "./views/sheet2d";
 import { Viewport3DController } from "./views/viewport3d";
 import "./styles.css";
+
+function base64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
+  const bin = atob(b64);
+  const buf = new ArrayBuffer(bin.length);
+  const out = new Uint8Array(buf);
+  for (let i = 0; i < bin.length; i++) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+function triggerDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.style.display = "none";
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function encodeView2DValue(sel: View2DSelection): string {
+  if (sel.kind === "plan") return `plan:${sel.levelId}`;
+  if (sel.kind === "elevation") return `elevation:${sel.dir}`;
+  if (sel.kind === "section") return `section:${sel.markerId}`;
+  return `sheet:${sel.sheetId}`;
+}
+
+function decodeView2DValue(raw: string): View2DSelection | null {
+  if (raw.startsWith("plan:")) return { kind: "plan", levelId: raw.slice(5) };
+  if (raw.startsWith("elevation:")) {
+    const dir = raw.slice(10) as ElevationDir;
+    if (dir === "n" || dir === "s" || dir === "e" || dir === "w") {
+      return { kind: "elevation", dir };
+    }
+  }
+  if (raw.startsWith("section:")) return { kind: "section", markerId: raw.slice(8) };
+  if (raw.startsWith("sheet:")) {
+    const sheetId = raw.slice(6) as SheetId;
+    if (sheetId === "A101" || sheetId === "A201") {
+      return { kind: "sheet", sheetId };
+    }
+  }
+  return null;
+}
 
 function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -159,19 +214,88 @@ async function bootstrap(): Promise<void> {
   const actions2D = document.createElement("div");
   actions2D.className = "pane-actions";
 
-  const planTab = document.createElement("button");
-  planTab.type = "button";
-  planTab.className = "pane-btn is-active";
-  planTab.setAttribute("aria-pressed", "true");
-  planTab.textContent = "Plan";
-  planTab.addEventListener("click", () => store.setViewMode2D("plan"));
+  const view2DPicker = document.createElement("select");
+  view2DPicker.className = "pane-select";
+  view2DPicker.dataset.testid = "view-2d-picker";
+  view2DPicker.setAttribute("aria-label", "2D view");
+  view2DPicker.title = "Switch 2D view";
+  view2DPicker.addEventListener("change", () => {
+    const parsed = decodeView2DValue(view2DPicker.value);
+    if (parsed) {
+      store.setView2DSelection(parsed);
+    }
+  });
 
-  const sheetTab = document.createElement("button");
-  sheetTab.type = "button";
-  sheetTab.className = "pane-btn";
-  sheetTab.setAttribute("aria-pressed", "false");
-  sheetTab.textContent = "Sheet";
-  sheetTab.addEventListener("click", () => store.setViewMode2D("sheet"));
+  const exportMenu = document.createElement("select");
+  exportMenu.className = "pane-select export-select";
+  exportMenu.dataset.testid = "export-menu";
+  exportMenu.setAttribute("aria-label", "Export model or drawing");
+  exportMenu.title = "Export SVG, PDF, DXF, IFC4, or GLB";
+  const exportPlaceholder = document.createElement("option");
+  exportPlaceholder.value = "";
+  exportPlaceholder.textContent = "Export…";
+  exportMenu.appendChild(exportPlaceholder);
+  for (const [val, label] of [
+    ["svg", "SVG"],
+    ["pdf", "PDF"],
+    ["dxf", "DXF"],
+    ["ifc", "IFC4"],
+    ["glb", "GLB"],
+  ] as const) {
+    const opt = document.createElement("option");
+    opt.value = val;
+    opt.textContent = label;
+    exportMenu.appendChild(opt);
+  }
+  const runClientExport = (fmt: ExportFormat): void => {
+    const model = store.getModel();
+    const sel = store.getView2DSelection();
+    const stem =
+      sel.kind === "sheet"
+        ? sel.sheetId
+        : sel.kind === "elevation"
+          ? `elevation-${sel.dir}`
+          : sel.kind === "section"
+            ? `section-${sel.markerId}`
+            : `plan-${sel.levelId}`;
+    try {
+      if (fmt === "svg") {
+        const text =
+          sel.kind === "sheet"
+            ? model.composeSheet(store.buildSheetSpecJson(sel.sheetId), "svg")
+            : model.exportView(store.buildView2DSpecString(sel), "svg");
+        triggerDownload(new Blob([text], { type: "image/svg+xml" }), `${stem}.svg`);
+      } else if (fmt === "dxf") {
+        const text =
+          sel.kind === "sheet"
+            ? model.composeSheet(store.buildSheetSpecJson(sel.sheetId), "dxf")
+            : model.exportView(store.buildView2DSpecString(sel), "dxf");
+        triggerDownload(new Blob([text], { type: "application/dxf" }), `${stem}.dxf`);
+      } else if (fmt === "pdf") {
+        const b64 =
+          sel.kind === "sheet"
+            ? model.composeSheet(store.buildSheetSpecJson(sel.sheetId), "pdf_base64")
+            : model.exportView(store.buildView2DSpecString(sel), "pdf_base64");
+        triggerDownload(new Blob([base64ToBytes(b64)], { type: "application/pdf" }), `${stem}.pdf`);
+      } else if (fmt === "ifc") {
+        const text = model.exportModel("ifc");
+        triggerDownload(new Blob([text], { type: "application/x-step" }), "model.ifc");
+      } else if (fmt === "glb") {
+        const b64 = model.exportModel("glb_base64");
+        triggerDownload(new Blob([base64ToBytes(b64)], { type: "model/gltf-binary" }), "model.glb");
+      }
+      store.clearError();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`[openbim-export] ${fmt} failed:`, msg);
+    }
+  };
+  exportMenu.addEventListener("change", () => {
+    const val = exportMenu.value as ExportFormat | "";
+    exportMenu.value = "";
+    if (!val) return;
+    runClientExport(val);
+  });
 
   const fit2DBtn = document.createElement("button");
   fit2DBtn.type = "button";
@@ -181,7 +305,7 @@ async function bootstrap(): Promise<void> {
   fit2DBtn.title = "Fit 2D view to model";
   fit2DBtn.textContent = "Fit";
 
-  actions2D.append(planTab, sheetTab, fit2DBtn);
+  actions2D.append(view2DPicker, exportMenu, fit2DBtn);
   bar2D.append(title2DGroup, actions2D);
 
   const host2D = document.createElement("div");
@@ -202,26 +326,271 @@ async function bootstrap(): Promise<void> {
   host2D.append(canvas2D, svgSheetCanvas);
   pane2D.append(bar2D, host2D);
 
-  // ------------------------------------------------------------------ Inspector sidebar
+  // ------------------------------------------------------------------ Splitters & Inspector Dock
+  const INSPECTOR_DEFAULT_WIDTH = 400;
+  const INSPECTOR_MIN_WIDTH = 280;
+  const INSPECTOR_MAX_WIDTH = 720;
+  const DEFAULT_SPLIT_RATIO = 0.58;
+  let splitRatio = DEFAULT_SPLIT_RATIO;
+  let inspectorWidth = INSPECTOR_DEFAULT_WIDTH;
+
+  const splitterViews = document.createElement("div");
+  splitterViews.className = "pane-splitter";
+  splitterViews.dataset.testid = "splitter-views";
+  splitterViews.tabIndex = 0;
+  splitterViews.setAttribute("role", "separator");
+  splitterViews.setAttribute("aria-orientation", "vertical");
+  splitterViews.setAttribute("aria-label", "Resize 3D and 2D viewports");
+  splitterViews.setAttribute("aria-valuemin", "25");
+  splitterViews.setAttribute("aria-valuemax", "80");
+
+  const splitterInspector = document.createElement("div");
+  splitterInspector.className = "pane-splitter";
+  splitterInspector.dataset.testid = "splitter-inspector";
+  splitterInspector.tabIndex = 0;
+  splitterInspector.setAttribute("role", "separator");
+  splitterInspector.setAttribute("aria-orientation", "vertical");
+  splitterInspector.setAttribute("aria-label", "Resize inspector dock");
+  splitterInspector.setAttribute("aria-valuemin", String(INSPECTOR_MIN_WIDTH));
+  splitterInspector.setAttribute("aria-valuemax", String(INSPECTOR_MAX_WIDTH));
+
+  const applyLayoutVars = (): void => {
+    const collapsed = store.isInspectorCollapsed();
+    const clampedRatio = Math.max(0.25, Math.min(0.8, splitRatio));
+    const clampedWidth = Math.max(INSPECTOR_MIN_WIDTH, Math.min(INSPECTOR_MAX_WIDTH, Math.round(inspectorWidth)));
+    splitRatio = clampedRatio;
+    inspectorWidth = clampedWidth;
+    workspace.style.setProperty("--split-3d", `${(clampedRatio * 100).toFixed(2)}fr`);
+    workspace.style.setProperty("--split-2d", `${((1 - clampedRatio) * 100).toFixed(2)}fr`);
+    workspace.style.setProperty("--inspector-width", collapsed ? "38px" : `${clampedWidth}px`);
+    workspace.dataset.inspectorCollapsed = collapsed ? "true" : "false";
+    splitterViews.setAttribute("aria-valuenow", String(Math.round(clampedRatio * 100)));
+    splitterInspector.setAttribute("aria-valuenow", String(clampedWidth));
+    splitterInspector.hidden = collapsed;
+  };
+
+  // Pointer dragging for view splitter
+  splitterViews.addEventListener("pointerdown", (ev) => {
+    if (ev.button !== 0) return;
+    ev.preventDefault();
+    splitterViews.setPointerCapture(ev.pointerId);
+    splitterViews.classList.add("is-dragging");
+    const onMove = (moveEv: PointerEvent): void => {
+      const rect = workspace.getBoundingClientRect();
+      const dockW = store.isInspectorCollapsed() ? 38 : inspectorWidth;
+      const avail = Math.max(200, rect.width - dockW - 12);
+      const relX = moveEv.clientX - rect.left;
+      splitRatio = Math.max(0.25, Math.min(0.8, relX / avail));
+      applyLayoutVars();
+    };
+    const onUp = (): void => {
+      splitterViews.classList.remove("is-dragging");
+      splitterViews.removeEventListener("pointermove", onMove);
+      splitterViews.removeEventListener("pointerup", onUp);
+      splitterViews.removeEventListener("pointercancel", onUp);
+    };
+    splitterViews.addEventListener("pointermove", onMove);
+    splitterViews.addEventListener("pointerup", onUp);
+    splitterViews.addEventListener("pointercancel", onUp);
+  });
+  splitterViews.addEventListener("dblclick", () => {
+    splitRatio = DEFAULT_SPLIT_RATIO;
+    applyLayoutVars();
+  });
+  splitterViews.addEventListener("keydown", (ev) => {
+    const step = ev.shiftKey ? 0.08 : 0.03;
+    if (ev.key === "ArrowLeft") {
+      ev.preventDefault();
+      splitRatio = Math.max(0.25, splitRatio - step);
+      applyLayoutVars();
+    } else if (ev.key === "ArrowRight") {
+      ev.preventDefault();
+      splitRatio = Math.min(0.8, splitRatio + step);
+      applyLayoutVars();
+    }
+  });
+
+  // Pointer dragging for inspector splitter
+  splitterInspector.addEventListener("pointerdown", (ev) => {
+    if (ev.button !== 0 || store.isInspectorCollapsed()) return;
+    ev.preventDefault();
+    splitterInspector.setPointerCapture(ev.pointerId);
+    splitterInspector.classList.add("is-dragging");
+    const onMove = (moveEv: PointerEvent): void => {
+      const rect = workspace.getBoundingClientRect();
+      const desired = rect.right - moveEv.clientX;
+      inspectorWidth = Math.max(INSPECTOR_MIN_WIDTH, Math.min(INSPECTOR_MAX_WIDTH, desired));
+      applyLayoutVars();
+    };
+    const onUp = (): void => {
+      splitterInspector.classList.remove("is-dragging");
+      splitterInspector.removeEventListener("pointermove", onMove);
+      splitterInspector.removeEventListener("pointerup", onUp);
+      splitterInspector.removeEventListener("pointercancel", onUp);
+    };
+    splitterInspector.addEventListener("pointermove", onMove);
+    splitterInspector.addEventListener("pointerup", onUp);
+    splitterInspector.addEventListener("pointercancel", onUp);
+  });
+  splitterInspector.addEventListener("dblclick", () => {
+    inspectorWidth = INSPECTOR_DEFAULT_WIDTH;
+    applyLayoutVars();
+  });
+  splitterInspector.addEventListener("keydown", (ev) => {
+    if (store.isInspectorCollapsed()) return;
+    const step = ev.shiftKey ? 40 : 16;
+    if (ev.key === "ArrowLeft") {
+      ev.preventDefault();
+      inspectorWidth = Math.min(INSPECTOR_MAX_WIDTH, inspectorWidth + step);
+      applyLayoutVars();
+    } else if (ev.key === "ArrowRight") {
+      ev.preventDefault();
+      inspectorWidth = Math.max(INSPECTOR_MIN_WIDTH, inspectorWidth - step);
+      applyLayoutVars();
+    }
+  });
+
+  // Collapsible tabbed right dock (spec/web.md: Properties, Visibility, Schedules, Analysis, Catalogues, Collab)
   const inspector = document.createElement("aside");
   inspector.className = "studio-inspector";
   inspector.setAttribute("aria-label", "Inspector");
-  inspector.append(
-    propsPanel.element,
-    visibilityPanel.element,
-    schedulesPanel.element,
-    structPanel.element,
-    mepPanel.element,
-    catalogPanel.element,
-    scenesPanel.element,
-    issuesPanel.element,
-    validatePanel.element,
-    historyPanel.element,
-  );
 
-  workspace.append(pane3D, pane2D, inspector);
+  const dockHeader = document.createElement("div");
+  dockHeader.className = "inspector-dock-header";
+
+  const tabList = document.createElement("div");
+  tabList.className = "inspector-tabs";
+  tabList.dataset.testid = "inspector-tabs";
+  tabList.setAttribute("role", "tablist");
+  tabList.setAttribute("aria-label", "Inspector panels");
+
+  const collapseBtn = document.createElement("button");
+  collapseBtn.type = "button";
+  collapseBtn.className = "inspector-collapse-btn";
+  collapseBtn.dataset.testid = "inspector-collapse";
+  collapseBtn.setAttribute("aria-expanded", "true");
+  collapseBtn.setAttribute("aria-label", "Collapse inspector");
+  collapseBtn.title = "Collapse inspector";
+  collapseBtn.innerHTML =
+    '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3l5 5-5 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  collapseBtn.addEventListener("click", () => {
+    store.toggleInspectorCollapsed();
+  });
+
+  dockHeader.append(tabList, collapseBtn);
+
+  const dockBody = document.createElement("div");
+  dockBody.className = "inspector-dock-body";
+
+  // Collab tab presence summary (mirrors header presence without duplicating data-testid="presence").
+  const collabPresenceSection = document.createElement("section");
+  collabPresenceSection.className = "inspector-section collab-presence-section";
+  collabPresenceSection.setAttribute("aria-labelledby", "collab-presence-heading");
+  const collabPresenceHeading = document.createElement("h2");
+  collabPresenceHeading.id = "collab-presence-heading";
+  collabPresenceHeading.className = "panel-heading";
+  collabPresenceHeading.textContent = "Session & Presence";
+  const collabPresenceBody = document.createElement("div");
+  collabPresenceBody.className = "panel-body";
+  const collabPresenceText = document.createElement("p");
+  collabPresenceText.className = "empty-hint";
+  collabPresenceBody.appendChild(collabPresenceText);
+  collabPresenceSection.append(collabPresenceHeading, collabPresenceBody);
+
+  const TAB_DEFS: ReadonlyArray<{ id: InspectorTabId; label: string; nodes: HTMLElement[] }> = [
+    { id: "properties", label: "Properties", nodes: [propsPanel.element] },
+    { id: "visibility", label: "Visibility", nodes: [visibilityPanel.element] },
+    { id: "schedules", label: "Schedules", nodes: [schedulesPanel.element] },
+    { id: "analysis", label: "Analysis", nodes: [structPanel.element, mepPanel.element, validatePanel.element] },
+    { id: "catalogues", label: "Catalogues", nodes: [catalogPanel.element, scenesPanel.element] },
+    { id: "collab", label: "Collab", nodes: [collabPresenceSection, issuesPanel.element, historyPanel.element] },
+  ];
+
+  const tabButtons = new Map<InspectorTabId, HTMLButtonElement>();
+  const tabPanels = new Map<InspectorTabId, HTMLDivElement>();
+
+  for (let i = 0; i < TAB_DEFS.length; i++) {
+    const def = TAB_DEFS[i]!;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "inspector-tab";
+    btn.id = `inspector-tab-${def.id}`;
+    btn.dataset.testid = `tab-${def.id}`;
+    btn.setAttribute("role", "tab");
+    btn.setAttribute("aria-controls", `inspector-panel-${def.id}`);
+    btn.setAttribute("aria-selected", "false");
+    btn.tabIndex = -1;
+    btn.textContent = def.label;
+    btn.addEventListener("click", () => {
+      store.setInspectorTab(def.id);
+    });
+    btn.addEventListener("keydown", (ev) => {
+      let nextIdx = -1;
+      if (ev.key === "ArrowRight") nextIdx = (i + 1) % TAB_DEFS.length;
+      else if (ev.key === "ArrowLeft") nextIdx = (i - 1 + TAB_DEFS.length) % TAB_DEFS.length;
+      else if (ev.key === "Home") nextIdx = 0;
+      else if (ev.key === "End") nextIdx = TAB_DEFS.length - 1;
+      if (nextIdx >= 0) {
+        ev.preventDefault();
+        const nextDef = TAB_DEFS[nextIdx]!;
+        store.setInspectorTab(nextDef.id);
+        tabButtons.get(nextDef.id)?.focus();
+      }
+    });
+    tabList.appendChild(btn);
+    tabButtons.set(def.id, btn);
+
+    const panel = document.createElement("div");
+    panel.className = "inspector-tabpanel";
+    panel.id = `inspector-panel-${def.id}`;
+    panel.setAttribute("role", "tabpanel");
+    panel.setAttribute("aria-labelledby", btn.id);
+    panel.tabIndex = 0;
+    for (const node of def.nodes) {
+      panel.appendChild(node);
+    }
+    dockBody.appendChild(panel);
+    tabPanels.set(def.id, panel);
+  }
+
+  inspector.append(dockHeader, dockBody);
+
+  const syncInspectorDock = (): void => {
+    const activeTab = store.getInspectorTab();
+    const collapsed = store.isInspectorCollapsed();
+    inspector.dataset.collapsed = collapsed ? "true" : "false";
+    tabList.hidden = collapsed;
+    dockBody.hidden = collapsed;
+    collapseBtn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    collapseBtn.setAttribute("aria-label", collapsed ? "Expand inspector" : "Collapse inspector");
+    collapseBtn.title = collapsed ? "Expand inspector" : "Collapse inspector";
+
+    for (const def of TAB_DEFS) {
+      const active = def.id === activeTab;
+      const btn = tabButtons.get(def.id)!;
+      const panel = tabPanels.get(def.id)!;
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+      btn.tabIndex = active ? 0 : -1;
+      btn.classList.toggle("is-active", active);
+      panel.hidden = collapsed || !active;
+    }
+
+    const status = store.getSyncStatus();
+    const peers = store.getPresence();
+    if (status === "off") {
+      collabPresenceText.textContent = "Local session (offline) — changes persist to IndexedDB.";
+    } else if (peers.length === 0) {
+      collabPresenceText.textContent = `Sync status: ${status} · Only you in this session.`;
+    } else {
+      collabPresenceText.textContent = `Sync status: ${status} · ${peers.length} peer${peers.length === 1 ? "" : "s"} online: ${peers.map((p) => p.label).join(", ")}`;
+    }
+    applyLayoutVars();
+  };
+
+  workspace.append(pane3D, splitterViews, pane2D, splitterInspector, inspector);
   shell.append(toolbar.element, workspace, statusBar.element);
   root.replaceChildren(shell);
+  applyLayoutVars();
 
   viewport3D = new Viewport3DController(canvas3D, overlay3D, store, {
     onTipChange: (tip) => {
@@ -273,20 +642,104 @@ async function bootstrap(): Promise<void> {
     });
   };
 
+  let lastPickerSig = "";
+  const syncView2DPicker = (): void => {
+    const levels = store.getLevels();
+    const markers = store.getSectionMarkers();
+    const sig = [
+      ...levels.map((l) => `${l.id}=${asText(l.props.name, l.id)}`),
+      "|",
+      ...markers.map((m) => `${m.id}=${asText(m.props.label, m.id)}`),
+    ].join(";");
+    if (sig !== lastPickerSig) {
+      lastPickerSig = sig;
+      const frag = document.createDocumentFragment();
+
+      const plansGroup = document.createElement("optgroup");
+      plansGroup.label = "Plans";
+      for (const lvl of levels) {
+        const opt = document.createElement("option");
+        opt.value = `plan:${lvl.id}`;
+        const label = asText(lvl.props.name, "").trim() || lvl.id;
+        opt.textContent = `Plan: ${label}`;
+        plansGroup.appendChild(opt);
+      }
+      frag.appendChild(plansGroup);
+
+      const elevGroup = document.createElement("optgroup");
+      elevGroup.label = "Elevations";
+      for (const [dir, label] of [
+        ["n", "Elevation: N"],
+        ["s", "Elevation: S"],
+        ["e", "Elevation: E"],
+        ["w", "Elevation: W"],
+      ] as const) {
+        const opt = document.createElement("option");
+        opt.value = `elevation:${dir}`;
+        opt.textContent = label;
+        elevGroup.appendChild(opt);
+      }
+      frag.appendChild(elevGroup);
+
+      if (markers.length > 0) {
+        const secGroup = document.createElement("optgroup");
+        secGroup.label = "Sections";
+        for (const marker of markers) {
+          const opt = document.createElement("option");
+          opt.value = `section:${marker.id}`;
+          const label = asText(marker.props.label, "").trim() || marker.id;
+          opt.textContent = `Section: ${label}`;
+          secGroup.appendChild(opt);
+        }
+        frag.appendChild(secGroup);
+      }
+
+      const sheetGroup = document.createElement("optgroup");
+      sheetGroup.label = "Sheets";
+      for (const sheetId of ["A101", "A201"] as const) {
+        const opt = document.createElement("option");
+        opt.value = `sheet:${sheetId}`;
+        opt.textContent = `Sheet: ${sheetId}`;
+        sheetGroup.appendChild(opt);
+      }
+      frag.appendChild(sheetGroup);
+
+      view2DPicker.replaceChildren(frag);
+    }
+
+    const sel = store.getView2DSelection();
+    const encoded = encodeView2DValue(sel);
+    if (view2DPicker.value !== encoded) {
+      view2DPicker.value = encoded;
+    }
+
+    if (sel.kind === "sheet") {
+      title2D.textContent = `Sheet ${sel.sheetId}`;
+      cutBadge.hidden = true;
+    } else if (sel.kind === "elevation") {
+      title2D.textContent = `Elevation ${sel.dir.toUpperCase()}`;
+      cutBadge.hidden = true;
+    } else if (sel.kind === "section") {
+      const m = store.getEntity(sel.markerId);
+      const label = m ? asText(m.props.label, "").trim() || m.id : sel.markerId;
+      title2D.textContent = `Section ${label}`;
+      cutBadge.hidden = true;
+    } else {
+      title2D.textContent = "2D Plan";
+      cutBadge.hidden = false;
+      cutBadge.textContent = `Cut ${formatLength(store.getCutHeight(), store.getDisplayUnits())}`;
+    }
+  };
+
   const syncAll = (): void => {
     const tool = store.getActiveTool();
     canvas2D.dataset.tool = tool;
     canvas3D.dataset.tool = tool;
 
-    const isSheet = store.getViewMode2D() === "sheet";
-    planTab.classList.toggle("is-active", !isSheet);
-    planTab.setAttribute("aria-pressed", !isSheet ? "true" : "false");
-    sheetTab.classList.toggle("is-active", isSheet);
-    sheetTab.setAttribute("aria-pressed", isSheet ? "true" : "false");
-    title2D.textContent = isSheet ? "2D Sheet" : "2D Plan";
-    cutBadge.textContent = `Cut ${formatLength(store.getCutHeight(), store.getDisplayUnits())}`;
+    syncView2DPicker();
 
     toolbar.sync();
+    syncInspectorDock();
     propsPanel.sync();
     visibilityPanel.sync();
     if (!benchMode) {

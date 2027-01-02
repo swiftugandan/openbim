@@ -269,7 +269,17 @@ fn tables(o: &mut Out, fx: &Fixed, width: f64, height: f64) {
     o.g(370, -3);
     for layer in Layer::ALL {
         record_head(o, "LAYER", "AcDbLayerTableRecord", fx.t_layer, layer.name());
-        o.g(62, 7);
+        o.g(
+            62,
+            match layer {
+                Layer::Hatch => 8,
+                Layer::Grid => 9,
+                _ => 7,
+            },
+        );
+        if layer == Layer::Grid {
+            o.g(420, 0x8a94a0_u32);
+        }
         let lt = if layer.dashed() {
             DASHED
         } else if layer.dash_dot() {
@@ -529,7 +539,7 @@ fn entities(o: &mut Out, fx: &Fixed, frame: &Frame, drawing: &Drawing) {
                 }
             }
         }
-        for it in drawing.items.iter().filter(|it| it.layer == layer) {
+        for (idx, it) in drawing.items.iter().enumerate().filter(|(_, it)| it.layer == layer) {
             match &it.shape {
                 Shape::Region(rings) => {
                     for ring in rings.iter().filter(|r| r.len() >= 2) {
@@ -566,15 +576,12 @@ fn entities(o: &mut Out, fx: &Fixed, frame: &Frame, drawing: &Drawing) {
                     for [p, q] in &marks.segments {
                         line(o, fx, layer, &it.entity, flip(*p), flip(*q));
                     }
-                    entity_head(o, fx, "MTEXT", layer, "AcDbMText");
-                    o.point(10, flip(marks.text_at));
-                    o.f(40, TEXT);
-                    o.f(41, 0.0);
-                    o.g(71, 8); // bottom centre
-                    o.g(72, 1); // left to right
-                    o.g(1, mtext(text));
-                    o.g(7, "Standard");
-                    xdata(o, &it.entity);
+                    let (pos, rot) = drawing
+                        .dim_label_overrides
+                        .get(&idx)
+                        .map(|&(p, r)| (up(p), r))
+                        .unwrap_or((flip(marks.text_at), marks.text_rotation));
+                    mtext_item(o, fx, layer, &it.entity, pos, text, TEXT, TextAnchor::Center, rot);
                 }
                 Shape::OffsetDimension { a, b, offset, text } => {
                     let (a_off, b_off) = offset_dim_points(*a, *b, *offset);
@@ -582,15 +589,12 @@ fn entities(o: &mut Out, fx: &Fixed, frame: &Frame, drawing: &Drawing) {
                     for [p, q] in &marks.segments {
                         line(o, fx, layer, &it.entity, flip(*p), flip(*q));
                     }
-                    entity_head(o, fx, "MTEXT", layer, "AcDbMText");
-                    o.point(10, flip(marks.text_at));
-                    o.f(40, TEXT);
-                    o.f(41, 0.0);
-                    o.g(71, 8); // bottom centre
-                    o.g(72, 1); // left to right
-                    o.g(1, mtext(text));
-                    o.g(7, "Standard");
-                    xdata(o, &it.entity);
+                    let (pos, rot) = drawing
+                        .dim_label_overrides
+                        .get(&idx)
+                        .map(|&(p, r)| (up(p), r))
+                        .unwrap_or((flip(marks.text_at), marks.text_rotation));
+                    mtext_item(o, fx, layer, &it.entity, pos, text, TEXT, TextAnchor::Center, rot);
                 }
                 Shape::Symbol { primitives, .. } => {
                     for sp in primitives {
@@ -641,6 +645,53 @@ fn entities(o: &mut Out, fx: &Fixed, frame: &Frame, drawing: &Drawing) {
 /// DXF pattern metadata: `(pattern_name, is_solid, pattern_lines)` where each line is
 /// `(angle_deg, base_xy, offset_xy, dashes)`.
 fn dxf_pattern_spec(pattern: &str) -> (&'static str, bool, &'static [(f64, [f64; 2], [f64; 2], &'static [f64])]) {
+    let lower = pattern.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "earth" => {
+            return (
+                "EARTH",
+                false,
+                &[
+                    (45.0, [0.0, 0.0], [-4.2426406871, 4.2426406871], &[3.0, -3.0]),
+                    (45.0, [-0.6363961031, 0.6363961031], [-4.2426406871, 4.2426406871], &[3.0, -3.0]),
+                    (45.0, [-1.2727922061, 1.2727922061], [-4.2426406871, 4.2426406871], &[3.0, -3.0]),
+                    (-45.0, [2.1213203436, 2.1213203436], [4.2426406871, 4.2426406871], &[3.0, -3.0]),
+                    (-45.0, [2.7577164466, 2.7577164466], [4.2426406871, 4.2426406871], &[3.0, -3.0]),
+                    (-45.0, [3.3941125497, 3.3941125497], [4.2426406871, 4.2426406871], &[3.0, -3.0]),
+                ],
+            );
+        }
+        "brick_elev" => {
+            return ("BRICK_ELEV", false, &[(0.0, [0.0, 0.0], [0.0, 2.25], &[])]);
+        }
+        "slate" => {
+            return (
+                "SLATE",
+                false,
+                &[
+                    (0.0, [0.0, 0.0], [0.0, 2.8], &[]),
+                    (90.0, [0.0, 0.0], [2.8, 2.8], &[2.8, -2.8]),
+                ],
+            );
+        }
+        "tile" => {
+            return (
+                "TILE",
+                false,
+                &[
+                    (0.0, [0.0, 0.0], [0.0, 2.5], &[]),
+                    (90.0, [0.0, 0.0], [3.0, 2.5], &[2.5, -2.5]),
+                ],
+            );
+        }
+        "wood_elev" => {
+            return ("WOOD_ELEV", false, &[(0.0, [0.0, 0.0], [0.0, 2.0], &[])]);
+        }
+        "concrete_elev" => {
+            return ("CONC_ELEV", false, &[(0.0, [0.0, 0.0], [0.0, 6.0], &[4.0, -4.0])]);
+        }
+        _ => {}
+    }
     match crate::normalize_hatch_pattern(pattern) {
         "solid" => ("SOLID", true, &[]),
         "brick" => (

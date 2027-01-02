@@ -33,7 +33,7 @@ try {
   try { wasm = await import(pathToFileURL(path.join(pkgDir, meta.module ?? meta.main)).href); } catch (e) { fail(`cannot import pkg-node: ${e.message}`); }
   const Model = wasm.Model ?? wasm.default?.Model;
   check(typeof Model?.fromOps === "function", "pkg-node does not export Model.fromOps");
-  const m = Model.fromOps(JSON.stringify({ schema: 2, ops: BASE }));
+  const m = Model.fromOps(JSON.stringify({ schema: 3, ops: BASE }));
   check(typeof m.sketch === "function" && typeof m.infer === "function", "wasm Model lacks sketch(json) / infer(json) (spec/web.md, added by T8.6)");
 
   // ---------------------------------------------------------------- 1. Model.sketch == bim sketch
@@ -62,7 +62,7 @@ try {
   check(r.status === 2 && hashCli() === h0, `bim sketch on the invalid file exited ${r.status} (want 2) or changed the document`);
 
   // ---------------------------------------------------------------- 2. Model.infer on a known scene
-  const mi = Model.fromOps(JSON.stringify({ schema: 2, ops: [...BASE, { op: "create", id: "g1", kind: "Guide", props: { point: [10.5, 0, 0], direction: [0, 1, 0] } }] }));
+  const mi = Model.fromOps(JSON.stringify({ schema: 3, ops: [...BASE, { op: "create", id: "g1", kind: "Guide", props: { point: [10.5, 0, 0], direction: [0, 1, 0] } }] }));
   mi.sketch(sk(STEP1.slice(0, 2)));
   const top = C.show(C.project("top", BASE, [STEP1.slice(0, 2)]), "box");
   const frontId = top.props.face_ids[top.props.faces.findIndex((f) => f[0].every((i) => Math.abs(top.props.vertices[3 * i + 1]) < 1e-9))];

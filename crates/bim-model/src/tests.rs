@@ -989,15 +989,19 @@ fn walls_with_openings_clash_exactly_with_each_other_and_with_slabs() {
         assert!(e.mesh.is_closed(), "{}", e.name);
     }
     let rep = clash::clash(&b.0, &m, 0.0);
-    // The slab spans z ∈ [1.5, 2.5]: it crosses Wx (4.2 m of its 0.2 thickness, minus the hole, minus Ox up to 2 m)
-    // and Wy; compare against closed forms from the cut prisms' own volumes.
+    // Priority wall-slab trimming (T15.1): default wall layers (priority 500 <= slab 600) are split
+    // cleanly out of the slab's z ∈ [1.5, 2.5] band, so neither Wx nor Wy hard-clashes with S.
+    assert!(!rep.hard.iter().any(|c| (c.a == "S" && (c.b == "Wx" || c.b == "Wy")) || ((c.a == "Wx" || c.a == "Wy") && c.b == "S")), "{:?}", rep.hard);
+    // The wall-wall crossing only survives in z ∈ [2.5, 3.0] (Ox removes [0, 2], S trims [1.5, 2.5]).
+    let wxy = rep.hard.iter().find(|c| c.a == "Wx" && c.b == "Wy").unwrap();
+    assert!((wxy.volume - 0.2 * 0.2 * 0.5).abs() < 1e-12, "{}", wxy.volume);
+    // Foreign openings (not walls) still collide with S.
+    assert!(rep.hard.iter().any(|c| c.a == "Ox" && c.b == "S"), "{:?}", rep.hard);
+    assert!(rep.hard.iter().any(|c| c.a == "Oy" && c.b == "S"), "{:?}", rep.hard);
+    // Wx volume: full 6*0.2*3, minus slab-trimmed band (6 - 1 hole)*0.2*1.0, minus Ox in [0, 1.5].
     let wx = m.walls.iter().find(|w| w.name == "Wx").unwrap();
-    assert!(rep.hard.iter().any(|c| c.a == "S" && c.b == "Wx"), "{:?}", rep.hard);
-    let sx = rep.hard.iter().find(|c| c.a == "S" && c.b == "Wx").unwrap();
-    // Wx within the slab's z range 1.5..2.5, x in -1..7 (all of it), minus the hole's x 0..1 (a 1 m × 0.2 sliver
-    // of wall in the opening: wall is at y ∈ ±0.1, inside the hole's y ∈ ±0.5), minus Ox (x 2.5..3.5, z ≤ 2).
-    let expect = (6.0 - 1.0) * 0.2 * 1.0 - 1.0 * 0.2 * 0.5;
-    assert!((sx.volume - expect).abs() < 1e-12, "{} vs {expect} (wall volume {})", sx.volume, wx.volume);
+    let expect_wx = 6.0 * 0.2 * 3.0 - (6.0 - 1.0) * 0.2 * 1.0 - 1.0 * 0.2 * 1.5;
+    assert!((wx.volume - expect_wx).abs() < 1e-12, "{} vs {expect_wx}", wx.volume);
 }
 
 #[test]
@@ -1165,8 +1169,9 @@ fn site_terrain_foundations_and_material_precedence() {
     let site = m.elements.iter().find(|e| e.name == "SITE").unwrap();
     assert!(f1.mesh.is_closed() && (f1.mesh.volume() - 6.0 * 0.6 * 0.3).abs() < 1e-12);
     assert!(f2.mesh.is_closed() && (f2.mesh.volume() - 1.0 * 1.0 * 0.4).abs() < 1e-12);
-    assert_eq!(site.mesh.triangles.len(), 1);
-    assert!(!site.mesh.is_closed());
+    // Default earth_depth = 1.5 m extrudes the flat triangle (area 450 m²) into a closed solid.
+    assert!(site.mesh.is_closed(), "default Site terrain should be closed watertight skirt");
+    assert!((site.mesh.volume() - 450.0 * 1.5).abs() < 1e-6, "got {}", site.mesh.volume());
 
     let glass_mat = |name: &str| -> &MaterialDef {
         let el = m.elements.iter().find(|e| e.name == name).unwrap();
@@ -1300,6 +1305,60 @@ fn mitred_roofs_stairs_railings_gltf_nodes_and_incremental_dependencies() {
     let stats = s.apply(vec![Op::Set { id: EntityId::derive("ST"), key: "structure".into(), value: t("waist_slab") }]);
     assert!(stats.solids.contains(&"FL1".to_string()) && stats.solids.contains(&"FL2".to_string()) && stats.solids.contains(&"RLS".to_string()));
     assert!(!stats.solids.contains(&"HW".to_string()) && !stats.solids.contains(&"RLP".to_string()));
+}
+
+#[test]
+fn shared_port_and_chimney_clash_exclusions_and_incremental_wall_slab() {
+    let mut b = B::new();
+    let t = |s: &str| Value::Text(s.into());
+    b.add("L0", "Level", &[("elevation", n(0.0))]);
+    b.add("L1", "Level", &[("elevation", n(3.0))]);
+    b.add("L2", "Level", &[("elevation", n(6.0))]);
+
+    // T16.2: MEP segments sharing a Port are excluded from hard clashes; disjoint crossing segments clash.
+    b.add("SYS", "MepSystem", &[("service", t("cold_water")), ("medium", t("water"))]);
+    b.add("P0", "Port", &[("level", r("L0")), ("x", n(10.0)), ("y", n(0.0)), ("z", n(1.0)), ("system", r("SYS"))]);
+    b.add("P1", "Port", &[("level", r("L0")), ("x", n(12.0)), ("y", n(0.0)), ("z", n(1.0)), ("system", r("SYS"))]);
+    b.add("P2", "Port", &[("level", r("L0")), ("x", n(10.0)), ("y", n(2.0)), ("z", n(1.0)), ("system", r("SYS"))]);
+    b.add("P3", "Port", &[("level", r("L0")), ("x", n(11.0)), ("y", n(-1.0)), ("z", n(1.0)), ("system", r("SYS"))]);
+    b.add("P4", "Port", &[("level", r("L0")), ("x", n(11.0)), ("y", n(1.0)), ("z", n(1.0)), ("system", r("SYS"))]);
+    b.add("SEG_A", "Segment", &[("system", r("SYS")), ("from", r("P0")), ("to", r("P1")), ("shape", t("round")), ("diameter", n(0.1))]);
+    b.add("SEG_B", "Segment", &[("system", r("SYS")), ("from", r("P0")), ("to", r("P2")), ("shape", t("round")), ("diameter", n(0.1))]);
+    b.add("SEG_C", "Segment", &[("system", r("SYS")), ("from", r("P3")), ("to", r("P4")), ("shape", t("round")), ("diameter", n(0.1))]);
+
+    // Flush chimney against wall W1 (y = 0, t = 0.2 => face at y = 0.1; chimney y in [0.1, 0.7]) vs piercing chimney.
+    b.add("MAT_BRICK", "Material", &[("name", t("Brick"))]);
+    b.add("MAT_BLOCK", "Material", &[("name", t("Block"))]);
+    b.add("WT", "WallType", &[
+        ("layer_thickness", nl(&[0.1, 0.1])),
+        ("layer_material", Value::List(vec![r("MAT_BRICK"), r("MAT_BLOCK")])),
+        ("layer_role", Value::List(vec![t("cladding"), t("core")])),
+    ]);
+    b.add("W1", "Wall", &[("level", r("L0")), ("type", r("WT")), ("x1", n(0.0)), ("y1", n(0.0)), ("x2", n(6.0)), ("y2", n(0.0)), ("height", n(3.0))]);
+    b.add("CH_FLUSH", "Chimney", &[("level", r("L0")), ("top", r("L2")), ("x", n(1.5)), ("y", n(0.4)), ("width", n(0.6)), ("depth", n(0.6)), ("material", r("MAT_BRICK"))]);
+    b.add("CH_HIT", "Chimney", &[("level", r("L0")), ("top", r("L2")), ("x", n(4.0)), ("y", n(0.2)), ("width", n(0.6)), ("depth", n(0.6)), ("material", r("MAT_BRICK"))]);
+
+    // Overlapping slab S1 (z in [2.8, 3.0]) and disjoint slab S_FAR.
+    b.add("S1", "Slab", &[("level", r("L1")), ("boundary", nl(&[0.0, -0.5, 6.0, -0.5, 6.0, 2.0, 0.0, 2.0])), ("thickness", n(0.2))]);
+    b.add("S_FAR", "Slab", &[("level", r("L1")), ("boundary", nl(&[20.0, 0.0, 24.0, 0.0, 24.0, 4.0, 20.0, 4.0])), ("thickness", n(0.2))]);
+
+    let mut s = Session::from_document(&b.0);
+    let m = s.model();
+    let rep = clash::clash(&b.0, &m, 0.0);
+    let pairs = hard_names(&rep);
+    // Shared port P0 excludes (SEG_A, SEG_B); disjoint crossing (SEG_A, SEG_C) is caught.
+    assert!(!pairs.contains(&("SEG_A", "SEG_B")), "{pairs:?}");
+    assert!(pairs.contains(&("SEG_A", "SEG_C")), "{pairs:?}");
+    // Flush (CH_FLUSH, W1) excluded; piercing (CH_HIT, W1) caught.
+    assert!(!pairs.contains(&("CH_FLUSH", "W1")), "{pairs:?}");
+    assert!(pairs.contains(&("CH_HIT", "W1")), "{pairs:?}");
+    // Priority-trimmed (S1, W1) has zero hard clash.
+    assert!(!pairs.contains(&("S1", "W1")), "{pairs:?}");
+
+    // Incremental propagation: editing W1 recomputes W1 and overlapping S1, never S_FAR.
+    let stats = s.apply(vec![Op::Set { id: EntityId::derive("W1"), key: "height".into(), value: n(3.2) }]);
+    assert!(stats.solids.contains(&"W1".to_string()) && stats.solids.contains(&"S1".to_string()), "{stats:?}");
+    assert!(!stats.solids.contains(&"S_FAR".to_string()), "{stats:?}");
 }
 
 

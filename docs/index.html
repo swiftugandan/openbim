@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>openbim</title>
-<meta name="description" content="openbim is free, open-source software for designing and checking buildings. It is still being built.">
+<meta name="description" content="openbim is free, open-source BIM and spatial-engineering software written in Rust for native CLI and WebAssembly (v3, 89/90 tasks complete).">
 <meta property="og:title" content="openbim">
-<meta property="og:description" content="Free, open-source software for designing and checking buildings. It is still being built.">
+<meta property="og:description" content="Free, open-source BIM and spatial-engineering software in Rust for native CLI and WebAssembly (v3, 89/90 tasks complete).">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://swiftugandan.github.io/openbim/">
 <meta name="color-scheme" content="light dark">
@@ -134,14 +134,14 @@ pre .p { color: var(--ink-2); user-select: none; }
 <div class="sheet">
   <main class="inner">
 
-    <p class="phase"><span class="tag">In development</span><span>This software is still being built. You cannot use it yet.</span></p>
+    <p class="phase"><span class="tag">OpenBIM v3</span><span>89 of 90 build tasks complete — CLI, Studio web app, MCP server, and Oakridge House v3 reference model available.</span></p>
 
     <section class="intro" aria-labelledby="title">
       <div class="prose">
         <h1 id="title">openbim</h1>
         <p class="lede">Free, open-source software for designing and checking buildings.</p>
         <p>openbim keeps a building as one model. From that model it works out room areas, structural forces and pipe pressures, checks the design against building rules and produces drawings.</p>
-        <p>It is written in the Rust programming language. It will run on your computer and in a web browser.</p>
+        <p>It is written in the Rust programming language and runs natively on the command line and in a web browser via WebAssembly.</p>
         <div class="actions">
           <a class="button primary" href="https://github.com/swiftugandan/openbim">View the code on GitHub</a>
           <a class="button" href="https://github.com/swiftugandan/openbim/blob/main/TASKS.md">Read the build plan</a>
@@ -166,19 +166,19 @@ pre .p { color: var(--ink-2); user-select: none; }
     </section>
 
     <section class="prose" style="max-width:none" aria-labelledby="parts-h">
-      <h2 id="parts-h">What openbim will do</h2>
-      <p class="muted" style="max-width:var(--measure)">openbim is split into 10 parts. Each part is built and checked as a set of numbered tasks.</p>
+      <h2 id="parts-h">What openbim does</h2>
+      <p class="muted" style="max-width:var(--measure)">openbim spans schema v3 (45 core kinds), native rendering, ISO 19650 sheets, engineering solvers, and the Studio web app.</p>
       <div class="parts">
-        <div class="part"><h3>Store and share models</h3><p>Keeps a full history of every change. Several people can edit the same model at once without losing work. When 2 changes conflict, the conflict is recorded in the model so someone can resolve it.</p><span class="tasks">Tasks T1.1 to T1.7 and T3.1 to T3.3</span></div>
-        <div class="part"><h3>Work out shapes</h3><p>Calculates the exact shape of walls, floors and openings, including where elements join or cut through each other. Keeps the sizes and alignments you set as rules.</p><span class="tasks">Tasks T2.1 to T2.6</span></div>
+        <div class="part"><h3>Store and share models</h3><p>Keeps a full history of every change. Several people can edit the same model at once without losing work. When 2 changes conflict, the conflict is recorded in the model so someone can resolve it.</p><span class="tasks">Tasks T1.1 to T1.7, T3.1 to T3.3, T9.1, T15.0</span></div>
+        <div class="part"><h3>Work out shapes</h3><p>Calculates the exact shape of walls, floors, roofs, chimneys, and openings, including priority-based wall–slab trimming, swan-neck downpipes, and attic framing. Keeps the sizes and alignments you set as rules.</p><span class="tasks">Tasks T2.1 to T2.6, T15.1 to T15.2</span></div>
         <div class="part"><h3>Model directly in 3D</h3><p>Draw lines, rectangles, circles and arcs, then push or pull faces into solids, in the same way as SketchUp. The cursor snaps to corners, edges, faces and the red, green and blue axes, and you can type exact sizes.</p><span class="tasks">Tasks T2.10 to T2.12, T8.6 and T8.7</span></div>
-        <div class="part"><h3>Produce drawings</h3><p>Draws plans, sections and elevations with standard line weights, hatching and dimensions. Saves them as SVG, PDF and DXF files.</p><span class="tasks">Tasks T2.7 to T2.9 and T7.4</span></div>
-        <div class="part"><h3>Run engineering checks</h3><p>Calculates room areas and volumes, forces and deflections in beams and columns, and pressures and flows in pipe networks. Finds elements that clash.</p><span class="tasks">Tasks T4.1 to T4.7</span></div>
-        <div class="part"><h3>Add other trades</h3><p>Other trades, such as fire protection, can be added later as plugins without changing openbim. A plugin can add its own types of element, calculations and checks. It runs in a sandbox, so it cannot read your files or use the network.</p><span class="tasks">Tasks T1.8 and T4.8</span></div>
-        <div class="part"><h3>Use manufacturers’ products</h3><p>Import a manufacturer’s catalogue of doors, windows, furniture, paints, floor finishes and roof coverings. Place its products in the model, and get door, window and finish schedules from it.</p><span class="tasks">Tasks T4.9, T5.8 and T8.5</span></div>
-        <div class="part"><h3>Follow industry standards</h3><p>Reads and writes IFC, the open file format for building models. Tracks design issues in BCF format. Checks designs against building rules, such as the International Building Code and Eurocodes.</p><span class="tasks">Tasks T5.1 to T5.9</span></div>
-        <div class="part"><h3>Work the way you do</h3><p>You can use openbim from the command line, in a web app, or through an AI assistant. AI assistants connect using the Model Context Protocol, and every change they suggest is checked before it is saved.</p><span class="tasks">Tasks T6.1 to T6.3, T8.3 and T8.4</span></div>
-        <div class="part"><h3>Show the model in 3D</h3><p>Displays the model in a web browser. You can select elements and cut the model open with a section box. Drawing sheets stay sharp on high-resolution screens.</p><span class="tasks">Tasks T7.1 to T7.3, T8.1 and T8.2</span></div>
+        <div class="part"><h3>Produce drawings &amp; sheets</h3><p>Draws plans, sections and elevations with ISO 128 weights, hatches, auto-dims, opening tags and ISO 19650 sheets (schedules, conditional North arrow, ISO 5455 scales). Saves SVG, PDF and DXF files.</p><span class="tasks">Tasks T2.7 to T2.9, T7.4, T11, T17.1 to T17.3</span></div>
+        <div class="part"><h3>Run engineering checks</h3><p>Calculates room areas and glazing ratios, structural forces with self-weight/masonry/foundations, and auto-routed hydronic, air and electrical MEP networks. Finds elements that clash.</p><span class="tasks">Tasks T4.1 to T4.7, T12, T16.1 to T16.3</span></div>
+        <div class="part"><h3>Add other trades</h3><p>Other trades, such as fire protection, can be added as plugins without changing openbim. A plugin adds its own types of element, calculations and checks inside a sandbox without file or network access.</p><span class="tasks">Tasks T1.8 and T4.8</span></div>
+        <div class="part"><h3>Use manufacturers’ products</h3><p>Import a manufacturer’s catalogue of doors, windows, furniture, paints, floor finishes and roof coverings. Place its products in the model, and generate door, window, finish and BOQ schedules from it.</p><span class="tasks">Tasks T4.9, T5.8, T8.5, T16.1</span></div>
+        <div class="part"><h3>Follow industry standards</h3><p>Reads and writes symmetric IFC4 STEP/JSON, tracks design issues in BCF 3.0, and checks designs against IBC, Eurocode, UK Regs and accessibility rule packs.</p><span class="tasks">Tasks T5.1 to T5.9, T15.1</span></div>
+        <div class="part"><h3>Work the way you do</h3><p>Use openbim from the command line, in the Studio v3 web app (tabbed dock, schedules panel, MEP tools, 2D view picker, export menu), or through an AI assistant over MCP.</p><span class="tasks">Tasks T6.1 to T6.3, T8.3–T8.4, T19.1 to T19.2</span></div>
+        <div class="part"><h3>Show the model in 3D</h3><p>Displays the model natively with wgpu and in the browser with WebGPU/WebGL2, procedural triplanar PBR, ACES tone mapping, sky/horizon fade, and material-faithful section-box caps.</p><span class="tasks">Tasks T7.1 to T7.3, T8.1–T8.2, T18.1 to T18.3</span></div>
       </div>
     </section>
 
@@ -218,7 +218,7 @@ pre .p { color: var(--ink-2); user-select: none; }
 
     <section class="prose" aria-labelledby="cli-h">
       <h2 id="cli-h">Using the command line</h2>
-      <p>Every feature will be available from the command line, so you can use openbim in scripts. These are some of the planned commands:</p>
+      <p>Every feature is available from the command line, so you can use openbim in scripts. Common commands include:</p>
       <pre tabindex="0" aria-label="Example commands"><span class="p">$ </span>bim init tower
 <span class="p">$ </span>bim apply tower walls.json
 <span class="p">$ </span>bim solve tower --trade struct --json
@@ -236,9 +236,9 @@ pre .p { color: var(--ink-2); user-select: none; }
 
   <footer class="titleblock">
     <div><span class="k">Project</span><span class="v">openbim</span></div>
-    <div><span class="k">Status</span><span class="v">In development</span></div>
+    <div><span class="k">Status</span><span class="v">v3 (89/90 tasks)</span></div>
     <div><span class="k">Licence</span><span class="v">MIT</span></div>
-    <div><span class="k">Updated</span><span class="v">31 October 2026</span></div>
+    <div><span class="k">Updated</span><span class="v">2 January 2027</span></div>
   </footer>
 </div>
 </body>

@@ -13,11 +13,14 @@ import type {
 } from "../types";
 import {
   BG_COLOR,
-  CAP_COLOR,
   DEFAULT_MATERIAL_DATA,
   FrameTimer,
+  MATERIAL_STRIDE,
+  capColorForStyle,
+  computeCameraBasis,
   computeLightViewProj,
   computeSceneBounds,
+  computeTerrainFade,
   computeViewProj,
   cssToCanvasPixel,
   defaultCamera,
@@ -30,10 +33,14 @@ import {
 } from "./math";
 import { WGSL_SHADER } from "./shaders";
 
-const UNIFORM_BYTES = 224; // 2 * mat4 (128) + 6 * vec4 (96)
-const SHADOW_SIZE = 1024;
+const UNIFORM_BYTES = 288; // 2 * mat4 (128) + 10 * vec4 (160)
+const SHADOW_SIZE = 2048;
 const READBACK_BYTES_PER_ROW = 256;
-const REFINE_DELAY_MS = 150;
+const REFINE_DELAY_MS = 100;
+
+interface ModelWithFlags extends BimModel {
+  entityFlags?(): Uint32Array;
+}
 
 function alignBytesPerRow(width: number): number {
   return Math.ceil((width * 4) / 256) * 256;
@@ -87,7 +94,7 @@ export async function createWebGPUViewport(
 
   const shaderModule = device.createShaderModule({ label: "openbim-wgsl", code: WGSL_SHADER });
 
-  // Shadow pass bind group layout (bindings 0..6, without shadowMap to avoid attachment conflict).
+  // Interactive / shadow / sky / pick bind group layout (without shadowMap to avoid attachment conflict).
   const shadowBindGroupLayout = device.createBindGroupLayout({
     label: "openbim-shadow-bgl",
     entries: [
@@ -98,11 +105,12 @@ export async function createWebGPUViewport(
       { binding: 4, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
       { binding: 5, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
       { binding: 6, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
+      { binding: 9, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
     ],
   });
   const shadowPipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [shadowBindGroupLayout] });
 
-  // Main pass bind group layout (bindings 0..8 including shadowMap + comparison sampler).
+  // Main presentation bind group layout (includes shadowMap + comparison sampler).
   const mainBindGroupLayout = device.createBindGroupLayout({
     label: "openbim-main-bgl",
     entries: [
@@ -115,11 +123,28 @@ export async function createWebGPUViewport(
       { binding: 6, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
       { binding: 7, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "depth" } },
       { binding: 8, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "comparison" } },
+      { binding: 9, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
     ],
   });
   const mainPipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [mainBindGroupLayout] });
 
-  const [interactivePipeline, pickPipeline] = await Promise.all([
+  const [skyPipeline, interactivePipeline, pickPipeline] = await Promise.all([
+    device.createRenderPipelineAsync({
+      label: "sky",
+      layout: shadowPipelineLayout,
+      vertex: { module: shaderModule, entryPoint: "vs_sky" },
+      fragment: { module: shaderModule, entryPoint: "fs_sky", targets: [{ format }] },
+      primitive: { topology: "triangle-list", cullMode: "none" },
+      depthStencil: {
+        format: "depth24plus-stencil8",
+        depthWriteEnabled: false,
+        depthCompare: "always",
+        stencilFront: { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "keep" },
+        stencilBack: { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "keep" },
+        stencilReadMask: 0x00,
+        stencilWriteMask: 0x00,
+      },
+    }),
     device.createRenderPipelineAsync({
       label: "interactive",
       layout: shadowPipelineLayout,
@@ -285,12 +310,15 @@ export async function createWebGPUViewport(
   let triBuf: GPUBuffer | null = null;
   let triMatBuf: GPUBuffer | null = null;
   let matBuf: GPUBuffer | null = null;
+  let entFlagsBuf: GPUBuffer | null = null;
   let shadowBindGroup: GPUBindGroup | null = null;
   let opaqueBindGroup: GPUBindGroup | null = null;
   let glassBindGroup: GPUBindGroup | null = null;
   let drawVertexCount = 0;
   let matCount = 1;
   let hasTriMat = 0;
+  let hasSiteTerrain = false;
+  let terrainFade: readonly [number, number, number, number] = [0, 0, 0, 0];
   let sceneHasGlass = false;
   let uploadedGeneration = -1;
   let sceneBounds: SceneBounds = computeSceneBounds(new Float32Array(0));
@@ -332,7 +360,8 @@ export async function createWebGPUViewport(
     triBuf?.destroy();
     triMatBuf?.destroy();
     matBuf?.destroy();
-    posBuf = normBuf = idxBuf = triBuf = triMatBuf = matBuf = null;
+    entFlagsBuf?.destroy();
+    posBuf = normBuf = idxBuf = triBuf = triMatBuf = matBuf = entFlagsBuf = null;
     shadowBindGroup = opaqueBindGroup = glassBindGroup = null;
   }
 
@@ -345,11 +374,15 @@ export async function createWebGPUViewport(
     const triEntity = model.triangleEntity();
     const triMaterial = model.triangleMaterial?.();
     const rawMats = model.materials?.();
-    const mats = rawMats && rawMats.length >= 8 ? rawMats : DEFAULT_MATERIAL_DATA;
+    const rawFlags = (model as ModelWithFlags).entityFlags?.();
+    const mats = rawMats && rawMats.length >= MATERIAL_STRIDE ? rawMats : DEFAULT_MATERIAL_DATA;
 
-    matCount = Math.max(1, Math.floor(mats.length / 8));
+    matCount = Math.max(1, Math.floor(mats.length / MATERIAL_STRIDE));
     sceneHasGlass = hasTransmissiveMaterial(mats);
     hasTriMat = triMaterial && triMaterial.length > 0 ? 1 : 0;
+    const tf = computeTerrainFade(positions, indices, triEntity, rawFlags);
+    hasSiteTerrain = tf.hasSite;
+    terrainFade = tf.fade;
     sceneBounds = computeSceneBounds(positions);
 
     posBuf = createStorageBuffer(device, positions, "positions");
@@ -362,6 +395,11 @@ export async function createWebGPUViewport(
       "triMaterial",
     );
     matBuf = createStorageBuffer(device, mats, "materials");
+    entFlagsBuf = createStorageBuffer(
+      device,
+      rawFlags && rawFlags.length > 0 ? rawFlags : new Uint32Array(1),
+      "entityFlags",
+    );
 
     shadowBindGroup = device.createBindGroup({
       layout: shadowBindGroupLayout,
@@ -373,6 +411,7 @@ export async function createWebGPUViewport(
         { binding: 4, resource: { buffer: triBuf } },
         { binding: 5, resource: { buffer: triMatBuf } },
         { binding: 6, resource: { buffer: matBuf } },
+        { binding: 9, resource: { buffer: entFlagsBuf } },
       ],
     });
 
@@ -388,6 +427,7 @@ export async function createWebGPUViewport(
         { binding: 6, resource: { buffer: matBuf } },
         { binding: 7, resource: shadowTexView },
         { binding: 8, resource: shadowSampler },
+        { binding: 9, resource: { buffer: entFlagsBuf } },
       ],
     });
 
@@ -403,6 +443,7 @@ export async function createWebGPUViewport(
         { binding: 6, resource: { buffer: matBuf } },
         { binding: 7, resource: shadowTexView },
         { binding: 8, resource: shadowSampler },
+        { binding: 9, resource: { buffer: entFlagsBuf } },
       ],
     });
 
@@ -485,6 +526,8 @@ export async function createWebGPUViewport(
     computeViewProj(camera, w, h, true, viewProjView);
     const sd = sunDirection(sun.azimuthDeg, sun.elevationDeg);
     computeLightViewProj(sceneBounds, sd, true, lightViewProjView);
+    const basis = computeCameraBasis(camera, w, h);
+    const cap = capColorForStyle(style);
 
     if (sectionBox !== null) {
       uniformData[32] = sectionBox.min[0];
@@ -505,10 +548,10 @@ export async function createWebGPUViewport(
       uniformData[38] = 0;
       uniformData[39] = matCount;
     }
-    uniformData[40] = CAP_COLOR[0];
-    uniformData[41] = CAP_COLOR[1];
-    uniformData[42] = CAP_COLOR[2];
-    uniformData[43] = CAP_COLOR[3];
+    uniformData[40] = cap[0];
+    uniformData[41] = cap[1];
+    uniformData[42] = cap[2];
+    uniformData[43] = cap[3];
 
     uniformData[44] = camera.eye[0];
     uniformData[45] = camera.eye[1];
@@ -523,7 +566,27 @@ export async function createWebGPUViewport(
     uniformData[52] = styleToCode(style);
     uniformData[53] = effectiveQuality === "presentation" ? 1.0 : 0.0;
     uniformData[54] = hasTriMat;
-    uniformData[55] = 0;
+    uniformData[55] = hasSiteTerrain ? 1.0 : 0.0;
+
+    uniformData[56] = basis.fwd[0];
+    uniformData[57] = basis.fwd[1];
+    uniformData[58] = basis.fwd[2];
+    uniformData[59] = basis.tanHalfFov;
+
+    uniformData[60] = basis.right[0];
+    uniformData[61] = basis.right[1];
+    uniformData[62] = basis.right[2];
+    uniformData[63] = basis.aspect;
+
+    uniformData[64] = basis.up[0];
+    uniformData[65] = basis.up[1];
+    uniformData[66] = basis.up[2];
+    uniformData[67] = 0;
+
+    uniformData[68] = terrainFade[0];
+    uniformData[69] = terrainFade[1];
+    uniformData[70] = terrainFade[2];
+    uniformData[71] = terrainFade[3];
 
     device.queue.writeBuffer(opaqueUniformBuffer, 0, uniformData.buffer as ArrayBuffer, uniformData.byteOffset, UNIFORM_BYTES);
 
@@ -553,6 +616,11 @@ export async function createWebGPUViewport(
           stencilStoreOp: "discard",
         },
       });
+      if (shadowBindGroup) {
+        pass.setBindGroup(0, shadowBindGroup);
+        pass.setPipeline(skyPipeline);
+        pass.draw(3);
+      }
       pass.end();
       return;
     }
@@ -609,6 +677,8 @@ export async function createWebGPUViewport(
         },
       });
       mainPass.setBindGroup(0, shadowBindGroup);
+      mainPass.setPipeline(skyPipeline);
+      mainPass.draw(3);
       mainPass.setStencilReference(0);
       mainPass.setPipeline(box.cap);
       mainPass.draw(36);
@@ -636,6 +706,9 @@ export async function createWebGPUViewport(
         stencilStoreOp: "discard",
       },
     });
+    pass.setBindGroup(0, shadowBindGroup);
+    pass.setPipeline(skyPipeline);
+    pass.draw(3);
     pass.setBindGroup(0, activeBindGroup);
     pass.setPipeline(activeOpaquePipeline);
     pass.draw(drawVertexCount);
@@ -731,6 +804,19 @@ export async function createWebGPUViewport(
     }
   }
 
+  function scheduleRefine(): void {
+    if (requestedQuality !== "presentation") return;
+    effectiveQuality = "interactive";
+    clearRefineTimer();
+    refineTimer = setTimeout(() => {
+      refineTimer = null;
+      if (!disposed && requestedQuality === "presentation") {
+        effectiveQuality = "presentation";
+        scheduleRender();
+      }
+    }, REFINE_DELAY_MS);
+  }
+
   async function doPick(x: number, y: number): Promise<string | null> {
     if (disposed) return null;
     if (model.generation() !== uploadedGeneration) {
@@ -784,6 +870,7 @@ export async function createWebGPUViewport(
 
   uploadGeometry();
   scheduleRender();
+  scheduleRefine();
 
   return {
     backend: "webgpu",
@@ -793,17 +880,7 @@ export async function createWebGPUViewport(
         target: [target[0], target[1], target[2]],
         fovY,
       };
-      if (requestedQuality === "presentation") {
-        effectiveQuality = "interactive";
-        clearRefineTimer();
-        refineTimer = setTimeout(() => {
-          refineTimer = null;
-          if (!disposed && requestedQuality === "presentation") {
-            effectiveQuality = "presentation";
-            scheduleRender();
-          }
-        }, REFINE_DELAY_MS);
-      }
+      scheduleRefine();
       scheduleRender();
     },
     setSectionBox(min: Vec3, max: Vec3 | null): void {

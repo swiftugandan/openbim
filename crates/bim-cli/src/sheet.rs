@@ -6,11 +6,10 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
-use bim_draw::sheet::{compose_sheet, to_dxf, to_pdf, to_svg, SheetError, SheetSize, SheetSpec, ViewportScale, ViewportSpec};
+use bim_draw::sheet::{compose_sheet, parse_sheet_spec, to_dxf, to_pdf, to_svg, SheetError};
 use bim_model::Model;
 
 use crate::geometry::write_atomically;
-use crate::json::{self, Json};
 use crate::project::Project;
 use crate::CliError;
 
@@ -77,108 +76,6 @@ pub(crate) fn sheet(args: &[OsString], _out: &mut dyn Write, err: &mut dyn Write
     Ok(0)
 }
 
-fn parse_sheet_spec(raw: &str) -> Result<SheetSpec, String> {
-    let root = json::parse(raw)?;
-    let Json::Object(entries) = root else {
-        return Err(format!("expected a JSON object, got {}", root.type_name()));
-    };
-    let size_val = find_unique(&entries, "size")?.ok_or("missing `size`")?;
-    let size = parse_size(size_val)?;
-
-    let vps_val = find_unique(&entries, "viewports")?.ok_or("missing `viewports`")?;
-    let Json::Array(vp_items) = vps_val else {
-        return Err(format!("`viewports` must be an array, got {}", vps_val.type_name()));
-    };
-    let mut viewports = Vec::with_capacity(vp_items.len());
-    for (i, item) in vp_items.iter().enumerate() {
-        viewports.push(parse_viewport(item).map_err(|e| format!("viewports[{i}]: {e}"))?);
-    }
-
-    let title = match find_unique(&entries, "title")? {
-        None => Vec::new(),
-        Some(Json::Object(fields)) => {
-            let mut out = Vec::with_capacity(fields.len());
-            for (k, v) in fields {
-                let Json::Str(s) = v else {
-                    return Err(format!("title.{k} must be a string, got {}", v.type_name()));
-                };
-                out.push((k.clone(), s.clone()));
-            }
-            out
-        }
-        Some(other) => return Err(format!("`title` must be an object, got {}", other.type_name())),
-    };
-
-    Ok(SheetSpec { size, viewports, title })
-}
-
-fn find_unique<'a>(entries: &'a [(String, Json)], key: &str) -> Result<Option<&'a Json>, String> {
-    let mut found = None;
-    for (k, v) in entries {
-        if k == key {
-            if found.is_some() {
-                return Err(format!("duplicate key `{key}`"));
-            }
-            found = Some(v);
-        }
-    }
-    Ok(found)
-}
-
-fn parse_size(v: &Json) -> Result<SheetSize, String> {
-    match v {
-        Json::Str(name) => SheetSize::from_name(name).ok_or_else(|| format!("unknown sheet size `{name}` (known: A0, A1, A2, A3, A4, or [w, h])")),
-        Json::Array(arr) if arr.len() == 2 => {
-            let w = as_positive_num(&arr[0], "size[0]")?;
-            let h = as_positive_num(&arr[1], "size[1]")?;
-            Ok(SheetSize::Custom(w, h))
-        }
-        Json::Array(arr) => Err(format!("`size` array must have 2 elements, got {}", arr.len())),
-        other => Err(format!("`size` must be a string or [w, h], got {}", other.type_name())),
-    }
-}
-
-fn parse_viewport(v: &Json) -> Result<ViewportSpec, String> {
-    let Json::Object(entries) = v else {
-        return Err(format!("expected an object, got {}", v.type_name()));
-    };
-    let view = match find_unique(entries, "view")?.ok_or("missing `view`")? {
-        Json::Str(s) => s.clone(),
-        other => return Err(format!("`view` must be a string, got {}", other.type_name())),
-    };
-    let scale = match find_unique(entries, "scale")?.ok_or("missing `scale`")? {
-        Json::Str(s) if s.eq_ignore_ascii_case("auto") => ViewportScale::Auto,
-        Json::Str(s) => return Err(format!("unknown `scale` string `{s}` (expected positive number or \"auto\")")),
-        other => ViewportScale::Fixed(as_positive_num(other, "scale")?),
-    };
-    let title = match find_unique(entries, "title")? {
-        None => None,
-        Some(Json::Str(s)) => Some(s.clone()),
-        Some(other) => return Err(format!("`title` must be a string, got {}", other.type_name())),
-    };
-    let x = as_num(find_unique(entries, "x")?.ok_or("missing `x`")?, "x")?;
-    let y = as_num(find_unique(entries, "y")?.ok_or("missing `y`")?, "y")?;
-    let w = as_positive_num(find_unique(entries, "w")?.ok_or("missing `w`")?, "w")?;
-    let h = as_positive_num(find_unique(entries, "h")?.ok_or("missing `h`")?, "h")?;
-    Ok(ViewportSpec { view, scale, title, x, y, w, h })
-}
-
-fn as_num(v: &Json, field: &str) -> Result<f64, String> {
-    match v {
-        Json::Num(x) if x.is_finite() => Ok(*x),
-        other => Err(format!("`{field}` must be a finite number, got {}", other.type_name())),
-    }
-}
-
-fn as_positive_num(v: &Json, field: &str) -> Result<f64, String> {
-    let x = as_num(v, field)?;
-    if x > 0.0 {
-        Ok(x)
-    } else {
-        Err(format!("`{field}` must be positive, got {x}"))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,7 +120,7 @@ mod tests {
         let ops = tmp.path().join("ops.json");
         fs::write(
             &ops,
-            r#"{"schema":2,"ops":[
+            r#"{"schema":3,"ops":[
               {"op":"create","id":"L0","kind":"Level","props":{"elevation":0}},
               {"op":"create","id":"MC","kind":"Material","props":{"name":"concrete"}},
               {"op":"create","id":"MI","kind":"Material","props":{"name":"insulation"}},

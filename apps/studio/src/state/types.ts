@@ -8,7 +8,7 @@ export type DocOp =
   | { readonly op: "delete"; readonly id: string };
 
 export interface JsonOpsDoc {
-  readonly schema: 2;
+  readonly schema: 3;
   readonly ops: readonly DocOp[];
 }
 
@@ -32,6 +32,8 @@ export type ToolId =
   | "space"
   | "grid"
   | "dimension"
+  | "port"
+  | "segment"
   | "section-box"
   | "line"
   | "rect"
@@ -48,6 +50,14 @@ export type ToolId =
   | "paint"
   | "orbit"
   | "pan";
+
+export type InspectorTabId =
+  | "properties"
+  | "visibility"
+  | "schedules"
+  | "analysis"
+  | "catalogues"
+  | "collab";
 
 export type RenderStyle = "realistic" | "clay" | "technical";
 
@@ -85,6 +95,18 @@ export interface InferResult {
 
 export type ViewMode2D = "plan" | "sheet";
 
+export type ElevationDir = "n" | "s" | "e" | "w";
+
+export type SheetId = "A101" | "A201";
+
+export type View2DSelection =
+  | { readonly kind: "plan"; readonly levelId: string }
+  | { readonly kind: "elevation"; readonly dir: ElevationDir }
+  | { readonly kind: "section"; readonly markerId: string }
+  | { readonly kind: "sheet"; readonly sheetId: SheetId };
+
+export type ExportFormat = "svg" | "pdf" | "dxf" | "ifc" | "glb";
+
 export interface HistoryEntry {
   readonly id: number;
   readonly label: string;
@@ -94,7 +116,7 @@ export interface HistoryEntry {
 }
 
 export interface PersistedState {
-  readonly schema: 2;
+  readonly schema: 3;
   readonly baseOps: readonly DocOp[];
   readonly entities: readonly Entity[];
   readonly history: readonly HistoryEntry[];

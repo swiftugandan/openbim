@@ -9,9 +9,9 @@ from v2 import *  # noqa: E402,F401,F403
 import v2  # noqa: E402
 
 CORE_KINDS = sorted("""Site Level Material WallType Wall Opening Slab SlabOpening CurtainWall Stair StairFlight StairLanding
-Railing Ramp Roof RoofPlane Furniture Product Space Foundation Grid Point Column Beam Support PointLoad LineLoad AreaLoad
-LoadCombination MepSystem Port Segment Circuit Constraint Dimension Issue Shape ComponentDefinition ComponentInstance
-Guide Scene ConflictDiagnostic""".split())
+Railing Ramp Roof RoofOpening RoofPlane Chimney Furniture Product Space Foundation Grid Point Column Beam Support
+PointLoad LineLoad AreaLoad LoadCombination MepSystem Port Segment Circuit Constraint Dimension SectionMarker Issue
+Shape ComponentDefinition ComponentInstance Guide Scene ConflictDiagnostic""".split())
 
 T_TOT, WALL_L, WALL_H = 0.25, 6.0, 3.0
 LAYERS = [("MBrick", 0.10), ("MIns", 0.05), ("MGyp", 0.10)]
@@ -25,22 +25,22 @@ def hue(rgba):
 def main():
     b = Bim(sys.argv[1])
 
-    # ---- schema v2 accepted, v1 rejected; _schema == 2
+    # ---- schema v3 accepted, v2 rejected; _schema == 3
     d = b.project("p")
     b.apply(d, ops_doc(create("L1", "Level", {"elevation": 0.0})))
-    if b.show(d, "L1")["props"].get("_schema") != 2:
-        fail(f"_schema of a new entity is {b.show(d, 'L1')['props'].get('_schema')!r}, want 2")
-    d1 = b.project("v1")
+    if b.show(d, "L1")["props"].get("_schema") != 3:
+        fail(f"_schema of a new entity is {b.show(d, 'L1')['props'].get('_schema')!r}, want 3")
+    d1 = b.project("v2")
     h0 = b.run(["hash", d1]).stdout
-    b.apply(d1, ops_doc(create("L1", "Level", {"elevation": 0.0}), schema=1), ok=(2,), name="v1.json")
+    b.apply(d1, ops_doc(create("L1", "Level", {"elevation": 0.0}), schema=2), ok=(2,), name="v2.json")
     if b.run(["hash", d1]).stdout != h0:
-        fail("a rejected schema-1 op file changed the document")
+        fail("a rejected schema-2 op file changed the document")
 
-    # ---- 42 core kinds
+    # ---- 45 core kinds
     pl = b.json(["plugin", "list", d])
     if sorted(pl.get("core_kinds", [])) != CORE_KINDS:
         got = set(pl.get("core_kinds", []))
-        fail(f"core_kinds != the 42 spec kinds: missing {sorted(set(CORE_KINDS) - got)}, extra {sorted(got - set(CORE_KINDS))}")
+        fail(f"core_kinds != the 45 spec kinds: missing {sorted(set(CORE_KINDS) - got)}, extra {sorted(got - set(CORE_KINDS))}")
 
     # ---- strict Ref Material on WallType.layer_material
     d2 = b.project("bare")

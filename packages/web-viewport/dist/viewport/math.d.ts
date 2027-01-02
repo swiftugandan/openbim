@@ -1,8 +1,35 @@
 import type { CameraState, FrameStats, RenderStyle, SceneBounds, SectionBox, SunState, Vec3 } from "../types";
 export declare const BG_COLOR: readonly [number, number, number, number];
+/** Neutral architectural slate-grey cap color (no forced terracotta on neutral cut solids). */
 export declare const CAP_COLOR: readonly [number, number, number, number];
-/** Fallback 8-float packed PBR material: [r, g, b, a, roughness, metallic, transmission, hatch]. */
+/** Number of f32 scalars per packed material entry (3 × vec4<f32>, 48 B, spec/web.md). */
+export declare const MATERIAL_STRIDE = 12;
+/**
+ * Fallback 12-float packed PBR material:
+ * [r, g, b, a, roughness, metallic, transmission, hatch, texture_id, texture_scale, 0, 0].
+ */
 export declare const DEFAULT_MATERIAL_DATA: Float32Array<ArrayBuffer>;
+/** Style-aware section-box cap tint matching native wgpu neutral fallbacks without forcing terracotta. */
+export declare function capColorForStyle(style: RenderStyle): readonly [number, number, number, number];
+export interface CameraBasis {
+    readonly fwd: [number, number, number];
+    readonly right: [number, number, number];
+    readonly up: [number, number, number];
+    readonly tanHalfFov: number;
+    readonly aspect: number;
+}
+/** Computes orthonormal world-space camera basis vectors matching `computeViewProj` (up = +z). */
+export declare function computeCameraBasis(camera: CameraState, width: number, height: number): CameraBasis;
+export interface TerrainFadeInfo {
+    readonly hasSite: boolean;
+    /** [centerX, centerY, innerRadius, outerRadius] (outer <= inner disables fade). */
+    readonly fade: readonly [number, number, number, number];
+}
+/**
+ * Computes radial Site terrain horizon fade parameters matching `crates/bim-render/src/gpu.rs`
+ * from entity flag bit 0 (`Site`).
+ */
+export declare function computeTerrainFade(positions: Float32Array, indices: Uint32Array, triEntity: Uint32Array, entityFlags: Uint32Array | undefined): TerrainFadeInfo;
 export declare function defaultCamera(): CameraState;
 export declare function defaultSun(): SunState;
 export declare function styleToCode(style: RenderStyle): number;
@@ -14,7 +41,7 @@ export declare function computeSceneBounds(positions: Float32Array): SceneBounds
  * `zeroToOne` selects WebGPU NDC depth [0, 1] instead of WebGL2 [-1, 1].
  */
 export declare function computeLightViewProj(bounds: SceneBounds, sunDir: readonly [number, number, number], zeroToOne: boolean, out: Float32Array): Float32Array;
-/** Returns true if any material in the packed 8-float PBR table has transmission > 0.05 or alpha < 0.98. */
+/** Returns true if any material in the packed 12-float PBR table has transmission > 0.05 or alpha < 0.98. */
 export declare function hasTransmissiveMaterial(materials: Float32Array): boolean;
 export declare function normalizeSectionBox(min: Vec3, max: Vec3 | null): SectionBox | null;
 export declare function isPointInsideBox(p: Vec3, box: SectionBox, eps?: number): boolean;

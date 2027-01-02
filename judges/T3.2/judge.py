@@ -77,7 +77,7 @@ def integrity(d):
 def write_ops(name, ops):
     path = os.path.join(TMP, name)
     with open(path, "w") as f:
-        json.dump({"schema": 2, "ops": ops}, f)
+        json.dump({"schema": 3, "ops": ops}, f)
     return path
 
 

@@ -63,6 +63,10 @@ use crate::tributary::{self, Segment, P2};
 
 /// Node merge, split, Support and PointLoad matching tolerance (m).
 const TOL: f64 = 1e-6;
+/// Standard gravitational acceleration (m/s²) for member, wall, roof, and footing self-weight.
+const GRAVITY: f64 = 9.81;
+/// Default allowable soil bearing capacity (Pa) when `Material.bearing_capacity` is omitted.
+const DEFAULT_BEARING_CAPACITY: f64 = 150_000.0;
 
 type V3 = [f64; 3];
 type Mat3 = [V3; 3];
@@ -88,19 +92,17 @@ impl TradeEngine for StructEngine {
     }
 
     fn metrics(&self, result: &Json) -> Vec<bim_plugin::Metric> {
-        let member_max = result
-            .get("members")
-            .and_then(Json::as_array)
-            .and_then(|members| members.iter().filter_map(|m| m.get("utilization").and_then(Json::as_f64)).reduce(f64::max));
-        let lintel_max = result
-            .get("lintels")
-            .and_then(Json::as_array)
-            .and_then(|lintels| lintels.iter().filter_map(|l| l.get("utilization").and_then(Json::as_f64)).reduce(f64::max));
-        let max_utilization = match (member_max, lintel_max) {
-            (Some(a), Some(b)) => a.max(b),
-            (Some(a), None) | (None, Some(a)) => a,
-            (None, None) => 0.0,
+        let max_of = |key: &str| {
+            result
+                .get(key)
+                .and_then(Json::as_array)
+                .and_then(|rows| rows.iter().filter_map(|r| r.get("utilization").and_then(Json::as_f64)).reduce(f64::max))
         };
+        let max_utilization = ["members", "lintels", "walls", "foundations"]
+            .into_iter()
+            .filter_map(max_of)
+            .reduce(f64::max)
+            .unwrap_or(0.0);
         vec![bim_plugin::Metric { key: "max_utilization".to_string(), value: max_utilization }]
     }
 }
@@ -218,7 +220,7 @@ impl<'c, 'a> Props<'c, 'a> {
     }
 }
 
-/// A Column or Beam as authored.
+/// A Column, Beam, or Chimney as authored.
 struct Physical {
     entity_id: EntityId,
     id: String,
@@ -229,10 +231,18 @@ struct Physical {
     e: f64,
     g: f64,
     fy: f64,
+    density: f64,
     reference: V3,
-    /// The Beam's Level (None for a Column).
+    /// The Beam's Level (None for a Column or Chimney).
     level: Option<EntityId>,
     column: bool,
+    is_chimney: bool,
+}
+
+impl Physical {
+    fn is_vertical(&self) -> bool {
+        self.column || self.is_chimney
+    }
 }
 
 /// One analytical member.
@@ -245,8 +255,9 @@ struct Member {
     wy: f64,
     wz: f64,
     fy: f64,
+    density: f64,
     section_h: f64,
-    column: bool,
+    is_vertical: bool,
     r: Mat3,
     length: f64,
     level: Option<EntityId>,
@@ -273,24 +284,43 @@ struct WallData {
     z_base: f64,
     z_top: f64,
     height: f64,
+    total_thickness: f64,
     struct_thickness: f64,
-    /// Wall mass per m² of elevation area (kg/m²) = Σ (layer_t · layer_density).
+    /// Effective load-bearing thickness (sum of masonry/concrete `core` layers if tagged, else `struct_thickness`).
+    bearing_thickness: f64,
+    /// Total wall mass per m² of elevation area (kg/m²) = Σ (layer_t · layer_density) across all layers.
     mass_per_area: f64,
+    /// Mass per m² carried by the load-bearing leaf (core layers when tagged, else all layers).
+    wall_mass_per_area: f64,
+    /// Explicit compressive strength `fc` (Pa) on a load-bearing/masonry/concrete layer, if present.
+    material_fc: Option<f64>,
     /// Explicit material strength `fy` (Pa) on a structural masonry/concrete layer, if present.
     material_fy: Option<f64>,
+    /// Fallback compressive strength (Pa) based on material class (concrete vs masonry).
+    default_fc: f64,
     masonry_or_concrete: bool,
     load_bearing: bool,
     /// Tributary area received from supported slabs.
     tributary: Option<f64>,
+    /// Unfactored gravity load transferred from overlying `RoofPlane`s (N).
+    roof_weight: f64,
     /// Distributed downward vertical loads along the wall: `(case, [(s, w_down N/m)])`.
     dist_loads: Vec<(String, Vec<(f64, f64)>)>,
     /// Point downward vertical loads along the wall: `(case, s, p_down N)`.
     point_loads: Vec<(String, f64, f64)>,
 }
 
-/// Classify a `Material` entity for masonry/concrete lintel checks and wall load-bearing status.
-/// Returns `(is_masonry_or_concrete, is_structural, density_kg_m3, fy_opt)`.
-fn classify_material(m: &Entity) -> (bool, bool, f64, Option<f64>) {
+struct MaterialClass {
+    masonry_or_concrete: bool,
+    is_concrete: bool,
+    is_structural: bool,
+    density: f64,
+    fy: Option<f64>,
+    fc: Option<f64>,
+}
+
+/// Classify a `Material` entity for masonry/concrete lintel, bearing wall, and load-bearing checks.
+fn classify_material(m: &Entity) -> MaterialClass {
     let name_lc = match m.props.get("name") {
         Some(Value::Text(s)) => s.to_ascii_lowercase(),
         _ => String::new(),
@@ -311,6 +341,10 @@ fn classify_material(m: &Entity) -> (bool, bool, f64, Option<f64>) {
         Some(Value::Num(x)) if x.is_finite() && *x > 0.0 => Some(*x),
         _ => None,
     };
+    let fc_prop = match m.props.get("fc") {
+        Some(Value::Num(x)) if x.is_finite() && *x > 0.0 => Some(*x),
+        _ => None,
+    };
 
     const NON_MASONRY_KW: &[&str] = &[
         "wood", "timber", "gypsum", "plaster", "drywall", "glass", "glaz",
@@ -324,24 +358,53 @@ fn classify_material(m: &Entity) -> (bool, bool, f64, Option<f64>) {
         || hatch_lc == "insulation"
         || hatch_lc == "steel"
         || NON_MASONRY_KW.iter().any(|k| name_lc.contains(k));
-    let is_masonry_or_concrete = hatch_lc == "brick"
-        || hatch_lc == "concrete"
+    let is_concrete = hatch_lc == "concrete" || name_lc.contains("concrete");
+    let masonry_or_concrete = is_concrete
+        || hatch_lc == "brick"
         || MASONRY_KW.iter().any(|k| name_lc.contains(k))
+        || (!is_non_masonry && fc_prop.is_some())
         || (!is_non_masonry && density_prop.is_some_and(|d| d >= 1200.0) && e_mod.is_some_and(|e| e >= 2e9));
 
-    let is_structural = is_masonry_or_concrete
+    let is_structural = masonry_or_concrete
         || e_mod.is_some_and(|e| e >= 1e9)
         || hatch_lc == "steel"
         || hatch_lc == "wood";
 
-    let default_density = if hatch_lc == "concrete" || name_lc.contains("concrete") {
+    let default_density = if is_concrete {
         2400.0
-    } else if is_masonry_or_concrete {
+    } else if masonry_or_concrete {
         1800.0
     } else {
         0.0
     };
-    (is_masonry_or_concrete, is_structural, density_prop.unwrap_or(default_density), fy_prop)
+    MaterialClass {
+        masonry_or_concrete,
+        is_concrete,
+        is_structural,
+        density: density_prop.unwrap_or(default_density),
+        fy: fy_prop,
+        fc: fc_prop,
+    }
+}
+
+fn is_self_weight_case(name: &str) -> bool {
+    name.eq_ignore_ascii_case("dead") || name.eq_ignore_ascii_case("dl")
+}
+
+fn dead_factor(c: &LoadCombination) -> f64 {
+    ["dead", "D", "DL", "G"]
+        .iter()
+        .find_map(|dc| {
+            let has = c.factors.iter().any(|(n, _)| n.eq_ignore_ascii_case(dc));
+            has.then(|| {
+                c.factors
+                    .iter()
+                    .filter(|(n, _)| n.eq_ignore_ascii_case(dc))
+                    .map(|(_, f)| *f)
+                    .sum::<f64>()
+            })
+        })
+        .unwrap_or(1.0)
 }
 
 /// Apply a distributed span load (`dir` in global N/m per unit profile value) to a `Member` and `Frame3`.
@@ -663,17 +726,78 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
         let name = ctx.name(l.id);
         Ok((l.id, p.of(l, &name).num("elevation")?))
     };
-    let material = |p: &Props<'_, '_>| -> Result<(f64, f64, f64), EngineError> {
+    let material = |p: &Props<'_, '_>| -> Result<(f64, f64, f64, f64), EngineError> {
         let m = p.target("material", "Material")?;
         let name = ctx.name(m.id);
         let mp = p.of(m, &name);
-        Ok((mp.positive("E")?, mp.positive("G")?, mp.positive("fy")?))
+        let density = match mp.get("density") {
+            None => 0.0,
+            Some(Value::Num(x)) if x.is_finite() && *x >= 0.0 => *x,
+            Some(_) => return Err(input(format!("Material {name}: `density` must be a non-negative finite number"))),
+        };
+        Ok((mp.positive("E")?, mp.positive("G")?, mp.positive("fy")?, density))
     };
     let mut physical: Vec<Physical> = Vec::new();
-    for (name, e) in entities.iter().filter(|(_, e)| e.kind == "Column" || e.kind == "Beam") {
+    for (name, e) in entities.iter().filter(|(_, e)| matches!(e.kind.as_str(), "Column" | "Beam" | "Chimney")) {
         let p = Props { ctx, name, e };
+        if e.kind == "Chimney" {
+            let (x, y) = (p.num("x")?, p.num("y")?);
+            let (_, zb) = level_elevation(&p, "level")?;
+            let zt = if p.get("top").is_some() {
+                level_elevation(&p, "top")?.1
+            } else {
+                zb + p.positive("height")?
+            };
+            if zt <= zb + TOL {
+                return Err(input(format!("Chimney {name}: top elevation ({zt}) must exceed base elevation ({zb})")));
+            }
+            let (b, h) = (p.positive("width")?, p.positive("depth")?);
+            let (em, gm, fy, density) = if p.get("material").is_some() {
+                let m = p.target("material", "Material")?;
+                let mname = ctx.name(m.id);
+                let mp = p.of(m, &mname);
+                let em = if mp.get("E").is_some() { mp.positive("E")? } else { 10e9 };
+                let gm = if mp.get("G").is_some() { mp.positive("G")? } else { em / 2.4 };
+                let fy = if mp.get("fc").is_some() {
+                    mp.positive("fc")?
+                } else if mp.get("fy").is_some() {
+                    mp.positive("fy")?
+                } else {
+                    6e6
+                };
+                let density = match mp.get("density") {
+                    None => 0.0,
+                    Some(Value::Num(x)) if x.is_finite() && *x >= 0.0 => *x,
+                    Some(_) => {
+                        return Err(input(format!(
+                            "Material {mname}: `density` must be a non-negative finite number"
+                        )));
+                    }
+                };
+                (em, gm, fy, density)
+            } else {
+                (10e9, 10e9 / 2.4, 6e6, 0.0)
+            };
+            physical.push(Physical {
+                entity_id: e.id,
+                id: name.clone(),
+                start: [x, y, zb],
+                end: [x, y, zt],
+                b,
+                h,
+                e: em,
+                g: gm,
+                fy,
+                density,
+                reference: [0.0, 1.0, 0.0],
+                level: None,
+                column: false,
+                is_chimney: true,
+            });
+            continue;
+        }
         let (b, h) = (p.positive("section_b")?, p.positive("section_h")?);
-        let (em, gm, fy) = material(&p)?;
+        let (em, gm, fy, density) = material(&p)?;
         let column = e.kind == "Column";
         let (start, end, reference, level) = if column {
             let (x, y) = (p.num("x")?, p.num("y")?);
@@ -695,13 +819,15 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
             e: em,
             g: gm,
             fy,
+            density,
             reference,
             level,
             column,
+            is_chimney: false,
         });
     }
 
-    // ---------------------------------------------------------------- walls (for snapping, slab transfer & lintels)
+    // ---------------------------------------------------------------- walls (for snapping, slab/roof transfer, lintels & bearing)
     let mut walls: Vec<WallData> = Vec::new();
     for (name, e) in of_kind("Wall") {
         let p = Props { ctx, name, e };
@@ -721,35 +847,63 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
 
         let mut total_thickness = 0.0;
         let mut struct_thickness = 0.0;
+        let mut core_thickness = 0.0;
         let mut mass_per_area = 0.0;
+        let mut core_mass_per_area = 0.0;
         let mut masonry_or_concrete = false;
+        let mut has_concrete = false;
+        let mut has_core_concrete = false;
+        let mut has_core_mc = false;
         let mut has_structural_layer = false;
         let mut has_layer_materials = false;
+        let mut material_fc: Option<f64> = None;
+        let mut core_fc: Option<f64> = None;
         let mut material_fy: Option<f64> = None;
+        let mut core_fy: Option<f64> = None;
 
         if let Ok(wt) = p.target("type", "WallType") {
             let wt_name = ctx.name(wt.id);
             let wtp = p.of(wt, &wt_name);
             let thicknesses = wtp.nums("layer_thickness").unwrap_or_default();
             let mat_vals = wtp.list("layer_material").unwrap_or(&[]);
+            let role_vals = wtp.list("layer_role").unwrap_or(&[]);
             for (idx, &t) in thicknesses.iter().enumerate() {
                 if t <= 0.0 {
                     continue;
                 }
                 total_thickness += t;
+                let is_core = matches!(role_vals.get(idx), Some(Value::Text(s)) if s == "core");
                 if let Some(Value::Ref(mid)) = mat_vals.get(idx) {
                     if let Some(mat_e) = ctx.document().get(*mid) {
                         has_layer_materials = true;
-                        let (is_mc, is_struct, density, fy_opt) = classify_material(mat_e);
-                        mass_per_area += t * density;
-                        if is_mc {
+                        let mc = classify_material(mat_e);
+                        mass_per_area += t * mc.density;
+                        if is_core {
+                            core_mass_per_area += t * mc.density;
+                        }
+                        if mc.masonry_or_concrete {
                             masonry_or_concrete = true;
+                            has_concrete |= mc.is_concrete;
                             struct_thickness += t;
+                            if material_fc.is_none() {
+                                material_fc = mc.fc;
+                            }
                             if material_fy.is_none() {
-                                material_fy = fy_opt;
+                                material_fy = mc.fy;
+                            }
+                            if is_core {
+                                has_core_mc = true;
+                                has_core_concrete |= mc.is_concrete;
+                                core_thickness += t;
+                                if core_fc.is_none() {
+                                    core_fc = mc.fc;
+                                }
+                                if core_fy.is_none() {
+                                    core_fy = mc.fy;
+                                }
                             }
                         }
-                        if is_struct {
+                        if mc.is_structural {
                             has_structural_layer = true;
                         }
                     }
@@ -759,6 +913,13 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
         if struct_thickness <= 0.0 {
             struct_thickness = total_thickness;
         }
+        let bearing_thickness = if has_core_mc { core_thickness } else { struct_thickness };
+        let wall_mass_per_area = if has_core_mc { core_mass_per_area } else { mass_per_area };
+        let (eff_fc, eff_fy, default_fc) = if has_core_mc {
+            (core_fc, core_fy.or(material_fy), if has_core_concrete { 25e6 } else { 5e6 })
+        } else {
+            (material_fc, material_fy, if has_concrete { 25e6 } else { 5e6 })
+        };
         let load_bearing = match e.props.get("load_bearing") {
             Some(Value::Bool(b)) => *b,
             _ => {
@@ -778,19 +939,27 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
             z_base,
             z_top,
             height,
+            total_thickness,
             struct_thickness,
+            bearing_thickness,
             mass_per_area,
-            material_fy,
+            wall_mass_per_area,
+            material_fc: eff_fc,
+            material_fy: eff_fy,
+            default_fc,
             masonry_or_concrete,
             load_bearing,
             tributary: None,
+            roof_weight: 0.0,
             dist_loads: Vec::new(),
             point_loads: Vec::new(),
         });
     }
 
-    // Analytical beam-to-column face snapping: if a beam end terminates within a column's cross-
-    // section footprint (and is not already meeting another member axis), snap it to the column axis.
+    // Analytical beam-to-column snapping: when a beam end falls within a column's cross-section
+    // footprint and its top or centroid lies within `h/2 + TOL` of the column top, snap directly
+    // to the column top node (preventing spurious short `#2` column stubs). Otherwise, snap
+    // face-connected ends to the column axis if not already meeting another member.
     let col_boxes: Vec<(usize, f64, f64, f64, f64, f64, f64)> = physical
         .iter()
         .enumerate()
@@ -816,12 +985,39 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
         (dx * dx + dy * dy + dz * dz).sqrt()
     };
     for bi in 0..physical.len() {
-        if physical[bi].column {
+        if physical[bi].is_vertical() {
             continue;
         }
         let bh = physical[bi].h;
         for end_idx in 0..2 {
             let pt = if end_idx == 0 { physical[bi].start } else { physical[bi].end };
+            let beam_top = pt[2] + bh / 2.0;
+            // First check top-of-column snap (applies even if the beam end already sits on the
+            // column axis at `zt - h/2`, avoiding a stub split between `zt - h/2` and `zt`).
+            let top_match = col_boxes
+                .iter()
+                .filter(|&&(_, cx, cy, zb, zt, cb, ch)| {
+                    (pt[0] - cx).abs() <= cb / 2.0 + TOL
+                        && (pt[1] - cy).abs() <= ch / 2.0 + TOL
+                        && pt[2] >= zb - bh - TOL
+                        && pt[2] <= zt + bh / 2.0 + TOL
+                        && ((beam_top - zt).abs() <= bh / 2.0 + TOL || (pt[2] - zt).abs() <= bh / 2.0 + TOL)
+                })
+                .min_by(|a, b| {
+                    let da = (beam_top - a.4).abs().min((pt[2] - a.4).abs());
+                    let db = (beam_top - b.4).abs().min((pt[2] - b.4).abs());
+                    da.total_cmp(&db)
+                        .then_with(|| (pt[0] - a.1).hypot(pt[1] - a.2).total_cmp(&(pt[0] - b.1).hypot(pt[1] - b.2)))
+                });
+            if let Some(&(_, cx, cy, _, zt, _, _)) = top_match {
+                let snapped = [cx, cy, zt];
+                if end_idx == 0 {
+                    physical[bi].start = snapped;
+                } else {
+                    physical[bi].end = snapped;
+                }
+                continue;
+            }
             let near_other = orig_segs
                 .iter()
                 .enumerate()
@@ -829,12 +1025,16 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
             if near_other {
                 continue;
             }
-            if let Some(&(_, cx, cy, zb, zt, _, _)) = col_boxes.iter().find(|&&(_, cx, cy, zb, zt, cb, ch)| {
-                (pt[0] - cx).abs() <= cb / 2.0 + TOL
-                    && (pt[1] - cy).abs() <= ch / 2.0 + TOL
-                    && pt[2] >= zb - TOL
-                    && pt[2] <= zt + bh / 2.0 + TOL
-            }) {
+            if let Some(&(_, cx, cy, zb, zt, _, _)) = col_boxes
+                .iter()
+                .filter(|&&(_, cx, cy, zb, zt, cb, ch)| {
+                    (pt[0] - cx).abs() <= cb / 2.0 + TOL
+                        && (pt[1] - cy).abs() <= ch / 2.0 + TOL
+                        && pt[2] >= zb - TOL
+                        && pt[2] <= zt + bh / 2.0 + TOL
+                })
+                .min_by(|a, b| (pt[0] - a.1).hypot(pt[1] - a.2).total_cmp(&(pt[0] - b.1).hypot(pt[1] - b.2)))
+            {
                 let snapped = [cx, cy, pt[2].clamp(zb, zt)];
                 if end_idx == 0 {
                     physical[bi].start = snapped;
@@ -976,8 +1176,9 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
                 wy: b * h * h / 6.0,
                 wz: h * b * b / 6.0,
                 fy: m.fy,
+                density: m.density,
                 section_h: h,
-                column: m.column,
+                is_vertical: m.is_vertical(),
                 r,
                 length,
                 level: m.level,
@@ -998,9 +1199,9 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
 
     // ---------------------------------------------------------------- supports
     let mut restraints: Vec<[bool; 6]> = vec![[false; 6]; nodes.len()];
-    let base = physical.iter().filter(|m| m.column).map(|m| m.start[2]).fold(f64::INFINITY, f64::min);
+    let base = physical.iter().filter(|m| m.is_vertical()).map(|m| m.start[2]).fold(f64::INFINITY, f64::min);
     for (m, &(i, _)) in physical.iter().zip(&ends) {
-        if m.column && (m.start[2] - base).abs() <= TOL {
+        if m.is_vertical() && (m.start[2] - base).abs() <= TOL {
             restraints[i] = [true; 6];
         }
     }
@@ -1013,7 +1214,7 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
             physical
                 .iter()
                 .zip(&ends)
-                .filter(|(m, _)| !m.column)
+                .filter(|(m, _)| !m.is_vertical())
                 .flat_map(|(m, &(i, j))| [(i, m.h), (j, m.h)])
                 .filter_map(|(k, h)| {
                     let q = nodes[k];
@@ -1111,7 +1312,7 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
             let mut matched = false;
             for m in &mut members {
                 if let Some((s_lo, s_hi)) =
-                    span_overlap_on_member(nodes[m.i], nodes[m.j], m.section_h, m.column, p1, p2)
+                    span_overlap_on_member(nodes[m.i], nodes[m.j], m.section_h, m.is_vertical, p1, p2)
                 {
                     matched = true;
                     apply_member_span_load(&mut frame, m, &case, dir, vec![(s_lo, 1.0), (s_hi, 1.0)]);
@@ -1145,9 +1346,16 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
         /// Supporting beams/walls and their tributary partition.
         part: Result<Option<(Vec<SlabSupport>, tributary::Partition)>, String>,
     }
+    let loaded_slabs: std::collections::HashSet<EntityId> = of_kind("AreaLoad")
+        .filter_map(|(_, e)| match e.props.get("host") {
+            Some(Value::Ref(id)) => Some(*id),
+            _ => None,
+        })
+        .collect();
     let mut slabs: HashMap<EntityId, SlabInfo> = HashMap::new();
     for (name, e) in of_kind("Slab") {
         let p = Props { ctx, name, e };
+        let has_area_load = loaded_slabs.contains(&e.id);
         let part = (|| -> Result<Option<(Vec<SlabSupport>, tributary::Partition)>, EngineError> {
             let (level, z_slab) = level_elevation(&p, "level")?;
             let t_slab = p.num_or("thickness", 0.0)?.max(0.0);
@@ -1163,14 +1371,16 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
                 .filter(|&k| members[k].level == Some(level))
                 .map(SlabSupport::Member)
                 .collect();
-            for (wi, w) in walls.iter().enumerate() {
-                // A load-bearing wall supports a slab if it rises from below to the slab soffit/datum.
-                if w.load_bearing
-                    && w.z_base < z_slab - TOL
-                    && w.z_top >= z_slab - t_slab - 0.05
-                    && w.z_top <= z_slab + 0.05
-                {
-                    support.push(SlabSupport::Wall(wi));
+            if has_area_load {
+                for (wi, w) in walls.iter().enumerate() {
+                    // A load-bearing wall supports a slab if it rises from below to the slab soffit/datum.
+                    if w.load_bearing
+                        && w.z_base < z_slab - TOL
+                        && w.z_top >= z_slab - t_slab - 0.05
+                        && w.z_top <= z_slab + 0.05
+                    {
+                        support.push(SlabSupport::Wall(wi));
+                    }
                 }
             }
             if support.is_empty() {
@@ -1276,6 +1486,28 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
         combos.push(c);
     }
 
+    // ---------------------------------------------------------------- member gravity self-weight
+    // Automatically inject `w = ρ · A · g` (global -z) into dead load cases (`"dead"` / `"DL"`,
+    // case-insensitive) referenced by combinations so dead-only models (including standalone
+    // chimneys, columns, and beams) develop real vertical reactions. Zero density yields zero load.
+    let mut self_weight_cases: Vec<String> = Vec::new();
+    for c in &combos {
+        if c.factors.iter().any(|(name, _)| self_weight_cases.iter().any(|dc| dc == name)) {
+            continue;
+        }
+        if let Some((dc, _)) = c.factors.iter().find(|(name, _)| is_self_weight_case(name)) {
+            self_weight_cases.push(dc.clone());
+        }
+    }
+    for dc in &self_weight_cases {
+        for m in &mut members {
+            let w = m.density * m.s.a * GRAVITY;
+            if w > 0.0 {
+                apply_member_span_load(&mut frame, m, dc, [0.0, 0.0, -w], vec![(0.0, 1.0), (m.length, 1.0)]);
+            }
+        }
+    }
+
     let results = frame
         .analyze()
         .map_err(|e| EngineError::Failed(format!("struct: analysis failed: {}", translate(&e, &members))))?;
@@ -1364,6 +1596,89 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
         }));
     }
 
+    // ---------------------------------------------------------------- roof plane self-weight onto walls
+    for (rn, re) in of_kind("RoofPlane") {
+        let rp = Props { ctx, name: rn, e: re };
+        let Ok(roof) = rp.target("roof", "Roof") else { continue };
+        let roof_name = ctx.name(roof.id);
+        let roof_p = rp.of(roof, &roof_name);
+        let Ok((_, roof_lvl_z)) = level_elevation(&roof_p, "level") else { continue };
+        let base = rp.num_or("base", 0.0).unwrap_or(0.0);
+        let slope = rp.num_or("slope", 0.0).unwrap_or(0.0).max(0.0);
+        let angle = rp.num_or("angle", 0.0).unwrap_or(0.0);
+        let thickness = rp.num_or("thickness", 0.0).unwrap_or(0.0).max(0.0);
+        if thickness <= 0.0 {
+            continue;
+        }
+        let mat_e = rp.target("material", "Material").ok().or_else(|| roof_p.target("material", "Material").ok());
+        let density = mat_e
+            .and_then(|m| match m.props.get("density") {
+                Some(Value::Num(x)) if x.is_finite() && *x > 0.0 => Some(*x),
+                _ => None,
+            })
+            .unwrap_or(0.0);
+        if density <= 0.0 {
+            continue;
+        }
+        let Ok(vals) = rp.nums("boundary") else { continue };
+        let Ok(outer) = polygon(&vals, &format!("RoofPlane {rn}")) else { continue };
+        let mut holes: Vec<Vec<P2>> = Vec::new();
+        for (hn, he) in of_kind("RoofOpening") {
+            if matches!(he.props.get("host"), Some(Value::Ref(h)) if *h == re.id || *h == roof.id) {
+                let hp = Props { ctx, name: hn, e: he };
+                if let Ok(hvals) = hp.nums("boundary") {
+                    if let Ok(hpoly) = polygon(&hvals, &format!("RoofOpening {hn}")) {
+                        holes.push(hpoly);
+                    }
+                }
+            }
+        }
+        let b0 = outer[0];
+        let (ca, sa) = (angle.cos(), angle.sin());
+        let (mut r_min_x, mut r_max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut r_min_y, mut r_max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut z_min, mut z_max) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &pt in &outer {
+            r_min_x = r_min_x.min(pt[0]);
+            r_max_x = r_max_x.max(pt[0]);
+            r_min_y = r_min_y.min(pt[1]);
+            r_max_y = r_max_y.max(pt[1]);
+            let run = (pt[0] - b0[0]) * ca + (pt[1] - b0[1]) * sa;
+            let z = roof_lvl_z + base + slope * run;
+            z_min = z_min.min(z);
+            z_max = z_max.max(z);
+        }
+        let pad = 2.0;
+        let sup_walls: Vec<usize> = walls
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| {
+                let w_min_x = w.a[0].min(w.b[0]);
+                let w_max_x = w.a[0].max(w.b[0]);
+                let w_min_y = w.a[1].min(w.b[1]);
+                let w_max_y = w.a[1].max(w.b[1]);
+                w.load_bearing
+                    && w.z_base < roof_lvl_z + base + 0.1
+                    && w.z_top >= z_min - 0.5
+                    && w.z_top <= z_max + 0.5
+                    && w_max_x >= r_min_x - pad
+                    && w_min_x <= r_max_x + pad
+                    && w_max_y >= r_min_y - pad
+                    && w_min_y <= r_max_y + pad
+            })
+            .map(|(wi, _)| wi)
+            .collect();
+        if sup_walls.is_empty() {
+            continue;
+        }
+        let segs: Vec<Segment> = sup_walls.iter().map(|&wi| Segment { a: walls[wi].a, b: walls[wi].b }).collect();
+        let part = tributary::partition(&outer, &holes, &segs);
+        let q_roof = density * thickness * GRAVITY;
+        for (n, &wi) in sup_walls.iter().enumerate() {
+            walls[wi].roof_weight += part.area(n) * q_roof;
+        }
+    }
+
     // ---------------------------------------------------------------- opening lintels
     let mut lintel_rows: Vec<Json> = Vec::new();
     for (op_name, op_e) in of_kind("Opening") {
@@ -1379,7 +1694,7 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
         };
         let sill = op.num_or("sill", 0.0).unwrap_or(0.0);
         let h_above = (w.height - (sill + op_h)).max(0.0);
-        let w_self_base = w.mass_per_area * 9.81 * h_above;
+        let w_self_base = w.mass_per_area * GRAVITY * h_above;
 
         let mut v_max = 0.0f64;
         let mut m_max = 0.0f64;
@@ -1401,16 +1716,7 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
             m_max = m_max.max(m);
         } else {
             for c in &combos {
-                // Scale wall dead weight by dead-case factor when present, else 1.0.
-                let dead_f = ["dead", "D", "DL", "G"]
-                    .iter()
-                    .find_map(|dc| {
-                        let has = c.factors.iter().any(|(n, _)| n.eq_ignore_ascii_case(dc));
-                        has.then(|| {
-                            c.factors.iter().filter(|(n, _)| n.eq_ignore_ascii_case(dc)).map(|(_, f)| *f).sum::<f64>()
-                        })
-                    })
-                    .unwrap_or(1.0);
+                let dead_f = dead_factor(c);
                 let dists: Vec<Vec<(f64, f64)>> = w
                     .dist_loads
                     .iter()
@@ -1445,6 +1751,7 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
         let b_l = w.struct_thickness.max(0.10);
         let h_l = (span_len / 10.0).clamp(0.15, 0.45);
         let d_l = 0.85 * h_l;
+        // Keep RC/precast lintel concrete strength decoupled from unreinforced masonry wall `fc`.
         let f_ck = w.material_fy.unwrap_or(25e6);
         let f_cd = f_ck / 1.5;
         let m_rd = 0.15 * f_cd * b_l * d_l * d_l;
@@ -1459,6 +1766,216 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
             "shear": v_max,
             "moment": m_max,
             "utilization": utilization,
+        }));
+    }
+
+    // ---------------------------------------------------------------- masonry wall axial takedown & slenderness
+    let scenarios: Vec<(f64, Option<&LoadCombination>)> = if combos.is_empty() {
+        vec![(1.0, None)]
+    } else {
+        combos.iter().map(|c| (dead_factor(c), Some(c))).collect()
+    };
+    let mut lb_order: Vec<usize> = walls.iter().enumerate().filter(|(_, w)| w.load_bearing).map(|(i, _)| i).collect();
+    lb_order.sort_by(|&a, &b| walls[b].z_base.total_cmp(&walls[a].z_base).then_with(|| a.cmp(&b)));
+
+    let mut max_wall_axial = vec![0.0f64; walls.len()];
+    let mut fnd_wall_per_m_by_scenario: Vec<Vec<f64>> = Vec::with_capacity(scenarios.len());
+    for &(dead_f, combo_opt) in &scenarios {
+        let case_fac = |case: &str| match combo_opt {
+            None => 1.0,
+            Some(c) => factor(c, case),
+        };
+        let mut own_load = vec![0.0f64; walls.len()];
+        let mut extra_load = vec![0.0f64; walls.len()];
+        for (wi, w) in walls.iter().enumerate() {
+            let mut total = dead_f * (w.wall_mass_per_area * GRAVITY * w.height * w.len + w.roof_weight);
+            for (case, prof) in &w.dist_loads {
+                let a = case_fac(case);
+                if a != 0.0 {
+                    total += a * span::weighted(prof, 0.0, w.len, |_| 1.0);
+                }
+            }
+            for &(ref case, _, p_down) in &w.point_loads {
+                let a = case_fac(case);
+                if a != 0.0 {
+                    total += a * p_down;
+                }
+            }
+            own_load[wi] = total;
+            extra_load[wi] = dead_f * (w.mass_per_area - w.wall_mass_per_area) * GRAVITY * w.height * w.len;
+        }
+        // Propagate upper load-bearing wall reactions down onto aligned lower load-bearing walls.
+        for (pos, &ui) in lb_order.iter().enumerate() {
+            let u = &walls[ui];
+            let ux = (u.b[0] - u.a[0]) / u.len;
+            let uy = (u.b[1] - u.a[1]) / u.len;
+            let u_own_per_m = own_load[ui] / u.len;
+            let u_extra_per_m = extra_load[ui] / u.len;
+            let mut covered: Vec<(f64, f64)> = Vec::new();
+            for &li in &lb_order[pos + 1..] {
+                let l = &walls[li];
+                if l.z_base >= u.z_base - 0.1 || (l.z_top - u.z_base).abs() > 0.6 {
+                    continue;
+                }
+                let lx = (l.b[0] - l.a[0]) / l.len;
+                let ly = (l.b[1] - l.a[1]) / l.len;
+                if (ux * ly - uy * lx).abs() > 0.05 {
+                    continue;
+                }
+                let dx0 = l.a[0] - u.a[0];
+                let dy0 = l.a[1] - u.a[1];
+                let dx1 = l.b[0] - u.a[0];
+                let dy1 = l.b[1] - u.a[1];
+                let perp0 = (dx0 * uy - dy0 * ux).abs();
+                let perp1 = (dx1 * uy - dy1 * ux).abs();
+                if perp0.max(perp1) > (u.total_thickness + l.total_thickness) * 0.5 + 0.15 {
+                    continue;
+                }
+                let s0 = dx0 * ux + dy0 * uy;
+                let s1 = dx1 * ux + dy1 * uy;
+                let (s_lo, s_hi) = (s0.min(s1).max(0.0), s0.max(s1).min(u.len));
+                if s_hi - s_lo <= TOL {
+                    continue;
+                }
+                // Subtract any interval on `u` already transferred to avoid double-counting.
+                let mut rem = vec![(s_lo, s_hi)];
+                for &(ca, cb) in &covered {
+                    let mut next = Vec::new();
+                    for (ra, rb) in rem {
+                        if cb <= ra || ca >= rb {
+                            next.push((ra, rb));
+                        } else {
+                            if ra < ca {
+                                next.push((ra, ca));
+                            }
+                            if cb < rb {
+                                next.push((cb, rb));
+                            }
+                        }
+                    }
+                    rem = next;
+                }
+                let new_ov: f64 = rem.iter().map(|&(a, b)| b - a).sum();
+                if new_ov > TOL {
+                    own_load[li] += u_own_per_m * new_ov;
+                    extra_load[li] += u_extra_per_m * new_ov;
+                    covered.extend(rem);
+                }
+            }
+        }
+        let mut fnd_per_m = vec![0.0f64; walls.len()];
+        for (wi, w) in walls.iter().enumerate() {
+            let axial = (own_load[wi] / w.len).max(0.0);
+            if w.load_bearing {
+                max_wall_axial[wi] = max_wall_axial[wi].max(axial);
+            }
+            fnd_per_m[wi] = ((own_load[wi] + extra_load[wi]) / w.len).max(0.0);
+        }
+        fnd_wall_per_m_by_scenario.push(fnd_per_m);
+    }
+
+    let mut wall_rows: Vec<Json> = Vec::new();
+    for (wi, w) in walls.iter().enumerate() {
+        if !w.load_bearing {
+            continue;
+        }
+        let t = w.bearing_thickness.max(1e-6);
+        let slenderness = w.height / t;
+        // EN 1996-1-1 / BS 5628 capacity reduction factor for nominal eccentricity e = 0.05t.
+        let phi = (1.14 * (1.0 - 2.0 * 0.05) - 0.02 * slenderness).clamp(0.1, 1.0);
+        let f_c = w.material_fc.or(w.material_fy).unwrap_or(w.default_fc);
+        let f_cd = f_c / 1.5;
+        let n_rd = phi * f_cd * t;
+        let axial_per_m = max_wall_axial[wi];
+        let utilization = axial_per_m / n_rd;
+        wall_rows.push(json!({
+            "id": w.id,
+            "axial_per_m": axial_per_m,
+            "slenderness": slenderness,
+            "utilization": utilization,
+        }));
+    }
+
+    // ---------------------------------------------------------------- foundation soil bearing checks
+    let mut foundation_rows: Vec<Json> = Vec::new();
+    for (fname, fe) in of_kind("Foundation") {
+        let fp = Props { ctx, name: fname, e: fe };
+        let Ok(kind) = fp.text("kind") else { continue };
+        let Ok(width) = fp.positive("width") else { continue };
+        let thickness = fp.num_or("thickness", 0.0).unwrap_or(0.0).max(0.0);
+        let Some(Value::Ref(host_id)) = fp.get("host") else { continue };
+        if ctx.document().get(*host_id).is_none() {
+            continue;
+        }
+        let host_name = ctx.name(*host_id);
+        let (fnd_density, allowable_pa) = if let Ok(mat_e) = fp.target("material", "Material") {
+            let dens = match mat_e.props.get("density") {
+                Some(Value::Num(x)) if x.is_finite() && *x >= 0.0 => *x,
+                _ => 0.0,
+            };
+            let cap = match mat_e.props.get("bearing_capacity") {
+                Some(Value::Num(x)) if x.is_finite() && *x > 0.0 => *x,
+                _ => DEFAULT_BEARING_CAPACITY,
+            };
+            (dens, cap)
+        } else {
+            (0.0, DEFAULT_BEARING_CAPACITY)
+        };
+
+        let q_max = if kind == "strip" {
+            let Some(wi) = walls.iter().position(|w| w.entity_id == *host_id) else { continue };
+            let mut qm = 0.0f64;
+            for (si, &(dead_f, _)) in scenarios.iter().enumerate() {
+                let q = fnd_wall_per_m_by_scenario[si][wi] / width + dead_f * fnd_density * thickness * GRAVITY;
+                qm = qm.max(q);
+            }
+            qm
+        } else if kind == "pad" {
+            let Some(pi) = physical.iter().position(|m| m.entity_id == *host_id && m.is_vertical()) else {
+                continue;
+            };
+            let area = width * width;
+            let base_node = if physical[pi].start[2] <= physical[pi].end[2] { ends[pi].0 } else { ends[pi].1 };
+            let mut qm = 0.0f64;
+            for &(dead_f, combo_opt) in &scenarios {
+                let (n, mx, my) = if let Some(c) = combo_opt {
+                    let r = results.reaction(&c.name, base_node);
+                    (r[2].max(0.0), r[3].abs(), r[4].abs())
+                } else {
+                    let m = &physical[pi];
+                    (m.density * m.b * m.h * dist3(m.start, m.end) * GRAVITY, 0.0, 0.0)
+                };
+                let n_tot = n + dead_f * fnd_density * area * thickness * GRAVITY;
+                let q = if n_tot <= 0.0 {
+                    0.0
+                } else {
+                    let ex = my / n_tot;
+                    let ey = mx / n_tot;
+                    if ex / width + ey / width <= 1.0 / 6.0 {
+                        (n_tot / area) * (1.0 + 6.0 * (ex + ey) / width)
+                    } else if ey <= 1e-9 {
+                        let eff = (width / 2.0 - ex).max(0.01 * width);
+                        2.0 * n_tot / (3.0 * width * eff)
+                    } else if ex <= 1e-9 {
+                        let eff = (width / 2.0 - ey).max(0.01 * width);
+                        2.0 * n_tot / (3.0 * width * eff)
+                    } else {
+                        (n_tot / area) * (1.0 + 6.0 * (ex + ey) / width)
+                    }
+                };
+                qm = qm.max(q);
+            }
+            qm
+        } else {
+            continue;
+        };
+
+        foundation_rows.push(json!({
+            "id": fname,
+            "host": host_name,
+            "bearing_pressure_pa": q_max,
+            "allowable_pa": allowable_pa,
+            "utilization": q_max / allowable_pa,
         }));
     }
 
@@ -1498,6 +2015,8 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
         "reactions": reaction_rows,
         "tributary": tributary_rows,
         "lintels": lintel_rows,
+        "walls": wall_rows,
+        "foundations": foundation_rows,
     });
     if !all_finite(&out) {
         return Err(EngineError::Failed(
@@ -2035,9 +2554,14 @@ mod tests {
         assert!((trib["W_MAS"] - 12.0).abs() <= 1e-6, "trib={trib:?}");
         assert!(!trib.contains_key("W_PART"), "non-structural partition should not take slab load");
 
-        // Beam receives 12 m^2 * 2 kPa = 24 kN -> reactions sum to 24 kN.
+        // Beam receives 12 m^2 * 2 kPa = 24 kN slab load + self-weight (0.2*0.4*6*7850*9.81).
+        let self_wt = 0.2 * 0.4 * 6.0 * 7850.0 * GRAVITY;
+        let expected_rz = 24e3 + self_wt;
         let total_rz: f64 = out["reactions"].as_array().unwrap().iter().map(|r| r["fz"].as_f64().unwrap()).sum();
-        assert!((total_rz - 24e3).abs() <= 1e-4, "expected 24 kN beam reaction, got {total_rz}");
+        assert!(
+            (total_rz - expected_rz).abs() <= 1e-4,
+            "expected {expected_rz} N beam reaction, got {total_rz}"
+        );
 
         // Only OP_WIN (masonry wall) gets a lintel entry, not OP_DOOR_PART (gypsum partition).
         let lintels = out["lintels"].as_array().unwrap();
@@ -2210,7 +2734,221 @@ mod tests {
             ],
         );
         let out = b.solve().expect("face-connected portal frame must solve cleanly");
+        assert_eq!(out["nodes"].as_array().unwrap().len(), 4, "expected 4 nodes (no stub split)");
+        assert_eq!(member_ids(&out), vec!["BM", "CE", "CW"], "expected no #2 column stub splits");
         let sum_rz: f64 = out["reactions"].as_array().unwrap().iter().map(|r| r["fz"].as_f64().unwrap()).sum();
         assert!((sum_rz - 9600.0).abs() <= 1e-2, "expected snapped beam total reaction 9600 N, got {sum_rz}");
+    }
+
+    #[test]
+    fn self_weight_applies_to_beams_columns_and_standalone_chimneys() {
+        let mut b = Builder::new();
+        b.add(
+            "BRICK",
+            "Material",
+            vec![("name", Value::Text("Brickwork".into())), ("density", Value::Num(1900.0)), ("fc", Value::Num(8e6))],
+        );
+        b.add("L0", "Level", vec![("elevation", Value::Num(0.0))]);
+        b.add("L1", "Level", vec![("elevation", Value::Num(8.5))]);
+        let (brick, l0, l1) = (b.r("BRICK"), b.r("L0"), b.r("L1"));
+        b.add(
+            "CH1",
+            "Chimney",
+            vec![
+                ("level", l0),
+                ("top", l1),
+                ("x", Value::Num(0.0)),
+                ("y", Value::Num(0.0)),
+                ("width", Value::Num(0.64)),
+                ("depth", Value::Num(0.96)),
+                ("material", brick),
+            ],
+        );
+        b.add(
+            "ULS",
+            "LoadCombination",
+            vec![
+                ("name", Value::Text("ULS".into())),
+                ("cases", Value::List(vec![Value::Text("dead".into())])),
+                ("factors", Value::List(vec![Value::Num(1.35)])),
+            ],
+        );
+        let out = b.solve().unwrap();
+        let want_w = 1900.0 * 0.64 * 0.96 * 8.5 * GRAVITY;
+        let rz = out["reactions"][0]["fz"].as_f64().unwrap();
+        assert!((rz - 1.35 * want_w).abs() <= 1e-3, "chimney rz={rz}, want {}", 1.35 * want_w);
+        let n_min = out["members"][0]["N"][0].as_f64().unwrap();
+        assert!((n_min + 1.35 * want_w).abs() <= 1e-3, "chimney N_min={n_min}");
+
+        // Also test DL case on a beam + column portal frame with centerline beam top-snap.
+        let mut pf = Builder::new();
+        pf.add(
+            "STEEL",
+            "Material",
+            vec![
+                ("E", Value::Num(210e9)),
+                ("G", Value::Num(81e9)),
+                ("fy", Value::Num(275e6)),
+                ("density", Value::Num(7850.0)),
+            ],
+        );
+        let steel = pf.r("STEEL");
+        pf.add("L0", "Level", vec![("elevation", Value::Num(0.0))]);
+        pf.add("L1", "Level", vec![("elevation", Value::Num(3.0))]);
+        let (l0, l1) = (pf.r("L0"), pf.r("L1"));
+        for (cid, x) in [("CW", 0.0), ("CE", 4.0)] {
+            pf.add(
+                cid,
+                "Column",
+                vec![
+                    ("x", Value::Num(x)),
+                    ("y", Value::Num(0.0)),
+                    ("base", l0.clone()),
+                    ("top", l1.clone()),
+                    ("section_b", Value::Num(0.20)),
+                    ("section_h", Value::Num(0.20)),
+                    ("material", steel.clone()),
+                ],
+            );
+        }
+        pf.add(
+            "BM",
+            "Beam",
+            vec![
+                ("level", l1),
+                ("x1", Value::Num(0.0)),
+                ("y1", Value::Num(0.0)),
+                ("x2", Value::Num(4.0)),
+                ("y2", Value::Num(0.0)),
+                ("section_b", Value::Num(0.20)),
+                ("section_h", Value::Num(0.30)),
+                ("z_offset", Value::Num(0.0)),
+                ("material", steel),
+            ],
+        );
+        pf.add(
+            "LC",
+            "LoadCombination",
+            vec![
+                ("name", Value::Text("DL_ONLY".into())),
+                ("cases", Value::List(vec![Value::Text("DL".into())])),
+                ("factors", Value::List(vec![Value::Num(1.0)])),
+            ],
+        );
+        let pf_out = pf.solve().unwrap();
+        assert_eq!(pf_out["nodes"].as_array().unwrap().len(), 4);
+        assert_eq!(member_ids(&pf_out), vec!["BM", "CE", "CW"]);
+        let want_pf = (2.0 * 0.20 * 0.20 * 3.0 + 0.20 * 0.30 * 4.0) * 7850.0 * GRAVITY;
+        let got_pf: f64 = pf_out["reactions"].as_array().unwrap().iter().map(|r| r["fz"].as_f64().unwrap()).sum();
+        assert!((got_pf - want_pf).abs() <= 1e-2, "portal self-weight got={got_pf}, want={want_pf}");
+    }
+
+    #[test]
+    fn wall_takedown_slenderness_and_foundation_bearing_match_closed_form() {
+        let mut b = Builder::new();
+        b.add(
+            "BRICK",
+            "Material",
+            vec![("name", Value::Text("Brick".into())), ("density", Value::Num(1800.0)), ("fc", Value::Num(4e6))],
+        );
+        b.add(
+            "CONC",
+            "Material",
+            vec![
+                ("name", Value::Text("Concrete".into())),
+                ("density", Value::Num(2400.0)),
+                ("bearing_capacity", Value::Num(100_000.0)),
+            ],
+        );
+        let (brick, conc) = (b.r("BRICK"), b.r("CONC"));
+        b.add(
+            "WT",
+            "WallType",
+            vec![
+                ("layer_thickness", Value::List(vec![Value::Num(0.20)])),
+                ("layer_material", Value::List(vec![brick])),
+                ("layer_role", Value::List(vec![Value::Text("core".into())])),
+            ],
+        );
+        b.add("L0", "Level", vec![("elevation", Value::Num(0.0))]);
+        b.add("L1", "Level", vec![("elevation", Value::Num(3.0))]);
+        let (wt, l0, l1) = (b.r("WT"), b.r("L0"), b.r("L1"));
+        b.add(
+            "W_G",
+            "Wall",
+            vec![
+                ("level", l0),
+                ("type", wt.clone()),
+                ("x1", Value::Num(0.0)),
+                ("y1", Value::Num(0.0)),
+                ("x2", Value::Num(5.0)),
+                ("y2", Value::Num(0.0)),
+                ("height", Value::Num(3.0)),
+            ],
+        );
+        b.add(
+            "W_1",
+            "Wall",
+            vec![
+                ("level", l1),
+                ("type", wt),
+                ("x1", Value::Num(0.0)),
+                ("y1", Value::Num(0.0)),
+                ("x2", Value::Num(5.0)),
+                ("y2", Value::Num(0.0)),
+                ("height", Value::Num(3.0)),
+            ],
+        );
+        let w_g = b.r("W_G");
+        b.add(
+            "F_STRIP",
+            "Foundation",
+            vec![
+                ("kind", Value::Text("strip".into())),
+                ("host", w_g.clone()),
+                ("width", Value::Num(0.50)),
+                ("depth", Value::Num(0.30)),
+                ("thickness", Value::Num(0.30)),
+                ("material", conc),
+            ],
+        );
+        b.add(
+            "LL_TOP",
+            "LineLoad",
+            vec![("host", b.r("W_1")), ("fz", Value::Num(-40_000.0)), ("case", Value::Text("dead".into()))],
+        );
+        b.add(
+            "ULS",
+            "LoadCombination",
+            vec![
+                ("name", Value::Text("ULS".into())),
+                ("cases", Value::List(vec![Value::Text("dead".into())])),
+                ("factors", Value::List(vec![Value::Num(1.0)])),
+            ],
+        );
+        let out = b.solve().unwrap();
+        let walls_by_id: HashMap<&str, &Json> =
+            out["walls"].as_array().unwrap().iter().map(|r| (r["id"].as_str().unwrap(), r)).collect();
+        let wall_sw = 0.20 * 1800.0 * 3.0 * GRAVITY;
+        let want_w1 = 40_000.0 + wall_sw;
+        let want_wg = want_w1 + wall_sw;
+        assert!((walls_by_id["W_1"]["axial_per_m"].as_f64().unwrap() - want_w1).abs() <= 1e-2);
+        assert!((walls_by_id["W_G"]["axial_per_m"].as_f64().unwrap() - want_wg).abs() <= 1e-2);
+        let slend = 3.0 / 0.20;
+        let phi = 1.14 * 0.9 - 0.02 * slend;
+        let want_util = want_wg / (phi * (4e6 / 1.5) * 0.20);
+        assert!((walls_by_id["W_G"]["slenderness"].as_f64().unwrap() - slend).abs() <= 1e-9);
+        assert!((walls_by_id["W_G"]["utilization"].as_f64().unwrap() - want_util).abs() <= 1e-9);
+
+        let fnd = &out["foundations"][0];
+        let want_q = want_wg / 0.50 + 2400.0 * 0.30 * GRAVITY;
+        assert_eq!(fnd["id"].as_str().unwrap(), "F_STRIP");
+        assert_eq!(fnd["host"].as_str().unwrap(), "W_G");
+        assert!((fnd["bearing_pressure_pa"].as_f64().unwrap() - want_q).abs() <= 1e-2);
+        assert!((fnd["allowable_pa"].as_f64().unwrap() - 100_000.0).abs() <= 1e-6);
+        assert!((fnd["utilization"].as_f64().unwrap() - want_q / 100_000.0).abs() <= 1e-9);
+
+        let m = StructEngine::new().metrics(&out);
+        assert!((m[0].value - (want_q / 100_000.0).max(want_util)).abs() <= 1e-9);
     }
 }

@@ -44,6 +44,7 @@ export interface ResolvedStyle {
     fontStyle: string;
     textAnchor: "start" | "middle" | "end";
     dominantBaseline: string;
+    paintOrder: string;
     clipRule: CanvasFillRule;
     dataEntity: string | null;
     layer: string | null;

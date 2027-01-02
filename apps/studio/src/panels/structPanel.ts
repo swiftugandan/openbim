@@ -6,6 +6,30 @@ interface StructMemberRow {
   deflection?: number;
 }
 
+interface StructLintelRow {
+  opening?: string;
+  id?: string;
+  span?: number;
+  shear?: number;
+  moment?: number;
+  utilization?: number;
+}
+
+interface StructWallRow {
+  id?: string;
+  axial_per_m?: number;
+  slenderness?: number;
+  utilization?: number;
+}
+
+interface StructFoundationRow {
+  id?: string;
+  host?: string;
+  bearing_pressure_pa?: number;
+  allowable_pa?: number;
+  utilization?: number;
+}
+
 interface StructReactionRow {
   node?: string;
   fx?: number;
@@ -16,7 +40,47 @@ interface StructReactionRow {
 
 interface StructSolveResult {
   members?: StructMemberRow[];
+  lintels?: StructLintelRow[];
+  walls?: StructWallRow[];
+  foundations?: StructFoundationRow[];
   reactions?: StructReactionRow[];
+}
+
+function utilClass(u: number): string {
+  if (u > 1.0) return "util-high";
+  if (u >= 0.7) return "util-mid";
+  return "util-ok";
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function makeTableWrap(headers: readonly string[]): {
+  wrap: HTMLDivElement;
+  tbody: HTMLTableSectionElement;
+} {
+  const wrap = document.createElement("div");
+  wrap.className = "trade-table-wrap";
+  const table = document.createElement("table");
+  table.className = "trade-table";
+  const thead = document.createElement("thead");
+  const tr = document.createElement("tr");
+  for (const h of headers) {
+    const th = document.createElement("th");
+    th.scope = "col";
+    th.textContent = h;
+    tr.appendChild(th);
+  }
+  thead.appendChild(tr);
+  const tbody = document.createElement("tbody");
+  table.append(thead, tbody);
+  wrap.appendChild(table);
+  return { wrap, tbody };
 }
 
 export class StructPanel {
@@ -85,10 +149,15 @@ export class StructPanel {
     if (key === this.lastKey) return;
     this.lastKey = key;
 
-    // Check if there are any structural elements before running solver.
     let hasStruct = false;
     for (const e of this.store.getAllEntities()) {
-      if (e.kind === "Column" || e.kind === "Beam" || e.kind === "Support") {
+      if (
+        e.kind === "Column" ||
+        e.kind === "Beam" ||
+        e.kind === "Support" ||
+        e.kind === "Foundation" ||
+        e.kind === "Wall"
+      ) {
         hasStruct = true;
         break;
       }
@@ -96,12 +165,14 @@ export class StructPanel {
 
     this.body.innerHTML = "";
     if (!hasStruct) {
-      this.body.innerHTML = '<p class="empty-hint">Add columns, beams, or supports to view structural utilization &amp; reactions.</p>';
+      this.body.innerHTML =
+        '<p class="empty-hint">Add columns, beams, walls, foundations, or supports to view structural checks &amp; reactions.</p>';
       return;
     }
 
     if (!this.manualSolve && this.store.getElementCount() > 300) {
-      this.body.innerHTML = '<p class="empty-hint">Large model — click Solve to run structural analysis.</p>';
+      this.body.innerHTML =
+        '<p class="empty-hint">Large model — click Solve to run structural analysis.</p>';
       return;
     }
 
@@ -116,30 +187,96 @@ export class StructPanel {
 
     const members = data.members ?? [];
     if (members.length > 0) {
-      const table = document.createElement("table");
-      table.className = "trade-table";
-      table.innerHTML =
-        '<thead><tr><th scope="col">Member</th><th scope="col">Util</th><th scope="col">Defl</th></tr></thead><tbody></tbody>';
-      const tbody = table.querySelector("tbody")!;
+      const sub = document.createElement("h3");
+      sub.className = "trade-subheading";
+      sub.textContent = "Members";
+      this.body.appendChild(sub);
+
+      const { wrap, tbody } = makeTableWrap(["Member", "Util", "Defl"]);
       for (const m of members.slice(0, 30)) {
         const u = typeof m.utilization === "number" ? m.utilization : 0;
         const pct = `${(u * 100).toFixed(0)}%`;
-        const cls = u > 1.0 ? "util-high" : u >= 0.7 ? "util-mid" : "util-ok";
         const defl = typeof m.deflection === "number" ? `${(m.deflection * 1000).toFixed(1)} mm` : "—";
         const tr = document.createElement("tr");
-        const idTd = document.createElement("td");
-        idTd.className = "mono-cell";
-        idTd.textContent = m.id || "";
-        const uTd = document.createElement("td");
-        uTd.className = `num-cell ${cls}`;
-        uTd.textContent = pct;
-        const dTd = document.createElement("td");
-        dTd.className = "num-cell";
-        dTd.textContent = defl;
-        tr.append(idTd, uTd, dTd);
+        tr.innerHTML = [
+          `<td class="mono-cell">${escapeHtml(m.id || "")}</td>`,
+          `<td class="num-cell ${utilClass(u)}">${escapeHtml(pct)}</td>`,
+          `<td class="num-cell">${escapeHtml(defl)}</td>`,
+        ].join("");
         tbody.appendChild(tr);
       }
-      this.body.appendChild(table);
+      this.body.appendChild(wrap);
+    }
+
+    const walls = data.walls ?? [];
+    if (walls.length > 0) {
+      const sub = document.createElement("h3");
+      sub.className = "trade-subheading";
+      sub.textContent = "Load-Bearing Walls";
+      this.body.appendChild(sub);
+
+      const { wrap, tbody } = makeTableWrap(["Wall", "Axial (kN/m)", "Slend.", "Util"]);
+      for (const w of walls.slice(0, 30)) {
+        const axialKn = typeof w.axial_per_m === "number" ? (w.axial_per_m / 1000).toFixed(1) : "0.0";
+        const slend = typeof w.slenderness === "number" ? w.slenderness.toFixed(1) : "—";
+        const u = typeof w.utilization === "number" ? w.utilization : 0;
+        const tr = document.createElement("tr");
+        tr.innerHTML = [
+          `<td class="mono-cell">${escapeHtml(w.id || "")}</td>`,
+          `<td class="num-cell">${escapeHtml(axialKn)}</td>`,
+          `<td class="num-cell">${escapeHtml(slend)}</td>`,
+          `<td class="num-cell ${utilClass(u)}">${escapeHtml(`${(u * 100).toFixed(0)}%`)}</td>`,
+        ].join("");
+        tbody.appendChild(tr);
+      }
+      this.body.appendChild(wrap);
+    }
+
+    const foundations = data.foundations ?? [];
+    if (foundations.length > 0) {
+      const sub = document.createElement("h3");
+      sub.className = "trade-subheading";
+      sub.textContent = "Foundations (Soil Bearing)";
+      this.body.appendChild(sub);
+
+      const { wrap, tbody } = makeTableWrap(["Foundation", "Host", "Bearing (kPa)", "Allow (kPa)", "Util"]);
+      for (const f of foundations.slice(0, 30)) {
+        const q = typeof f.bearing_pressure_pa === "number" ? (f.bearing_pressure_pa / 1000).toFixed(1) : "0.0";
+        const allow = typeof f.allowable_pa === "number" ? (f.allowable_pa / 1000).toFixed(1) : "0.0";
+        const u = typeof f.utilization === "number" ? f.utilization : 0;
+        const tr = document.createElement("tr");
+        tr.innerHTML = [
+          `<td class="mono-cell">${escapeHtml(f.id || "")}</td>`,
+          `<td class="mono-cell">${escapeHtml(f.host || "")}</td>`,
+          `<td class="num-cell">${escapeHtml(q)}</td>`,
+          `<td class="num-cell">${escapeHtml(allow)}</td>`,
+          `<td class="num-cell ${utilClass(u)}">${escapeHtml(`${(u * 100).toFixed(0)}%`)}</td>`,
+        ].join("");
+        tbody.appendChild(tr);
+      }
+      this.body.appendChild(wrap);
+    }
+
+    const lintels = data.lintels ?? [];
+    if (lintels.length > 0) {
+      const sub = document.createElement("h3");
+      sub.className = "trade-subheading";
+      sub.textContent = "Lintels";
+      this.body.appendChild(sub);
+
+      const { wrap, tbody } = makeTableWrap(["Opening", "Span (m)", "Util"]);
+      for (const l of lintels.slice(0, 20)) {
+        const span = typeof l.span === "number" ? l.span.toFixed(2) : "—";
+        const u = typeof l.utilization === "number" ? l.utilization : 0;
+        const tr = document.createElement("tr");
+        tr.innerHTML = [
+          `<td class="mono-cell">${escapeHtml(l.opening || l.id || "")}</td>`,
+          `<td class="num-cell">${escapeHtml(span)}</td>`,
+          `<td class="num-cell ${utilClass(u)}">${escapeHtml(`${(u * 100).toFixed(0)}%`)}</td>`,
+        ].join("");
+        tbody.appendChild(tr);
+      }
+      this.body.appendChild(wrap);
     }
 
     const reactions = data.reactions ?? [];
@@ -149,22 +286,30 @@ export class StructPanel {
       sub.textContent = "Support Reactions (kN)";
       this.body.appendChild(sub);
 
-      const rTable = document.createElement("table");
-      rTable.className = "trade-table";
-      rTable.innerHTML =
-        '<thead><tr><th scope="col">Node</th><th scope="col">Fx</th><th scope="col">Fy</th><th scope="col">Fz</th></tr></thead><tbody></tbody>';
-      const tbody = rTable.querySelector("tbody")!;
+      const { wrap, tbody } = makeTableWrap(["Node", "Fx", "Fy", "Fz"]);
       for (const r of reactions.slice(0, 20)) {
         const tr = document.createElement("tr");
         const fmtKn = (n?: number) => (typeof n === "number" ? (n / 1000).toFixed(1) : "0.0");
-        tr.innerHTML = `<td class="mono-cell">${r.node || ""}</td><td class="num-cell">${fmtKn(r.fx)}</td><td class="num-cell">${fmtKn(r.fy)}</td><td class="num-cell">${fmtKn(r.fz)}</td>`;
+        tr.innerHTML = [
+          `<td class="mono-cell">${escapeHtml(r.node || "")}</td>`,
+          `<td class="num-cell">${fmtKn(r.fx)}</td>`,
+          `<td class="num-cell">${fmtKn(r.fy)}</td>`,
+          `<td class="num-cell">${fmtKn(r.fz)}</td>`,
+        ].join("");
         tbody.appendChild(tr);
       }
-      this.body.appendChild(rTable);
+      this.body.appendChild(wrap);
     }
 
-    if (members.length === 0 && reactions.length === 0) {
-      this.body.innerHTML = '<p class="empty-hint">No solved structural members or reactions yet.</p>';
+    if (
+      members.length === 0 &&
+      walls.length === 0 &&
+      foundations.length === 0 &&
+      lintels.length === 0 &&
+      reactions.length === 0
+    ) {
+      this.body.innerHTML =
+        '<p class="empty-hint">No solved structural members, walls, foundations, or reactions yet.</p>';
     }
   }
 }

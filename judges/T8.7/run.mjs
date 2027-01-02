@@ -73,9 +73,9 @@ let code = 0;
 try {
   // The fixture is built with the CLI itself (ops, sketch commands, make_component), then served.
   const proj = C.project("studio", OPS0, [SKETCH1]);
-  C.out(["apply", proj, C.file("ops2", { schema: 2, ops: OPS2 })]);
+  C.out(["apply", proj, C.file("ops2", { schema: 3, ops: OPS2 })]);
   C.out(["sketch", proj, C.file("sk3", { schema: 1, commands: SKETCH3 })]);
-  C.out(["apply", proj, C.file("ops4", { schema: 2, ops: OPS4 })]);
+  C.out(["apply", proj, C.file("ops4", { schema: 3, ops: OPS4 })]);
   const port = await C.syncServe(proj);
   const peer = C.peer(port);
   // Placed geometry: Shapes and ComponentInstances (an instance = its definition's Shape under its transform).
@@ -380,7 +380,7 @@ try {
   const noise = diff(before, await shot(page, "viewport-3d"));
   await key(page, "p");
   await clickAt(page, v, fpI.p);
-  await hover(page, v, add(fpI.p, [0, 0, 1]));
+  await hover(page, v, add(fpI.p, [0, 0, 2.5]));
   await typeValue(page, "1000", "push/pull on a component instance");
   const csNow = await changed("cs", csPre, "push/pull on instance ci2 (the definition's Shape cs)");
   expectCli(csNow, { show: csPre }, [{ op: "pushpull", shape: "cs", face: ciTop, distance: 1 }], "push/pull 1000 on instance ci2");

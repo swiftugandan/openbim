@@ -16,7 +16,7 @@
 //! All hashing here is hand-written (FNV-1a plus a fixed finaliser), so ids and
 //! hashes are identical across runs, platforms and Rust versions.
 //!
-//! Schema version 2 (spec/schema.md, [`Document::SCHEMA_VERSION`]; replaces version 1
+//! Schema version 3 (spec/schema.md, [`Document::SCHEMA_VERSION`]; replaces version 2
 //! directly, with no migration shims) provides:
 //!
 //! * identity: [`EntityId::parse`] reads a 26-character Crockford-base32 ULID as-is
@@ -280,7 +280,7 @@ pub struct Document {
 impl Document {
     /// The schema version this crate implements (spec/schema.md); front ends store it
     /// in each entity's reserved `_schema` prop.
-    pub const SCHEMA_VERSION: u32 = 2;
+    pub const SCHEMA_VERSION: u32 = 3;
 
     /// An empty document with an empty log.
     pub fn new() -> Document {
@@ -755,6 +755,6 @@ mod tests {
         assert!(cycle.to_string().starts_with("dependency cycle: "));
         let selfie = doc(vec![create("s", "W"), set("s", "me", Value::Ref(id("s")))]);
         assert_eq!(selfie.topo_order(), Err(Cycle { path: vec![id("s")] }));
-        assert_eq!(Document::SCHEMA_VERSION, 2);
+        assert_eq!(Document::SCHEMA_VERSION, 3);
     }
 }

@@ -230,7 +230,7 @@ impl ParsedOp {
     }
 }
 
-/// Parses a JSON ops document `{"schema": 2, "ops": [...]}` (spec/cli.md).
+/// Parses a JSON ops document `{"schema": 3, "ops": [...]}` (spec/cli.md).
 pub(crate) fn parse_json_ops(text: &str) -> Result<Vec<(usize, ParsedOp)>, String> {
     let root: JsonVal = serde_json::from_str(text).map_err(|e| format!("invalid JSON: {e}"))?;
     let JsonVal::Object(members) = &root else {

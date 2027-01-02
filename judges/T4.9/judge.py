@@ -121,7 +121,7 @@ def new_project(name):
 def apply(d, ops, name):
     f = os.path.join(TMP, name + ".ops.json")
     with open(f, "w") as fh:
-        json.dump({"schema": 2, "ops": ops}, fh)
+        json.dump({"schema": 3, "ops": ops}, fh)
     run(["apply", d, f])
 
 
@@ -431,7 +431,7 @@ def main_ops():
     ops.append({"op": "create", "id": "T20", "kind": "WallType",
                 "props": {"layer_thickness": [T], "layer_material": [R("MAT_Block")]}})
     ops.append({"op": "create", "id": "W1", "kind": "Wall", "props": {
-        "level": R("L0"), "x1": 0.0, "y1": 0.0, "x2": 6.0, "y2": 0.0, "height": 3.0, "type": R("T20"),
+        "level": R("L0"), "x1": 0.0, "y1": 0.0, "x2": 6.0, "y2": 0.0, "height": 2.8, "type": R("T20"),
         "finish_left": R("acme:EM-WHT"), "finish_right": R("acme:EM-WHT")}})
     ops.append({"op": "create", "id": "W2", "kind": "Wall", "props": {
         "level": R("L0"), "x1": 0.0, "y1": 4.0, "x2": 5.0, "y2": 7.0, "height": 2.7, "type": R("T20"),
@@ -471,7 +471,7 @@ def expected(acme, zeta):
     prod = {f"acme:{p['sku']}": p["props"] for p in acme["products"]}
     prod.update({f"zeta:{p['sku']}": p["props"] for p in zeta["products"]})
     door, win = prod["acme:FD30-926"], prod["acme:CW-1210"]
-    w1 = dict(a=(0.0, 0.0), b=(6.0, 0.0), t=T, height=3.0)
+    w1 = dict(a=(0.0, 0.0), b=(6.0, 0.0), t=T, height=2.8)
     w1_open = [dict(offset=0.5, sill=0.0, w=door["width"], h=door["height"]),
                dict(offset=3.0, sill=0.9, w=0.8, h=win["height"])]
     w2 = dict(a=(0.0, 4.0), b=(5.0, 7.0), t=T, height=2.7, base_offset=0.1)

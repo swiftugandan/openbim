@@ -253,7 +253,7 @@ def project(doc, tmp, name):
     run("init", path)
     ops = os.path.join(tmp, name + ".json")
     with open(ops, "w") as f:
-        json.dump({"schema": 2, "ops": doc.ops}, f)
+        json.dump({"schema": 3, "ops": doc.ops}, f)
     run("apply", path, ops)
     out = run("solve", path, "--trade", "arch", "--json")
     try:
@@ -343,7 +343,7 @@ def main():
         # Moving a partition moves the derived rooms (geometry is derived, not stored).
         edit = os.path.join(tmp, "edit.json")
         with open(edit, "w") as f:
-            json.dump({"schema": 2, "ops": [{"op": "set", "id": "a_part", "key": "x1", "value": 5.0},
+            json.dump({"schema": 3, "ops": [{"op": "set", "id": "a_part", "key": "x1", "value": 5.0},
                                             {"op": "set", "id": "a_part", "key": "x2", "value": 5.0}]}, f)
         run("apply", os.path.join(tmp, "main"), edit)
         for w in main_doc.walls:

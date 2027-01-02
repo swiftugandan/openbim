@@ -39,9 +39,10 @@ pub const RESERVED_PACKAGES: [&str; 7] = ["arch", "struct", "mep", "ibc", "euroc
 /// The core kinds, sorted byte-wise: every row of the spec/schema.md kinds table (spec/sketch.md's
 /// `Shape`, `ComponentDefinition`, `ComponentInstance`, `Guide` and `Scene` included, and the
 /// kernel-materialized `ConflictDiagnostic`).
-pub const CORE_KINDS: [&str; 42] = [
+pub const CORE_KINDS: [&str; 45] = [
     "AreaLoad",
     "Beam",
+    "Chimney",
     "Circuit",
     "Column",
     "ComponentDefinition",
@@ -68,8 +69,10 @@ pub const CORE_KINDS: [&str; 42] = [
     "Railing",
     "Ramp",
     "Roof",
+    "RoofOpening",
     "RoofPlane",
     "Scene",
+    "SectionMarker",
     "Segment",
     "Shape",
     "Site",
@@ -134,8 +137,8 @@ pub fn kind_discipline(kind: &str) -> Discipline {
     }
     match kind {
         "Level" | "WallType" | "Wall" | "Opening" | "Slab" | "SlabOpening" | "CurtainWall" | "Stair" | "StairFlight"
-        | "StairLanding" | "Ramp" | "Railing" | "Roof" | "RoofPlane" | "Furniture" | "Product" | "Space" | "Shape"
-        | "ComponentDefinition" | "ComponentInstance" | "Material" => Discipline::Arch,
+        | "StairLanding" | "Ramp" | "Railing" | "Roof" | "RoofPlane" | "RoofOpening" | "Chimney" | "Furniture"
+        | "Product" | "Space" | "Shape" | "ComponentDefinition" | "ComponentInstance" | "Material" => Discipline::Arch,
         "Column" | "Beam" | "Foundation" | "Support" | "PointLoad" | "LineLoad" | "AreaLoad" | "LoadCombination" => {
             Discipline::Struct
         }
@@ -159,7 +162,7 @@ pub enum PlanRepr {
 /// The plan representation policy of `kind`: openings (door/window frames + swing/glazing symbols),
 /// curtain walls, stairs, flights and railings are [`PlanRepr::Hybrid`]; rooms, furniture/fixtures and
 /// every non-buildable kind are [`PlanRepr::Symbolic2D`]; every other buildable kind (walls, columns,
-/// slabs, beams, roofs, foundations, landings, ramps, segments, shapes, site, extension kinds) is
+/// slabs, beams, roofs, chimneys, foundations, landings, ramps, segments, shapes, site, extension kinds) is
 /// [`PlanRepr::Cut3D`].
 pub fn kind_plan_repr(kind: &str) -> PlanRepr {
     if kind.contains(':') {
@@ -168,7 +171,7 @@ pub fn kind_plan_repr(kind: &str) -> PlanRepr {
     match kind {
         "Opening" | "CurtainWall" | "Stair" | "StairFlight" | "Railing" => PlanRepr::Hybrid,
         "Wall" | "Column" | "Beam" | "Slab" | "Foundation" | "StairLanding" | "Ramp" | "Roof" | "RoofPlane"
-        | "Segment" | "Shape" | "ComponentInstance" | "Site" => PlanRepr::Cut3D,
+        | "Chimney" | "Segment" | "Shape" | "ComponentInstance" | "Site" => PlanRepr::Cut3D,
         _ => PlanRepr::Symbolic2D,
     }
 }
@@ -496,8 +499,8 @@ mod tests {
     }
 
     #[test]
-    fn core_kinds_are_the_42_spec_kinds_sorted_and_unchecked() {
-        assert_eq!(CORE_KINDS.len(), 42);
+    fn core_kinds_are_the_45_spec_kinds_sorted_and_unchecked() {
+        assert_eq!(CORE_KINDS.len(), 45);
         assert!(CORE_KINDS.windows(2).all(|w| w[0] < w[1]), "sorted and distinct");
         let core = KindRegistry::core();
         assert_eq!(core.kinds(), CORE_KINDS);
@@ -508,8 +511,9 @@ mod tests {
             assert!(def.package.is_none() && def.props.is_empty() && def.geometry.is_none(), "{name}");
         }
         for name in [
-            "Roof", "Furniture", "Product", "Shape", "Scene", "ConflictDiagnostic", "Site", "Foundation", "Grid", "LineLoad",
-            "RoofPlane", "StairFlight", "StairLanding", "Railing",
+            "Roof", "RoofOpening", "Chimney", "SectionMarker", "Furniture", "Product", "Shape", "Scene",
+            "ConflictDiagnostic", "Site", "Foundation", "Grid", "LineLoad", "RoofPlane", "StairFlight", "StairLanding",
+            "Railing",
         ] {
             assert!(core.kind(name).is_some(), "{name}");
         }

@@ -32,7 +32,7 @@ function project(name, ops) {
   const d = path.join(tmp, name);
   bim(["init", d]);
   const f = path.join(tmp, `${name}.json`);
-  fs.writeFileSync(f, JSON.stringify({ schema: 2, ops }));
+  fs.writeFileSync(f, JSON.stringify({ schema: 3, ops }));
   bim(["apply", d, f]);
   return d;
 }
@@ -118,7 +118,7 @@ try {
   catch (e) { fail(`cannot import pkg-node: ${e.message}`); }
   const Model = wasm.Model ?? wasm.default?.Model;
   check(typeof Model?.fromOps === "function", "pkg-node does not export Model.fromOps");
-  const wm = Model.fromOps(JSON.stringify({ schema: 2, ops: [...FIX, ISSUE] }));
+  const wm = Model.fromOps(JSON.stringify({ schema: 3, ops: [...FIX, ISSUE] }));
   check(typeof wm.validate === "function" && typeof wm.issues === "function", "wasm Model lacks validate(standard) / issues()");
   const vkey = (v) => `${v.rule}|${v.entity}`;
   const sortV = (vs) => [...vs].sort((a, b) => (vkey(a) < vkey(b) ? -1 : vkey(a) > vkey(b) ? 1 : 0));
@@ -222,11 +222,13 @@ try {
   bim(["bcf", issuePeer, "create", "--title", TITLE, "--entity", wall1]);
   bim(["sync", issuePeer, `ws://127.0.0.1:${port}`], { timeout: 30_000 });
   await select(A);
+  await reveal(A, "issues");
   const iss = await until(async () => (await A.locator(tid("issues")).first().innerText()).includes(TITLE), 10_000, 400);
   check(iss, `issues panel does not list the BCF topic '${TITLE}' linked to the selected wall`);
 
   // ----------------------------------------------- 5. Validate panel lists code violations
   await A.keyboard.press("Escape");
+  await reveal(A, "validate");
   await A.locator(tid("validate")).first().click();
   const vtext = await until(async () => {
     const t = await A.locator(tid("violations")).first().innerText();

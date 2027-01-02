@@ -73,7 +73,7 @@ def project(name, ops):
     must(["init", d])
     f = os.path.join(TMP, name + ".json")
     with open(f, "w") as fh:
-        json.dump({"schema": 2, "ops": COMMON + ops}, fh)
+        json.dump({"schema": 3, "ops": COMMON + ops}, fh)
     must(["apply", d, f])
     return d
 

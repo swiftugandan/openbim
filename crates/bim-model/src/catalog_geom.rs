@@ -21,6 +21,8 @@ use crate::material::{self, parse_css_color, MaterialDef, PartRole};
 use crate::Mesh;
 
 fn role_mat(name: &str, rgb: [f32; 3], roughness: f32, metallic: f32, transmission: f32, hatch: &str) -> MaterialDef {
+    let texture = material::TextureKind::infer(name, hatch);
+    let texture_scale = if texture != material::TextureKind::None { texture.default_scale() } else { 1.0 };
     MaterialDef {
         id: None,
         name: format!("role:{name}"),
@@ -30,6 +32,11 @@ fn role_mat(name: &str, rgb: [f32; 3], roughness: f32, metallic: f32, transmissi
         transmission,
         conductivity: None,
         density: None,
+        fc: None,
+        bearing_capacity: None,
+        join_priority: material::default_join_priority(name, hatch),
+        texture,
+        texture_scale,
         hatch_pattern: hatch.into(),
         cut_color: [0.0, 0.0, 0.0, 1.0],
     }
@@ -221,6 +228,9 @@ pub(crate) fn furniture_built(cx: &Cx, e: &Entity) -> Option<Built> {
 }
 
 fn material_from_part(pm: &PartMaterial, fallback: &MaterialDef, role: &str) -> MaterialDef {
+    let texture = material::TextureKind::infer(role, &fallback.hatch_pattern);
+    let texture = if texture != material::TextureKind::None { texture } else { fallback.texture };
+    let texture_scale = if texture != material::TextureKind::None { texture.default_scale() } else { fallback.texture_scale };
     MaterialDef {
         id: None,
         name: format!("part:{role}"),
@@ -230,6 +240,11 @@ fn material_from_part(pm: &PartMaterial, fallback: &MaterialDef, role: &str) -> 
         transmission: pm.transmission.unwrap_or(fallback.transmission),
         conductivity: fallback.conductivity,
         density: fallback.density,
+        fc: fallback.fc,
+        bearing_capacity: fallback.bearing_capacity,
+        join_priority: fallback.join_priority,
+        texture,
+        texture_scale,
         hatch_pattern: fallback.hatch_pattern.clone(),
         cut_color: fallback.cut_color,
     }

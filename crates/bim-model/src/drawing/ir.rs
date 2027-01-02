@@ -100,6 +100,8 @@ pub enum VectorPrimitive {
         b: P2,
         offset: f64,
         text: String,
+        label_at: Option<P2>,
+        label_rotation: Option<f64>,
         chain: Vec<VectorDimensionSegment>,
     },
     /// Architectural symbol (door swing, window, stair break/arrow, catalogue `plan_symbol`, datum).
@@ -173,6 +175,21 @@ pub fn format_elevation(z_m: f64, display_units: &str) -> String {
     }
 }
 
+/// Formats a level datum elevation in metres to 3 decimal places (`+0.000`, `+3.000`, `-1.500`),
+/// or ft-in when configured.
+pub fn format_datum_elevation(z_m: f64, display_units: &str) -> String {
+    if display_units == "ft-in" {
+        return format_elevation(z_m, display_units);
+    }
+    if z_m.abs() < 1e-9 {
+        "+0.000".into()
+    } else if z_m > 0.0 {
+        format!("+{z_m:.3}")
+    } else {
+        format!("{z_m:.3}")
+    }
+}
+
 impl Drawing {
     /// Converts this [`Drawing`] into the format-agnostic typed [`VectorDrawing`] IR.
     pub fn to_vector_ir(&self) -> VectorDrawing {
@@ -204,7 +221,7 @@ impl Drawing {
                 });
             }
         }
-        for it in &self.items {
+        for (idx, it) in self.items.iter().enumerate() {
             match &it.shape {
                 Shape::Region(rings) => {
                     let mut segments = Vec::new();
@@ -300,6 +317,7 @@ impl Drawing {
                     });
                 }
                 Shape::Dimension { a, b, text } => {
+                    let ov = self.dim_label_overrides.get(&idx).copied();
                     primitives.push(VectorPrimitive::Dimension {
                         layer: it.layer,
                         entity: it.entity.clone(),
@@ -307,10 +325,13 @@ impl Drawing {
                         b: *b,
                         offset: 0.0,
                         text: text.clone(),
+                        label_at: ov.map(|(p, _)| p),
+                        label_rotation: ov.map(|(_, r)| r),
                         chain: Vec::new(),
                     });
                 }
                 Shape::OffsetDimension { a, b, offset, text } => {
+                    let ov = self.dim_label_overrides.get(&idx).copied();
                     primitives.push(VectorPrimitive::Dimension {
                         layer: it.layer,
                         entity: it.entity.clone(),
@@ -318,6 +339,8 @@ impl Drawing {
                         b: *b,
                         offset: *offset,
                         text: text.clone(),
+                        label_at: ov.map(|(p, _)| p),
+                        label_rotation: ov.map(|(_, r)| r),
                         chain: Vec::new(),
                     });
                 }
@@ -484,12 +507,18 @@ fn write_primitive(s: &mut String, p: &VectorPrimitive) {
             push_kv_str(s, "anchor", anchor.as_str(), false);
             let _ = write!(s, ",\"rotation\":{}", num(*rotation));
         }
-        VectorPrimitive::Dimension { layer, entity, a, b, offset, text, chain } => {
+        VectorPrimitive::Dimension { layer, entity, a, b, offset, text, label_at, label_rotation, chain } => {
             push_kv_str(s, "kind", "dimension", true);
             push_kv_str(s, "layer", layer.name(), false);
             push_kv_str(s, "entity", entity, false);
             let _ = write!(s, ",\"a\":[{},{}],\"b\":[{},{}],\"offset\":{}", num(a[0]), num(a[1]), num(b[0]), num(b[1]), num(*offset));
             push_kv_str(s, "text", text, false);
+            if let Some(p) = label_at {
+                let _ = write!(s, ",\"label_at\":[{},{}]", num(p[0]), num(p[1]));
+            }
+            if let Some(r) = label_rotation {
+                let _ = write!(s, ",\"label_rotation\":{}", num(*r));
+            }
             if !chain.is_empty() {
                 s.push_str(",\"chain\":[");
                 for (i, seg) in chain.iter().enumerate() {

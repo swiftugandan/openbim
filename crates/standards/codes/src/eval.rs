@@ -24,10 +24,11 @@
 //! per run, only if a rule needs it.
 
 use std::cell::OnceCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bim_arch::rooms::{area as poly_area, centroid as poly_centroid, contains};
 use bim_doc::{Document, Entity, EntityId, Value};
+use bim_mep::{solve_best_effort, MepSolution, Method};
 use bim_plugin::{EngineContext, TradeEngine, Violation};
 use serde_json::Value as Json;
 
@@ -45,6 +46,8 @@ pub(crate) fn run(pack: &Pack, ctx: &EngineContext<'_>) -> Vec<Violation> {
         levels: Vec::new(),
         layout: OnceCell::new(),
         struct_utils: OnceCell::new(),
+        mep_data: OnceCell::new(),
+        mep_graph: OnceCell::new(),
     };
     let levels: Vec<(EntityId, f64)> =
         run.ents.iter().filter(|(_, e)| e.kind == "Level").filter_map(|(_, e)| Some((e.id, run.num(e, "elevation")?))).collect();
@@ -89,7 +92,8 @@ fn breach(check: Check, limit: Limit, measured: f64) -> Option<(f64, bool)> {
             | Check::HeadroomMin
             | Check::GuardHeightMin
             | Check::EgressClearAreaMin
-            | Check::DaylightRatioMin,
+            | Check::DaylightRatioMin
+            | Check::MepPressureMin,
             Limit::Value(x),
         ) => (measured < x).then_some((x, true)),
         (
@@ -100,7 +104,13 @@ fn breach(check: Check, limit: Limit, measured: f64) -> Option<(f64, bool)> {
             | Check::RoofUValueMax
             | Check::SlopeMax
             | Check::EgressDistanceMax
-            | Check::UtilizationMax,
+            | Check::UtilizationMax
+            | Check::WallBearingMax
+            | Check::FoundationBearingMax
+            | Check::MepDisconnectedPort
+            | Check::MepContinuityMax
+            | Check::MepVelocityMax
+            | Check::CircuitVoltageDropMax,
             Limit::Value(x),
         ) => (measured > x).then_some((x, false)),
         _ => None, // a limit of the wrong shape for its check: Pack::parse never makes one
@@ -133,6 +143,18 @@ pub(crate) fn json_eq(a: &Json, b: &Json) -> bool {
     }
 }
 
+#[derive(Default)]
+struct StructUtils {
+    members_and_lintels: HashMap<String, f64>,
+    walls: HashMap<String, f64>,
+    foundations: HashMap<String, f64>,
+}
+
+struct MepGraph {
+    connected_ports: HashSet<EntityId>,
+    circuit_ports: HashSet<EntityId>,
+}
+
 struct Run<'c, 'a> {
     ctx: &'c EngineContext<'a>,
     doc: &'a Document,
@@ -141,7 +163,9 @@ struct Run<'c, 'a> {
     /// Every Level with a finite elevation.
     levels: Vec<(EntityId, f64)>,
     layout: OnceCell<RoomLayout>,
-    struct_utils: OnceCell<HashMap<String, f64>>,
+    struct_utils: OnceCell<StructUtils>,
+    mep_data: OnceCell<MepSolution>,
+    mep_graph: OnceCell<MepGraph>,
 }
 
 impl<'a> Run<'_, 'a> {
@@ -271,7 +295,14 @@ impl<'a> Run<'_, 'a> {
             Check::RoofUValueMax => self.roof_u_value(e),
             Check::SlopeMax => self.slope(e),
             Check::EgressDistanceMax => self.egress(e),
-            Check::UtilizationMax => self.utilization(name),
+            Check::UtilizationMax => self.struct_utils().members_and_lintels.get(name).copied(),
+            Check::WallBearingMax => self.struct_utils().walls.get(name).copied(),
+            Check::FoundationBearingMax => self.struct_utils().foundations.get(name).copied(),
+            Check::MepDisconnectedPort => self.mep_disconnected_port(e),
+            Check::MepContinuityMax => self.mep_continuity_max(name, e),
+            Check::MepVelocityMax => self.mep_velocity_max(name),
+            Check::MepPressureMin => self.mep_pressure_min(name, e),
+            Check::CircuitVoltageDropMax => self.circuit_voltage_drop_max(name),
         }
     }
 
@@ -562,7 +593,8 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
-    /// Exterior windows bounding `room`: `(opening, area, sill)`.
+    /// Exterior windows whose host-wall interval overlaps `room`'s exterior boundary edges:
+    /// `(opening, clipped_area, sill)`.
     fn exterior_windows(&self, room: &Room) -> Vec<(&'a Entity, f64, Option<f64>)> {
         let mut out = Vec::new();
         for &(_, opening) in &self.ents {
@@ -570,14 +602,18 @@ impl<'a> Run<'_, 'a> {
                 continue;
             }
             let Some(host) = self.target(opening, "host", "Wall").filter(|h| room.walls.contains(&h.id)) else { continue };
-            if self.is_internal_partition(host) {
+            let (Some(offset), Some(w), Some(h)) =
+                (self.num(opening, "offset"), self.num(opening, "width"), self.num(opening, "height"))
+            else {
+                continue;
+            };
+            if !(w > 0.0 && h > 0.0) {
                 continue;
             }
-            let (Some(w), Some(h)) = (self.num(opening, "width"), self.num(opening, "height")) else { continue };
-            if !(w >= 0.0 && h >= 0.0) {
-                continue;
+            let clipped_w = bim_arch::rooms::clipped_opening_width(&room.wall_spans, host.id, offset, w, true);
+            if clipped_w > 0.0 {
+                out.push((opening, clipped_w * h, self.num(opening, "sill")));
             }
-            out.push((opening, w * h, self.num(opening, "sill")));
         }
         out
     }
@@ -645,12 +681,12 @@ impl<'a> Run<'_, 'a> {
         Some(1.0 / (0.10 + thickness / lambda + 0.04))
     }
 
-    /// Column, Beam, or Opening (lintel): structural envelope utilization from `bim-struct`.
-    fn utilization(&self, name: &str) -> Option<f64> {
-        let map = self.struct_utils.get_or_init(|| {
-            let mut out = HashMap::new();
+    /// Structural envelope, lintel, wall bearing, and foundation bearing utilizations from `bim-struct`.
+    fn struct_utils(&self) -> &StructUtils {
+        self.struct_utils.get_or_init(|| {
+            let mut out = StructUtils::default();
             let has_structural = self.ents.iter().any(|(_, e)| {
-                matches!(e.kind.as_str(), "Column" | "Beam")
+                matches!(e.kind.as_str(), "Column" | "Beam" | "Chimney" | "Wall" | "Foundation")
                     || (e.kind == "Opening" && self.num(e, "height").is_some_and(|h| h > 0.0))
             });
             if !has_structural {
@@ -658,29 +694,137 @@ impl<'a> Run<'_, 'a> {
             }
             let engine = bim_struct::StructEngine;
             let Ok(res) = engine.solve(self.ctx) else { return out };
-            if let Some(members) = res.get("members").and_then(Json::as_array) {
-                for m in members {
-                    if let (Some(id), Some(u)) = (
-                        m.get("id").and_then(Json::as_str),
-                        m.get("utilization").and_then(Json::as_f64).filter(|x| x.is_finite()),
-                    ) {
-                        out.insert(id.to_string(), u);
+            let insert_from = |key: &str, id_key: &str, dst: &mut HashMap<String, f64>| {
+                if let Some(rows) = res.get(key).and_then(Json::as_array) {
+                    for row in rows {
+                        if let (Some(id), Some(u)) = (
+                            row.get(id_key).and_then(Json::as_str),
+                            row.get("utilization").and_then(Json::as_f64).filter(|x| x.is_finite()),
+                        ) {
+                            dst.insert(id.to_string(), u);
+                        }
                     }
                 }
-            }
-            if let Some(lintels) = res.get("lintels").and_then(Json::as_array) {
-                for l in lintels {
-                    if let (Some(id), Some(u)) = (
-                        l.get("opening").and_then(Json::as_str),
-                        l.get("utilization").and_then(Json::as_f64).filter(|x| x.is_finite()),
-                    ) {
-                        out.insert(id.to_string(), u);
-                    }
-                }
-            }
+            };
+            insert_from("members", "id", &mut out.members_and_lintels);
+            insert_from("lintels", "opening", &mut out.members_and_lintels);
+            insert_from("walls", "id", &mut out.walls);
+            insert_from("foundations", "id", &mut out.foundations);
             out
-        });
-        map.get(name).copied()
+        })
+    }
+
+    // ---------------------------------------------------------------- MEP & electrical checks
+
+    fn mep_graph(&self) -> &MepGraph {
+        self.mep_graph.get_or_init(|| {
+            let mut connected_ports = HashSet::new();
+            for &(_, seg) in &self.ents {
+                if seg.kind != "Segment" {
+                    continue;
+                }
+                let (Some(p_from), Some(p_to)) = (self.target(seg, "from", "Port"), self.target(seg, "to", "Port"))
+                else {
+                    continue;
+                };
+                if p_from.id == p_to.id {
+                    continue;
+                }
+                let sys_a = self.target(p_from, "system", "MepSystem").map(|s| s.id);
+                let sys_b = self.target(p_to, "system", "MepSystem").map(|s| s.id);
+                if let (Some(sa), Some(sb)) = (sys_a, sys_b) {
+                    if sa == sb {
+                        connected_ports.insert(p_from.id);
+                        connected_ports.insert(p_to.id);
+                    }
+                }
+            }
+            let mut circuit_ports = HashSet::new();
+            for &(_, c) in &self.ents {
+                if c.kind != "Circuit" {
+                    continue;
+                }
+                if let Some(Value::Ref(pid)) = self.prop(c, "panel") {
+                    circuit_ports.insert(*pid);
+                }
+                if let Some(Value::List(loads)) = self.prop(c, "loads") {
+                    for v in loads {
+                        if let Value::Ref(pid) = v {
+                            circuit_ports.insert(*pid);
+                        }
+                    }
+                }
+            }
+            MepGraph { connected_ports, circuit_ports }
+        })
+    }
+
+    fn mep_data(&self) -> &MepSolution {
+        self.mep_data.get_or_init(|| solve_best_effort(self.ctx, Method::Newton))
+    }
+
+    fn is_electricity_system(&self, sys: &'a Entity) -> bool {
+        matches!(self.prop(sys, "medium"), Some(Value::Text(m)) if m == "electricity")
+    }
+
+    /// `Port` (skipping `MepSystem`s with `medium == "electricity"` and electrical-only `Circuit`
+    /// ports): `1.0` if unconnected to any `Segment` in its `MepSystem`, else `0.0`.
+    fn mep_disconnected_port(&self, port: &'a Entity) -> Option<f64> {
+        let sys = self.target(port, "system", "MepSystem")?;
+        if self.is_electricity_system(sys) {
+            return None;
+        }
+        let g = self.mep_graph();
+        if g.connected_ports.contains(&port.id) {
+            return Some(0.0);
+        }
+        // Match bim-mep: ports referenced solely by electrical Circuits are not hydraulic nodes.
+        if g.circuit_ports.contains(&port.id) {
+            return None;
+        }
+        Some(1.0)
+    }
+
+    /// `MepSystem` (skipping `medium == "electricity"`): max absolute continuity residual from `bim-mep`.
+    fn mep_continuity_max(&self, name: &str, sys: &'a Entity) -> Option<f64> {
+        if self.is_electricity_system(sys) {
+            return None;
+        }
+        self.mep_data().system_continuity_residuals.get(name).copied()
+    }
+
+    /// `Segment`: solved fluid/air speed `|velocity|` (m/s).
+    fn mep_velocity_max(&self, name: &str) -> Option<f64> {
+        self.mep_data()
+            .segments
+            .iter()
+            .find(|s| s.id == name)
+            .map(|s| s.velocity.abs())
+    }
+
+    /// `Port` (`kind: "sink"` on hydronic/air systems): solved gauge/operating pressure (Pa).
+    fn mep_pressure_min(&self, name: &str, port: &'a Entity) -> Option<f64> {
+        if !matches!(self.prop(port, "kind"), Some(Value::Text(k)) if k == "sink") {
+            return None;
+        }
+        let sys = self.target(port, "system", "MepSystem")?;
+        if self.is_electricity_system(sys) {
+            return None;
+        }
+        self.mep_data()
+            .ports
+            .iter()
+            .find(|p| p.id == name)
+            .map(|p| p.pressure)
+    }
+
+    /// `Circuit`: solved `voltage_drop_pct` (%).
+    fn circuit_voltage_drop_max(&self, name: &str) -> Option<f64> {
+        self.mep_data()
+            .circuits
+            .iter()
+            .find(|c| c.id == name)
+            .map(|c| c.voltage_drop_pct)
     }
 
     /// Ramp: (top − base elevation) / `length`, the length being positive.

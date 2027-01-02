@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 bim-arch = { path = "../../engines/arch" }
 bim-doc = { path = "../../bim-doc" }
+bim-mep = { path = "../../engines/mep" }
 bim-model = { path = "../../bim-model" }
 bim-plugin = { path = "../../bim-plugin" }
 bim-struct = { path = "../../engines/structural", features = ["engine"] }

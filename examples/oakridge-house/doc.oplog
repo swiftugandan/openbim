@@ -10,13 +10,15 @@ set oakridge:door-front colour text #3b2a1e
 set oakridge:door-front fire_rating text FD30
 set oakridge:door-front frame_depth num 0.09
 set oakridge:door-front frame_width num 0.065
-set oakridge:door-front geometry_params text {"panels":4,"glazing_ratio":0.15}
+set oakridge:door-front geometry_params text {"panels":4,"glazing_ratio":0.25}
 set oakridge:door-front geometry_template text door
+set oakridge:door-front glazing_ratio num 0.25
 set oakridge:door-front height num 2.15
 {"op":"set","id":"oakridge:door-front","key":"manufacturer","value":"Oakridge Architectural Supply"}
 set oakridge:door-front material ref oakridge:door-front:mat
 {"op":"set","id":"oakridge:door-front","key":"name","value":"Oak front entrance door 1000 x 2150"}
 set oakridge:door-front open_angle num 0.0
+set oakridge:door-front panel_style text half_glazed
 set oakridge:door-front roughness num 0.5
 set oakridge:door-front sku text door-front
 set oakridge:door-front swing text right_in
@@ -34,13 +36,15 @@ set oakridge:door-patio category text door
 set oakridge:door-patio colour text #334155
 set oakridge:door-patio frame_depth num 0.085
 set oakridge:door-patio frame_width num 0.06
-set oakridge:door-patio geometry_params text {"panels":2,"glazing_ratio":0.75}
+set oakridge:door-patio geometry_params text {"panels":2,"glazing_ratio":0.65}
 set oakridge:door-patio geometry_template text door
+set oakridge:door-patio glazing_ratio num 0.65
 set oakridge:door-patio height num 2.2
 {"op":"set","id":"oakridge:door-patio","key":"manufacturer","value":"Oakridge Architectural Supply"}
 set oakridge:door-patio material ref oakridge:door-patio:mat
 {"op":"set","id":"oakridge:door-patio","key":"name","value":"Glazed French patio doors 2400 x 2200"}
 set oakridge:door-patio open_angle num 0.0
+set oakridge:door-patio panel_style text french
 set oakridge:door-patio roughness num 0.42
 set oakridge:door-patio sku text door-patio
 set oakridge:door-patio swing text double
@@ -60,11 +64,13 @@ set oakridge:door-internal frame_depth num 0.07
 set oakridge:door-internal frame_width num 0.05
 set oakridge:door-internal geometry_params text {"panels":4,"glazing_ratio":0}
 set oakridge:door-internal geometry_template text door
+set oakridge:door-internal glazing_ratio num 0.0
 set oakridge:door-internal height num 2.1
 {"op":"set","id":"oakridge:door-internal","key":"manufacturer","value":"Oakridge Architectural Supply"}
 set oakridge:door-internal material ref oakridge:door-internal:mat
 {"op":"set","id":"oakridge:door-internal","key":"name","value":"Solid oak internal door 900 x 2100"}
 set oakridge:door-internal open_angle num 0.25
+set oakridge:door-internal panel_style text solid
 set oakridge:door-internal roughness num 0.55
 set oakridge:door-internal sku text door-internal
 set oakridge:door-internal swing text left_in
@@ -532,55 +538,80 @@ set oakridge:lum-pendant roughness num 0.3
 set oakridge:lum-pendant sku text lum-pendant
 create MAT_GRASS Material
 {"op":"set","id":"MAT_GRASS","key":"name","value":"Meadow grass"}
-set MAT_GRASS base_color text #617d47
+set MAT_GRASS join_priority num 100.0
+set MAT_GRASS base_color text #5d8242
 set MAT_GRASS roughness num 0.94
+set MAT_GRASS texture text grass
+set MAT_GRASS texture_scale num 2.5
 set MAT_GRASS hatch_pattern text solid
+set MAT_GRASS cut_color text #5c4a38
 create MAT_BRICK Material
 {"op":"set","id":"MAT_BRICK","key":"name","value":"Facing brickwork"}
 set MAT_BRICK density num 1900.0
 set MAT_BRICK conductivity num 0.77
-set MAT_BRICK base_color text #9e4d37
+set MAT_BRICK fc num 12000000.0
+set MAT_BRICK join_priority num 750.0
+set MAT_BRICK base_color text #a34c35
 set MAT_BRICK roughness num 0.85
+set MAT_BRICK texture text brick
+set MAT_BRICK texture_scale num 0.85
 set MAT_BRICK hatch_pattern text brick
 set MAT_BRICK cut_color text #7c3726
 create MAT_INSUL Material
 {"op":"set","id":"MAT_INSUL","key":"name","value":"Mineral wool cavity insulation"}
 set MAT_INSUL density num 45.0
 set MAT_INSUL conductivity num 0.035
+set MAT_INSUL join_priority num 700.0
 set MAT_INSUL base_color text #e8c85a
 set MAT_INSUL roughness num 0.92
+set MAT_INSUL texture text none
 set MAT_INSUL hatch_pattern text insulation
 set MAT_INSUL cut_color text #b8962e
 create MAT_BLOCK Material
 {"op":"set","id":"MAT_BLOCK","key":"name","value":"Aerated concrete blockwork"}
 set MAT_BLOCK density num 1400.0
 set MAT_BLOCK conductivity num 0.51
+set MAT_BLOCK fc num 7500000.0
+set MAT_BLOCK join_priority num 500.0
 set MAT_BLOCK base_color text #a8a6a1
 set MAT_BLOCK roughness num 0.88
+set MAT_BLOCK texture text concrete
+set MAT_BLOCK texture_scale num 1.5
 set MAT_BLOCK hatch_pattern text concrete
 set MAT_BLOCK cut_color text #666666
 create MAT_PLASTER Material
 {"op":"set","id":"MAT_PLASTER","key":"name","value":"Gypsum skim plaster"}
 set MAT_PLASTER density num 1000.0
 set MAT_PLASTER conductivity num 0.4
+set MAT_PLASTER join_priority num 200.0
 set MAT_PLASTER base_color text #f5f2eb
 set MAT_PLASTER roughness num 0.9
+set MAT_PLASTER texture text plaster
+set MAT_PLASTER texture_scale num 1.5
 set MAT_PLASTER hatch_pattern text solid
-set MAT_PLASTER cut_color text #cccccc
+set MAT_PLASTER cut_color text #d6d1c6
 create MAT_GYPSUM Material
 {"op":"set","id":"MAT_GYPSUM","key":"name","value":"Gypsum plasterboard"}
 set MAT_GYPSUM density num 800.0
 set MAT_GYPSUM conductivity num 0.25
+set MAT_GYPSUM join_priority num 200.0
 set MAT_GYPSUM base_color text #f5f2eb
 set MAT_GYPSUM roughness num 0.9
+set MAT_GYPSUM texture text plaster
+set MAT_GYPSUM texture_scale num 1.5
 set MAT_GYPSUM hatch_pattern text solid
+set MAT_GYPSUM cut_color text #d6d1c6
 create MAT_STUD_INSUL Material
 {"op":"set","id":"MAT_STUD_INSUL","key":"name","value":"Insulated timber stud core"}
 set MAT_STUD_INSUL density num 40.0
 set MAT_STUD_INSUL conductivity num 0.022
+set MAT_STUD_INSUL fc num 5000000.0
+set MAT_STUD_INSUL join_priority num 400.0
 set MAT_STUD_INSUL base_color text #d4b88c
 set MAT_STUD_INSUL roughness num 0.9
+set MAT_STUD_INSUL texture text none
 set MAT_STUD_INSUL hatch_pattern text insulation
+set MAT_STUD_INSUL cut_color text #b89b6e
 create MAT_CONCRETE Material
 {"op":"set","id":"MAT_CONCRETE","key":"name","value":"C30/37 structural concrete"}
 set MAT_CONCRETE density num 2400.0
@@ -588,23 +619,49 @@ set MAT_CONCRETE conductivity num 1.65
 set MAT_CONCRETE E num 30000000000.0
 set MAT_CONCRETE G num 12500000000.0
 set MAT_CONCRETE fy num 30000000.0
+set MAT_CONCRETE fc num 30000000.0
+set MAT_CONCRETE bearing_capacity num 150000.0
+set MAT_CONCRETE join_priority num 600.0
 set MAT_CONCRETE base_color text #8c9196
 set MAT_CONCRETE roughness num 0.85
+set MAT_CONCRETE texture text concrete
+set MAT_CONCRETE texture_scale num 2.0
 set MAT_CONCRETE hatch_pattern text concrete
+set MAT_CONCRETE cut_color text #747a80
 create MAT_SLAB_OAK Material
 {"op":"set","id":"MAT_SLAB_OAK","key":"name","value":"Timber floor deck"}
 set MAT_SLAB_OAK density num 700.0
 set MAT_SLAB_OAK conductivity num 0.15
+set MAT_SLAB_OAK fc num 20000000.0
+set MAT_SLAB_OAK join_priority num 600.0
 set MAT_SLAB_OAK base_color text #b58b60
 set MAT_SLAB_OAK roughness num 0.48
+set MAT_SLAB_OAK texture text wood
+set MAT_SLAB_OAK texture_scale num 1.2
 set MAT_SLAB_OAK hatch_pattern text wood
+set MAT_SLAB_OAK cut_color text #8a6844
 create MAT_ROOF_INSUL Material
-{"op":"set","id":"MAT_ROOF_INSUL","key":"name","value":"Insulated pitched roof build-up"}
+{"op":"set","id":"MAT_ROOF_INSUL","key":"name","value":"Insulated Welsh slate roof build-up"}
 set MAT_ROOF_INSUL density num 120.0
 set MAT_ROOF_INSUL conductivity num 0.036
-set MAT_ROOF_INSUL base_color text #3b424c
+set MAT_ROOF_INSUL join_priority num 750.0
+set MAT_ROOF_INSUL base_color text #3d4652
 set MAT_ROOF_INSUL roughness num 0.62
+set MAT_ROOF_INSUL texture text slate
+set MAT_ROOF_INSUL texture_scale num 0.9
 set MAT_ROOF_INSUL hatch_pattern text ansi31
+set MAT_ROOF_INSUL cut_color text #313842
+create MAT_PORCH_ROOF Material
+{"op":"set","id":"MAT_PORCH_ROOF","key":"name","value":"PIR-insulated slate canopy"}
+set MAT_PORCH_ROOF density num 110.0
+set MAT_PORCH_ROOF conductivity num 0.022
+set MAT_PORCH_ROOF join_priority num 750.0
+set MAT_PORCH_ROOF base_color text #3d4652
+set MAT_PORCH_ROOF roughness num 0.62
+set MAT_PORCH_ROOF texture text slate
+set MAT_PORCH_ROOF texture_scale num 0.9
+set MAT_PORCH_ROOF hatch_pattern text ansi31
+set MAT_PORCH_ROOF cut_color text #313842
 create MAT_GLASS Material
 {"op":"set","id":"MAT_GLASS","key":"name","value":"Triple low-E glazing"}
 set MAT_GLASS density num 2500.0
@@ -613,15 +670,19 @@ set MAT_GLASS base_color text #b8d8e8
 set MAT_GLASS roughness num 0.08
 set MAT_GLASS metallic num 0.05
 set MAT_GLASS transmission num 0.78
+set MAT_GLASS texture text none
 set MAT_GLASS hatch_pattern text glass
 create MAT_FRAME Material
 {"op":"set","id":"MAT_FRAME","key":"name","value":"Anthracite powder-coated aluminium"}
 set MAT_FRAME density num 2700.0
 set MAT_FRAME conductivity num 160.0
+set MAT_FRAME join_priority num 800.0
 set MAT_FRAME base_color text #334155
 set MAT_FRAME roughness num 0.38
 set MAT_FRAME metallic num 0.35
+set MAT_FRAME texture text none
 set MAT_FRAME hatch_pattern text solid
+set MAT_FRAME cut_color text #242e3b
 create MAT_TIMBER Material
 {"op":"set","id":"MAT_TIMBER","key":"name","value":"C24 structural oak / softwood"}
 set MAT_TIMBER density num 650.0
@@ -629,9 +690,14 @@ set MAT_TIMBER conductivity num 0.14
 set MAT_TIMBER E num 12000000000.0
 set MAT_TIMBER G num 750000000.0
 set MAT_TIMBER fy num 24000000.0
+set MAT_TIMBER fc num 24000000.0
+set MAT_TIMBER join_priority num 800.0
 set MAT_TIMBER base_color text #8f623d
 set MAT_TIMBER roughness num 0.55
+set MAT_TIMBER texture text wood
+set MAT_TIMBER texture_scale num 1.2
 set MAT_TIMBER hatch_pattern text wood
+set MAT_TIMBER cut_color text #6c482c
 create MAT_STEEL Material
 {"op":"set","id":"MAT_STEEL","key":"name","value":"S275 structural steel"}
 set MAT_STEEL density num 7850.0
@@ -639,10 +705,13 @@ set MAT_STEEL conductivity num 50.0
 set MAT_STEEL E num 210000000000.0
 set MAT_STEEL G num 81000000000.0
 set MAT_STEEL fy num 275000000.0
+set MAT_STEEL join_priority num 800.0
 set MAT_STEEL base_color text #475569
 set MAT_STEEL roughness num 0.32
 set MAT_STEEL metallic num 0.85
+set MAT_STEEL texture text none
 set MAT_STEEL hatch_pattern text steel
+set MAT_STEEL cut_color text #364150
 create MAT_CHIMNEY Material
 {"op":"set","id":"MAT_CHIMNEY","key":"name","value":"Chimney stack brickwork"}
 set MAT_CHIMNEY density num 1900.0
@@ -650,9 +719,60 @@ set MAT_CHIMNEY conductivity num 0.77
 set MAT_CHIMNEY E num 12000000000.0
 set MAT_CHIMNEY G num 5000000000.0
 set MAT_CHIMNEY fy num 10000000.0
-set MAT_CHIMNEY base_color text #8b402e
+set MAT_CHIMNEY fc num 12000000.0
+set MAT_CHIMNEY join_priority num 750.0
+set MAT_CHIMNEY base_color text #8f402d
 set MAT_CHIMNEY roughness num 0.86
+set MAT_CHIMNEY texture text brick
+set MAT_CHIMNEY texture_scale num 0.85
 set MAT_CHIMNEY hatch_pattern text brick
+set MAT_CHIMNEY cut_color text #6e3021
+create MAT_STONE Material
+{"op":"set","id":"MAT_STONE","key":"name","value":"Reconstituted Bath stone"}
+set MAT_STONE density num 2200.0
+set MAT_STONE conductivity num 1.3
+set MAT_STONE fc num 20000000.0
+set MAT_STONE join_priority num 750.0
+set MAT_STONE base_color text #d6ccb6
+set MAT_STONE roughness num 0.82
+set MAT_STONE texture text concrete
+set MAT_STONE texture_scale num 1.0
+set MAT_STONE hatch_pattern text concrete
+set MAT_STONE cut_color text #a89f8c
+create MAT_LINTEL Material
+{"op":"set","id":"MAT_LINTEL","key":"name","value":"Soldier course brick lintel"}
+set MAT_LINTEL density num 1900.0
+set MAT_LINTEL conductivity num 0.77
+set MAT_LINTEL fc num 12000000.0
+set MAT_LINTEL join_priority num 750.0
+set MAT_LINTEL base_color text #8a3c29
+set MAT_LINTEL roughness num 0.86
+set MAT_LINTEL texture text brick
+set MAT_LINTEL texture_scale num 0.45
+set MAT_LINTEL hatch_pattern text brick
+set MAT_LINTEL cut_color text #6b2d1e
+create MAT_FASCIA Material
+{"op":"set","id":"MAT_FASCIA","key":"name","value":"Painted timber fascia & soffit"}
+set MAT_FASCIA density num 600.0
+set MAT_FASCIA conductivity num 0.13
+set MAT_FASCIA join_priority num 750.0
+set MAT_FASCIA base_color text #ece9e1
+set MAT_FASCIA roughness num 0.62
+set MAT_FASCIA texture text wood
+set MAT_FASCIA texture_scale num 1.2
+set MAT_FASCIA hatch_pattern text wood
+set MAT_FASCIA cut_color text #c8c4bb
+create MAT_GUTTER Material
+{"op":"set","id":"MAT_GUTTER","key":"name","value":"Anthracite cast aluminium gutter"}
+set MAT_GUTTER density num 2700.0
+set MAT_GUTTER conductivity num 160.0
+set MAT_GUTTER join_priority num 800.0
+set MAT_GUTTER base_color text #2b333e
+set MAT_GUTTER roughness num 0.36
+set MAT_GUTTER metallic num 0.65
+set MAT_GUTTER texture text none
+set MAT_GUTTER hatch_pattern text solid
+set MAT_GUTTER cut_color text #1f262e
 create MAT_COPPER Material
 {"op":"set","id":"MAT_COPPER","key":"name","value":"Copper water pipe"}
 set MAT_COPPER density num 8960.0
@@ -660,12 +780,14 @@ set MAT_COPPER conductivity num 380.0
 set MAT_COPPER base_color text #b87333
 set MAT_COPPER roughness num 0.35
 set MAT_COPPER metallic num 0.85
+set MAT_COPPER texture text none
 create MAT_PVC Material
 {"op":"set","id":"MAT_PVC","key":"name","value":"uPVC soil & waste pipe"}
 set MAT_PVC density num 1400.0
 set MAT_PVC conductivity num 0.19
 set MAT_PVC base_color text #475569
 set MAT_PVC roughness num 0.45
+set MAT_PVC texture text none
 create MAT_DUCT Material
 {"op":"set","id":"MAT_DUCT","key":"name","value":"Galvanised steel duct"}
 set MAT_DUCT density num 7850.0
@@ -673,103 +795,163 @@ set MAT_DUCT conductivity num 50.0
 set MAT_DUCT base_color text #94a3b8
 set MAT_DUCT roughness num 0.35
 set MAT_DUCT metallic num 0.75
+set MAT_DUCT texture text none
+create MAT_CONDUIT Material
+{"op":"set","id":"MAT_CONDUIT","key":"name","value":"Electrical containment conduit"}
+set MAT_CONDUIT density num 7850.0
+set MAT_CONDUIT conductivity num 50.0
+set MAT_CONDUIT base_color text #c99220
+set MAT_CONDUIT roughness num 0.42
+set MAT_CONDUIT metallic num 0.6
+set MAT_CONDUIT texture text none
 create SITE_OAKRIDGE Site
 {"op":"set","id":"SITE_OAKRIDGE","key":"name","value":"Oakridge House Plot"}
 set SITE_OAKRIDGE ground_elevation num -0.3
 set SITE_OAKRIDGE true_north_angle num 0.2618
 set SITE_OAKRIDGE display_units text mm
+set SITE_OAKRIDGE earth_depth num 1.5
 {"op":"set","id":"SITE_OAKRIDGE","key":"terrain_vertices","value":[-8.0,-8.0,-0.35,19.0,-8.0,-0.35,19.0,18.0,-0.32,-8.0,18.0,-0.32]}
 {"op":"set","id":"SITE_OAKRIDGE","key":"terrain_triangles","value":[0.0,1.0,2.0,0.0,2.0,3.0]}
 set SITE_OAKRIDGE material ref MAT_GRASS
 create L0_GROUND Level
 set L0_GROUND elevation num 0.0
+{"op":"set","id":"L0_GROUND","key":"name","value":"Ground Floor"}
 create L1_FIRST Level
 set L1_FIRST elevation num 3.0
+{"op":"set","id":"L1_FIRST","key":"name","value":"First Floor"}
 create L2_ROOF Level
 set L2_ROOF elevation num 5.9
+{"op":"set","id":"L2_ROOF","key":"name","value":"Roof Eaves"}
 create L3_RIDGE Level
 set L3_RIDGE elevation num 9.2
+set L3_RIDGE name text Ridge
 create GRID_A Grid
 set GRID_A label text A
 set GRID_A x1 num 0.0
-set GRID_A y1 num -2.2
+set GRID_A y1 num -2.4
 set GRID_A x2 num 0.0
 set GRID_A y2 num 11.8
+set GRID_A bubbles text both
 create GRID_B Grid
 set GRID_B label text B
 set GRID_B x1 num 4.2
-set GRID_B y1 num -2.2
+set GRID_B y1 num -2.4
 set GRID_B x2 num 4.2
 set GRID_B y2 num 11.8
+set GRID_B bubbles text both
 create GRID_C Grid
 set GRID_C label text C
 set GRID_C x1 num 6.4
-set GRID_C y1 num -2.2
+set GRID_C y1 num -2.4
 set GRID_C x2 num 6.4
 set GRID_C y2 num 11.8
+set GRID_C bubbles text both
 create GRID_D Grid
 set GRID_D label text D
 set GRID_D x1 num 11.0
-set GRID_D y1 num -2.2
+set GRID_D y1 num -2.4
 set GRID_D x2 num 11.0
 set GRID_D y2 num 11.8
+set GRID_D bubbles text both
 create GRID_1 Grid
 set GRID_1 label text 1
-set GRID_1 x1 num -1.8
+set GRID_1 x1 num -2.0
 set GRID_1 y1 num 0.0
-set GRID_1 x2 num 12.5
+set GRID_1 x2 num 12.6
 set GRID_1 y2 num 0.0
+set GRID_1 bubbles text both
 create GRID_2 Grid
 set GRID_2 label text 2
-set GRID_2 x1 num -1.8
+set GRID_2 x1 num -2.0
 set GRID_2 y1 num 2.6
-set GRID_2 x2 num 12.5
+set GRID_2 x2 num 12.6
 set GRID_2 y2 num 2.6
+set GRID_2 bubbles text both
 create GRID_3 Grid
 set GRID_3 label text 3
-set GRID_3 x1 num -1.8
+set GRID_3 x1 num -2.0
 set GRID_3 y1 num 5.8
-set GRID_3 x2 num 12.5
+set GRID_3 x2 num 12.6
 set GRID_3 y2 num 5.8
+set GRID_3 bubbles text both
 create GRID_4 Grid
 set GRID_4 label text 4
-set GRID_4 x1 num -1.8
+set GRID_4 x1 num -2.0
 set GRID_4 y1 num 8.6
-set GRID_4 x2 num 12.5
+set GRID_4 x2 num 12.6
 set GRID_4 y2 num 8.6
+set GRID_4 bubbles text both
 create WT_EXT WallType
 {"op":"set","id":"WT_EXT","key":"layer_thickness","value":[0.015,0.1,0.14,0.1]}
 {"op":"set","id":"WT_EXT","key":"layer_material","value":[{"ref":"MAT_PLASTER"},{"ref":"MAT_BLOCK"},{"ref":"MAT_INSUL"},{"ref":"MAT_BRICK"}]}
+{"op":"set","id":"WT_EXT","key":"layer_role","value":["finish_int","core","insulation","cladding"]}
 create WT_INT WallType
 {"op":"set","id":"WT_INT","key":"layer_thickness","value":[0.015,0.09,0.015]}
 {"op":"set","id":"WT_INT","key":"layer_material","value":[{"ref":"MAT_GYPSUM"},{"ref":"MAT_STUD_INSUL"},{"ref":"MAT_GYPSUM"}]}
+{"op":"set","id":"WT_INT","key":"layer_role","value":["finish_int","core","finish_int"]}
 create ROOF_MAIN Roof
 set ROOF_MAIN level ref L2_ROOF
 set ROOF_MAIN covering ref oakridge:roof-slate
 set ROOF_MAIN material ref MAT_ROOF_INSUL
 set ROOF_MAIN fascia_depth num 0.2
 set ROOF_MAIN soffit_width num 0.3
+set ROOF_MAIN bargeboard_depth num 0.2
 {"op":"set","id":"ROOF_MAIN","key":"gutter","value":true}
+{"op":"set","id":"ROOF_MAIN","key":"ridge_cap","value":true}
+{"op":"set","id":"ROOF_MAIN","key":"downpipe","value":true}
+set ROOF_MAIN fascia_material ref MAT_FASCIA
+set ROOF_MAIN soffit_material ref MAT_FASCIA
+set ROOF_MAIN gutter_material ref MAT_GUTTER
+set ROOF_MAIN framing text trusses
+set ROOF_MAIN rafter_spacing num 0.6
+set ROOF_MAIN rafter_depth num 0.15
+set ROOF_MAIN framing_material ref MAT_TIMBER
 create RP_SOUTH RoofPlane
 set RP_SOUTH roof ref ROOF_MAIN
 {"op":"set","id":"RP_SOUTH","key":"boundary","value":[-0.5,-0.5,11.5,-0.5,11.5,4.3,-0.5,4.3]}
 set RP_SOUTH slope num 0.6
 set RP_SOUTH angle num 1.5707963267948966
 set RP_SOUTH thickness num 0.3
-set RP_SOUTH base num 0.05
+set RP_SOUTH base num 0.16
 create RP_NORTH RoofPlane
 set RP_NORTH roof ref ROOF_MAIN
 {"op":"set","id":"RP_NORTH","key":"boundary","value":[-0.5,4.3,11.5,4.3,11.5,9.1,-0.5,9.1]}
 set RP_NORTH slope num 0.6
 set RP_NORTH angle num -1.5707963267948966
 set RP_NORTH thickness num 0.3
-set RP_NORTH base num 2.93
+set RP_NORTH base num 3.04
+create ROOF_OPEN_CHIMNEY RoofOpening
+set ROOF_OPEN_CHIMNEY host ref ROOF_MAIN
+{"op":"set","id":"ROOF_OPEN_CHIMNEY","key":"boundary","value":[0.1775,3.82,0.8175,3.82,0.8175,4.779999999999999,0.1775,4.779999999999999]}
+create ROOF_PORCH Roof
+set ROOF_PORCH level ref L1_FIRST
+set ROOF_PORCH covering ref oakridge:roof-slate
+set ROOF_PORCH material ref MAT_PORCH_ROOF
+set ROOF_PORCH fascia_depth num 0.14
+set ROOF_PORCH soffit_width num 0.0
+set ROOF_PORCH bargeboard_depth num 0.14
+{"op":"set","id":"ROOF_PORCH","key":"gutter","value":true}
+{"op":"set","id":"ROOF_PORCH","key":"ridge_cap","value":false}
+{"op":"set","id":"ROOF_PORCH","key":"downpipe","value":false}
+set ROOF_PORCH fascia_material ref MAT_FASCIA
+set ROOF_PORCH soffit_material ref MAT_FASCIA
+set ROOF_PORCH gutter_material ref MAT_GUTTER
+create RP_PORCH RoofPlane
+set RP_PORCH roof ref ROOF_PORCH
+{"op":"set","id":"RP_PORCH","key":"boundary","value":[3.75,-1.65,6.65,-1.65,6.65,-0.1775,3.75,-0.1775]}
+set RP_PORCH slope num 0.3
+set RP_PORCH angle num 1.5707963267948966
+set RP_PORCH thickness num 0.16
+set RP_PORCH base num 0.0
 create SLAB_GROUND Slab
 set SLAB_GROUND level ref L0_GROUND
 {"op":"set","id":"SLAB_GROUND","key":"boundary","value":[-0.18,-0.18,11.18,-0.18,11.18,8.78,-0.18,8.78]}
 set SLAB_GROUND thickness num 0.3
 set SLAB_GROUND material ref MAT_CONCRETE
 set SLAB_GROUND finish_top ref oakridge:fin-oak
+create SLAB_G_CHIMNEY_VOID SlabOpening
+set SLAB_G_CHIMNEY_VOID host ref SLAB_GROUND
+{"op":"set","id":"SLAB_G_CHIMNEY_VOID","key":"boundary","value":[0.1775,3.82,0.8175,3.82,0.8175,4.779999999999999,0.1775,4.779999999999999]}
 create SLAB_PORCH Slab
 set SLAB_PORCH level ref L0_GROUND
 {"op":"set","id":"SLAB_PORCH","key":"boundary","value":[3.8,-1.55,6.6,-1.55,6.6,-0.18,3.8,-0.18]}
@@ -782,7 +964,7 @@ set SLAB_PATIO thickness num 0.18
 set SLAB_PATIO material ref MAT_CONCRETE
 create SLAB_FIRST Slab
 set SLAB_FIRST level ref L1_FIRST
-{"op":"set","id":"SLAB_FIRST","key":"boundary","value":[-0.18,-0.18,11.18,-0.18,11.18,8.78,-0.18,8.78]}
+{"op":"set","id":"SLAB_FIRST","key":"boundary","value":[0.0,0.0,11.0,0.0,11.0,8.6,0.0,8.6]}
 set SLAB_FIRST thickness num 0.25
 set SLAB_FIRST material ref MAT_SLAB_OAK
 set SLAB_FIRST finish_top ref oakridge:fin-oak
@@ -790,19 +972,25 @@ set SLAB_FIRST finish_bottom ref oakridge:fin-ceiling
 create SLAB_OPEN_STAIR SlabOpening
 set SLAB_OPEN_STAIR host ref SLAB_FIRST
 {"op":"set","id":"SLAB_OPEN_STAIR","key":"boundary","value":[4.3,1.4,5.45,1.4,5.45,7.6,4.3,7.6]}
+create SLAB_1_CHIMNEY_VOID SlabOpening
+set SLAB_1_CHIMNEY_VOID host ref SLAB_FIRST
+{"op":"set","id":"SLAB_1_CHIMNEY_VOID","key":"boundary","value":[0.1775,3.82,0.8175,3.82,0.8175,4.779999999999999,0.1775,4.779999999999999]}
 create SLAB_CEILING Slab
 set SLAB_CEILING level ref L2_ROOF
 {"op":"set","id":"SLAB_CEILING","key":"boundary","value":[0.18,0.18,10.82,0.18,10.82,8.42,0.18,8.42]}
 set SLAB_CEILING thickness num 0.2
 set SLAB_CEILING material ref MAT_GYPSUM
 set SLAB_CEILING finish_bottom ref oakridge:fin-ceiling
+create SLAB_C_CHIMNEY_VOID SlabOpening
+set SLAB_C_CHIMNEY_VOID host ref SLAB_CEILING
+{"op":"set","id":"SLAB_C_CHIMNEY_VOID","key":"boundary","value":[0.1775,3.82,0.8175,3.82,0.8175,4.779999999999999,0.1775,4.779999999999999]}
 create W_G_SOUTH Wall
 set W_G_SOUTH level ref L0_GROUND
 set W_G_SOUTH x1 num 0.0
 set W_G_SOUTH y1 num 0.0
 set W_G_SOUTH x2 num 11.0
 set W_G_SOUTH y2 num 0.0
-set W_G_SOUTH height num 2.75
+set W_G_SOUTH height num 3.0
 set W_G_SOUTH type ref WT_EXT
 set W_G_SOUTH finish_left ref oakridge:fin-plaster
 create W_G_EAST Wall
@@ -811,7 +999,7 @@ set W_G_EAST x1 num 11.0
 set W_G_EAST y1 num 0.0
 set W_G_EAST x2 num 11.0
 set W_G_EAST y2 num 8.6
-set W_G_EAST height num 2.75
+set W_G_EAST height num 3.0
 set W_G_EAST type ref WT_EXT
 set W_G_EAST finish_left ref oakridge:fin-plaster
 create W_G_NORTH Wall
@@ -820,7 +1008,7 @@ set W_G_NORTH x1 num 11.0
 set W_G_NORTH y1 num 8.6
 set W_G_NORTH x2 num 0.0
 set W_G_NORTH y2 num 8.6
-set W_G_NORTH height num 2.75
+set W_G_NORTH height num 3.0
 set W_G_NORTH type ref WT_EXT
 set W_G_NORTH finish_left ref oakridge:fin-plaster
 create W_G_WEST Wall
@@ -829,7 +1017,7 @@ set W_G_WEST x1 num 0.0
 set W_G_WEST y1 num 8.6
 set W_G_WEST x2 num 0.0
 set W_G_WEST y2 num 0.0
-set W_G_WEST height num 2.75
+set W_G_WEST height num 3.0
 set W_G_WEST type ref WT_EXT
 set W_G_WEST finish_left ref oakridge:fin-plaster
 create W_G_HALL_W Wall
@@ -838,7 +1026,7 @@ set W_G_HALL_W x1 num 4.2
 set W_G_HALL_W y1 num 0.0
 set W_G_HALL_W x2 num 4.2
 set W_G_HALL_W y2 num 8.6
-set W_G_HALL_W height num 2.75
+set W_G_HALL_W height num 2.5
 set W_G_HALL_W type ref WT_INT
 set W_G_HALL_W finish_left ref oakridge:fin-plaster
 set W_G_HALL_W finish_right ref oakridge:fin-plaster
@@ -848,7 +1036,7 @@ set W_G_HALL_E x1 num 6.4
 set W_G_HALL_E y1 num 0.0
 set W_G_HALL_E x2 num 6.4
 set W_G_HALL_E y2 num 8.6
-set W_G_HALL_E height num 2.75
+set W_G_HALL_E height num 2.5
 set W_G_HALL_E type ref WT_INT
 set W_G_HALL_E finish_left ref oakridge:fin-plaster
 set W_G_HALL_E finish_right ref oakridge:fin-plaster
@@ -858,7 +1046,7 @@ set W_G_KITCH_S x1 num 6.4
 set W_G_KITCH_S y1 num 2.6
 set W_G_KITCH_S x2 num 11.0
 set W_G_KITCH_S y2 num 2.6
-set W_G_KITCH_S height num 2.75
+set W_G_KITCH_S height num 2.5
 set W_G_KITCH_S type ref WT_INT
 set W_G_KITCH_S finish_left ref oakridge:fin-plaster
 set W_G_KITCH_S finish_right ref oakridge:fin-plaster
@@ -868,7 +1056,7 @@ set W_G_WC_E x1 num 8.4
 set W_G_WC_E y1 num 0.0
 set W_G_WC_E x2 num 8.4
 set W_G_WC_E y2 num 2.6
-set W_G_WC_E height num 2.75
+set W_G_WC_E height num 2.5
 set W_G_WC_E type ref WT_INT
 set W_G_WC_E finish_left ref oakridge:fin-plaster
 set W_G_WC_E finish_right ref oakridge:fin-plaster
@@ -902,7 +1090,7 @@ set FND_WEST thickness num 0.3
 set FND_WEST material ref MAT_CONCRETE
 create SP_LIVING Space
 set SP_LIVING level ref L0_GROUND
-set SP_LIVING x num 2.1
+set SP_LIVING x num 2.4
 set SP_LIVING y num 4.3
 {"op":"set","id":"SP_LIVING","key":"name","value":"Living Room"}
 set SP_LIVING use text living
@@ -933,6 +1121,7 @@ set SP_KITCHEN_DINING use text kitchen
 create DOOR_FRONT Opening
 set DOOR_FRONT host ref W_G_SOUTH
 set DOOR_FRONT kind text door
+set DOOR_FRONT tag text D01
 set DOOR_FRONT offset num 4.8
 set DOOR_FRONT sill num 0.0
 set DOOR_FRONT width num 1.0
@@ -942,101 +1131,17 @@ set DOOR_FRONT frame_depth num 0.355
 set DOOR_FRONT frame_material ref MAT_FRAME
 set DOOR_FRONT glass_material ref MAT_GLASS
 set DOOR_FRONT leaf_material ref MAT_TIMBER
+{"op":"set","id":"DOOR_FRONT","key":"lintel","value":true}
+set DOOR_FRONT lintel_height num 0.215
+set DOOR_FRONT lintel_material ref MAT_LINTEL
 set DOOR_FRONT swing text right_in
 set DOOR_FRONT open_angle num 0.0
-create WIN_LIVING_S Opening
-set WIN_LIVING_S host ref W_G_SOUTH
-set WIN_LIVING_S kind text window
-set WIN_LIVING_S offset num 1.0
-set WIN_LIVING_S sill num 0.75
-set WIN_LIVING_S width num 2.2
-set WIN_LIVING_S height num 1.5
-set WIN_LIVING_S product ref oakridge:win-picture
-set WIN_LIVING_S frame_depth num 0.355
-set WIN_LIVING_S frame_material ref MAT_FRAME
-set WIN_LIVING_S glass_material ref MAT_GLASS
-set WIN_LIVING_S leaf_material ref MAT_TIMBER
-set WIN_LIVING_S sill_projection num 0.06
-set WIN_LIVING_S mullions_x num 2.0
-set WIN_LIVING_S mullions_y num 1.0
-create WIN_WC_S Opening
-set WIN_WC_S host ref W_G_SOUTH
-set WIN_WC_S kind text window
-set WIN_WC_S offset num 6.95
-set WIN_WC_S sill num 1.15
-set WIN_WC_S width num 0.9
-set WIN_WC_S height num 1.1
-set WIN_WC_S product ref oakridge:win-bath
-set WIN_WC_S frame_depth num 0.355
-set WIN_WC_S frame_material ref MAT_FRAME
-set WIN_WC_S glass_material ref MAT_GLASS
-set WIN_WC_S leaf_material ref MAT_TIMBER
-set WIN_WC_S sill_projection num 0.06
-set WIN_WC_S mullions_x num 1.0
-set WIN_WC_S mullions_y num 0.0
-create WIN_STUDY_S Opening
-set WIN_STUDY_S host ref W_G_SOUTH
-set WIN_STUDY_S kind text window
-set WIN_STUDY_S offset num 9.0
-set WIN_STUDY_S sill num 0.85
-set WIN_STUDY_S width num 1.4
-set WIN_STUDY_S height num 1.4
-set WIN_STUDY_S product ref oakridge:win-std
-set WIN_STUDY_S frame_depth num 0.355
-set WIN_STUDY_S frame_material ref MAT_FRAME
-set WIN_STUDY_S glass_material ref MAT_GLASS
-set WIN_STUDY_S leaf_material ref MAT_TIMBER
-set WIN_STUDY_S sill_projection num 0.06
-set WIN_STUDY_S mullions_x num 1.0
-set WIN_STUDY_S mullions_y num 1.0
-create WIN_LIVING_W Opening
-set WIN_LIVING_W host ref W_G_WEST
-set WIN_LIVING_W kind text window
-set WIN_LIVING_W offset num 3.2
-set WIN_LIVING_W sill num 0.75
-set WIN_LIVING_W width num 2.2
-set WIN_LIVING_W height num 1.5
-set WIN_LIVING_W product ref oakridge:win-picture
-set WIN_LIVING_W frame_depth num 0.355
-set WIN_LIVING_W frame_material ref MAT_FRAME
-set WIN_LIVING_W glass_material ref MAT_GLASS
-set WIN_LIVING_W leaf_material ref MAT_TIMBER
-set WIN_LIVING_W sill_projection num 0.06
-set WIN_LIVING_W mullions_x num 2.0
-set WIN_LIVING_W mullions_y num 1.0
-create WIN_LIVING_N Opening
-set WIN_LIVING_N host ref W_G_NORTH
-set WIN_LIVING_N kind text window
-set WIN_LIVING_N offset num 7.8
-set WIN_LIVING_N sill num 0.65
-set WIN_LIVING_N width num 2.2
-set WIN_LIVING_N height num 1.6
-set WIN_LIVING_N product ref oakridge:win-picture
-set WIN_LIVING_N frame_depth num 0.355
-set WIN_LIVING_N frame_material ref MAT_FRAME
-set WIN_LIVING_N glass_material ref MAT_GLASS
-set WIN_LIVING_N leaf_material ref MAT_TIMBER
-set WIN_LIVING_N sill_projection num 0.06
-set WIN_LIVING_N mullions_x num 2.0
-set WIN_LIVING_N mullions_y num 1.0
-create WIN_HALL_N Opening
-set WIN_HALL_N host ref W_G_NORTH
-set WIN_HALL_N kind text window
-set WIN_HALL_N offset num 5.1
-set WIN_HALL_N sill num 0.75
-set WIN_HALL_N width num 1.2
-set WIN_HALL_N height num 1.5
-set WIN_HALL_N product ref oakridge:win-std
-set WIN_HALL_N frame_depth num 0.355
-set WIN_HALL_N frame_material ref MAT_FRAME
-set WIN_HALL_N glass_material ref MAT_GLASS
-set WIN_HALL_N leaf_material ref MAT_TIMBER
-set WIN_HALL_N sill_projection num 0.06
-set WIN_HALL_N mullions_x num 1.0
-set WIN_HALL_N mullions_y num 1.0
+set DOOR_FRONT panel_style text half_glazed
+set DOOR_FRONT glazing_ratio num 0.25
 create DOOR_PATIO_N Opening
 set DOOR_PATIO_N host ref W_G_NORTH
 set DOOR_PATIO_N kind text door
+set DOOR_PATIO_N tag text D02
 set DOOR_PATIO_N offset num 1.1
 set DOOR_PATIO_N sill num 0.0
 set DOOR_PATIO_N width num 2.4
@@ -1046,11 +1151,143 @@ set DOOR_PATIO_N frame_depth num 0.355
 set DOOR_PATIO_N frame_material ref MAT_FRAME
 set DOOR_PATIO_N glass_material ref MAT_GLASS
 set DOOR_PATIO_N leaf_material ref MAT_TIMBER
+{"op":"set","id":"DOOR_PATIO_N","key":"lintel","value":true}
+set DOOR_PATIO_N lintel_height num 0.215
+set DOOR_PATIO_N lintel_material ref MAT_LINTEL
 set DOOR_PATIO_N swing text double
 set DOOR_PATIO_N open_angle num 0.0
+set DOOR_PATIO_N panel_style text french
+set DOOR_PATIO_N glazing_ratio num 0.65
+create WIN_LIVING_S Opening
+set WIN_LIVING_S host ref W_G_SOUTH
+set WIN_LIVING_S kind text window
+set WIN_LIVING_S tag text W01
+set WIN_LIVING_S offset num 1.0
+set WIN_LIVING_S sill num 0.75
+set WIN_LIVING_S width num 2.2
+set WIN_LIVING_S height num 1.5
+set WIN_LIVING_S product ref oakridge:win-picture
+set WIN_LIVING_S frame_depth num 0.355
+set WIN_LIVING_S frame_material ref MAT_FRAME
+set WIN_LIVING_S glass_material ref MAT_GLASS
+set WIN_LIVING_S leaf_material ref MAT_TIMBER
+{"op":"set","id":"WIN_LIVING_S","key":"casement_sash","value":true}
+set WIN_LIVING_S sill_projection num 0.06
+set WIN_LIVING_S sill_material ref MAT_STONE
+{"op":"set","id":"WIN_LIVING_S","key":"lintel","value":true}
+set WIN_LIVING_S lintel_height num 0.215
+set WIN_LIVING_S lintel_material ref MAT_LINTEL
+set WIN_LIVING_S mullions_x num 2.0
+set WIN_LIVING_S mullions_y num 1.0
+create WIN_WC_S Opening
+set WIN_WC_S host ref W_G_SOUTH
+set WIN_WC_S kind text window
+set WIN_WC_S tag text W02
+set WIN_WC_S offset num 6.95
+set WIN_WC_S sill num 1.15
+set WIN_WC_S width num 0.9
+set WIN_WC_S height num 1.1
+set WIN_WC_S product ref oakridge:win-bath
+set WIN_WC_S frame_depth num 0.355
+set WIN_WC_S frame_material ref MAT_FRAME
+set WIN_WC_S glass_material ref MAT_GLASS
+set WIN_WC_S leaf_material ref MAT_TIMBER
+{"op":"set","id":"WIN_WC_S","key":"casement_sash","value":true}
+set WIN_WC_S sill_projection num 0.06
+set WIN_WC_S sill_material ref MAT_STONE
+{"op":"set","id":"WIN_WC_S","key":"lintel","value":true}
+set WIN_WC_S lintel_height num 0.215
+set WIN_WC_S lintel_material ref MAT_LINTEL
+set WIN_WC_S mullions_x num 1.0
+set WIN_WC_S mullions_y num 0.0
+create WIN_STUDY_S Opening
+set WIN_STUDY_S host ref W_G_SOUTH
+set WIN_STUDY_S kind text window
+set WIN_STUDY_S tag text W03
+set WIN_STUDY_S offset num 9.0
+set WIN_STUDY_S sill num 0.85
+set WIN_STUDY_S width num 1.4
+set WIN_STUDY_S height num 1.4
+set WIN_STUDY_S product ref oakridge:win-std
+set WIN_STUDY_S frame_depth num 0.355
+set WIN_STUDY_S frame_material ref MAT_FRAME
+set WIN_STUDY_S glass_material ref MAT_GLASS
+set WIN_STUDY_S leaf_material ref MAT_TIMBER
+{"op":"set","id":"WIN_STUDY_S","key":"casement_sash","value":true}
+set WIN_STUDY_S sill_projection num 0.06
+set WIN_STUDY_S sill_material ref MAT_STONE
+{"op":"set","id":"WIN_STUDY_S","key":"lintel","value":true}
+set WIN_STUDY_S lintel_height num 0.215
+set WIN_STUDY_S lintel_material ref MAT_LINTEL
+set WIN_STUDY_S mullions_x num 1.0
+set WIN_STUDY_S mullions_y num 1.0
+create WIN_LIVING_W Opening
+set WIN_LIVING_W host ref W_G_WEST
+set WIN_LIVING_W kind text window
+set WIN_LIVING_W tag text W04
+set WIN_LIVING_W offset num 5.2
+set WIN_LIVING_W sill num 0.75
+set WIN_LIVING_W width num 2.2
+set WIN_LIVING_W height num 1.5
+set WIN_LIVING_W product ref oakridge:win-picture
+set WIN_LIVING_W frame_depth num 0.355
+set WIN_LIVING_W frame_material ref MAT_FRAME
+set WIN_LIVING_W glass_material ref MAT_GLASS
+set WIN_LIVING_W leaf_material ref MAT_TIMBER
+{"op":"set","id":"WIN_LIVING_W","key":"casement_sash","value":true}
+set WIN_LIVING_W sill_projection num 0.06
+set WIN_LIVING_W sill_material ref MAT_STONE
+{"op":"set","id":"WIN_LIVING_W","key":"lintel","value":true}
+set WIN_LIVING_W lintel_height num 0.215
+set WIN_LIVING_W lintel_material ref MAT_LINTEL
+set WIN_LIVING_W mullions_x num 2.0
+set WIN_LIVING_W mullions_y num 1.0
+create WIN_LIVING_N Opening
+set WIN_LIVING_N host ref W_G_NORTH
+set WIN_LIVING_N kind text window
+set WIN_LIVING_N tag text W05
+set WIN_LIVING_N offset num 7.8
+set WIN_LIVING_N sill num 0.65
+set WIN_LIVING_N width num 2.2
+set WIN_LIVING_N height num 1.6
+set WIN_LIVING_N product ref oakridge:win-picture
+set WIN_LIVING_N frame_depth num 0.355
+set WIN_LIVING_N frame_material ref MAT_FRAME
+set WIN_LIVING_N glass_material ref MAT_GLASS
+set WIN_LIVING_N leaf_material ref MAT_TIMBER
+{"op":"set","id":"WIN_LIVING_N","key":"casement_sash","value":true}
+set WIN_LIVING_N sill_projection num 0.06
+set WIN_LIVING_N sill_material ref MAT_STONE
+{"op":"set","id":"WIN_LIVING_N","key":"lintel","value":true}
+set WIN_LIVING_N lintel_height num 0.215
+set WIN_LIVING_N lintel_material ref MAT_LINTEL
+set WIN_LIVING_N mullions_x num 2.0
+set WIN_LIVING_N mullions_y num 1.0
+create WIN_HALL_N Opening
+set WIN_HALL_N host ref W_G_NORTH
+set WIN_HALL_N kind text window
+set WIN_HALL_N tag text W06
+set WIN_HALL_N offset num 5.1
+set WIN_HALL_N sill num 0.75
+set WIN_HALL_N width num 1.2
+set WIN_HALL_N height num 1.5
+set WIN_HALL_N product ref oakridge:win-std
+set WIN_HALL_N frame_depth num 0.355
+set WIN_HALL_N frame_material ref MAT_FRAME
+set WIN_HALL_N glass_material ref MAT_GLASS
+set WIN_HALL_N leaf_material ref MAT_TIMBER
+{"op":"set","id":"WIN_HALL_N","key":"casement_sash","value":true}
+set WIN_HALL_N sill_projection num 0.06
+set WIN_HALL_N sill_material ref MAT_STONE
+{"op":"set","id":"WIN_HALL_N","key":"lintel","value":true}
+set WIN_HALL_N lintel_height num 0.215
+set WIN_HALL_N lintel_material ref MAT_LINTEL
+set WIN_HALL_N mullions_x num 1.0
+set WIN_HALL_N mullions_y num 1.0
 create WIN_KITCH_E Opening
 set WIN_KITCH_E host ref W_G_EAST
 set WIN_KITCH_E kind text window
+set WIN_KITCH_E tag text W07
 set WIN_KITCH_E offset num 4.6
 set WIN_KITCH_E sill num 0.95
 set WIN_KITCH_E width num 2.2
@@ -1060,12 +1297,18 @@ set WIN_KITCH_E frame_depth num 0.355
 set WIN_KITCH_E frame_material ref MAT_FRAME
 set WIN_KITCH_E glass_material ref MAT_GLASS
 set WIN_KITCH_E leaf_material ref MAT_TIMBER
+{"op":"set","id":"WIN_KITCH_E","key":"casement_sash","value":true}
 set WIN_KITCH_E sill_projection num 0.06
+set WIN_KITCH_E sill_material ref MAT_STONE
+{"op":"set","id":"WIN_KITCH_E","key":"lintel","value":true}
+set WIN_KITCH_E lintel_height num 0.215
+set WIN_KITCH_E lintel_material ref MAT_LINTEL
 set WIN_KITCH_E mullions_x num 2.0
 set WIN_KITCH_E mullions_y num 1.0
 create DOOR_LIVING Opening
 set DOOR_LIVING host ref W_G_HALL_W
 set DOOR_LIVING kind text door
+set DOOR_LIVING tag text D03
 set DOOR_LIVING offset num 0.5
 set DOOR_LIVING sill num 0.0
 set DOOR_LIVING width num 0.9
@@ -1077,9 +1320,12 @@ set DOOR_LIVING glass_material ref MAT_GLASS
 set DOOR_LIVING leaf_material ref MAT_TIMBER
 set DOOR_LIVING swing text left_in
 set DOOR_LIVING open_angle num 0.25
+set DOOR_LIVING panel_style text solid
+set DOOR_LIVING glazing_ratio num 0.0
 create DOOR_WC Opening
 set DOOR_WC host ref W_G_HALL_E
 set DOOR_WC kind text door
+set DOOR_WC tag text D04
 set DOOR_WC offset num 0.85
 set DOOR_WC sill num 0.0
 set DOOR_WC width num 0.9
@@ -1091,9 +1337,12 @@ set DOOR_WC glass_material ref MAT_GLASS
 set DOOR_WC leaf_material ref MAT_TIMBER
 set DOOR_WC swing text right_in
 set DOOR_WC open_angle num 0.2
+set DOOR_WC panel_style text solid
+set DOOR_WC glazing_ratio num 0.0
 create DOOR_KITCH Opening
 set DOOR_KITCH host ref W_G_HALL_E
 set DOOR_KITCH kind text door
+set DOOR_KITCH tag text D05
 set DOOR_KITCH offset num 3.8
 set DOOR_KITCH sill num 0.0
 set DOOR_KITCH width num 0.9
@@ -1105,9 +1354,12 @@ set DOOR_KITCH glass_material ref MAT_GLASS
 set DOOR_KITCH leaf_material ref MAT_TIMBER
 set DOOR_KITCH swing text left_in
 set DOOR_KITCH open_angle num 0.25
+set DOOR_KITCH panel_style text solid
+set DOOR_KITCH glazing_ratio num 0.0
 create DOOR_STUDY Opening
 set DOOR_STUDY host ref W_G_KITCH_S
 set DOOR_STUDY kind text door
+set DOOR_STUDY tag text D06
 set DOOR_STUDY offset num 2.7
 set DOOR_STUDY sill num 0.0
 set DOOR_STUDY width num 0.9
@@ -1119,6 +1371,8 @@ set DOOR_STUDY glass_material ref MAT_GLASS
 set DOOR_STUDY leaf_material ref MAT_TIMBER
 set DOOR_STUDY swing text left_in
 set DOOR_STUDY open_angle num 0.2
+set DOOR_STUDY panel_style text solid
+set DOOR_STUDY glazing_ratio num 0.0
 create STAIR_MAIN Stair
 set STAIR_MAIN base ref L0_GROUND
 set STAIR_MAIN top ref L1_FIRST
@@ -1139,6 +1393,7 @@ set STAIR_LAND stair ref STAIR_MAIN
 {"op":"set","id":"STAIR_LAND","key":"boundary","value":[4.32,4.07,5.38,4.07,5.38,5.17,4.32,5.17]}
 set STAIR_LAND elevation num 1.5882352941176472
 set STAIR_LAND thickness num 0.18
+set STAIR_LAND support text wall_enclosure
 create STAIR_F2 StairFlight
 set STAIR_F2 stair ref STAIR_MAIN
 set STAIR_F2 x num 4.85
@@ -1270,7 +1525,7 @@ set W_1_BATH_N finish_left ref oakridge:fin-plaster
 set W_1_BATH_N finish_right ref oakridge:fin-plaster
 create SP_BED1 Space
 set SP_BED1 level ref L1_FIRST
-set SP_BED1 x num 2.1
+set SP_BED1 x num 2.4
 set SP_BED1 y num 2.9
 {"op":"set","id":"SP_BED1","key":"name","value":"Bedroom 1 (Master)"}
 set SP_BED1 use text bedroom
@@ -1307,6 +1562,7 @@ set SP_BED3 use text bedroom
 create WIN_BED1_S Opening
 set WIN_BED1_S host ref W_1_SOUTH
 set WIN_BED1_S kind text window
+set WIN_BED1_S tag text W08
 set WIN_BED1_S offset num 1.0
 set WIN_BED1_S sill num 0.85
 set WIN_BED1_S width num 2.2
@@ -1316,12 +1572,18 @@ set WIN_BED1_S frame_depth num 0.355
 set WIN_BED1_S frame_material ref MAT_FRAME
 set WIN_BED1_S glass_material ref MAT_GLASS
 set WIN_BED1_S leaf_material ref MAT_TIMBER
+{"op":"set","id":"WIN_BED1_S","key":"casement_sash","value":true}
 set WIN_BED1_S sill_projection num 0.06
+set WIN_BED1_S sill_material ref MAT_STONE
+{"op":"set","id":"WIN_BED1_S","key":"lintel","value":true}
+set WIN_BED1_S lintel_height num 0.215
+set WIN_BED1_S lintel_material ref MAT_LINTEL
 set WIN_BED1_S mullions_x num 2.0
 set WIN_BED1_S mullions_y num 1.0
 create WIN_LAND_S Opening
 set WIN_LAND_S host ref W_1_SOUTH
 set WIN_LAND_S kind text window
+set WIN_LAND_S tag text W09
 set WIN_LAND_S offset num 4.6
 set WIN_LAND_S sill num 0.85
 set WIN_LAND_S width num 1.4
@@ -1331,12 +1593,18 @@ set WIN_LAND_S frame_depth num 0.355
 set WIN_LAND_S frame_material ref MAT_FRAME
 set WIN_LAND_S glass_material ref MAT_GLASS
 set WIN_LAND_S leaf_material ref MAT_TIMBER
+{"op":"set","id":"WIN_LAND_S","key":"casement_sash","value":true}
 set WIN_LAND_S sill_projection num 0.06
+set WIN_LAND_S sill_material ref MAT_STONE
+{"op":"set","id":"WIN_LAND_S","key":"lintel","value":true}
+set WIN_LAND_S lintel_height num 0.215
+set WIN_LAND_S lintel_material ref MAT_LINTEL
 set WIN_LAND_S mullions_x num 1.0
 set WIN_LAND_S mullions_y num 1.0
 create WIN_BED3_S Opening
 set WIN_BED3_S host ref W_1_SOUTH
 set WIN_BED3_S kind text window
+set WIN_BED3_S tag text W10
 set WIN_BED3_S offset num 8.0
 set WIN_BED3_S sill num 0.85
 set WIN_BED3_S width num 1.8
@@ -1346,13 +1614,19 @@ set WIN_BED3_S frame_depth num 0.355
 set WIN_BED3_S frame_material ref MAT_FRAME
 set WIN_BED3_S glass_material ref MAT_GLASS
 set WIN_BED3_S leaf_material ref MAT_TIMBER
+{"op":"set","id":"WIN_BED3_S","key":"casement_sash","value":true}
 set WIN_BED3_S sill_projection num 0.06
+set WIN_BED3_S sill_material ref MAT_STONE
+{"op":"set","id":"WIN_BED3_S","key":"lintel","value":true}
+set WIN_BED3_S lintel_height num 0.215
+set WIN_BED3_S lintel_material ref MAT_LINTEL
 set WIN_BED3_S mullions_x num 2.0
 set WIN_BED3_S mullions_y num 1.0
 create WIN_BED1_W Opening
 set WIN_BED1_W host ref W_1_WEST
 set WIN_BED1_W kind text window
-set WIN_BED1_W offset num 4.8
+set WIN_BED1_W tag text W11
+set WIN_BED1_W offset num 5.2
 set WIN_BED1_W sill num 0.85
 set WIN_BED1_W width num 1.6
 set WIN_BED1_W height num 1.4
@@ -1361,12 +1635,18 @@ set WIN_BED1_W frame_depth num 0.355
 set WIN_BED1_W frame_material ref MAT_FRAME
 set WIN_BED1_W glass_material ref MAT_GLASS
 set WIN_BED1_W leaf_material ref MAT_TIMBER
+{"op":"set","id":"WIN_BED1_W","key":"casement_sash","value":true}
 set WIN_BED1_W sill_projection num 0.06
+set WIN_BED1_W sill_material ref MAT_STONE
+{"op":"set","id":"WIN_BED1_W","key":"lintel","value":true}
+set WIN_BED1_W lintel_height num 0.215
+set WIN_BED1_W lintel_material ref MAT_LINTEL
 set WIN_BED1_W mullions_x num 1.0
 set WIN_BED1_W mullions_y num 1.0
 create WIN_ENSUITE_N Opening
 set WIN_ENSUITE_N host ref W_1_NORTH
 set WIN_ENSUITE_N kind text window
+set WIN_ENSUITE_N tag text W12
 set WIN_ENSUITE_N offset num 8.3
 set WIN_ENSUITE_N sill num 1.15
 set WIN_ENSUITE_N width num 1.2
@@ -1376,12 +1656,18 @@ set WIN_ENSUITE_N frame_depth num 0.355
 set WIN_ENSUITE_N frame_material ref MAT_FRAME
 set WIN_ENSUITE_N glass_material ref MAT_GLASS
 set WIN_ENSUITE_N leaf_material ref MAT_TIMBER
+{"op":"set","id":"WIN_ENSUITE_N","key":"casement_sash","value":true}
 set WIN_ENSUITE_N sill_projection num 0.06
+set WIN_ENSUITE_N sill_material ref MAT_STONE
+{"op":"set","id":"WIN_ENSUITE_N","key":"lintel","value":true}
+set WIN_ENSUITE_N lintel_height num 0.215
+set WIN_ENSUITE_N lintel_material ref MAT_LINTEL
 set WIN_ENSUITE_N mullions_x num 1.0
 set WIN_ENSUITE_N mullions_y num 0.0
 create WIN_LAND_N Opening
 set WIN_LAND_N host ref W_1_NORTH
 set WIN_LAND_N kind text window
+set WIN_LAND_N tag text W13
 set WIN_LAND_N offset num 5.1
 set WIN_LAND_N sill num 0.85
 set WIN_LAND_N width num 1.2
@@ -1391,12 +1677,18 @@ set WIN_LAND_N frame_depth num 0.355
 set WIN_LAND_N frame_material ref MAT_FRAME
 set WIN_LAND_N glass_material ref MAT_GLASS
 set WIN_LAND_N leaf_material ref MAT_TIMBER
+{"op":"set","id":"WIN_LAND_N","key":"casement_sash","value":true}
 set WIN_LAND_N sill_projection num 0.06
+set WIN_LAND_N sill_material ref MAT_STONE
+{"op":"set","id":"WIN_LAND_N","key":"lintel","value":true}
+set WIN_LAND_N lintel_height num 0.215
+set WIN_LAND_N lintel_material ref MAT_LINTEL
 set WIN_LAND_N mullions_x num 1.0
 set WIN_LAND_N mullions_y num 1.0
 create WIN_BED2_N Opening
 set WIN_BED2_N host ref W_1_NORTH
 set WIN_BED2_N kind text window
+set WIN_BED2_N tag text W14
 set WIN_BED2_N offset num 1.4
 set WIN_BED2_N sill num 0.85
 set WIN_BED2_N width num 2.0
@@ -1406,12 +1698,18 @@ set WIN_BED2_N frame_depth num 0.355
 set WIN_BED2_N frame_material ref MAT_FRAME
 set WIN_BED2_N glass_material ref MAT_GLASS
 set WIN_BED2_N leaf_material ref MAT_TIMBER
+{"op":"set","id":"WIN_BED2_N","key":"casement_sash","value":true}
 set WIN_BED2_N sill_projection num 0.06
+set WIN_BED2_N sill_material ref MAT_STONE
+{"op":"set","id":"WIN_BED2_N","key":"lintel","value":true}
+set WIN_BED2_N lintel_height num 0.215
+set WIN_BED2_N lintel_material ref MAT_LINTEL
 set WIN_BED2_N mullions_x num 2.0
 set WIN_BED2_N mullions_y num 1.0
 create WIN_BED2_E Opening
 set WIN_BED2_E host ref W_1_EAST
 set WIN_BED2_E kind text window
+set WIN_BED2_E tag text W15
 set WIN_BED2_E offset num 6.1
 set WIN_BED2_E sill num 0.85
 set WIN_BED2_E width num 1.4
@@ -1421,12 +1719,18 @@ set WIN_BED2_E frame_depth num 0.355
 set WIN_BED2_E frame_material ref MAT_FRAME
 set WIN_BED2_E glass_material ref MAT_GLASS
 set WIN_BED2_E leaf_material ref MAT_TIMBER
+{"op":"set","id":"WIN_BED2_E","key":"casement_sash","value":true}
 set WIN_BED2_E sill_projection num 0.06
+set WIN_BED2_E sill_material ref MAT_STONE
+{"op":"set","id":"WIN_BED2_E","key":"lintel","value":true}
+set WIN_BED2_E lintel_height num 0.215
+set WIN_BED2_E lintel_material ref MAT_LINTEL
 set WIN_BED2_E mullions_x num 1.0
 set WIN_BED2_E mullions_y num 1.0
 create WIN_BATH_E Opening
 set WIN_BATH_E host ref W_1_EAST
 set WIN_BATH_E kind text window
+set WIN_BATH_E tag text W16
 set WIN_BATH_E offset num 3.65
 set WIN_BATH_E sill num 1.15
 set WIN_BATH_E width num 0.9
@@ -1436,12 +1740,18 @@ set WIN_BATH_E frame_depth num 0.355
 set WIN_BATH_E frame_material ref MAT_FRAME
 set WIN_BATH_E glass_material ref MAT_GLASS
 set WIN_BATH_E leaf_material ref MAT_TIMBER
+{"op":"set","id":"WIN_BATH_E","key":"casement_sash","value":true}
 set WIN_BATH_E sill_projection num 0.06
+set WIN_BATH_E sill_material ref MAT_STONE
+{"op":"set","id":"WIN_BATH_E","key":"lintel","value":true}
+set WIN_BATH_E lintel_height num 0.215
+set WIN_BATH_E lintel_material ref MAT_LINTEL
 set WIN_BATH_E mullions_x num 1.0
 set WIN_BATH_E mullions_y num 0.0
 create WIN_BED3_E Opening
 set WIN_BED3_E host ref W_1_EAST
 set WIN_BED3_E kind text window
+set WIN_BED3_E tag text W17
 set WIN_BED3_E offset num 0.9
 set WIN_BED3_E sill num 0.85
 set WIN_BED3_E width num 1.4
@@ -1451,12 +1761,18 @@ set WIN_BED3_E frame_depth num 0.355
 set WIN_BED3_E frame_material ref MAT_FRAME
 set WIN_BED3_E glass_material ref MAT_GLASS
 set WIN_BED3_E leaf_material ref MAT_TIMBER
+{"op":"set","id":"WIN_BED3_E","key":"casement_sash","value":true}
 set WIN_BED3_E sill_projection num 0.06
+set WIN_BED3_E sill_material ref MAT_STONE
+{"op":"set","id":"WIN_BED3_E","key":"lintel","value":true}
+set WIN_BED3_E lintel_height num 0.215
+set WIN_BED3_E lintel_material ref MAT_LINTEL
 set WIN_BED3_E mullions_x num 1.0
 set WIN_BED3_E mullions_y num 1.0
 create DOOR_BED1 Opening
 set DOOR_BED1 host ref W_1_LAND_W
 set DOOR_BED1 kind text door
+set DOOR_BED1 tag text D07
 set DOOR_BED1 offset num 0.45
 set DOOR_BED1 sill num 0.0
 set DOOR_BED1 width num 0.9
@@ -1468,9 +1784,12 @@ set DOOR_BED1 glass_material ref MAT_GLASS
 set DOOR_BED1 leaf_material ref MAT_TIMBER
 set DOOR_BED1 swing text left_in
 set DOOR_BED1 open_angle num 0.25
+set DOOR_BED1 panel_style text solid
+set DOOR_BED1 glazing_ratio num 0.0
 create DOOR_ENSUITE Opening
 set DOOR_ENSUITE host ref W_1_BED1_N
 set DOOR_ENSUITE kind text door
+set DOOR_ENSUITE tag text D08
 set DOOR_ENSUITE offset num 2.5
 set DOOR_ENSUITE sill num 0.0
 set DOOR_ENSUITE width num 0.9
@@ -1482,9 +1801,12 @@ set DOOR_ENSUITE glass_material ref MAT_GLASS
 set DOOR_ENSUITE leaf_material ref MAT_TIMBER
 set DOOR_ENSUITE swing text right_in
 set DOOR_ENSUITE open_angle num 0.2
+set DOOR_ENSUITE panel_style text solid
+set DOOR_ENSUITE glazing_ratio num 0.0
 create DOOR_BED3 Opening
 set DOOR_BED3 host ref W_1_LAND_E
 set DOOR_BED3 kind text door
+set DOOR_BED3 tag text D09
 set DOOR_BED3 offset num 1.15
 set DOOR_BED3 sill num 0.0
 set DOOR_BED3 width num 0.9
@@ -1496,9 +1818,12 @@ set DOOR_BED3 glass_material ref MAT_GLASS
 set DOOR_BED3 leaf_material ref MAT_TIMBER
 set DOOR_BED3 swing text left_in
 set DOOR_BED3 open_angle num 0.25
+set DOOR_BED3 panel_style text solid
+set DOOR_BED3 glazing_ratio num 0.0
 create DOOR_BATH Opening
 set DOOR_BATH host ref W_1_LAND_E
 set DOOR_BATH kind text door
+set DOOR_BATH tag text D10
 set DOOR_BATH offset num 3.65
 set DOOR_BATH sill num 0.0
 set DOOR_BATH width num 0.9
@@ -1510,9 +1835,12 @@ set DOOR_BATH glass_material ref MAT_GLASS
 set DOOR_BATH leaf_material ref MAT_TIMBER
 set DOOR_BATH swing text right_in
 set DOOR_BATH open_angle num 0.2
+set DOOR_BATH panel_style text solid
+set DOOR_BATH glazing_ratio num 0.0
 create DOOR_BED2 Opening
 set DOOR_BED2 host ref W_1_LAND_E
 set DOOR_BED2 kind text door
+set DOOR_BED2 tag text D11
 set DOOR_BED2 offset num 6.7
 set DOOR_BED2 sill num 0.0
 set DOOR_BED2 width num 0.9
@@ -1524,6 +1852,8 @@ set DOOR_BED2 glass_material ref MAT_GLASS
 set DOOR_BED2 leaf_material ref MAT_TIMBER
 set DOOR_BED2 swing text left_in
 set DOOR_BED2 open_angle num 0.25
+set DOOR_BED2 panel_style text solid
+set DOOR_BED2 glazing_ratio num 0.0
 create COL_PORCH_W Column
 set COL_PORCH_W x num 4.0
 set COL_PORCH_W y num -1.35
@@ -1543,14 +1873,14 @@ set COL_PORCH_E material ref MAT_STEEL
 create FND_PORCH_W Foundation
 set FND_PORCH_W kind text pad
 set FND_PORCH_W host ref COL_PORCH_W
-set FND_PORCH_W width num 0.65
+set FND_PORCH_W width num 0.7
 set FND_PORCH_W depth num 0.25
 set FND_PORCH_W thickness num 0.25
 set FND_PORCH_W material ref MAT_CONCRETE
 create FND_PORCH_E Foundation
 set FND_PORCH_E kind text pad
 set FND_PORCH_E host ref COL_PORCH_E
-set FND_PORCH_E width num 0.65
+set FND_PORCH_E width num 0.7
 set FND_PORCH_E depth num 0.25
 set FND_PORCH_E thickness num 0.25
 set FND_PORCH_E material ref MAT_CONCRETE
@@ -1564,18 +1894,22 @@ set BEAM_PORCH section_b num 0.2
 set BEAM_PORCH section_h num 0.24
 set BEAM_PORCH z_offset num 0.0
 set BEAM_PORCH material ref MAT_STEEL
-create CHIMNEY_STACK Column
-set CHIMNEY_STACK x num -0.88
-set CHIMNEY_STACK y num 4.3
-set CHIMNEY_STACK base ref L0_GROUND
-set CHIMNEY_STACK top ref L3_RIDGE
-set CHIMNEY_STACK section_b num 0.64
-set CHIMNEY_STACK section_h num 0.96
-set CHIMNEY_STACK material ref MAT_CHIMNEY
+create CHIMNEY_MAIN Chimney
+set CHIMNEY_MAIN level ref L0_GROUND
+set CHIMNEY_MAIN height num 10.3
+set CHIMNEY_MAIN x num 0.4975
+set CHIMNEY_MAIN y num 4.3
+set CHIMNEY_MAIN width num 0.64
+set CHIMNEY_MAIN depth num 0.96
+set CHIMNEY_MAIN coping_overhang num 0.06
+set CHIMNEY_MAIN flue_count num 2.0
+{"op":"set","id":"CHIMNEY_MAIN","key":"flashing","value":true}
+set CHIMNEY_MAIN material ref MAT_CHIMNEY
+set CHIMNEY_MAIN coping_material ref MAT_STONE
 create FND_CHIMNEY Foundation
 set FND_CHIMNEY kind text pad
-set FND_CHIMNEY host ref CHIMNEY_STACK
-set FND_CHIMNEY width num 1.1
+set FND_CHIMNEY host ref CHIMNEY_MAIN
+set FND_CHIMNEY width num 1.25
 set FND_CHIMNEY depth num 0.3
 set FND_CHIMNEY thickness num 0.3
 set FND_CHIMNEY material ref MAT_CONCRETE
@@ -1599,16 +1933,6 @@ set SUP_PORCH_E z num 0.0
 {"op":"set","id":"SUP_PORCH_E","key":"rx","value":true}
 {"op":"set","id":"SUP_PORCH_E","key":"ry","value":true}
 {"op":"set","id":"SUP_PORCH_E","key":"rz","value":true}
-create SUP_CHIMNEY Support
-set SUP_CHIMNEY x num -0.88
-set SUP_CHIMNEY y num 4.3
-set SUP_CHIMNEY z num 0.0
-{"op":"set","id":"SUP_CHIMNEY","key":"ux","value":true}
-{"op":"set","id":"SUP_CHIMNEY","key":"uy","value":true}
-{"op":"set","id":"SUP_CHIMNEY","key":"uz","value":true}
-{"op":"set","id":"SUP_CHIMNEY","key":"rx","value":true}
-{"op":"set","id":"SUP_CHIMNEY","key":"ry","value":true}
-{"op":"set","id":"SUP_CHIMNEY","key":"rz","value":true}
 create LOAD_PORCH_LINE LineLoad
 set LOAD_PORCH_LINE host ref BEAM_PORCH
 set LOAD_PORCH_LINE fx num 0.0
@@ -1625,19 +1949,19 @@ set COMB_ULS name text ULS_1
 {"op":"set","id":"COMB_ULS","key":"factors","value":[1.35,1.5]}
 create F_SOFA Furniture
 set F_SOFA level ref L0_GROUND
-set F_SOFA x num 1.25
+set F_SOFA x num 1.55
 set F_SOFA y num 4.3
 set F_SOFA angle num 1.5707963267948966
 set F_SOFA product ref oakridge:sofa-3
 create F_ARMCHAIR Furniture
 set F_ARMCHAIR level ref L0_GROUND
-set F_ARMCHAIR x num 2.55
+set F_ARMCHAIR x num 2.75
 set F_ARMCHAIR y num 2.35
 set F_ARMCHAIR angle num 0.3
 set F_ARMCHAIR product ref oakridge:armchair-1
 create F_COFFEE Furniture
 set F_COFFEE level ref L0_GROUND
-set F_COFFEE x num 2.45
+set F_COFFEE x num 2.65
 set F_COFFEE y num 4.3
 set F_COFFEE angle num 1.5707963267948966
 set F_COFFEE product ref oakridge:table-coffee
@@ -1731,7 +2055,7 @@ set F_LUM_KITCH product ref oakridge:lum-pendant
 set F_LUM_KITCH z_offset num 2.35
 create F_BED1 Furniture
 set F_BED1 level ref L1_FIRST
-set F_BED1 x num 2.0
+set F_BED1 x num 2.05
 set F_BED1 y num 2.8
 set F_BED1 angle num 1.5707963267948966
 set F_BED1 product ref oakridge:bed-king
@@ -1890,11 +2214,9 @@ set P_HVAC_LIV z num 2.55
 set P_HVAC_LIV kind text sink
 set P_HVAC_LIV flow num 0.035
 create MEP_ELEC MepSystem
-{"op":"set","id":"MEP_ELEC","key":"name","value":"Ground Lighting & Sockets"}
-set MEP_ELEC service text heating
-set MEP_ELEC medium text air
-set MEP_ELEC density num 1.2
-set MEP_ELEC viscosity num 1.81e-5
+{"op":"set","id":"MEP_ELEC","key":"name","value":"Ground Lighting & Power"}
+set MEP_ELEC service text electrical
+set MEP_ELEC medium text electricity
 create P_EL_PANEL Port
 set P_EL_PANEL system ref MEP_ELEC
 set P_EL_PANEL x num 4.4
@@ -1921,6 +2243,15 @@ set CIRC_GROUND voltage num 230.0
 set CIRC_GROUND conductor_area num 2.5e-6
 set CIRC_GROUND resistivity num 1.68e-8
 set CIRC_GROUND length num 18.0
+create SEC_AA SectionMarker
+set SEC_AA label text A
+set SEC_AA x1 num -4.8
+set SEC_AA y1 num 4.3
+set SEC_AA x2 num 15.8
+set SEC_AA y2 num 4.3
+set SEC_AA direction text left
+set SEC_AA sheet_ref text A201
+set SEC_AA view text plan:L0_GROUND@1.2
 create PT_SW Point
 set PT_SW x num 0.0
 set PT_SW y num 0.0
@@ -1952,3 +2283,203 @@ set DIM_WEST_OVERALL a ref PT_SW
 set DIM_WEST_OVERALL b ref PT_NW
 set DIM_WEST_OVERALL view text plan:L0_GROUND@1.2
 set DIM_WEST_OVERALL offset num 1.2
+create MEP_CW_j_0 Port
+set MEP_CW_j_0 system ref MEP_CW
+set MEP_CW_j_0 x num 7.1
+set MEP_CW_j_0 y num 2.25
+set MEP_CW_j_0 z num 2.4975
+set MEP_CW_j_0 kind text junction
+create MEP_CW_j_1 Port
+set MEP_CW_j_1 system ref MEP_CW
+set MEP_CW_j_1 x num 7.1
+set MEP_CW_j_1 y num 5.6
+set MEP_CW_j_1 z num 2.4975
+set MEP_CW_j_1 kind text junction
+create MEP_CW_j_2 Port
+set MEP_CW_j_2 system ref MEP_CW
+set MEP_CW_j_2 x num 7.1
+set MEP_CW_j_2 y num 1.05
+set MEP_CW_j_2 z num 2.4975
+set MEP_CW_j_2 kind text junction
+create MEP_CW_seg_0 Segment
+set MEP_CW_seg_0 from ref P_CW_SRC
+set MEP_CW_seg_0 to ref MEP_CW_j_0
+set MEP_CW_seg_0 shape text round
+set MEP_CW_seg_0 diameter num 0.025
+set MEP_CW_seg_0 roughness num 4.5e-5
+set MEP_CW_seg_0 minor_k num 0.0
+set MEP_CW_seg_0 service text cold_water
+{"op":"set","id":"MEP_CW_seg_0","key":"waypoints","value":[]}
+create MEP_CW_seg_1 Segment
+set MEP_CW_seg_1 from ref MEP_CW_j_0
+set MEP_CW_seg_1 to ref MEP_CW_j_1
+set MEP_CW_seg_1 shape text round
+set MEP_CW_seg_1 diameter num 0.02
+set MEP_CW_seg_1 roughness num 4.5e-5
+set MEP_CW_seg_1 minor_k num 0.0
+set MEP_CW_seg_1 service text cold_water
+{"op":"set","id":"MEP_CW_seg_1","key":"waypoints","value":[7.1,2.25,2.54,7.1,5.6,2.54]}
+create MEP_CW_seg_2 Segment
+set MEP_CW_seg_2 from ref MEP_CW_j_1
+set MEP_CW_seg_2 to ref P_CW_KITCH
+set MEP_CW_seg_2 shape text round
+set MEP_CW_seg_2 diameter num 0.02
+set MEP_CW_seg_2 roughness num 4.5e-5
+set MEP_CW_seg_2 minor_k num 0.0
+set MEP_CW_seg_2 service text cold_water
+{"op":"set","id":"MEP_CW_seg_2","key":"waypoints","value":[9.95,5.6,2.4975]}
+create MEP_CW_seg_3 Segment
+set MEP_CW_seg_3 from ref MEP_CW_j_0
+set MEP_CW_seg_3 to ref MEP_CW_j_2
+set MEP_CW_seg_3 shape text round
+set MEP_CW_seg_3 diameter num 0.02
+set MEP_CW_seg_3 roughness num 4.5e-5
+set MEP_CW_seg_3 minor_k num 0.0
+set MEP_CW_seg_3 service text cold_water
+{"op":"set","id":"MEP_CW_seg_3","key":"waypoints","value":[]}
+create MEP_CW_seg_4 Segment
+set MEP_CW_seg_4 from ref MEP_CW_j_2
+set MEP_CW_seg_4 to ref P_CW_WC
+set MEP_CW_seg_4 shape text round
+set MEP_CW_seg_4 diameter num 0.02
+set MEP_CW_seg_4 roughness num 4.5e-5
+set MEP_CW_seg_4 minor_k num 0.0
+set MEP_CW_seg_4 service text cold_water
+{"op":"set","id":"MEP_CW_seg_4","key":"waypoints","value":[7.4,1.05,2.4975]}
+create MEP_HW_j_0 Port
+set MEP_HW_j_0 system ref MEP_HW
+set MEP_HW_j_0 x num 7.28
+set MEP_HW_j_0 y num 2.25
+set MEP_HW_j_0 z num 2.42
+set MEP_HW_j_0 kind text junction
+create MEP_HW_seg_0 Segment
+set MEP_HW_seg_0 from ref P_HW_SRC
+set MEP_HW_seg_0 to ref MEP_HW_j_0
+set MEP_HW_seg_0 shape text round
+set MEP_HW_seg_0 diameter num 0.02
+set MEP_HW_seg_0 roughness num 4.5e-5
+set MEP_HW_seg_0 minor_k num 0.0
+set MEP_HW_seg_0 service text hot_water
+{"op":"set","id":"MEP_HW_seg_0","key":"waypoints","value":[7.28,2.35,0.5,7.28,2.25,0.5]}
+create MEP_HW_seg_1 Segment
+set MEP_HW_seg_1 from ref MEP_HW_j_0
+set MEP_HW_seg_1 to ref P_HW_KITCH
+set MEP_HW_seg_1 shape text round
+set MEP_HW_seg_1 diameter num 0.02
+set MEP_HW_seg_1 roughness num 4.5e-5
+set MEP_HW_seg_1 minor_k num 0.0
+set MEP_HW_seg_1 service text hot_water
+{"op":"set","id":"MEP_HW_seg_1","key":"waypoints","value":[7.28,2.25,2.5375,9.95,2.25,2.5375,9.95,5.85,2.5375]}
+create MEP_DRAIN_j_0 Port
+set MEP_DRAIN_j_0 system ref MEP_DRAIN
+set MEP_DRAIN_j_0 x num 7.4
+set MEP_DRAIN_j_0 y num 1.95
+set MEP_DRAIN_j_0 z num 0.19
+set MEP_DRAIN_j_0 kind text junction
+create MEP_DRAIN_seg_0 Segment
+set MEP_DRAIN_seg_0 from ref P_DR_OUT
+set MEP_DRAIN_seg_0 to ref MEP_DRAIN_j_0
+set MEP_DRAIN_seg_0 shape text round
+set MEP_DRAIN_seg_0 diameter num 0.1
+set MEP_DRAIN_seg_0 roughness num 0.00015
+set MEP_DRAIN_seg_0 minor_k num 0.0
+set MEP_DRAIN_seg_0 service text drainage
+{"op":"set","id":"MEP_DRAIN_seg_0","key":"waypoints","value":[7.4,2.15,0.15,7.4,1.95,0.15]}
+create MEP_DRAIN_seg_1 Segment
+set MEP_DRAIN_seg_1 from ref MEP_DRAIN_j_0
+set MEP_DRAIN_seg_1 to ref P_DR_WC
+set MEP_DRAIN_seg_1 shape text round
+set MEP_DRAIN_seg_1 diameter num 0.05
+set MEP_DRAIN_seg_1 roughness num 0.00015
+set MEP_DRAIN_seg_1 minor_k num 0.0
+set MEP_DRAIN_seg_1 service text drainage
+{"op":"set","id":"MEP_DRAIN_seg_1","key":"waypoints","value":[7.4,1.15,0.19]}
+create MEP_HVAC_j_0 Port
+set MEP_HVAC_j_0 system ref MEP_HVAC
+set MEP_HVAC_j_0 x num 5.8
+set MEP_HVAC_j_0 y num 2.0
+set MEP_HVAC_j_0 z num 2.65
+set MEP_HVAC_j_0 kind text junction
+create MEP_HVAC_seg_0 Segment
+set MEP_HVAC_seg_0 from ref P_HVAC_AHU
+set MEP_HVAC_seg_0 to ref MEP_HVAC_j_0
+set MEP_HVAC_seg_0 shape text rect
+set MEP_HVAC_seg_0 width num 0.15
+set MEP_HVAC_seg_0 height num 0.1
+set MEP_HVAC_seg_0 roughness num 0.00015
+set MEP_HVAC_seg_0 minor_k num 0.0
+set MEP_HVAC_seg_0 service text supply_air
+{"op":"set","id":"MEP_HVAC_seg_0","key":"waypoints","value":[]}
+create MEP_HVAC_seg_1 Segment
+set MEP_HVAC_seg_1 from ref MEP_HVAC_j_0
+set MEP_HVAC_seg_1 to ref P_HVAC_LIV
+set MEP_HVAC_seg_1 shape text rect
+set MEP_HVAC_seg_1 width num 0.15
+set MEP_HVAC_seg_1 height num 0.1
+set MEP_HVAC_seg_1 roughness num 0.00015
+set MEP_HVAC_seg_1 minor_k num 0.0
+set MEP_HVAC_seg_1 service text supply_air
+{"op":"set","id":"MEP_HVAC_seg_1","key":"waypoints","value":[2.1,2.0,2.65]}
+create MEP_ELEC_j_0 Port
+set MEP_ELEC_j_0 system ref MEP_ELEC
+set MEP_ELEC_j_0 x num 4.55
+set MEP_ELEC_j_0 y num 0.65
+set MEP_ELEC_j_0 z num 2.3175
+set MEP_ELEC_j_0 kind text junction
+create MEP_ELEC_j_1 Port
+set MEP_ELEC_j_1 system ref MEP_ELEC
+set MEP_ELEC_j_1 x num 8.2
+set MEP_ELEC_j_1 y num 0.65
+set MEP_ELEC_j_1 z num 2.3175
+set MEP_ELEC_j_1 kind text junction
+create MEP_ELEC_j_2 Port
+set MEP_ELEC_j_2 system ref MEP_ELEC
+set MEP_ELEC_j_2 x num 2.1
+set MEP_ELEC_j_2 y num 0.65
+set MEP_ELEC_j_2 z num 2.3175
+set MEP_ELEC_j_2 kind text junction
+create MEP_ELEC_seg_0 Segment
+set MEP_ELEC_seg_0 from ref P_EL_PANEL
+set MEP_ELEC_seg_0 to ref MEP_ELEC_j_0
+set MEP_ELEC_seg_0 shape text round
+set MEP_ELEC_seg_0 diameter num 0.025
+set MEP_ELEC_seg_0 roughness num 1.5e-5
+set MEP_ELEC_seg_0 minor_k num 0.0
+set MEP_ELEC_seg_0 service text electrical
+{"op":"set","id":"MEP_ELEC_seg_0","key":"waypoints","value":[4.55,0.45,1.5,4.55,0.65,1.5]}
+create MEP_ELEC_seg_1 Segment
+set MEP_ELEC_seg_1 from ref MEP_ELEC_j_0
+set MEP_ELEC_seg_1 to ref MEP_ELEC_j_1
+set MEP_ELEC_seg_1 shape text round
+set MEP_ELEC_seg_1 diameter num 0.025
+set MEP_ELEC_seg_1 roughness num 1.5e-5
+set MEP_ELEC_seg_1 minor_k num 0.0
+set MEP_ELEC_seg_1 service text electrical
+{"op":"set","id":"MEP_ELEC_seg_1","key":"waypoints","value":[4.55,0.65,2.54,8.2,0.65,2.54]}
+create MEP_ELEC_seg_2 Segment
+set MEP_ELEC_seg_2 from ref MEP_ELEC_j_1
+set MEP_ELEC_seg_2 to ref P_EL_KITCH
+set MEP_ELEC_seg_2 shape text round
+set MEP_ELEC_seg_2 diameter num 0.02
+set MEP_ELEC_seg_2 roughness num 1.5e-5
+set MEP_ELEC_seg_2 minor_k num 0.0
+set MEP_ELEC_seg_2 service text electrical
+{"op":"set","id":"MEP_ELEC_seg_2","key":"waypoints","value":[8.2,0.65,2.65]}
+create MEP_ELEC_seg_3 Segment
+set MEP_ELEC_seg_3 from ref MEP_ELEC_j_0
+set MEP_ELEC_seg_3 to ref MEP_ELEC_j_2
+set MEP_ELEC_seg_3 shape text round
+set MEP_ELEC_seg_3 diameter num 0.025
+set MEP_ELEC_seg_3 roughness num 1.5e-5
+set MEP_ELEC_seg_3 minor_k num 0.0
+set MEP_ELEC_seg_3 service text electrical
+{"op":"set","id":"MEP_ELEC_seg_3","key":"waypoints","value":[4.55,0.65,2.54,2.1,0.65,2.54]}
+create MEP_ELEC_seg_4 Segment
+set MEP_ELEC_seg_4 from ref MEP_ELEC_j_2
+set MEP_ELEC_seg_4 to ref P_EL_LIV
+set MEP_ELEC_seg_4 shape text round
+set MEP_ELEC_seg_4 diameter num 0.02
+set MEP_ELEC_seg_4 roughness num 1.5e-5
+set MEP_ELEC_seg_4 minor_k num 0.0
+set MEP_ELEC_seg_4 service text electrical
+{"op":"set","id":"MEP_ELEC_seg_4","key":"waypoints","value":[2.1,0.65,2.72,2.1,4.3,2.72]}

@@ -102,6 +102,7 @@ pub fn list_tools() -> Value {
                         },
                         "depth": { "type": "number" },
                         "hidden": { "type": "boolean" },
+                        "auto_dims": { "type": "boolean" },
                         "discipline": { "type": "string" },
                         "eye": { "type": "string" },
                         "target": { "type": "string" },
@@ -119,8 +120,28 @@ pub fn list_tools() -> Value {
                 }
             },
             {
+                "name": "compose_sheet",
+                "description": "Compose a multi-viewport ISO 19650 sheet (conditional North arrow, ISO 5455 scales, resolved title block, and embedded schedule tables) matching `bim sheet`.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "spec": {
+                            "type": "object",
+                            "description": "Sheet specification object matching `sheet.json` (size, viewports, optional title and tables)."
+                        },
+                        "format": {
+                            "type": "string",
+                            "enum": ["svg", "pdf", "dxf"],
+                            "description": "Output format (\"svg\", \"pdf\", or \"dxf\")."
+                        }
+                    },
+                    "required": ["spec", "format"],
+                    "additionalProperties": false
+                }
+            },
+            {
                 "name": "route_mep",
-                "description": "Compute orthogonal 3D waypoints for all Segments in an MepSystem matching `bim route --json`.",
+                "description": "Synthesize a trunk-and-branch Segment tree if source/sink Ports lack Segments, and compute collision-free orthogonal 3D waypoints matching `bim route --json`.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -166,7 +187,7 @@ pub fn list_tools() -> Value {
             },
             {
                 "name": "structural_utilization",
-                "description": "Return structural member and lintel utilization ratios sorted descending.",
+                "description": "Return structural member, lintel, wall bearing, and foundation bearing utilization ratios sorted descending.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
@@ -188,6 +209,7 @@ pub fn call_tool(dir: &Path, tx_store: &mut TxStore, name: &str, args: &Value) -
         "propose_transaction" => run_guarded(|| tool_propose_transaction(dir, tx_store, args)),
         "commit_transaction" => run_guarded(|| tool_commit_transaction(dir, tx_store, args)),
         "render_view" => run_guarded(|| tool_render_view(dir, args)),
+        "compose_sheet" => run_guarded(|| tool_compose_sheet(dir, args)),
         "route_mep" => run_guarded(|| tool_route_mep(dir, args)),
         "clash_matrix" => run_guarded(|| tool_clash_matrix(dir, args)),
         "structural_utilization" => run_guarded(|| tool_structural_utilization(dir, args)),
@@ -308,6 +330,7 @@ fn tool_render_view(dir: &Path, args: &Value) -> Result<Value, String> {
             "format",
             "depth",
             "hidden",
+            "auto_dims",
             "discipline",
             "eye",
             "target",
@@ -323,11 +346,20 @@ fn tool_render_view(dir: &Path, args: &Value) -> Result<Value, String> {
     )?;
     let view = require_string(obj, "view")?;
     let format = require_string(obj, "format")?;
+    let auto_dims = match obj.get("auto_dims") {
+        None => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err("argument `auto_dims` must be a boolean".to_string()),
+    };
     let project = project::open(dir)?;
 
     match format {
         "svg" => {
-            let svg = project::render_svg(&project, view)?;
+            let eff_view = match auto_dims {
+                Some(b) => format!("{view};auto_dims={}", if b { "on" } else { "off" }),
+                None => view.to_string(),
+            };
+            let svg = project::render_svg(&project, &eff_view)?;
             Ok(json!({ "svg": svg }))
         }
         "png" => {
@@ -432,17 +464,41 @@ fn tool_render_view(dir: &Path, args: &Value) -> Result<Value, String> {
     }
 }
 
+fn tool_compose_sheet(dir: &Path, args: &Value) -> Result<Value, String> {
+    let obj = expect_object(args, &["spec", "format"])?;
+    let spec_val = obj
+        .get("spec")
+        .ok_or_else(|| "missing required argument `spec`".to_string())?;
+    let format = require_string(obj, "format")?;
+    if !matches!(format, "svg" | "pdf" | "dxf") {
+        return Err(format!("unsupported format `{format}` (expected \"svg\", \"pdf\", or \"dxf\")"));
+    }
+    let spec = bim_draw::sheet::parse_sheet_spec_value(spec_val)?;
+    let project = project::open(dir)?;
+    let model = Model::compile_with_kinds(&project.doc, &project.kinds);
+    let composed = bim_draw::sheet::compose_sheet(&project.doc, &model, &spec).map_err(|e| e.to_string())?;
+    match format {
+        "svg" => Ok(json!({ "svg": bim_draw::sheet::to_svg(&composed) })),
+        "dxf" => Ok(json!({ "dxf": bim_draw::sheet::to_dxf(&composed) })),
+        "pdf" => {
+            let bytes = bim_draw::sheet::to_pdf(&composed);
+            Ok(json!({ "pdf_base64": encode_base64(&bytes) }))
+        }
+        _ => unreachable!(),
+    }
+}
+
 fn tool_route_mep(dir: &Path, args: &Value) -> Result<Value, String> {
     let obj = expect_object(args, &["system", "chase", "riser", "dry_run"])?;
     let system = require_string(obj, "system")?;
     let chase = match obj.get("chase") {
         None => None,
-        Some(Value::String(s)) => Some(bim_cli::route::parse_xy_str(s).map_err(|e| format!("argument `chase`: {e}"))?),
+        Some(Value::String(s)) => Some(bim_mep::route::parse_xy(s).map_err(|e| format!("argument `chase`: {e}"))?),
         Some(_) => return Err("argument `chase` must be an `x,y` string".to_string()),
     };
     let riser = match obj.get("riser") {
         None => None,
-        Some(Value::String(s)) => Some(bim_cli::route::parse_xy_str(s).map_err(|e| format!("argument `riser`: {e}"))?),
+        Some(Value::String(s)) => Some(bim_mep::route::parse_xy(s).map_err(|e| format!("argument `riser`: {e}"))?),
         Some(_) => return Err("argument `riser` must be an `x,y` string".to_string()),
     };
     let dry_run = match obj.get("dry_run") {
@@ -451,7 +507,31 @@ fn tool_route_mep(dir: &Path, args: &Value) -> Result<Value, String> {
         Some(_) => return Err("argument `dry_run` must be a boolean".to_string()),
     };
     let project = project::open(dir)?;
-    bim_cli::route::route_system(&project, system, chase, riser, dry_run).map_err(|e| e.to_string())
+    let model = Model::compile_with_kinds(&project.doc, &project.kinds);
+    let plan = bim_mep::route::route_document_with_model(
+        &project.doc,
+        &model,
+        system,
+        bim_mep::route::RouteOptions { chase, riser, dry_run },
+    )
+    .map_err(|e| e.to_string())?;
+    if !dry_run && !plan.ops.is_empty() {
+        let mut scratch = project.doc.clone();
+        for op in &plan.ops {
+            scratch
+                .apply(op.clone())
+                .map_err(|e| format!("route op failed: {e}"))?;
+        }
+        let name_of = |id: bim_doc::EntityId| -> String {
+            if let Some(bim_doc::Value::Text(s)) = scratch.get(id).and_then(|e| e.props.get("_name")) {
+                return s.clone();
+            }
+            project.name(id)
+        };
+        let line_ops = bim_cli::ops::LineOp::from_doc_ops(&plan.ops, &name_of);
+        project.apply_ops(&line_ops, &scratch).map_err(|e| e.to_string())?;
+    }
+    Ok(plan.output.to_json())
 }
 
 fn tool_clash_matrix(dir: &Path, args: &Value) -> Result<Value, String> {
@@ -495,42 +575,47 @@ fn tool_structural_utilization(dir: &Path, args: &Value) -> Result<Value, String
             .ok_or_else(|| format!("structural member `{id}` is missing numeric `utilization`"))?;
         members.push((id.to_string(), util));
     }
-    members.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-    let json_members: Vec<Value> = members
-        .into_iter()
-        .map(|(id, utilization)| {
-            let mut obj = Map::new();
-            obj.insert("id".to_string(), Value::String(id));
-            obj.insert("utilization".to_string(), project::json_num(utilization));
-            Value::Object(obj)
-        })
-        .collect();
-
-    let mut lintels: Vec<(String, f64)> = Vec::new();
-    if let Some(raw_lintels) = result.get("lintels").and_then(Value::as_array) {
-        for entry in raw_lintels {
-            if let (Some(opening), Some(util)) = (
-                entry.get("opening").and_then(Value::as_str),
-                entry.get("utilization").and_then(Value::as_f64),
-            ) {
-                lintels.push((opening.to_string(), util));
+    let sort_pairs = |mut items: Vec<(String, f64)>| -> Vec<(String, f64)> {
+        items.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        items
+    };
+    let to_json_list = |items: Vec<(String, f64)>, id_key: &str| -> Vec<Value> {
+        sort_pairs(items)
+            .into_iter()
+            .map(|(id, utilization)| {
+                let mut obj = Map::new();
+                obj.insert(id_key.to_string(), Value::String(id));
+                obj.insert("utilization".to_string(), project::json_num(utilization));
+                Value::Object(obj)
+            })
+            .collect()
+    };
+    let extract_optional = |array_key: &str, id_key: &str| -> Vec<(String, f64)> {
+        let mut out = Vec::new();
+        if let Some(raw) = result.get(array_key).and_then(Value::as_array) {
+            for entry in raw {
+                if let (Some(id), Some(util)) = (
+                    entry.get(id_key).and_then(Value::as_str),
+                    entry.get("utilization").and_then(Value::as_f64),
+                ) {
+                    out.push((id.to_string(), util));
+                }
             }
         }
-    }
-    lintels.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        out
+    };
 
-    let json_lintels: Vec<Value> = lintels
-        .into_iter()
-        .map(|(opening, utilization)| {
-            let mut obj = Map::new();
-            obj.insert("opening".to_string(), Value::String(opening));
-            obj.insert("utilization".to_string(), project::json_num(utilization));
-            Value::Object(obj)
-        })
-        .collect();
+    let json_members = to_json_list(members, "id");
+    let json_lintels = to_json_list(extract_optional("lintels", "opening"), "opening");
+    let json_walls = to_json_list(extract_optional("walls", "id"), "id");
+    let json_foundations = to_json_list(extract_optional("foundations", "id"), "id");
 
-    Ok(json!({ "members": json_members, "lintels": json_lintels }))
+    Ok(json!({
+        "members": json_members,
+        "lintels": json_lintels,
+        "walls": json_walls,
+        "foundations": json_foundations,
+    }))
 }
 
 fn opt_f64(obj: &Map<String, Value>, key: &str) -> Result<Option<f64>, String> {

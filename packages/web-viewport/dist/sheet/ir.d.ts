@@ -59,6 +59,8 @@ export type VectorPrimitive = {
     readonly b: VectorPoint;
     readonly offset: number;
     readonly text: string;
+    readonly label_at?: VectorPoint;
+    readonly label_rotation?: number;
     readonly chain?: readonly VectorDimensionSegment[];
 } | {
     readonly kind: "symbol";
@@ -89,6 +91,7 @@ export interface VectorRenderTheme {
     readonly gridInk: string;
     readonly dimInk: string;
     readonly accent: string;
+    readonly haloColor?: string;
     readonly selectedEntity?: string | null;
     readonly entityColors?: ReadonlyMap<string, string>;
     /** When true, stroke widths are drawn strictly at paper scale (sheet mode). */

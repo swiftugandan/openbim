@@ -64,7 +64,7 @@ export function defaultProjectOps(): DocOp[] {
 }
 
 export function serializeOps(ops: readonly DocOp[]): string {
-  const doc: JsonOpsDoc = { schema: 2, ops };
+  const doc: JsonOpsDoc = { schema: 3, ops };
   return JSON.stringify(doc);
 }
 
@@ -613,6 +613,101 @@ export function buildDimensionOps(
   ];
 }
 
+export function buildMepSystemOps(
+  id: string,
+  name = "Cold Water",
+  service = "cold_water",
+  medium = "water",
+): DocOp[] {
+  const props: Record<string, Value> = {
+    name,
+    service,
+    medium,
+  };
+  if (medium === "water") {
+    props.density = 998.2;
+    props.viscosity = 0.001;
+  } else if (medium === "air") {
+    props.density = 1.2;
+    props.viscosity = 0.0000181;
+  }
+  return [
+    {
+      op: "create",
+      id,
+      kind: "MepSystem",
+      props,
+    },
+  ];
+}
+
+export function buildPortOps(
+  id: string,
+  systemId: string,
+  pt: Point2,
+  z: number,
+  kind: "source" | "sink" | "junction",
+  medium: string,
+): DocOp[] {
+  const props: Record<string, Value> = {
+    system: { ref: systemId },
+    x: roundCoord(pt.x),
+    y: roundCoord(pt.y),
+    z: roundCoord(z),
+    kind,
+  };
+  if (medium !== "electricity") {
+    if (kind === "source") {
+      props.pressure = medium === "air" ? 250 : 300000;
+    } else if (kind === "sink") {
+      props.flow = medium === "air" ? 0.05 : 0.0005;
+    }
+  }
+  return [
+    {
+      op: "create",
+      id,
+      kind: "Port",
+      props,
+    },
+  ];
+}
+
+export function buildSegmentOps(
+  id: string,
+  fromPortId: string,
+  toPortId: string,
+  service: string | null,
+  medium: string,
+): DocOp[] {
+  const props: Record<string, Value> = {
+    from: { ref: fromPortId },
+    to: { ref: toPortId },
+    minor_k: 0,
+  };
+  if (medium === "air" || service === "supply_air" || service === "return_air") {
+    props.shape = "rect";
+    props.width = 0.25;
+    props.height = 0.15;
+    props.roughness = 0.00015;
+  } else {
+    props.shape = "round";
+    props.diameter = service === "drainage" ? 0.1 : medium === "electricity" ? 0.02 : 0.025;
+    props.roughness = service === "drainage" ? 0.00015 : medium === "electricity" ? 0.000015 : 0.000045;
+  }
+  if (service) {
+    props.service = service;
+  }
+  return [
+    {
+      op: "create",
+      id,
+      kind: "Segment",
+      props,
+    },
+  ];
+}
+
 export function computeBounds(entities: ReadonlyMap<string, Entity>): ModelBounds | null {
   let minX = Infinity;
   let minY = Infinity;
@@ -740,6 +835,8 @@ export function computeBounds(entities: ReadonlyMap<string, Entity>): ModelBound
       const level = asRef(entity.props.level);
       const z = level ? asNum(entities.get(level)?.props.elevation, 0) : 0;
       include(asNum(entity.props.x), asNum(entity.props.y), z);
+    } else if (entity.kind === "Port") {
+      include(asNum(entity.props.x), asNum(entity.props.y), asNum(entity.props.z));
     }
   }
 

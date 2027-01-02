@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducible generator for Oakridge House (OpenBIM v2 reference model).
+"""Reproducible generator for Oakridge House (OpenBIM v3 reference model).
 
 Usage:
   python3 examples/oakridge-house/build.py
@@ -9,7 +9,6 @@ import math
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
 
@@ -58,92 +57,175 @@ def build_ops() -> list[dict]:
     ops: list[dict] = []
 
     # ------------------------------------------------------------------ Materials
+    # Priority bands (spec/schema.md):
+    #   steel/timber/frame 800 > facing brick/slate/stone/lintel 750 > insulation 700
+    #   > structural slabs 600 > masonry/stud core 400-500 > interior finishes 200 > earth 100
     ops += [
         create("MAT_GRASS", "Material", {
-            "name": "Meadow grass", "base_color": "#617d47", "roughness": 0.94, "hatch_pattern": "solid",
+            "name": "Meadow grass", "join_priority": 100,
+            "base_color": "#5d8242", "roughness": 0.94,
+            "texture": "grass", "texture_scale": 2.5,
+            "hatch_pattern": "solid", "cut_color": "#5c4a38",
         }),
         create("MAT_BRICK", "Material", {
             "name": "Facing brickwork", "density": 1900.0, "conductivity": 0.77,
-            "base_color": "#9e4d37", "roughness": 0.85, "hatch_pattern": "brick", "cut_color": "#7c3726",
+            "fc": 12e6, "join_priority": 750,
+            "base_color": "#a34c35", "roughness": 0.85,
+            "texture": "brick", "texture_scale": 0.85,
+            "hatch_pattern": "brick", "cut_color": "#7c3726",
         }),
         create("MAT_INSUL", "Material", {
             "name": "Mineral wool cavity insulation", "density": 45.0, "conductivity": 0.035,
-            "base_color": "#e8c85a", "roughness": 0.92, "hatch_pattern": "insulation", "cut_color": "#b8962e",
+            "join_priority": 700,
+            "base_color": "#e8c85a", "roughness": 0.92,
+            "texture": "none",
+            "hatch_pattern": "insulation", "cut_color": "#b8962e",
         }),
         create("MAT_BLOCK", "Material", {
             "name": "Aerated concrete blockwork", "density": 1400.0, "conductivity": 0.51,
-            "base_color": "#a8a6a1", "roughness": 0.88, "hatch_pattern": "concrete", "cut_color": "#666666",
+            "fc": 7.5e6, "join_priority": 500,
+            "base_color": "#a8a6a1", "roughness": 0.88,
+            "texture": "concrete", "texture_scale": 1.5,
+            "hatch_pattern": "concrete", "cut_color": "#666666",
         }),
         create("MAT_PLASTER", "Material", {
             "name": "Gypsum skim plaster", "density": 1000.0, "conductivity": 0.40,
-            "base_color": "#f5f2eb", "roughness": 0.90, "hatch_pattern": "solid", "cut_color": "#cccccc",
+            "join_priority": 200,
+            "base_color": "#f5f2eb", "roughness": 0.90,
+            "texture": "plaster", "texture_scale": 1.5,
+            "hatch_pattern": "solid", "cut_color": "#d6d1c6",
         }),
         create("MAT_GYPSUM", "Material", {
             "name": "Gypsum plasterboard", "density": 800.0, "conductivity": 0.25,
-            "base_color": "#f5f2eb", "roughness": 0.90, "hatch_pattern": "solid",
+            "join_priority": 200,
+            "base_color": "#f5f2eb", "roughness": 0.90,
+            "texture": "plaster", "texture_scale": 1.5,
+            "hatch_pattern": "solid", "cut_color": "#d6d1c6",
         }),
         create("MAT_STUD_INSUL", "Material", {
             "name": "Insulated timber stud core", "density": 40.0, "conductivity": 0.022,
-            "base_color": "#d4b88c", "roughness": 0.90, "hatch_pattern": "insulation",
+            "fc": 5.0e6, "join_priority": 400,
+            "base_color": "#d4b88c", "roughness": 0.90,
+            "texture": "none",
+            "hatch_pattern": "insulation", "cut_color": "#b89b6e",
         }),
         create("MAT_CONCRETE", "Material", {
             "name": "C30/37 structural concrete", "density": 2400.0, "conductivity": 1.65,
-            "E": 30e9, "G": 12.5e9, "fy": 30e6,
-            "base_color": "#8c9196", "roughness": 0.85, "hatch_pattern": "concrete",
+            "E": 30e9, "G": 12.5e9, "fy": 30e6, "fc": 30e6, "bearing_capacity": 150000.0,
+            "join_priority": 600,
+            "base_color": "#8c9196", "roughness": 0.85,
+            "texture": "concrete", "texture_scale": 2.0,
+            "hatch_pattern": "concrete", "cut_color": "#747a80",
         }),
         create("MAT_SLAB_OAK", "Material", {
             "name": "Timber floor deck", "density": 700.0, "conductivity": 0.15,
-            "base_color": "#b58b60", "roughness": 0.48, "hatch_pattern": "wood",
+            "fc": 20e6, "join_priority": 600,
+            "base_color": "#b58b60", "roughness": 0.48,
+            "texture": "wood", "texture_scale": 1.2,
+            "hatch_pattern": "wood", "cut_color": "#8a6844",
         }),
         create("MAT_ROOF_INSUL", "Material", {
-            "name": "Insulated pitched roof build-up", "density": 120.0, "conductivity": 0.036,
-            "base_color": "#3b424c", "roughness": 0.62, "hatch_pattern": "ansi31",
+            "name": "Insulated Welsh slate roof build-up", "density": 120.0, "conductivity": 0.036,
+            "join_priority": 750,
+            "base_color": "#3d4652", "roughness": 0.62,
+            "texture": "slate", "texture_scale": 0.90,
+            "hatch_pattern": "ansi31", "cut_color": "#313842",
+        }),
+        create("MAT_PORCH_ROOF", "Material", {
+            "name": "PIR-insulated slate canopy", "density": 110.0, "conductivity": 0.022,
+            "join_priority": 750,
+            "base_color": "#3d4652", "roughness": 0.62,
+            "texture": "slate", "texture_scale": 0.90,
+            "hatch_pattern": "ansi31", "cut_color": "#313842",
         }),
         create("MAT_GLASS", "Material", {
             "name": "Triple low-E glazing", "density": 2500.0, "conductivity": 1.0,
             "base_color": "#b8d8e8", "roughness": 0.08, "metallic": 0.05,
-            "transmission": 0.78, "hatch_pattern": "glass",
+            "transmission": 0.78, "texture": "none", "hatch_pattern": "glass",
         }),
         create("MAT_FRAME", "Material", {
             "name": "Anthracite powder-coated aluminium", "density": 2700.0, "conductivity": 160.0,
-            "base_color": "#334155", "roughness": 0.38, "metallic": 0.35, "hatch_pattern": "solid",
+            "join_priority": 800,
+            "base_color": "#334155", "roughness": 0.38, "metallic": 0.35,
+            "texture": "none", "hatch_pattern": "solid", "cut_color": "#242e3b",
         }),
         create("MAT_TIMBER", "Material", {
             "name": "C24 structural oak / softwood", "density": 650.0, "conductivity": 0.14,
-            "E": 12e9, "G": 7.5e8, "fy": 24e6,
-            "base_color": "#8f623d", "roughness": 0.55, "hatch_pattern": "wood",
+            "E": 12e9, "G": 7.5e8, "fy": 24e6, "fc": 24e6, "join_priority": 800,
+            "base_color": "#8f623d", "roughness": 0.55,
+            "texture": "wood", "texture_scale": 1.2,
+            "hatch_pattern": "wood", "cut_color": "#6c482c",
         }),
         create("MAT_STEEL", "Material", {
             "name": "S275 structural steel", "density": 7850.0, "conductivity": 50.0,
-            "E": 210e9, "G": 81e9, "fy": 275e6,
-            "base_color": "#475569", "roughness": 0.32, "metallic": 0.85, "hatch_pattern": "steel",
+            "E": 210e9, "G": 81e9, "fy": 275e6, "join_priority": 800,
+            "base_color": "#475569", "roughness": 0.32, "metallic": 0.85,
+            "texture": "none", "hatch_pattern": "steel", "cut_color": "#364150",
         }),
         create("MAT_CHIMNEY", "Material", {
             "name": "Chimney stack brickwork", "density": 1900.0, "conductivity": 0.77,
-            "E": 12e9, "G": 5e9, "fy": 10e6,
-            "base_color": "#8b402e", "roughness": 0.86, "hatch_pattern": "brick",
+            "E": 12e9, "G": 5e9, "fy": 10e6, "fc": 12e6, "join_priority": 750,
+            "base_color": "#8f402d", "roughness": 0.86,
+            "texture": "brick", "texture_scale": 0.85,
+            "hatch_pattern": "brick", "cut_color": "#6e3021",
+        }),
+        create("MAT_STONE", "Material", {
+            "name": "Reconstituted Bath stone", "density": 2200.0, "conductivity": 1.30,
+            "fc": 20e6, "join_priority": 750,
+            "base_color": "#d6ccb6", "roughness": 0.82,
+            "texture": "concrete", "texture_scale": 1.0,
+            "hatch_pattern": "concrete", "cut_color": "#a89f8c",
+        }),
+        create("MAT_LINTEL", "Material", {
+            "name": "Soldier course brick lintel", "density": 1900.0, "conductivity": 0.77,
+            "fc": 12e6, "join_priority": 750,
+            "base_color": "#8a3c29", "roughness": 0.86,
+            "texture": "brick", "texture_scale": 0.45,
+            "hatch_pattern": "brick", "cut_color": "#6b2d1e",
+        }),
+        create("MAT_FASCIA", "Material", {
+            "name": "Painted timber fascia & soffit", "density": 600.0, "conductivity": 0.13,
+            "join_priority": 750,
+            "base_color": "#ece9e1", "roughness": 0.62,
+            "texture": "wood", "texture_scale": 1.2,
+            "hatch_pattern": "wood", "cut_color": "#c8c4bb",
+        }),
+        create("MAT_GUTTER", "Material", {
+            "name": "Anthracite cast aluminium gutter", "density": 2700.0, "conductivity": 160.0,
+            "join_priority": 800,
+            "base_color": "#2b333e", "roughness": 0.36, "metallic": 0.65,
+            "texture": "none", "hatch_pattern": "solid", "cut_color": "#1f262e",
         }),
         create("MAT_COPPER", "Material", {
             "name": "Copper water pipe", "density": 8960.0, "conductivity": 380.0,
             "base_color": "#b87333", "roughness": 0.35, "metallic": 0.85,
+            "texture": "none",
         }),
         create("MAT_PVC", "Material", {
             "name": "uPVC soil & waste pipe", "density": 1400.0, "conductivity": 0.19,
             "base_color": "#475569", "roughness": 0.45,
+            "texture": "none",
         }),
         create("MAT_DUCT", "Material", {
             "name": "Galvanised steel duct", "density": 7850.0, "conductivity": 50.0,
             "base_color": "#94a3b8", "roughness": 0.35, "metallic": 0.75,
+            "texture": "none",
+        }),
+        create("MAT_CONDUIT", "Material", {
+            "name": "Electrical containment conduit", "density": 7850.0, "conductivity": 50.0,
+            "base_color": "#c99220", "roughness": 0.42, "metallic": 0.60,
+            "texture": "none",
         }),
     ]
 
     # ------------------------------------------------------------------ Site
-    # Gentle terrain mesh at z = -0.35..-0.30 (below ground slab bottom at -0.30)
+    # Solid-skirt terrain (earth_depth: 1.5 m) for watertight 3D cutaways & 2D earth-cut hatch.
     ops.append(create("SITE_OAKRIDGE", "Site", {
         "name": "Oakridge House Plot",
         "ground_elevation": -0.30,
         "true_north_angle": 0.2618,
         "display_units": "mm",
+        "earth_depth": 1.5,
         "terrain_vertices": [
             -8.0, -8.0, -0.35,
             19.0, -8.0, -0.35,
@@ -156,25 +238,28 @@ def build_ops() -> list[dict]:
 
     # ------------------------------------------------------------------ Levels
     ops += [
-        create("L0_GROUND", "Level", {"elevation": 0.0}),
-        create("L1_FIRST", "Level", {"elevation": 3.0}),
-        create("L2_ROOF", "Level", {"elevation": 5.9}),
-        create("L3_RIDGE", "Level", {"elevation": 9.2}),
+        create("L0_GROUND", "Level", {"elevation": 0.0, "name": "Ground Floor"}),
+        create("L1_FIRST",  "Level", {"elevation": 3.0, "name": "First Floor"}),
+        create("L2_ROOF",   "Level", {"elevation": 5.9, "name": "Roof Eaves"}),
+        create("L3_RIDGE",  "Level", {"elevation": 9.2, "name": "Ridge"}),
     ]
 
     # ------------------------------------------------------------------ Grids
     ops += [
-        create("GRID_A", "Grid", {"label": "A", "x1": 0.0,  "y1": -2.2, "x2": 0.0,  "y2": 11.8}),
-        create("GRID_B", "Grid", {"label": "B", "x1": 4.2,  "y1": -2.2, "x2": 4.2,  "y2": 11.8}),
-        create("GRID_C", "Grid", {"label": "C", "x1": 6.4,  "y1": -2.2, "x2": 6.4,  "y2": 11.8}),
-        create("GRID_D", "Grid", {"label": "D", "x1": 11.0, "y1": -2.2, "x2": 11.0, "y2": 11.8}),
-        create("GRID_1", "Grid", {"label": "1", "x1": -1.8, "y1": 0.0,  "x2": 12.5, "y2": 0.0}),
-        create("GRID_2", "Grid", {"label": "2", "x1": -1.8, "y1": 2.6,  "x2": 12.5, "y2": 2.6}),
-        create("GRID_3", "Grid", {"label": "3", "x1": -1.8, "y1": 5.8,  "x2": 12.5, "y2": 5.8}),
-        create("GRID_4", "Grid", {"label": "4", "x1": -1.8, "y1": 8.6,  "x2": 12.5, "y2": 8.6}),
+        create("GRID_A", "Grid", {"label": "A", "x1": 0.0,  "y1": -2.4, "x2": 0.0,  "y2": 11.8, "bubbles": "both"}),
+        create("GRID_B", "Grid", {"label": "B", "x1": 4.2,  "y1": -2.4, "x2": 4.2,  "y2": 11.8, "bubbles": "both"}),
+        create("GRID_C", "Grid", {"label": "C", "x1": 6.4,  "y1": -2.4, "x2": 6.4,  "y2": 11.8, "bubbles": "both"}),
+        create("GRID_D", "Grid", {"label": "D", "x1": 11.0, "y1": -2.4, "x2": 11.0, "y2": 11.8, "bubbles": "both"}),
+        create("GRID_1", "Grid", {"label": "1", "x1": -2.0, "y1": 0.0,  "x2": 12.6, "y2": 0.0,  "bubbles": "both"}),
+        create("GRID_2", "Grid", {"label": "2", "x1": -2.0, "y1": 2.6,  "x2": 12.6, "y2": 2.6,  "bubbles": "both"}),
+        create("GRID_3", "Grid", {"label": "3", "x1": -2.0, "y1": 5.8,  "x2": 12.6, "y2": 5.8,  "bubbles": "both"}),
+        create("GRID_4", "Grid", {"label": "4", "x1": -2.0, "y1": 8.6,  "x2": 12.6, "y2": 8.6,  "bubbles": "both"}),
     ]
 
     # ------------------------------------------------------------------ WallTypes
+    # Layers ordered left-to-right looking from (x1, y1) -> (x2, y2).
+    # Perimeter walls run CCW (left = interior, right = exterior):
+    #   [finish_int (plaster 15), core (block 100), insulation (mineral wool 140), cladding (brick 100)]
     # WT_EXT: 0.355 m cavity wall -> U = 0.22 W/m²K (<= 0.26 UK-L & 0.35 EC)
     # WT_INT: 0.120 m insulated partition -> U = 0.23 W/m²K
     ops += [
@@ -183,16 +268,26 @@ def build_ops() -> list[dict]:
             "layer_material": [
                 ref("MAT_PLASTER"), ref("MAT_BLOCK"), ref("MAT_INSUL"), ref("MAT_BRICK"),
             ],
+            "layer_role": ["finish_int", "core", "insulation", "cladding"],
         }),
         create("WT_INT", "WallType", {
             "layer_thickness": [0.015, 0.09, 0.015],
             "layer_material": [
                 ref("MAT_GYPSUM"), ref("MAT_STUD_INSUL"), ref("MAT_GYPSUM"),
             ],
+            "layer_role": ["finish_int", "core", "finish_int"],
         }),
     ]
 
-    # ------------------------------------------------------------------ Roof & RoofPlanes
+    # ------------------------------------------------------------------ Roof, RoofPlanes, RoofOpening & Porch Canopy
+    # Chimney breast flush against inside of West gable wall: x in [0.1775, 0.8175], y in [3.82, 4.78]
+    ch_x, ch_y, ch_w, ch_d = 0.4975, 4.30, 0.64, 0.96
+    ch_hole = [
+        ch_x - ch_w / 2.0, ch_y - ch_d / 2.0,
+        ch_x + ch_w / 2.0, ch_y - ch_d / 2.0,
+        ch_x + ch_w / 2.0, ch_y + ch_d / 2.0,
+        ch_x - ch_w / 2.0, ch_y + ch_d / 2.0,
+    ]
     ops += [
         create("ROOF_MAIN", "Roof", {
             "level": ref("L2_ROOF"),
@@ -200,7 +295,17 @@ def build_ops() -> list[dict]:
             "material": ref("MAT_ROOF_INSUL"),
             "fascia_depth": 0.20,
             "soffit_width": 0.30,
+            "bargeboard_depth": 0.20,
             "gutter": True,
+            "ridge_cap": True,
+            "downpipe": True,
+            "fascia_material": ref("MAT_FASCIA"),
+            "soffit_material": ref("MAT_FASCIA"),
+            "gutter_material": ref("MAT_GUTTER"),
+            "framing": "trusses",
+            "rafter_spacing": 0.60,
+            "rafter_depth": 0.15,
+            "framing_material": ref("MAT_TIMBER"),
         }),
         create("RP_SOUTH", "RoofPlane", {
             "roof": ref("ROOF_MAIN"),
@@ -208,7 +313,7 @@ def build_ops() -> list[dict]:
             "slope": 0.60,
             "angle": math.pi / 2.0,
             "thickness": 0.30,
-            "base": 0.05,
+            "base": 0.16,
         }),
         create("RP_NORTH", "RoofPlane", {
             "roof": ref("ROOF_MAIN"),
@@ -216,11 +321,38 @@ def build_ops() -> list[dict]:
             "slope": 0.60,
             "angle": -math.pi / 2.0,
             "thickness": 0.30,
-            "base": 2.93,
+            "base": 3.04,
+        }),
+        create("ROOF_OPEN_CHIMNEY", "RoofOpening", {
+            "host": ref("ROOF_MAIN"),
+            "boundary": ch_hole,
+        }),
+        # Integrated pitched front porch canopy tied cleanly onto BEAM_PORCH & South wall outer face
+        create("ROOF_PORCH", "Roof", {
+            "level": ref("L1_FIRST"),
+            "covering": ref("oakridge:roof-slate"),
+            "material": ref("MAT_PORCH_ROOF"),
+            "fascia_depth": 0.14,
+            "soffit_width": 0.0,
+            "bargeboard_depth": 0.14,
+            "gutter": True,
+            "ridge_cap": False,
+            "downpipe": False,
+            "fascia_material": ref("MAT_FASCIA"),
+            "soffit_material": ref("MAT_FASCIA"),
+            "gutter_material": ref("MAT_GUTTER"),
+        }),
+        create("RP_PORCH", "RoofPlane", {
+            "roof": ref("ROOF_PORCH"),
+            "boundary": [3.75, -1.65, 6.65, -1.65, 6.65, -0.1775, 3.75, -0.1775],
+            "slope": 0.30,
+            "angle": math.pi / 2.0,
+            "thickness": 0.16,
+            "base": 0.0,
         }),
     ]
 
-    # ------------------------------------------------------------------ Slabs & Stairwell Void
+    # ------------------------------------------------------------------ Slabs & Openings
     ops += [
         create("SLAB_GROUND", "Slab", {
             "level": ref("L0_GROUND"),
@@ -228,6 +360,10 @@ def build_ops() -> list[dict]:
             "thickness": 0.30,
             "material": ref("MAT_CONCRETE"),
             "finish_top": ref("oakridge:fin-oak"),
+        }),
+        create("SLAB_G_CHIMNEY_VOID", "SlabOpening", {
+            "host": ref("SLAB_GROUND"),
+            "boundary": ch_hole,
         }),
         create("SLAB_PORCH", "Slab", {
             "level": ref("L0_GROUND"),
@@ -243,7 +379,7 @@ def build_ops() -> list[dict]:
         }),
         create("SLAB_FIRST", "Slab", {
             "level": ref("L1_FIRST"),
-            "boundary": [-0.18, -0.18, 11.18, -0.18, 11.18, 8.78, -0.18, 8.78],
+            "boundary": [0.0, 0.0, 11.0, 0.0, 11.0, 8.6, 0.0, 8.6],
             "thickness": 0.25,
             "material": ref("MAT_SLAB_OAK"),
             "finish_top": ref("oakridge:fin-oak"),
@@ -253,12 +389,20 @@ def build_ops() -> list[dict]:
             "host": ref("SLAB_FIRST"),
             "boundary": [4.30, 1.40, 5.45, 1.40, 5.45, 7.60, 4.30, 7.60],
         }),
+        create("SLAB_1_CHIMNEY_VOID", "SlabOpening", {
+            "host": ref("SLAB_FIRST"),
+            "boundary": ch_hole,
+        }),
         create("SLAB_CEILING", "Slab", {
             "level": ref("L2_ROOF"),
             "boundary": [0.18, 0.18, 10.82, 0.18, 10.82, 8.42, 0.18, 8.42],
             "thickness": 0.20,
             "material": ref("MAT_GYPSUM"),
             "finish_bottom": ref("oakridge:fin-ceiling"),
+        }),
+        create("SLAB_C_CHIMNEY_VOID", "SlabOpening", {
+            "host": ref("SLAB_CEILING"),
+            "boundary": ch_hole,
         }),
     ]
 
@@ -281,11 +425,12 @@ def build_ops() -> list[dict]:
         "W_1_SOUTH", "W_1_EAST", "W_1_NORTH", "W_1_WEST",
     }
 
-    def opening(oid, host, kind, offset, sill, width, height, product, **extra):
+    def opening(oid, tag, host, kind, offset, sill, width, height, product, **extra):
         is_ext = host in exterior_walls
         props = {
             "host": ref(host),
             "kind": kind,
+            "tag": tag,
             "offset": offset,
             "sill": sill,
             "width": width,
@@ -297,20 +442,31 @@ def build_ops() -> list[dict]:
             "leaf_material": ref("MAT_TIMBER"),
         }
         if is_ext and kind == "window":
+            props["casement_sash"] = True
             props["sill_projection"] = 0.06
+            props["sill_material"] = ref("MAT_STONE")
+            props["lintel"] = True
+            props["lintel_height"] = 0.215
+            props["lintel_material"] = ref("MAT_LINTEL")
+        elif is_ext and kind == "door":
+            props["lintel"] = True
+            props["lintel_height"] = 0.215
+            props["lintel_material"] = ref("MAT_LINTEL")
         props.update(extra)
         return create(oid, "Opening", props)
 
     # ------------------------------------------------------------------ Ground Floor Walls
+    # Full 3.00 m exterior walls: cladding (brick) & insulation run continuously past SLAB_FIRST
+    # while core (block) & interior plaster stop cleanly at SLAB_FIRST soffit (2.75 m).
     ops += [
-        wall("W_G_SOUTH", "L0_GROUND", 0.0, 0.0, 11.0, 0.0, 2.75, "WT_EXT"),
-        wall("W_G_EAST",  "L0_GROUND", 11.0, 0.0, 11.0, 8.6, 2.75, "WT_EXT"),
-        wall("W_G_NORTH", "L0_GROUND", 11.0, 8.6, 0.0, 8.6, 2.75, "WT_EXT"),
-        wall("W_G_WEST",  "L0_GROUND", 0.0, 8.6, 0.0, 0.0, 2.75, "WT_EXT"),
-        wall("W_G_HALL_W",  "L0_GROUND", 4.2, 0.0, 4.2, 8.6, 2.75, "WT_INT"),
-        wall("W_G_HALL_E",  "L0_GROUND", 6.4, 0.0, 6.4, 8.6, 2.75, "WT_INT"),
-        wall("W_G_KITCH_S", "L0_GROUND", 6.4, 2.6, 11.0, 2.6, 2.75, "WT_INT"),
-        wall("W_G_WC_E",    "L0_GROUND", 8.4, 0.0, 8.4, 2.6, 2.75, "WT_INT"),
+        wall("W_G_SOUTH", "L0_GROUND", 0.0, 0.0, 11.0, 0.0, 3.00, "WT_EXT"),
+        wall("W_G_EAST",  "L0_GROUND", 11.0, 0.0, 11.0, 8.6, 3.00, "WT_EXT"),
+        wall("W_G_NORTH", "L0_GROUND", 11.0, 8.6, 0.0, 8.6, 3.00, "WT_EXT"),
+        wall("W_G_WEST",  "L0_GROUND", 0.0, 8.6, 0.0, 0.0, 3.00, "WT_EXT"),
+        wall("W_G_HALL_W",  "L0_GROUND", 4.2, 0.0, 4.2, 8.6, 2.50, "WT_INT"),
+        wall("W_G_HALL_E",  "L0_GROUND", 6.4, 0.0, 6.4, 8.6, 2.50, "WT_INT"),
+        wall("W_G_KITCH_S", "L0_GROUND", 6.4, 2.6, 11.0, 2.6, 2.50, "WT_INT"),
+        wall("W_G_WC_E",    "L0_GROUND", 8.4, 0.0, 8.4, 2.6, 2.50, "WT_INT"),
     ]
 
     # Strip foundations under exterior walls
@@ -328,29 +484,35 @@ def build_ops() -> list[dict]:
 
     # Ground Spaces
     ops += [
-        create("SP_LIVING",         "Space", {"level": ref("L0_GROUND"), "x": 2.1, "y": 4.3, "name": "Living Room",      "use": "living"}),
+        create("SP_LIVING",         "Space", {"level": ref("L0_GROUND"), "x": 2.4, "y": 4.3, "name": "Living Room",      "use": "living"}),
         create("SP_HALL",           "Space", {"level": ref("L0_GROUND"), "x": 5.3, "y": 4.3, "name": "Hallway",          "use": "corridor"}),
         create("SP_WC",             "Space", {"level": ref("L0_GROUND"), "x": 7.4, "y": 1.3, "name": "Cloakroom WC",     "use": "bathroom"}),
         create("SP_STUDY",          "Space", {"level": ref("L0_GROUND"), "x": 9.7, "y": 1.3, "name": "Study",            "use": "office"}),
         create("SP_KITCHEN_DINING", "Space", {"level": ref("L0_GROUND"), "x": 8.7, "y": 5.6, "name": "Kitchen / Dining", "use": "kitchen"}),
     ]
 
-    # Ground Openings
+    # Ground Openings (explicit D01.. / W01.. tags)
     ops += [
-        opening("DOOR_FRONT",   "W_G_SOUTH", "door",   4.80, 0.00, 1.00, 2.15, "oakridge:door-front",   swing="right_in", open_angle=0.0),
-        opening("WIN_LIVING_S", "W_G_SOUTH", "window", 1.00, 0.75, 2.20, 1.50, "oakridge:win-picture",  mullions_x=2, mullions_y=1),
-        opening("WIN_WC_S",     "W_G_SOUTH", "window", 6.95, 1.15, 0.90, 1.10, "oakridge:win-bath",     mullions_x=1, mullions_y=0),
-        opening("WIN_STUDY_S",  "W_G_SOUTH", "window", 9.00, 0.85, 1.40, 1.40, "oakridge:win-std",      mullions_x=1, mullions_y=1),
-        opening("WIN_LIVING_W", "W_G_WEST",  "window", 3.20, 0.75, 2.20, 1.50, "oakridge:win-picture",  mullions_x=2, mullions_y=1),
-        opening("WIN_LIVING_N", "W_G_NORTH", "window", 7.80, 0.65, 2.20, 1.60, "oakridge:win-picture",  mullions_x=2, mullions_y=1),
-        opening("WIN_HALL_N",   "W_G_NORTH", "window", 5.10, 0.75, 1.20, 1.50, "oakridge:win-std",      mullions_x=1, mullions_y=1),
-        opening("DOOR_PATIO_N", "W_G_NORTH", "door",   1.10, 0.00, 2.40, 2.20, "oakridge:door-patio",   swing="double", open_angle=0.0),
-        opening("WIN_KITCH_E",  "W_G_EAST",  "window", 4.60, 0.95, 2.20, 1.30, "oakridge:win-picture",  mullions_x=2, mullions_y=1),
+        opening("DOOR_FRONT",   "D01", "W_G_SOUTH", "door",   4.80, 0.00, 1.00, 2.15, "oakridge:door-front",
+                swing="right_in", open_angle=0.0, panel_style="half_glazed", glazing_ratio=0.25),
+        opening("DOOR_PATIO_N", "D02", "W_G_NORTH", "door",   1.10, 0.00, 2.40, 2.20, "oakridge:door-patio",
+                swing="double", open_angle=0.0, panel_style="french", glazing_ratio=0.65),
+        opening("WIN_LIVING_S", "W01", "W_G_SOUTH", "window", 1.00, 0.75, 2.20, 1.50, "oakridge:win-picture",  mullions_x=2, mullions_y=1),
+        opening("WIN_WC_S",     "W02", "W_G_SOUTH", "window", 6.95, 1.15, 0.90, 1.10, "oakridge:win-bath",     mullions_x=1, mullions_y=0),
+        opening("WIN_STUDY_S",  "W03", "W_G_SOUTH", "window", 9.00, 0.85, 1.40, 1.40, "oakridge:win-std",      mullions_x=1, mullions_y=1),
+        opening("WIN_LIVING_W", "W04", "W_G_WEST",  "window", 5.20, 0.75, 2.20, 1.50, "oakridge:win-picture",  mullions_x=2, mullions_y=1),
+        opening("WIN_LIVING_N", "W05", "W_G_NORTH", "window", 7.80, 0.65, 2.20, 1.60, "oakridge:win-picture",  mullions_x=2, mullions_y=1),
+        opening("WIN_HALL_N",   "W06", "W_G_NORTH", "window", 5.10, 0.75, 1.20, 1.50, "oakridge:win-std",      mullions_x=1, mullions_y=1),
+        opening("WIN_KITCH_E",  "W07", "W_G_EAST",  "window", 4.60, 0.95, 2.20, 1.30, "oakridge:win-picture",  mullions_x=2, mullions_y=1),
         # Internal doors
-        opening("DOOR_LIVING",  "W_G_HALL_W",  "door", 0.50, 0.00, 0.90, 2.10, "oakridge:door-internal", swing="left_in",  open_angle=0.25),
-        opening("DOOR_WC",      "W_G_HALL_E",  "door", 0.85, 0.00, 0.90, 2.10, "oakridge:door-internal", swing="right_in", open_angle=0.20),
-        opening("DOOR_KITCH",   "W_G_HALL_E",  "door", 3.80, 0.00, 0.90, 2.10, "oakridge:door-internal", swing="left_in",  open_angle=0.25),
-        opening("DOOR_STUDY",   "W_G_KITCH_S", "door", 2.70, 0.00, 0.90, 2.10, "oakridge:door-internal", swing="left_in",  open_angle=0.20),
+        opening("DOOR_LIVING",  "D03", "W_G_HALL_W",  "door", 0.50, 0.00, 0.90, 2.10, "oakridge:door-internal",
+                swing="left_in",  open_angle=0.25, panel_style="solid", glazing_ratio=0.0),
+        opening("DOOR_WC",      "D04", "W_G_HALL_E",  "door", 0.85, 0.00, 0.90, 2.10, "oakridge:door-internal",
+                swing="right_in", open_angle=0.20, panel_style="solid", glazing_ratio=0.0),
+        opening("DOOR_KITCH",   "D05", "W_G_HALL_E",  "door", 3.80, 0.00, 0.90, 2.10, "oakridge:door-internal",
+                swing="left_in",  open_angle=0.25, panel_style="solid", glazing_ratio=0.0),
+        opening("DOOR_STUDY",   "D06", "W_G_KITCH_S", "door", 2.70, 0.00, 0.90, 2.10, "oakridge:door-internal",
+                swing="left_in",  open_angle=0.20, panel_style="solid", glazing_ratio=0.0),
     ]
 
     # ------------------------------------------------------------------ Multi-Flight Stair & Railing
@@ -377,6 +539,7 @@ def build_ops() -> list[dict]:
             "boundary": [4.32, 4.07, 5.38, 4.07, 5.38, 5.17, 4.32, 5.17],
             "elevation": land_z,
             "thickness": 0.18,
+            "support": "wall_enclosure",
         }),
         create("STAIR_F2", "StairFlight", {
             "stair": ref("STAIR_MAIN"),
@@ -422,7 +585,7 @@ def build_ops() -> list[dict]:
 
     # First-Floor Spaces
     ops += [
-        create("SP_BED1",    "Space", {"level": ref("L1_FIRST"), "x": 2.1, "y": 2.9, "name": "Bedroom 1 (Master)", "use": "bedroom"}),
+        create("SP_BED1",    "Space", {"level": ref("L1_FIRST"), "x": 2.4, "y": 2.9, "name": "Bedroom 1 (Master)", "use": "bedroom"}),
         create("SP_ENSUITE", "Space", {"level": ref("L1_FIRST"), "x": 2.1, "y": 7.2, "name": "En-Suite",           "use": "bathroom"}),
         create("SP_LANDING", "Space", {"level": ref("L1_FIRST"), "x": 5.9, "y": 4.3, "name": "Landing",            "use": "corridor"}),
         create("SP_BED2",    "Space", {"level": ref("L1_FIRST"), "x": 8.7, "y": 6.8, "name": "Bedroom 2",          "use": "bedroom"}),
@@ -432,27 +595,32 @@ def build_ops() -> list[dict]:
 
     # First-Floor Openings
     ops += [
-        opening("WIN_BED1_S",    "W_1_SOUTH", "window", 1.00, 0.85, 2.20, 1.40, "oakridge:win-picture", mullions_x=2, mullions_y=1),
-        opening("WIN_LAND_S",    "W_1_SOUTH", "window", 4.60, 0.85, 1.40, 1.40, "oakridge:win-std",     mullions_x=1, mullions_y=1),
-        opening("WIN_BED3_S",    "W_1_SOUTH", "window", 8.00, 0.85, 1.80, 1.40, "oakridge:win-std",     mullions_x=2, mullions_y=1),
-        opening("WIN_BED1_W",    "W_1_WEST",  "window", 4.80, 0.85, 1.60, 1.40, "oakridge:win-std",     mullions_x=1, mullions_y=1),
-        opening("WIN_ENSUITE_N", "W_1_NORTH", "window", 8.30, 1.15, 1.20, 1.10, "oakridge:win-bath",    mullions_x=1, mullions_y=0),
-        opening("WIN_LAND_N",    "W_1_NORTH", "window", 5.10, 0.85, 1.20, 1.40, "oakridge:win-std",     mullions_x=1, mullions_y=1),
-        opening("WIN_BED2_N",    "W_1_NORTH", "window", 1.40, 0.85, 2.00, 1.40, "oakridge:win-picture", mullions_x=2, mullions_y=1),
-        opening("WIN_BED2_E",    "W_1_EAST",  "window", 6.10, 0.85, 1.40, 1.40, "oakridge:win-std",     mullions_x=1, mullions_y=1),
-        opening("WIN_BATH_E",    "W_1_EAST",  "window", 3.65, 1.15, 0.90, 1.10, "oakridge:win-bath",    mullions_x=1, mullions_y=0),
-        opening("WIN_BED3_E",    "W_1_EAST",  "window", 0.90, 0.85, 1.40, 1.40, "oakridge:win-std",     mullions_x=1, mullions_y=1),
+        opening("WIN_BED1_S",    "W08", "W_1_SOUTH", "window", 1.00, 0.85, 2.20, 1.40, "oakridge:win-picture", mullions_x=2, mullions_y=1),
+        opening("WIN_LAND_S",    "W09", "W_1_SOUTH", "window", 4.60, 0.85, 1.40, 1.40, "oakridge:win-std",     mullions_x=1, mullions_y=1),
+        opening("WIN_BED3_S",    "W10", "W_1_SOUTH", "window", 8.00, 0.85, 1.80, 1.40, "oakridge:win-std",     mullions_x=2, mullions_y=1),
+        opening("WIN_BED1_W",    "W11", "W_1_WEST",  "window", 5.20, 0.85, 1.60, 1.40, "oakridge:win-std",     mullions_x=1, mullions_y=1),
+        opening("WIN_ENSUITE_N", "W12", "W_1_NORTH", "window", 8.30, 1.15, 1.20, 1.10, "oakridge:win-bath",    mullions_x=1, mullions_y=0),
+        opening("WIN_LAND_N",    "W13", "W_1_NORTH", "window", 5.10, 0.85, 1.20, 1.40, "oakridge:win-std",     mullions_x=1, mullions_y=1),
+        opening("WIN_BED2_N",    "W14", "W_1_NORTH", "window", 1.40, 0.85, 2.00, 1.40, "oakridge:win-picture", mullions_x=2, mullions_y=1),
+        opening("WIN_BED2_E",    "W15", "W_1_EAST",  "window", 6.10, 0.85, 1.40, 1.40, "oakridge:win-std",     mullions_x=1, mullions_y=1),
+        opening("WIN_BATH_E",    "W16", "W_1_EAST",  "window", 3.65, 1.15, 0.90, 1.10, "oakridge:win-bath",    mullions_x=1, mullions_y=0),
+        opening("WIN_BED3_E",    "W17", "W_1_EAST",  "window", 0.90, 0.85, 1.40, 1.40, "oakridge:win-std",     mullions_x=1, mullions_y=1),
         # Internal doors
-        opening("DOOR_BED1",    "W_1_LAND_W", "door", 0.45, 0.00, 0.90, 2.10, "oakridge:door-internal", swing="left_in",  open_angle=0.25),
-        opening("DOOR_ENSUITE", "W_1_BED1_N", "door", 2.50, 0.00, 0.90, 2.10, "oakridge:door-internal", swing="right_in", open_angle=0.20),
-        opening("DOOR_BED3",    "W_1_LAND_E", "door", 1.15, 0.00, 0.90, 2.10, "oakridge:door-internal", swing="left_in",  open_angle=0.25),
-        opening("DOOR_BATH",    "W_1_LAND_E", "door", 3.65, 0.00, 0.90, 2.10, "oakridge:door-internal", swing="right_in", open_angle=0.20),
-        opening("DOOR_BED2",    "W_1_LAND_E", "door", 6.70, 0.00, 0.90, 2.10, "oakridge:door-internal", swing="left_in",  open_angle=0.25),
+        opening("DOOR_BED1",    "D07", "W_1_LAND_W", "door", 0.45, 0.00, 0.90, 2.10, "oakridge:door-internal",
+                swing="left_in",  open_angle=0.25, panel_style="solid", glazing_ratio=0.0),
+        opening("DOOR_ENSUITE", "D08", "W_1_BED1_N", "door", 2.50, 0.00, 0.90, 2.10, "oakridge:door-internal",
+                swing="right_in", open_angle=0.20, panel_style="solid", glazing_ratio=0.0),
+        opening("DOOR_BED3",    "D09", "W_1_LAND_E", "door", 1.15, 0.00, 0.90, 2.10, "oakridge:door-internal",
+                swing="left_in",  open_angle=0.25, panel_style="solid", glazing_ratio=0.0),
+        opening("DOOR_BATH",    "D10", "W_1_LAND_E", "door", 3.65, 0.00, 0.90, 2.10, "oakridge:door-internal",
+                swing="right_in", open_angle=0.20, panel_style="solid", glazing_ratio=0.0),
+        opening("DOOR_BED2",    "D11", "W_1_LAND_E", "door", 6.70, 0.00, 0.90, 2.10, "oakridge:door-internal",
+                swing="left_in",  open_angle=0.25, panel_style="solid", glazing_ratio=0.0),
     ]
 
     # ------------------------------------------------------------------ Structural Frame & Masonry Chimney
     ops += [
-        # Porch columns + pad foundations + supports + header beam
+        # Porch columns + pad foundations + supports + header beam snapping cleanly to column tops
         create("COL_PORCH_W", "Column", {
             "x": 4.00, "y": -1.35, "base": ref("L0_GROUND"), "top": ref("L1_FIRST"),
             "section_b": 0.20, "section_h": 0.20, "material": ref("MAT_STEEL"),
@@ -463,24 +631,33 @@ def build_ops() -> list[dict]:
         }),
         create("FND_PORCH_W", "Foundation", {
             "kind": "pad", "host": ref("COL_PORCH_W"),
-            "width": 0.65, "depth": 0.25, "thickness": 0.25, "material": ref("MAT_CONCRETE"),
+            "width": 0.70, "depth": 0.25, "thickness": 0.25, "material": ref("MAT_CONCRETE"),
         }),
         create("FND_PORCH_E", "Foundation", {
             "kind": "pad", "host": ref("COL_PORCH_E"),
-            "width": 0.65, "depth": 0.25, "thickness": 0.25, "material": ref("MAT_CONCRETE"),
+            "width": 0.70, "depth": 0.25, "thickness": 0.25, "material": ref("MAT_CONCRETE"),
         }),
         create("BEAM_PORCH", "Beam", {
             "level": ref("L1_FIRST"), "x1": 4.10, "y1": -1.35, "x2": 6.30, "y2": -1.35,
             "section_b": 0.20, "section_h": 0.24, "z_offset": 0.0, "material": ref("MAT_STEEL"),
         }),
-        # Masonry chimney stack rising from foundation through ridge (clear of roof overhang at x=-0.50)
-        create("CHIMNEY_STACK", "Column", {
-            "x": -0.88, "y": 4.30, "base": ref("L0_GROUND"), "top": ref("L3_RIDGE"),
-            "section_b": 0.64, "section_h": 0.96, "material": ref("MAT_CHIMNEY"),
+        # Flush masonry Chimney penetrating ROOF_OPEN_CHIMNEY with stone coping, twin flue pots & lead flashing
+        create("CHIMNEY_MAIN", "Chimney", {
+            "level": ref("L0_GROUND"),
+            "height": 10.30,
+            "x": ch_x,
+            "y": ch_y,
+            "width": ch_w,
+            "depth": ch_d,
+            "coping_overhang": 0.06,
+            "flue_count": 2,
+            "flashing": True,
+            "material": ref("MAT_CHIMNEY"),
+            "coping_material": ref("MAT_STONE"),
         }),
         create("FND_CHIMNEY", "Foundation", {
-            "kind": "pad", "host": ref("CHIMNEY_STACK"),
-            "width": 1.10, "depth": 0.30, "thickness": 0.30, "material": ref("MAT_CONCRETE"),
+            "kind": "pad", "host": ref("CHIMNEY_MAIN"),
+            "width": 1.25, "depth": 0.30, "thickness": 0.30, "material": ref("MAT_CONCRETE"),
         }),
         # Structural supports & loads
         create("SUP_PORCH_W", "Support", {
@@ -489,10 +666,6 @@ def build_ops() -> list[dict]:
         }),
         create("SUP_PORCH_E", "Support", {
             "x": 6.40, "y": -1.35, "z": 0.0,
-            "ux": True, "uy": True, "uz": True, "rx": True, "ry": True, "rz": True,
-        }),
-        create("SUP_CHIMNEY", "Support", {
-            "x": -0.88, "y": 4.30, "z": 0.0,
             "ux": True, "uy": True, "uz": True, "rx": True, "ry": True, "rz": True,
         }),
         create("LOAD_PORCH_LINE", "LineLoad", {
@@ -517,10 +690,10 @@ def build_ops() -> list[dict]:
         return create(fid, "Furniture", props)
 
     ops += [
-        # Living Room
-        furn("F_SOFA",       "L0_GROUND", 1.25, 4.30, math.pi / 2.0, "oakridge:sofa-3"),
-        furn("F_ARMCHAIR",   "L0_GROUND", 2.55, 2.35, 0.30,          "oakridge:armchair-1"),
-        furn("F_COFFEE",     "L0_GROUND", 2.45, 4.30, math.pi / 2.0, "oakridge:table-coffee"),
+        # Living Room (sofa shifted clear of flush West chimney breast at x <= 0.8175)
+        furn("F_SOFA",       "L0_GROUND", 1.55, 4.30, math.pi / 2.0, "oakridge:sofa-3"),
+        furn("F_ARMCHAIR",   "L0_GROUND", 2.75, 2.35, 0.30,          "oakridge:armchair-1"),
+        furn("F_COFFEE",     "L0_GROUND", 2.65, 4.30, math.pi / 2.0, "oakridge:table-coffee"),
         furn("F_RAD_LIVING", "L0_GROUND", 2.10, 0.30, 0.0,           "oakridge:rad-panel", z_offset=0.15),
         furn("F_LUM_LIVING", "L0_GROUND", 2.10, 4.30, 0.0,           "oakridge:lum-pendant", z_offset=2.35),
         # Study
@@ -539,7 +712,7 @@ def build_ops() -> list[dict]:
         furn("F_CHAIR_D4",   "L0_GROUND", 8.70, 7.00, math.pi,        "oakridge:chair-dining"),
         furn("F_LUM_KITCH",  "L0_GROUND", 8.20, 6.20, 0.0,            "oakridge:lum-pendant", z_offset=2.35),
         # Bedroom 1 (Master)
-        furn("F_BED1",       "L1_FIRST",  2.00, 2.80, math.pi / 2.0, "oakridge:bed-king"),
+        furn("F_BED1",       "L1_FIRST",  2.05, 2.80, math.pi / 2.0, "oakridge:bed-king"),
         furn("F_WARD_1",     "L1_FIRST",  2.10, 5.30, math.pi,       "oakridge:wardrobe-150"),
         furn("F_RAD_BED1",   "L1_FIRST",  2.10, 0.30, 0.0,           "oakridge:rad-panel", z_offset=0.15),
         # En-Suite
@@ -557,7 +730,8 @@ def build_ops() -> list[dict]:
     ]
 
     # ------------------------------------------------------------------ MEP Systems & Ports
-    # Cleanly placed in the East service zone (WC -> Kitchen -> Bathroom) with 0 clashes
+    # All 5 networks synthesized & routed orthogonally via `bim route`.
+    # Electrical uses canonical service="electrical", medium="electricity" (no density/viscosity).
     ops += [
         create("MEP_CW", "MepSystem", {
             "name": "Cold Water Supply", "service": "cold_water", "medium": "water",
@@ -588,10 +762,9 @@ def build_ops() -> list[dict]:
         create("P_HVAC_AHU", "Port", {"system": ref("MEP_HVAC"), "x": 5.80, "y": 2.00, "z": 2.55, "kind": "source", "pressure": 150.0}),
         create("P_HVAC_LIV", "Port", {"system": ref("MEP_HVAC"), "x": 2.10, "y": 2.00, "z": 2.55, "kind": "sink",   "flow": 0.035}),
 
-        # Electrical circuit
+        # Electrical distribution (no density/viscosity)
         create("MEP_ELEC", "MepSystem", {
-            "name": "Ground Lighting & Sockets", "service": "heating", "medium": "air",
-            "density": 1.2, "viscosity": 1.81e-5,
+            "name": "Ground Lighting & Power", "service": "electrical", "medium": "electricity",
         }),
         create("P_EL_PANEL", "Port", {"system": ref("MEP_ELEC"), "x": 4.40, "y": 0.45, "z": 1.50, "kind": "source"}),
         create("P_EL_LIV",   "Port", {"system": ref("MEP_ELEC"), "x": 2.10, "y": 4.30, "z": 2.65, "kind": "sink"}),
@@ -607,8 +780,16 @@ def build_ops() -> list[dict]:
         }),
     ]
 
-    # ------------------------------------------------------------------ Dimension Points & Chains
+    # ------------------------------------------------------------------ Annotations & SectionMarker
     ops += [
+        create("SEC_AA", "SectionMarker", {
+            "label": "A",
+            "x1": -4.8, "y1": 4.3,
+            "x2": 15.8, "y2": 4.3,
+            "direction": "left",
+            "sheet_ref": "A201",
+            "view": "plan:L0_GROUND@1.2",
+        }),
         create("PT_SW", "Point", {"x": 0.0,  "y": 0.0, "z": 0.0}),
         create("PT_SB", "Point", {"x": 4.2,  "y": 0.0, "z": 0.0}),
         create("PT_SC", "Point", {"x": 6.4,  "y": 0.0, "z": 0.0}),
@@ -648,19 +829,25 @@ def main() -> None:
     # Apply all model ops
     ops = build_ops()
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
-        json.dump({"schema": 2, "ops": ops}, tf, indent=2)
+        json.dump({"schema": 3, "ops": ops}, tf, indent=2)
         ops_path = tf.name
     try:
         run_bim(bim, ["apply", str(HERE), ops_path])
     finally:
         os.unlink(ops_path)
 
-    # Route MEP systems orthogonally via `bim route`
-    for sys_id in ("MEP_CW", "MEP_HW", "MEP_DRAIN", "MEP_HVAC"):
-        run_bim(bim, ["route", str(HERE), "--system", sys_id, "--chase", "7.10,2.25"])
+    # Synthesize and route all 5 MEP networks orthogonally via `bim route` with distinct chases
+    for sys_id, chase in (
+        ("MEP_CW",    "7.10,2.25"),
+        ("MEP_HW",    "7.28,2.25"),
+        ("MEP_DRAIN", "7.40,1.95"),
+        ("MEP_HVAC",  "5.80,2.00"),
+        ("MEP_ELEC",  "4.55,0.65"),
+    ):
+        run_bim(bim, ["route", str(HERE), "--system", sys_id, "--chase", chase])
 
-    run_bim(bim, ["commit", str(HERE), "-m", "Oakridge House v2 reference model"])
-    print(f"Built Oakridge House in {HERE} ({len(ops)} ops + {len(cat['products'])} catalog products)")
+    run_bim(bim, ["commit", str(HERE), "-m", "Oakridge House v3 reference model"])
+    print(f"Built Oakridge House v3 in {HERE} ({len(ops)} ops + {len(cat['products'])} catalog products)")
 
 
 if __name__ == "__main__":

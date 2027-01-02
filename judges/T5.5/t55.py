@@ -94,7 +94,7 @@ def fixture(out):
         ("SP1", "Space", {"level": R("L0"), "x": 3.5, "y": 2.0, "name": "Hall", "use": "corridor"}),
     ]
     ops = [{"op": "create", "id": ids[n], "kind": k, "props": p} for n, k, p in ents]
-    json.dump({"schema": 2, "ops": ops}, open(f"{out}/ops.json", "w"), indent=1)
+    json.dump({"schema": 3, "ops": ops}, open(f"{out}/ops.json", "w"), indent=1)
     counts = {"IfcBuildingStorey": 2, "IfcWall": 4, "IfcSlab": 2, "IfcColumn": 1, "IfcBeam": 1, "IfcSpace": 1,
               "IfcDoor": 1, "IfcWindow": 1}
     json.dump({"ids": ids, "counts": counts,

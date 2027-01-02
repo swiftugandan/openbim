@@ -390,9 +390,3 @@ pub fn space_rooms(walls: &[(P2, P2, f64)], slab_openings: &[Vec<P2>], spaces: &
         .map(|&pt| rooms.iter().find(|(b, _, _)| contains(b, pt)).cloned())
         .collect()
 }
-
-/// Computes the net floor area (m², subtracting overlapping `slab_openings`) of the room containing
-/// each point in `spaces`, given the walls `(a, b, half_thickness)` on the same level.
-pub(crate) fn space_net_areas(walls: &[(P2, P2, f64)], slab_openings: &[Vec<P2>], spaces: &[P2]) -> Vec<Option<f64>> {
-    space_rooms(walls, slab_openings, spaces).into_iter().map(|r| r.map(|(_, _, net)| net)).collect()
-}

@@ -17,19 +17,20 @@ use crate::drawing::{self, ViewQuery};
 use crate::material::MaterialTable;
 use crate::query::{
     extension_geometries, DimensionsForInput, ElementIdsInput, ElementSolid, EntitySet,
-    ExtensionGeometries, GlobalKindInput, IsDefinitionShapeInput, KindOnLevelInput, OpeningsOfInput,
-    Record, RoofPlanesOfInput, SlabOpeningsOfInput, SolidIdsInput, StairFlightsOfInput,
+    ExtensionGeometries, GlobalKindInput, IntersectingSlabsInput, IntersectingWallsInput,
+    IsDefinitionShapeInput, KindOnLevelInput, OpeningsOfInput, Record, RoofOpeningsOfInput,
+    RoofPlanesOfInput, SlabOpeningsOfInput, SolidIdsInput, StairFlightsOfInput,
     StairLandingsOfInput, WallJoinsOfInput, WallLayers, DRAWN_KINDS, ELEMENT_KINDS,
 };
 use crate::{entity_name, Element, Model, WallJoins};
 
-const GLOBAL_KINDS: [&str; 4] = ["Site", "Grid", "Scene", "Level"];
+const GLOBAL_KINDS: [&str; 5] = ["Site", "Grid", "Scene", "Level", "SectionMarker"];
 
 /// What one [`Session::apply`] or [`Session::set_kinds`] recomputed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RecomputeStats {
     /// The `_name` (else id) of every entity whose solid query re-executed (walls, slabs, columns,
-    /// beams, curtain walls, stairs, ramps, shapes, extension elements, openings), each once, in
+    /// beams, curtain walls, stairs, ramps, shapes, extension elements, openings, chimneys), each once, in
     /// name order.
     pub solids: Vec<String>,
     /// Every registered view whose drawing re-executed, each once, in registration order.
@@ -44,6 +45,7 @@ struct EntityMeta {
     levels: Vec<EntityId>,
     opening_host: Option<EntityId>,
     slab_opening_host: Option<EntityId>,
+    roof_opening_host: Option<EntityId>,
     roof_plane_roof: Option<EntityId>,
     flight_stair: Option<EntityId>,
     landing_stair: Option<EntityId>,
@@ -59,6 +61,15 @@ impl EntityMeta {
                 if let Some(Value::Ref(l)) = e.props.get("level") {
                     levels.push(*l);
                 }
+            }
+            "Chimney" => {
+                for key in ["level", "top"] {
+                    if let Some(Value::Ref(l)) = e.props.get(key) {
+                        levels.push(*l);
+                    }
+                }
+                levels.sort();
+                levels.dedup();
             }
             "Stair" => {
                 for key in ["base", "top"] {
@@ -77,6 +88,7 @@ impl EntityMeta {
         };
         let opening_host = if e.kind == "Opening" { host } else { None };
         let slab_opening_host = if e.kind == "SlabOpening" { host } else { None };
+        let roof_opening_host = if e.kind == "RoofOpening" { host } else { None };
         let roof_plane_roof = if e.kind == "RoofPlane" {
             match e.props.get("roof") {
                 Some(Value::Ref(r)) => Some(*r),
@@ -113,6 +125,7 @@ impl EntityMeta {
             levels,
             opening_host,
             slab_opening_host,
+            roof_opening_host,
             roof_plane_roof,
             flight_stair,
             landing_stair,
@@ -447,6 +460,216 @@ impl WallDeps {
     }
 }
 
+/// Reverse references tracked solely to find which slabs' 3D AABB might change on an edit.
+#[derive(Default)]
+struct SlabDeps {
+    slab_level: HashMap<EntityId, EntityId>,
+    level_to_slabs: HashMap<EntityId, HashSet<EntityId>>,
+}
+
+impl SlabDeps {
+    fn update_entity(&mut self, id: EntityId, entity: Option<&Entity>, dirty_slabs: &mut HashSet<EntityId>) {
+        let is_slab = entity.map_or(false, |e| e.kind == "Slab");
+        let is_level = entity.map_or(false, |e| e.kind == "Level");
+        let new_level = if is_slab { entity.and_then(|e| WallDeps::ref_of(e, "level")) } else { None };
+        let was_slab = self.slab_level.contains_key(&id);
+        let was_level = self.level_to_slabs.contains_key(&id);
+        WallDeps::set_edge(id, new_level, &mut self.slab_level, &mut self.level_to_slabs);
+        if is_slab || was_slab {
+            dirty_slabs.insert(id);
+        }
+        if is_level || was_level {
+            if let Some(ss) = self.level_to_slabs.get(&id) {
+                dirty_slabs.extend(ss.iter().copied());
+            }
+        }
+    }
+}
+
+/// Incremental R*-tree index maintaining `IntersectingSlabsInput` and `IntersectingWallsInput`
+/// strictly for overlapping wall–slab 3D AABBs (preserving T3.1 cross-level & touching-only isolation).
+#[derive(Default)]
+struct WallSlabIndex {
+    wall_aabbs: HashMap<EntityId, SpatialAabb>,
+    slab_aabbs: HashMap<EntityId, SpatialAabb>,
+    wall_tree: RStarTree<EntityId>,
+    slab_tree: RStarTree<EntityId>,
+    wall_slabs: HashMap<EntityId, BTreeSet<EntityId>>,
+    slab_walls: HashMap<EntityId, BTreeSet<EntityId>>,
+}
+
+impl WallSlabIndex {
+    #[inline]
+    fn strictly_overlaps(a: &SpatialAabb, b: &SpatialAabb) -> bool {
+        let tol = crate::JOIN_TOL;
+        a.min[0] < b.max[0] - tol
+            && a.max[0] > b.min[0] + tol
+            && a.min[1] < b.max[1] - tol
+            && a.max[1] > b.min[1] + tol
+            && a.min[2] < b.max[2] - tol
+            && a.max[2] > b.min[2] + tol
+    }
+
+    fn write_wall(db: &Db, wid: EntityId, set: Option<&BTreeSet<EntityId>>) {
+        let v = set.filter(|s| !s.is_empty()).map(|s| Rc::new(s.iter().copied().collect::<Vec<_>>()));
+        db.set::<IntersectingSlabsInput>(&wid, v);
+    }
+
+    fn write_slab(db: &Db, sid: EntityId, set: Option<&BTreeSet<EntityId>>) {
+        let v = set.filter(|s| !s.is_empty()).map(|s| Rc::new(s.iter().copied().collect::<Vec<_>>()));
+        db.set::<IntersectingWallsInput>(&sid, v);
+    }
+
+    fn sync(&mut self, doc: &Document, dirty_walls: &HashSet<EntityId>, dirty_slabs: &HashSet<EntityId>, db: &Db) {
+        if dirty_walls.is_empty() && dirty_slabs.is_empty() {
+            return;
+        }
+        let mut wall_updates: Vec<(EntityId, Option<SpatialAabb>)> = Vec::new();
+        for &wid in dirty_walls {
+            let new_bb = build::wall_aabb_from_doc(doc, wid);
+            if self.wall_aabbs.get(&wid) != new_bb.as_ref() {
+                wall_updates.push((wid, new_bb));
+            }
+        }
+        let mut slab_updates: Vec<(EntityId, Option<SpatialAabb>)> = Vec::new();
+        for &sid in dirty_slabs {
+            let new_bb = build::slab_aabb_from_doc(doc, sid);
+            if self.slab_aabbs.get(&sid) != new_bb.as_ref() {
+                slab_updates.push((sid, new_bb));
+            }
+        }
+        if wall_updates.is_empty() && slab_updates.is_empty() {
+            return;
+        }
+
+        let mut moved_walls: HashSet<EntityId> = HashSet::new();
+        let mut moved_slabs: HashSet<EntityId> = HashSet::new();
+        let mut db_dirty_walls: HashSet<EntityId> = HashSet::new();
+        let mut db_dirty_slabs: HashSet<EntityId> = HashSet::new();
+
+        // Update walls first: detach old edges and update wall_tree.
+        for (wid, new_bb) in wall_updates {
+            if let Some(old_bb) = self.wall_aabbs.remove(&wid) {
+                self.wall_tree.remove(&old_bb, &wid);
+            }
+            if let Some(old_ss) = self.wall_slabs.remove(&wid) {
+                for sid in old_ss {
+                    if let Some(ws) = self.slab_walls.get_mut(&sid) {
+                        if ws.remove(&wid) {
+                            db_dirty_slabs.insert(sid);
+                        }
+                        if ws.is_empty() {
+                            self.slab_walls.remove(&sid);
+                        }
+                    }
+                }
+                db_dirty_walls.insert(wid);
+            }
+            if let Some(bb) = new_bb {
+                self.wall_tree.insert(bb, wid);
+                self.wall_aabbs.insert(wid, bb);
+                moved_walls.insert(wid);
+            }
+        }
+
+        // Update slabs: detach old edges and update slab_tree.
+        for (sid, new_bb) in slab_updates {
+            if let Some(old_bb) = self.slab_aabbs.remove(&sid) {
+                self.slab_tree.remove(&old_bb, &sid);
+            }
+            if let Some(old_ws) = self.slab_walls.remove(&sid) {
+                for wid in old_ws {
+                    if let Some(ss) = self.wall_slabs.get_mut(&wid) {
+                        if ss.remove(&sid) {
+                            db_dirty_walls.insert(wid);
+                        }
+                        if ss.is_empty() {
+                            self.wall_slabs.remove(&wid);
+                        }
+                    }
+                }
+                db_dirty_slabs.insert(sid);
+            }
+            if let Some(bb) = new_bb {
+                self.slab_tree.insert(bb, sid);
+                self.slab_aabbs.insert(sid, bb);
+                moved_slabs.insert(sid);
+            }
+        }
+
+        // Re-link newly overlapping pairs involving moved walls.
+        if !self.slab_aabbs.is_empty() {
+            for &wid in &moved_walls {
+                let Some(&wbb) = self.wall_aabbs.get(&wid) else { continue };
+                let mut hit_slabs = self.wall_slabs.get(&wid).cloned().unwrap_or_default();
+                let mut wall_changed = false;
+                for &sid in self.slab_tree.query_intersects(&wbb) {
+                    if let Some(&sbb) = self.slab_aabbs.get(&sid) {
+                        if Self::strictly_overlaps(&wbb, &sbb) {
+                            if hit_slabs.insert(sid) {
+                                wall_changed = true;
+                            }
+                            if self.slab_walls.entry(sid).or_default().insert(wid) {
+                                db_dirty_slabs.insert(sid);
+                            }
+                        }
+                    }
+                }
+                if wall_changed {
+                    db_dirty_walls.insert(wid);
+                }
+                if !hit_slabs.is_empty() {
+                    self.wall_slabs.insert(wid, hit_slabs);
+                }
+            }
+        }
+
+        // Re-link newly overlapping pairs involving moved slabs.
+        if !self.wall_aabbs.is_empty() {
+            for &sid in &moved_slabs {
+                let Some(&sbb) = self.slab_aabbs.get(&sid) else { continue };
+                let mut hit_walls = self.slab_walls.get(&sid).cloned().unwrap_or_default();
+                let mut slab_changed = false;
+                for &wid in self.wall_tree.query_intersects(&sbb) {
+                    if let Some(&wbb) = self.wall_aabbs.get(&wid) {
+                        if Self::strictly_overlaps(&wbb, &sbb) {
+                            if hit_walls.insert(wid) {
+                                slab_changed = true;
+                            }
+                            if self.wall_slabs.entry(wid).or_default().insert(sid) {
+                                db_dirty_walls.insert(wid);
+                            }
+                        }
+                    }
+                }
+                if slab_changed {
+                    db_dirty_slabs.insert(sid);
+                }
+                if !hit_walls.is_empty() {
+                    self.slab_walls.insert(sid, hit_walls);
+                }
+            }
+        }
+
+        for wid in db_dirty_walls {
+            Self::write_wall(db, wid, self.wall_slabs.get(&wid));
+        }
+        for sid in db_dirty_slabs {
+            Self::write_slab(db, sid, self.slab_walls.get(&sid));
+        }
+    }
+
+    fn intersecting_pairs(&self) -> HashSet<(EntityId, EntityId)> {
+        let mut out = HashSet::new();
+        for (&wid, slabs) in &self.wall_slabs {
+            for &sid in slabs {
+                out.insert((wid.min(sid), wid.max(sid)));
+            }
+        }
+        out
+    }
+}
+
 /// An incrementally compiled building: a document plus the memoized solids and drawings over it.
 pub struct Session {
     doc: Document,
@@ -459,14 +682,17 @@ pub struct Session {
     by_kind_level: HashMap<(String, EntityId), BTreeSet<(String, EntityId)>>,
     openings: HashMap<EntityId, BTreeSet<(String, EntityId)>>,
     slab_openings: HashMap<EntityId, BTreeSet<(String, EntityId)>>,
+    roof_openings: HashMap<EntityId, BTreeSet<(String, EntityId)>>,
     roof_planes: HashMap<EntityId, BTreeSet<(String, EntityId)>>,
     stair_flights: HashMap<EntityId, BTreeSet<(String, EntityId)>>,
     stair_landings: HashMap<EntityId, BTreeSet<(String, EntityId)>>,
     dimensions: HashMap<String, BTreeSet<(String, EntityId)>>,
     def_shapes: HashMap<EntityId, usize>,
-    /// Incrementally maintained wall plan dependencies and spatial join index.
+    /// Incrementally maintained wall plan dependencies, slab deps, spatial join index, and wall-slab overlap index.
     wall_deps: WallDeps,
+    slab_deps: SlabDeps,
     joins: JoinIndex,
+    wall_slabs: WallSlabIndex,
     /// The current solid of every entity that has one (non-empty mesh), by id, with `mesh.material_ids`
     /// and `mesh.parts` mapped into `self.materials`.
     built: HashMap<EntityId, Rc<Built>>,
@@ -506,13 +732,16 @@ impl Session {
             by_kind_level: HashMap::new(),
             openings: HashMap::new(),
             slab_openings: HashMap::new(),
+            roof_openings: HashMap::new(),
             roof_planes: HashMap::new(),
             stair_flights: HashMap::new(),
             stair_landings: HashMap::new(),
             dimensions: HashMap::new(),
             def_shapes: HashMap::new(),
             wall_deps: WallDeps::default(),
+            slab_deps: SlabDeps::default(),
             joins: JoinIndex::default(),
+            wall_slabs: WallSlabIndex::default(),
             built: HashMap::new(),
             materials: MaterialTable::new(),
             mat_counts: vec![1],
@@ -644,6 +873,7 @@ impl Session {
         }
         let mut dirty_openings: HashSet<EntityId> = HashSet::new();
         let mut dirty_slab_openings: HashSet<EntityId> = HashSet::new();
+        let mut dirty_roof_openings: HashSet<EntityId> = HashSet::new();
         let mut dirty_roof_planes: HashSet<EntityId> = HashSet::new();
         let mut dirty_stair_flights: HashSet<EntityId> = HashSet::new();
         let mut dirty_stair_landings: HashSet<EntityId> = HashSet::new();
@@ -652,12 +882,14 @@ impl Session {
         let mut dirty_kind_levels: HashSet<(String, EntityId)> = HashSet::new();
         let mut dirty_global_kinds: HashSet<String> = HashSet::new();
         let mut dirty_walls: HashSet<EntityId> = HashSet::new();
+        let mut dirty_slabs: HashSet<EntityId> = HashSet::new();
         let mut ids_dirty = force_ids;
         let mut membership_dirty = false;
 
         for &id in touched {
             let entity = self.doc.get(id);
             self.wall_deps.update_entity(id, entity, &mut dirty_walls);
+            self.slab_deps.update_entity(id, entity, &mut dirty_slabs);
 
             let new_meta = entity.map(EntityMeta::of);
             let old_meta = self.meta.get(&id).cloned();
@@ -702,6 +934,15 @@ impl Session {
                         }
                     }
                     dirty_slab_openings.insert(h);
+                }
+                if let Some(h) = old.roof_opening_host {
+                    if let Some(set) = self.roof_openings.get_mut(&h) {
+                        set.remove(&(old.name.clone(), id));
+                        if set.is_empty() {
+                            self.roof_openings.remove(&h);
+                        }
+                    }
+                    dirty_roof_openings.insert(h);
                 }
                 if let Some(r) = old.roof_plane_roof {
                     if let Some(set) = self.roof_planes.get_mut(&r) {
@@ -771,6 +1012,10 @@ impl Session {
                     self.slab_openings.entry(h).or_default().insert((new.name.clone(), id));
                     dirty_slab_openings.insert(h);
                 }
+                if let Some(h) = new.roof_opening_host {
+                    self.roof_openings.entry(h).or_default().insert((new.name.clone(), id));
+                    dirty_roof_openings.insert(h);
+                }
                 if let Some(r) = new.roof_plane_roof {
                     self.roof_planes.entry(r).or_default().insert((new.name.clone(), id));
                     dirty_roof_planes.insert(r);
@@ -823,6 +1068,10 @@ impl Session {
             let v = self.slab_openings.get(&h).map(|s| s.iter().map(|&(_, id)| id).collect());
             self.db.set::<SlabOpeningsOfInput>(&h, v);
         }
+        for h in dirty_roof_openings {
+            let v = self.roof_openings.get(&h).map(|s| s.iter().map(|&(_, id)| id).collect());
+            self.db.set::<RoofOpeningsOfInput>(&h, v);
+        }
         for r in dirty_roof_planes {
             let v = self.roof_planes.get(&r).map(|s| s.iter().map(|&(_, id)| id).collect());
             self.db.set::<RoofPlanesOfInput>(&r, v);
@@ -845,6 +1094,7 @@ impl Session {
         }
 
         self.joins.sync(&self.doc, &dirty_walls, &self.db);
+        self.wall_slabs.sync(&self.doc, &dirty_walls, &dirty_slabs, &self.db);
 
         if ids_dirty {
             self.rebuild_id_lists()
@@ -884,6 +1134,20 @@ impl Session {
 
     fn remap_built(raw: &Built, table: &mut MaterialTable, mat_counts: &mut Vec<usize>) -> Rc<Built> {
         let mut cloned = raw.clone();
+        if raw.materials.len() == 1 {
+            let mid = table.lookup(&raw.materials[0]).unwrap_or_else(|| table.intern(&raw.materials[0]));
+            if mid as usize >= mat_counts.len() {
+                mat_counts.resize(mid as usize + 1, 0);
+            }
+            mat_counts[mid as usize] += 1;
+            for m in &mut cloned.mesh.material_ids {
+                *m = if *m == 0 { mid } else { 0 };
+            }
+            for p in &mut cloned.mesh.parts {
+                p.material_id = if p.material_id == 0 { mid } else { 0 };
+            }
+            return Rc::new(cloned);
+        }
         let map: Vec<u32> = raw
             .materials
             .iter()
@@ -911,6 +1175,15 @@ impl Session {
     }
 
     fn release_built_materials(old: &Built, table: &MaterialTable, mat_counts: &mut [usize]) -> bool {
+        if old.materials.len() == 1 {
+            if let Some(mid) = table.lookup(&old.materials[0]) {
+                if let Some(c) = mat_counts.get_mut(mid as usize) {
+                    *c = c.saturating_sub(1);
+                    return mid != 0 && *c == 0;
+                }
+            }
+            return false;
+        }
         let mut uniq: Vec<u32> = old.materials.iter().filter_map(|d| table.lookup(d)).collect();
         uniq.sort_unstable();
         uniq.dedup();
@@ -970,21 +1243,67 @@ impl Session {
                 }
             });
             for id in updated_ids {
-                if let Some(old) = self.built.remove(&id) {
-                    if Self::release_built_materials(&old, &self.materials, &mut self.mat_counts) {
-                        needs_repack = true;
-                    }
-                }
                 if !self.solid_id_set.contains(&id) {
-                    continue;
-                }
-                if let Some(raw) = self.db.get::<ElementSolid>(&id).as_ref() {
-                    if !raw.mesh.triangles.is_empty() {
-                        if raw.materials.iter().any(|d| self.materials.lookup(d).is_none()) {
+                    if let Some(old) = self.built.remove(&id) {
+                        if Self::release_built_materials(&old, &self.materials, &mut self.mat_counts) {
                             needs_repack = true;
                         }
-                        let mapped = Self::remap_built(raw, &mut self.materials, &mut self.mat_counts);
-                        self.built.insert(id, mapped);
+                    }
+                    continue;
+                }
+                let raw_opt = self.db.get::<ElementSolid>(&id).as_ref().clone();
+                match raw_opt {
+                    Some(raw) if !raw.mesh.triangles.is_empty() => {
+                        let same_mats = self
+                            .built
+                            .get(&id)
+                            .is_some_and(|old| old.materials == raw.materials);
+                        if same_mats {
+                            let mapped = if raw.materials.len() == 1 {
+                                let mid = self.materials.lookup(&raw.materials[0]).unwrap_or(0);
+                                let mut cloned = (*raw).clone();
+                                for m in &mut cloned.mesh.material_ids {
+                                    *m = if *m == 0 { mid } else { 0 };
+                                }
+                                for p in &mut cloned.mesh.parts {
+                                    p.material_id = if p.material_id == 0 { mid } else { 0 };
+                                }
+                                Rc::new(cloned)
+                            } else {
+                                let map: Vec<u32> = raw
+                                    .materials
+                                    .iter()
+                                    .map(|d| self.materials.lookup(d).unwrap_or(0))
+                                    .collect();
+                                let mut cloned = (*raw).clone();
+                                for m in &mut cloned.mesh.material_ids {
+                                    *m = map.get(*m as usize).copied().unwrap_or(0);
+                                }
+                                for p in &mut cloned.mesh.parts {
+                                    p.material_id = map.get(p.material_id as usize).copied().unwrap_or(0);
+                                }
+                                Rc::new(cloned)
+                            };
+                            self.built.insert(id, mapped);
+                        } else {
+                            if let Some(old) = self.built.remove(&id) {
+                                if Self::release_built_materials(&old, &self.materials, &mut self.mat_counts) {
+                                    needs_repack = true;
+                                }
+                            }
+                            if raw.materials.iter().any(|d| self.materials.lookup(d).is_none()) {
+                                needs_repack = true;
+                            }
+                            let mapped = Self::remap_built(&raw, &mut self.materials, &mut self.mat_counts);
+                            self.built.insert(id, mapped);
+                        }
+                    }
+                    _ => {
+                        if let Some(old) = self.built.remove(&id) {
+                            if Self::release_built_materials(&old, &self.materials, &mut self.mat_counts) {
+                                needs_repack = true;
+                            }
+                        }
                     }
                 }
             }
@@ -1020,6 +1339,12 @@ impl Session {
     /// Every unordered pair of joined walls, as `(min, max)` of their ids.
     pub(crate) fn joined_wall_pairs(&self) -> HashSet<(EntityId, EntityId)> {
         self.joins.joined_wall_pairs()
+    }
+
+    /// Every unordered `(Wall, Slab)` pair whose 3D AABBs strictly overlap (priority-trimmed
+    /// wall–slab interfaces), as `(min, max)` of their ids.
+    pub(crate) fn intersecting_wall_slab_pairs(&self) -> HashSet<(EntityId, EntityId)> {
+        self.wall_slabs.intersecting_pairs()
     }
 
     /// The current solid of entity `id` (its `_name` or id string), when it has one.

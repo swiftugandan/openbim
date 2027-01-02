@@ -327,6 +327,43 @@ pub fn polygon_area_centroid(poly: &[[f64; 2]]) -> (f64, [f64; 2]) {
     (area, [cx / (3.0 * a2), cy / (3.0 * a2)])
 }
 
+/// One trimming slab volume expressed in wall-local `(s, l)` plan coordinates and world `z`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SlabTrimZone {
+    pub outer: Vec<[f64; 2]>,
+    pub holes: Vec<Vec<[f64; 2]>>,
+    pub z0: f64,
+    pub z1: f64,
+}
+
+/// Per-layer slab-trimming zones inside a wall's vertical cell complex.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayerTrimSpec {
+    /// Lateral `(lo, hi)` extent in wall-local `l` for each layer in `WallType` order.
+    pub layer_extents: Vec<(f64, f64)>,
+    /// Trimming slab zones affecting each layer (empty when layer is continuous past slabs).
+    pub trims: Vec<Vec<SlabTrimZone>>,
+}
+
+impl LayerTrimSpec {
+    pub fn is_empty(&self) -> bool {
+        self.trims.iter().all(|v| v.is_empty())
+    }
+
+    fn layer_of(&self, l: f64) -> usize {
+        self.layer_extents
+            .iter()
+            .position(|&(lo, hi)| hi > lo && l >= lo && l <= hi)
+            .unwrap_or_else(|| {
+                if l > 0.0 {
+                    self.layer_extents.iter().position(|&(lo, hi)| hi > lo).unwrap_or(0)
+                } else {
+                    self.layer_extents.iter().rposition(|&(lo, hi)| hi > lo).unwrap_or(0)
+                }
+            })
+    }
+}
+
 /// Like [`cut_prism`], additionally clipping each vertical cell at
 /// `z_top(s, l) = min(z0 + h, min_k roof_underside_k(s, l))` directly inside the convex 2D+z
 /// cell complex without general 3D CSG booleans.
@@ -338,19 +375,207 @@ pub fn cut_prism_clipped(
     roofs: &[RoofClip],
     with_mesh: bool,
 ) -> (f64, Mesh) {
-    if roofs.is_empty() || roofs.iter().all(|r| r.planes.is_empty()) {
+    cut_prism_clipped_trimmed(poly, z0, h, slots, roofs, None, with_mesh)
+}
+
+/// Like [`cut_prism_clipped`], also subtracting priority-trimmed slab volumes per wall layer
+/// inside the same exact convex 2D+z cell complex (single closed 2-manifold, zero internal faces,
+/// zero 3D CSG booleans).
+pub fn cut_prism_clipped_trimmed(
+    poly: &[[f64; 2]],
+    z0: f64,
+    h: f64,
+    slots: &[Slot],
+    roofs: &[RoofClip],
+    trim: Option<&LayerTrimSpec>,
+    with_mesh: bool,
+) -> (f64, Mesh) {
+    let has_roofs = !roofs.is_empty() && !roofs.iter().all(|r| r.planes.is_empty());
+    let has_trims = trim.is_some_and(|t| !t.is_empty());
+    if !has_roofs && !has_trims {
         return cut_prism(poly, z0, h, slots, with_mesh);
+    }
+    let poly_dedup = dedup_ring(poly.to_vec());
+    if poly_dedup.len() < 3 || !(h > 0.0) || !(ring_area(&poly_dedup) > 0.0) {
+        return (0.0, Mesh::default());
+    }
+    let z1 = z0 + h;
+    // Fast path: when a single-layer wall has no roof clip and slab trims remove a uniform
+    // top/bottom Z band across the entire wall footprint (including adjacent bay slabs meeting
+    // along the wall), emit the canonical minimal `cut_prism` directly.
+    if !has_roofs {
+        if let Some(tr) = trim {
+            if tr.trims.len() == 1 && !tr.trims[0].is_empty() {
+                let zones = &tr.trims[0];
+                let mut z_lo_eff = z0;
+                let mut z_hi_eff = z1;
+                let mut cands: Vec<f64> = vec![z0, z1];
+                for tz in zones {
+                    if tz.z0 > z0 + SNAP && tz.z0 < z1 - SNAP {
+                        cands.push(tz.z0);
+                    }
+                    if tz.z1 > z0 + SNAP && tz.z1 < z1 - SNAP {
+                        cands.push(tz.z1);
+                    }
+                }
+                let zs_fast = merge_levels(cands);
+                let poly_bb = crate::poly2d::poly_bbox(&poly_dedup);
+                let as_rect = |ring: &[[f64; 2]]| -> Option<[f64; 4]> {
+                    if ring.len() != 4 {
+                        return None;
+                    }
+                    let bb = crate::poly2d::poly_bbox(ring);
+                    let (w, d) = (bb[2] - bb[0], bb[3] - bb[1]);
+                    if !(w > SNAP && d > SNAP) {
+                        return None;
+                    }
+                    for p in ring {
+                        let on_x = (p[0] - bb[0]).abs() <= SNAP || (p[0] - bb[2]).abs() <= SNAP;
+                        let on_y = (p[1] - bb[1]).abs() <= SNAP || (p[1] - bb[3]).abs() <= SNAP;
+                        if !on_x || !on_y {
+                            return None;
+                        }
+                    }
+                    let rect_area = w * d;
+                    if (rect_area - ring_area(ring).abs()).abs() > 1e-6 * rect_area.max(1.0) {
+                        return None;
+                    }
+                    Some(bb)
+                };
+                let rect_covers = |r: [f64; 4], bb: [f64; 4]| -> bool {
+                    r[0] <= bb[0] + SNAP && r[2] >= bb[2] - SNAP && r[1] <= bb[1] + SNAP && r[3] >= bb[3] - SNAP
+                };
+                let rects_cover_bbox = |rects: &[[f64; 4]], bb: [f64; 4]| -> bool {
+                    let mut xs = Vec::with_capacity(2 + rects.len() * 2);
+                    xs.push(bb[0]);
+                    xs.push(bb[2]);
+                    let mut ys = Vec::with_capacity(2 + rects.len() * 2);
+                    ys.push(bb[1]);
+                    ys.push(bb[3]);
+                    for r in rects {
+                        if r[0] > bb[0] + SNAP && r[0] < bb[2] - SNAP {
+                            xs.push(r[0]);
+                        }
+                        if r[2] > bb[0] + SNAP && r[2] < bb[2] - SNAP {
+                            xs.push(r[2]);
+                        }
+                        if r[1] > bb[1] + SNAP && r[1] < bb[3] - SNAP {
+                            ys.push(r[1]);
+                        }
+                        if r[3] > bb[1] + SNAP && r[3] < bb[3] - SNAP {
+                            ys.push(r[3]);
+                        }
+                    }
+                    xs.sort_by(f64::total_cmp);
+                    xs.dedup_by(|a, b| (*a - *b).abs() <= SNAP);
+                    ys.sort_by(f64::total_cmp);
+                    ys.dedup_by(|a, b| (*a - *b).abs() <= SNAP);
+                    for wx in xs.windows(2) {
+                        let xm = 0.5 * (wx[0] + wx[1]);
+                        for wy in ys.windows(2) {
+                            let ym = 0.5 * (wy[0] + wy[1]);
+                            if !rects.iter().any(|r| {
+                                r[0] <= xm + SNAP && xm <= r[2] + SNAP && r[1] <= ym + SNAP && ym <= r[3] + SNAP
+                            }) {
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                };
+                let poly_is_rect = as_rect(&poly_dedup).is_some();
+                let zone_meta: Vec<([f64; 4], Option<[f64; 4]>)> = zones
+                    .iter()
+                    .map(|tz| {
+                        let bb = crate::poly2d::poly_bbox(&tz.outer);
+                        let rect = if tz.holes.is_empty() { as_rect(&tz.outer) } else { None };
+                        (bb, rect)
+                    })
+                    .collect();
+                let band_covered = |zm: f64| -> bool {
+                    let mut rects: Vec<[f64; 4]> = Vec::new();
+                    let mut any_non_rect = false;
+                    let mut any_active = false;
+                    for (tz, &(bb, rect_opt)) in zones.iter().zip(&zone_meta) {
+                        if !(tz.z0 <= zm && zm <= tz.z1 && tz.holes.is_empty()) {
+                            continue;
+                        }
+                        if !crate::poly2d::bbox_overlaps(poly_bb, bb, SNAP) {
+                            continue;
+                        }
+                        any_active = true;
+                        if let Some(r) = rect_opt {
+                            if rect_covers(r, poly_bb) {
+                                return true;
+                            }
+                            rects.push(r);
+                        } else {
+                            any_non_rect = true;
+                        }
+                    }
+                    if !any_active {
+                        return false;
+                    }
+                    if rects.len() >= 2 && rects_cover_bbox(&rects, poly_bb) {
+                        return true;
+                    }
+                    if !any_non_rect && poly_is_rect {
+                        return false;
+                    }
+                    let cutters: Vec<Vec<[f64; 2]>> = zones
+                        .iter()
+                        .zip(&zone_meta)
+                        .filter(|(tz, &(bb, _))| {
+                            tz.z0 <= zm
+                                && zm <= tz.z1
+                                && tz.holes.is_empty()
+                                && crate::poly2d::bbox_overlaps(poly_bb, bb, SNAP)
+                        })
+                        .map(|(tz, _)| tz.outer.clone())
+                        .collect();
+                    if cutters.is_empty() {
+                        return false;
+                    }
+                    let rem = crate::poly2d::subtract_polygons(&poly_dedup, &cutters);
+                    rem.iter().map(crate::poly2d::region_area).sum::<f64>() <= 1e-10
+                };
+                // Trim contiguous fully-covered bands from the top.
+                let mut k_hi = zs_fast.len() - 1;
+                while k_hi > 0 && band_covered(0.5 * (zs_fast[k_hi - 1] + zs_fast[k_hi])) {
+                    k_hi -= 1;
+                    z_hi_eff = zs_fast[k_hi];
+                }
+                // Trim contiguous fully-covered bands from the bottom.
+                let mut k_lo = 0usize;
+                while k_lo < k_hi && band_covered(0.5 * (zs_fast[k_lo] + zs_fast[k_lo + 1])) {
+                    k_lo += 1;
+                    z_lo_eff = zs_fast[k_lo];
+                }
+                if z_hi_eff - z_lo_eff <= SNAP {
+                    return (0.0, Mesh::default());
+                }
+                if z_lo_eff > z0 + SNAP || z_hi_eff < z1 - SNAP {
+                    let any_interior = zones.iter().zip(&zone_meta).any(|(tz, &(bb, _))| {
+                        tz.z1 > z_lo_eff + SNAP
+                            && tz.z0 < z_hi_eff - SNAP
+                            && crate::poly2d::bbox_overlaps(poly_bb, bb, -SNAP)
+                    });
+                    if !any_interior {
+                        return cut_prism(&poly_dedup, z_lo_eff, z_hi_eff - z_lo_eff, slots, with_mesh);
+                    }
+                }
+            }
+        }
     }
     use std::collections::HashMap;
 
     let mut mesh = Mesh::default();
-    let poly = dedup_ring(poly.to_vec());
-    if poly.len() < 3 || !(h > 0.0) || !(ring_area(&poly) > 0.0) {
-        return (0.0, mesh);
-    }
-    let z1 = z0 + h;
+    let poly = poly_dedup;
     let smin = poly.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
     let smax = poly.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
+    let lmin = poly.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+    let lmax = poly.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+    let poly_bb = [smin, lmin, smax, lmax];
 
     let slots: Vec<Slot> = slots
         .iter()
@@ -366,6 +591,17 @@ pub fn cut_prism_clipped(
         }
         if b.z1 - z0 > SNAP && z1 - b.z1 > SNAP {
             zs.push(b.z1);
+        }
+    }
+    if let Some(tr) = trim {
+        for layer_trims in &tr.trims {
+            for tz in layer_trims {
+                for &z_cut in &[tz.z0, tz.z1] {
+                    if z_cut - z0 > SNAP && z1 - z_cut > SNAP {
+                        zs.push(z_cut);
+                    }
+                }
+            }
         }
     }
     let zs = merge_levels(zs);
@@ -401,6 +637,40 @@ pub fn cut_prism_clipped(
         if sc - smin > SNAP && smax - sc > SNAP {
             let snapped = poly.iter().map(|p| p[0]).find(|&s| (s - sc).abs() <= SNAP).unwrap_or(sc);
             push_line(-snapped, 1.0, 0.0);
+        }
+    }
+    if let Some(tr) = trim {
+        if has_trims {
+            if tr.layer_extents.len() > 1 {
+                for &(lo, hi) in &tr.layer_extents {
+                    for &lc in &[lo, hi] {
+                        if lc - lmin > SNAP && lmax - lc > SNAP {
+                            push_line(-lc, 0.0, 1.0);
+                        }
+                    }
+                }
+            }
+            let mut push_ring_edges = |ring: &[[f64; 2]]| {
+                for e in 0..ring.len() {
+                    let (a, b) = (ring[e], ring[(e + 1) % ring.len()]);
+                    let seg_bb = [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])];
+                    if !crate::poly2d::bbox_overlaps(seg_bb, poly_bb, SNAP) {
+                        continue;
+                    }
+                    let (ds, dl) = (b[0] - a[0], b[1] - a[1]);
+                    let (ns, nl) = (-dl, ds);
+                    let c = -(ns * a[0] + nl * a[1]);
+                    push_line(c, ns, nl);
+                }
+            };
+            for layer_trims in &tr.trims {
+                for tz in layer_trims {
+                    push_ring_edges(&tz.outer);
+                    for h in &tz.holes {
+                        push_ring_edges(h);
+                    }
+                }
+            }
         }
     }
     for r in roofs {
@@ -539,10 +809,18 @@ pub fn cut_prism_clipped(
     for j in 0..ncells {
         let c = centroids[j];
         let z_ceil_c = roof_envelope_z(roofs, c[0], c[1]).unwrap_or(z1).clamp(z0, z1);
+        let trim_layer = trim.map(|tr| tr.layer_of(c[1]));
         for k in 0..nz {
             let zm = 0.5 * (zs[k] + zs[k + 1]);
             let in_slot = slots.iter().any(|b| b.s0 <= c[0] && c[0] <= b.s1 && b.z0 <= zm && zm <= b.z1);
-            if !in_slot && z_ceil_c - zs[k] > SNAP {
+            let in_trim = if let (Some(tr), Some(li)) = (trim, trim_layer) {
+                tr.trims.get(li).is_some_and(|list| {
+                    list.iter().any(|tz| tz.z0 <= zm && zm <= tz.z1 && crate::poly2d::region_contains_parts(&tz.outer, &tz.holes, c))
+                })
+            } else {
+                false
+            };
+            if !in_slot && !in_trim && z_ceil_c - zs[k] > SNAP {
                 solid[j][k] = true;
                 let z_top = z_ceil_c.min(zs[k + 1]);
                 volume += areas[j] * (z_top - zs[k]).max(0.0);

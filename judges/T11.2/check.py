@@ -59,7 +59,7 @@ def main():
         create("P2", "Point", {"x": 6.0, "y": 0.0}),
         create("DIM1", "Dimension", {"a": ref("P1"), "b": ref("P2"), "view": "plan:L0@1.2", "offset": -0.8}),
     ]
-    b.apply(d, ops_doc(*ops, schema=2))
+    b.apply(d, ops_doc(*ops, schema=3))
 
     svg_path = os.path.join(TMP, "plan.svg")
     dxf_path = os.path.join(TMP, "plan.dxf")

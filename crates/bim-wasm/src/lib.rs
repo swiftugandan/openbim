@@ -1,9 +1,9 @@
 //! `bim-wasm`: WebAssembly bindings implementing the `Model` contract of `spec/web.md`.
 //!
-//! Geometry buffers (`positions`, `normals`, `indices`, `triangleEntity`, `instances`,
-//! `instanceMesh`) are exposed as zero-copy typed-array views directly over WebAssembly linear
-//! memory. Views remain valid until the next successful `apply`; callers re-fetch after
-//! `generation()` changes.
+//! Geometry buffers (`positions`, `normals`, `indices`, `triangleEntity`, `triangleMaterial`,
+//! `materials`, `entityFlags`, `instances`, `instanceMesh`) are exposed as zero-copy typed-array
+//! views directly over WebAssembly linear memory. Views remain valid until the next successful
+//! `apply` or `setVisibility`; callers re-fetch after `generation()` changes.
 
 mod infer;
 mod ops;
@@ -147,6 +147,7 @@ pub struct Model {
     triangle_material: Vec<u32>,
     materials: Vec<f32>,
     entity_names: Vec<String>,
+    entity_flags: Vec<u32>,
     instances: Vec<f32>,
     instance_mesh: Vec<u32>,
     infer_scene: Option<InferScene>,
@@ -169,6 +170,7 @@ impl Model {
             triangle_material: Vec::new(),
             materials: Vec::new(),
             entity_names: Vec::new(),
+            entity_flags: Vec::new(),
             instances: Vec::new(),
             instance_mesh: Vec::new(),
             infer_scene: None,
@@ -227,11 +229,18 @@ impl Model {
         unsafe { Uint32Array::view(&self.triangle_material) }
     }
 
-    /// Zero-copy view of the packed PBR material table (`8` floats per material: `base_color` RGBA,
-    /// `roughness`, `metallic`, `transmission`, `hatch`).
+    /// Zero-copy view of the packed PBR material table (`12` floats, `3 × vec4<f32>`, 48 B per
+    /// material: `[r, g, b, a, roughness, metallic, transmission, hatch, texture_id, texture_scale, 0, 0]`).
     pub fn materials(&self) -> Float32Array {
         // SAFETY: the caller must re-fetch views after `apply`/`setVisibility`; no allocations occur before returning.
         unsafe { Float32Array::view(&self.materials) }
+    }
+
+    /// Zero-copy view of per-entity render flags (bit 0 = `Site` terrain entity for horizon fade).
+    #[wasm_bindgen(js_name = entityFlags)]
+    pub fn entity_flags(&self) -> Uint32Array {
+        // SAFETY: the caller must re-fetch views after `apply`/`setVisibility`; no allocations occur before returning.
+        unsafe { Uint32Array::view(&self.entity_flags) }
     }
 
     /// Applies a JSON visibility filter (`{disciplines?, hideKinds?, hideLevels?}`), refreshing views.
@@ -382,11 +391,103 @@ impl Model {
         serde_json::to_string(&out).map_err(|e| js_err(format!("JSON serialization failed: {e}")))
     }
 
-    /// Exports a 2D view (`plan:...`, `section:...`, `elevation:...`) as SVG or DXF.
+    /// Synthesizes and/or routes MEP segments for `system_id` via `bim_mep::route::route_document_with_model`.
+    /// Optional `opts_json`: `{"chase"?: [x, y], "riser"?: [x, y], "dry_run"?: bool}`.
+    /// Applies ops atomically (bumping `generation()`) unless `dry_run` is `true`, and returns JSON matching `bim route --json`.
+    #[wasm_bindgen(js_name = routeSystem)]
+    pub fn route_system(&mut self, system_id: &str, opts_json: Option<String>) -> Result<String, JsValue> {
+        let opts = parse_route_options(opts_json.as_deref()).map_err(js_err)?;
+        let model = self.session.model();
+        let plan = bim_mep::route::route_document_with_model(
+            self.session.document(),
+            &model,
+            system_id,
+            opts,
+        )
+        .map_err(|e| js_err(e.to_string()))?;
+
+        if !opts.dry_run && !plan.ops.is_empty() {
+            let mut scratch = self.session.document().clone();
+            let mut new_names: Vec<(EntityId, String)> = Vec::new();
+            for op in &plan.ops {
+                if let Op::Set {
+                    id,
+                    key,
+                    value: Value::Text(name),
+                } = op
+                {
+                    if key == "_name" {
+                        new_names.push((*id, name.clone()));
+                    }
+                }
+                scratch
+                    .apply(op.clone())
+                    .map_err(|e| js_err(format!("route op failed: {e}")))?;
+            }
+            self.commit(plan.ops, new_names, true);
+        }
+
+        serde_json::to_string(&plan.output.to_json())
+            .map_err(|e| js_err(format!("JSON serialization failed: {e}")))
+    }
+
+    /// Exports the full model as `"ifc"`, `"ifcjson"`, `"gltf"`, or `"glb_base64"` matching `bim export`.
+    #[wasm_bindgen(js_name = exportModel)]
+    pub fn export_model(&self, format: &str) -> Result<String, JsValue> {
+        let doc = self.session.document();
+        match format {
+            "ifc" => {
+                let text = bim_ifc::export::export_ifc4_string(doc, "model.ifc");
+                if text.is_empty() {
+                    return Err(js_err("the model has values IFC cannot represent"));
+                }
+                Ok(text)
+            }
+            "ifcjson" => bim_ifc::ifcjson::export_ifcjson_string(doc).map_err(js_err),
+            "gltf" => {
+                let model = self.session.model();
+                Ok(bim_model::gltf::model_to_gltf_with_doc(doc, &model))
+            }
+            "glb_base64" => {
+                let model = self.session.model();
+                let bytes = bim_model::gltf::model_to_glb_with_doc(doc, &model);
+                Ok(bim_model::gltf::base64(&bytes))
+            }
+            _ => Err(js_err(format!(
+                "unsupported model format `{format}` (expected ifc, ifcjson, gltf, or glb_base64)"
+            ))),
+        }
+    }
+
+    /// Composes a multi-viewport ISO 19650 sheet from `spec_json` and exports as
+    /// `"svg"`, `"dxf"`, or `"pdf_base64"` matching `bim sheet`.
+    #[wasm_bindgen(js_name = composeSheet)]
+    pub fn compose_sheet(&self, spec_json: &str, format: &str) -> Result<String, JsValue> {
+        if !matches!(format, "svg" | "dxf" | "pdf_base64") {
+            return Err(js_err(format!(
+                "unsupported sheet format `{format}` (expected svg, dxf, or pdf_base64)"
+            )));
+        }
+        let spec = bim_draw::sheet::parse_sheet_spec(spec_json).map_err(js_err)?;
+        let doc = self.session.document();
+        let model = self.session.model();
+        let composed = bim_draw::sheet::compose_sheet(doc, &model, &spec)
+            .map_err(|e| js_err(e.to_string()))?;
+        match format {
+            "svg" => Ok(bim_draw::sheet::to_svg(&composed)),
+            "dxf" => Ok(bim_draw::sheet::to_dxf(&composed)),
+            "pdf_base64" => Ok(bim_model::gltf::base64(&bim_draw::sheet::to_pdf(&composed))),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Exports a 2D view (`plan:...`, `section:...`, `elevation:...`) as SVG, DXF, or PDF (base64).
     #[wasm_bindgen(js_name = exportView)]
     pub fn export_view(&self, view: &str, format: &str) -> Result<String, JsValue> {
-        if format != "svg" && format != "dxf" {
-            return Err(js_err(format!("unsupported format `{format}` (expected svg or dxf)")));
+        if !matches!(format, "svg" | "dxf" | "pdf_base64") {
+            return Err(js_err(format!(
+                "unsupported format `{format}` (expected svg, dxf, or pdf_base64)"
+            )));
         }
         let doc = self.session.document();
         let parsed = bim_draw::View::parse(doc, view).map_err(|e| js_err(e.to_string()))?;
@@ -395,13 +496,14 @@ impl Model {
         match format {
             "svg" => Ok(bim_draw::svg::to_svg(&drawing)),
             "dxf" => Ok(bim_draw::dxf::to_dxf(&drawing)),
+            "pdf_base64" => Ok(bim_model::gltf::base64(&bim_draw::pdf::to_pdf(&drawing))),
             _ => unreachable!(),
         }
     }
 
     /// Exports a 2D view as structured typed `bim-draw` vector IR JSON (`spec/web.md`).
     /// Accepts either a plain view string (`"plan:L0@1.2"`) or a JSON object
-    /// `{"view":"plan:L0@1.2","depth"?:...,"hidden"?:...,"discipline"?:...,"scale"?:...}`.
+    /// `{"view":"plan:L0@1.2","depth"?:...,"hidden"?:...,"auto_dims"?:...,"discipline"?:...,"scale"?:...}`.
     #[wasm_bindgen(js_name = drawing2d)]
     pub fn drawing_2d(&self, view_json: &str) -> Result<String, JsValue> {
         let doc = self.session.document();
@@ -421,6 +523,17 @@ impl Model {
                 spec.hidden = Some(h);
             } else if let Some(hs) = val.get("hidden").and_then(|v| v.as_str()) {
                 spec.hidden = Some(hs == "on");
+            }
+            if let Some(ad) = val.get("auto_dims").or_else(|| val.get("autoDims")) {
+                if let Some(b) = ad.as_bool() {
+                    spec.auto_dims = b;
+                } else if let Some(s) = ad.as_str() {
+                    spec.auto_dims = match s {
+                        "on" => true,
+                        "off" => false,
+                        _ => return Err(js_err(format!("auto_dims `{s}` must be `on`, `off`, or a boolean"))),
+                    };
+                }
             }
             if let Some(ds) = val.get("discipline").and_then(|v| v.as_str()) {
                 let parsed_ds = bim_draw::parse_disciplines(ds).map_err(js_err)?;
@@ -603,7 +716,7 @@ impl Model {
             }
         }
         let doc = serde_json::json!({
-            "schema": 2,
+            "schema": 3,
             "ops": out_ops,
         });
         serde_json::to_string(&doc).map_err(|e| js_err(format!("JSON serialization failed: {e}")))
@@ -633,6 +746,52 @@ fn doc_value_to_json(value: &Value, name_for: &impl Fn(EntityId) -> String) -> s
             items.iter().map(|v| doc_value_to_json(v, name_for)).collect(),
         ),
     }
+}
+
+fn parse_opt_xy(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> Result<Option<[f64; 2]>, String> {
+    let Some(val) = obj.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(arr) = val.as_array() else {
+        return Err(format!("`{key}` must be a [x, y] array of finite numbers"));
+    };
+    if arr.len() != 2 {
+        return Err(format!("`{key}` must have length 2, got {}", arr.len()));
+    }
+    let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64()) else {
+        return Err(format!("`{key}` entries must be finite numbers"));
+    };
+    if !x.is_finite() || !y.is_finite() {
+        return Err(format!("`{key}` coordinates must be finite"));
+    }
+    Ok(Some([x, y]))
+}
+
+fn parse_route_options(opts_json: Option<&str>) -> Result<bim_mep::route::RouteOptions, String> {
+    let Some(raw) = opts_json.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(bim_mep::route::RouteOptions::default());
+    };
+    let val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid route options JSON: {e}"))?;
+    let Some(obj) = val.as_object() else {
+        return Err("route options must be a JSON object".into());
+    };
+    let chase = parse_opt_xy(obj, "chase")?;
+    let riser = parse_opt_xy(obj, "riser")?;
+    let dry_run = match obj.get("dry_run").or_else(|| obj.get("dryRun")) {
+        None | Some(serde_json::Value::Null) => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| "`dry_run` must be a boolean".to_string())?,
+    };
+    Ok(bim_mep::route::RouteOptions {
+        chase,
+        riser,
+        dry_run,
+    })
 }
 
 impl Model {
@@ -694,6 +853,7 @@ impl Model {
         self.triangle_material.clear();
         self.materials.clear();
         self.entity_names.clear();
+        self.entity_flags.clear();
         self.instances.clear();
         self.instance_mesh.clear();
 
@@ -705,8 +865,14 @@ impl Model {
         } else {
             &model.materials
         };
-        self.materials.reserve(mat_slice.len() * 8);
+        self.materials.reserve(mat_slice.len() * 12);
         for m in mat_slice {
+            let tex_id = m.texture.id() as f32;
+            let tex_scale = if m.texture_scale.is_finite() && m.texture_scale > 0.0 {
+                m.texture_scale as f32
+            } else {
+                1.0
+            };
             self.materials.extend_from_slice(&[
                 m.base_color[0].clamp(0.0, 1.0),
                 m.base_color[1].clamp(0.0, 1.0),
@@ -716,6 +882,10 @@ impl Model {
                 m.metallic.clamp(0.0, 1.0),
                 m.transmission.clamp(0.0, 1.0),
                 hatch_id(&m.hatch_pattern),
+                tex_id,
+                tex_scale,
+                0.0,
+                0.0,
             ]);
         }
         let n_mats = mat_slice.len() as u32;
@@ -728,6 +898,7 @@ impl Model {
         self.triangle_entity.reserve(total_tris);
         self.triangle_material.reserve(total_tris);
         self.entity_names.reserve(model.elements.len());
+        self.entity_flags.reserve(model.elements.len());
         self.instances.reserve(model.elements.len() * 16);
         self.instance_mesh.reserve(model.elements.len());
 
@@ -740,6 +911,7 @@ impl Model {
             }
             let ent_idx = self.entity_names.len() as u32;
             self.entity_names.push(el.name.clone());
+            self.entity_flags.push(if el.kind == "Site" { 1 } else { 0 });
 
             self.instances.extend_from_slice(&[
                 1.0, 0.0, 0.0, 0.0,
@@ -797,5 +969,141 @@ mod tests {
         assert!(VisibilityMask::parse("{not json").is_err());
         assert!(VisibilityMask::parse("[]").is_err());
         assert!(VisibilityMask::parse(r#"{"hideKinds":123}"#).is_err());
+    }
+
+    #[test]
+    fn materials_twelve_float_packing_and_entity_flags() {
+        let mut model = Model {
+            session: Session::new(),
+            names: HashMap::new(),
+            generation: 0,
+            visibility: VisibilityMask::default(),
+            positions: Vec::new(),
+            normals: Vec::new(),
+            indices: Vec::new(),
+            triangle_entity: Vec::new(),
+            triangle_material: Vec::new(),
+            materials: Vec::new(),
+            entity_names: Vec::new(),
+            entity_flags: Vec::new(),
+            instances: Vec::new(),
+            instance_mesh: Vec::new(),
+            infer_scene: None,
+        };
+        let ops_json = r##"{
+            "schema": 3,
+            "ops": [
+                {"op": "create", "id": "L0", "kind": "Level", "props": {"elevation": 0.0}},
+                {"op": "create", "id": "M_BRICK", "kind": "Material", "props": {"name": "brick", "base_color": "#a84632", "roughness": 0.85, "texture": "brick", "texture_scale": 0.85}},
+                {"op": "create", "id": "M_GRASS", "kind": "Material", "props": {"name": "lawn", "base_color": "#4f7d32", "roughness": 0.95, "texture": "grass", "texture_scale": 2.5}},
+                {"op": "create", "id": "WT", "kind": "WallType", "props": {"layer_thickness": [0.2], "layer_material": [{"ref": "M_BRICK"}]}},
+                {"op": "create", "id": "W1", "kind": "Wall", "props": {"level": {"ref": "L0"}, "x1": 0, "y1": 0, "x2": 3, "y2": 0, "height": 2.8, "type": {"ref": "WT"}}},
+                {"op": "create", "id": "S1", "kind": "Site", "props": {"ground_elevation": 0.0, "earth_depth": 0.0, "terrain_vertices": [-10,-10,0, 10,-10,0, 10,10,0, -10,10,0], "terrain_triangles": [0,1,2,0,2,3], "material": {"ref": "M_GRASS"}}}
+            ]
+        }"##;
+        let (doc_ops, names) = ops::validate_and_prepare(model.session.document(), ops_json).unwrap();
+        model.commit(doc_ops, names, false);
+
+        assert_eq!(model.materials.len() % 12, 0);
+        let mut found_brick = false;
+        let mut found_grass = false;
+        for chunk in model.materials.chunks_exact(12) {
+            assert_eq!(chunk[10], 0.0);
+            assert_eq!(chunk[11], 0.0);
+            if chunk[8] == 1.0 {
+                found_brick = true;
+                assert!((chunk[9] - 0.85).abs() < 1e-5);
+            }
+            if chunk[8] == 6.0 {
+                found_grass = true;
+                assert!((chunk[9] - 2.5).abs() < 1e-5);
+            }
+        }
+        assert!(found_brick && found_grass, "expected brick(1, 0.85) and grass(6, 2.5) in 12-float table");
+
+        assert_eq!(model.entity_flags.len(), model.entity_names.len());
+        for (name, flag) in model.entity_names.iter().zip(&model.entity_flags) {
+            if name == "S1" {
+                assert_eq!(*flag & 1, 1);
+            } else {
+                assert_eq!(*flag & 1, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn route_options_parsing_and_rejection() {
+        assert_eq!(parse_route_options(None).unwrap(), bim_mep::route::RouteOptions::default());
+        assert_eq!(parse_route_options(Some("")).unwrap(), bim_mep::route::RouteOptions::default());
+        assert_eq!(parse_route_options(Some("{}")).unwrap(), bim_mep::route::RouteOptions::default());
+        let parsed = parse_route_options(Some(r#"{"chase":[1.5,2.5],"riser":[3.0,4.0],"dry_run":true}"#)).unwrap();
+        assert_eq!(parsed.chase, Some([1.5, 2.5]));
+        assert_eq!(parsed.riser, Some([3.0, 4.0]));
+        assert!(parsed.dry_run);
+        let parsed_camel = parse_route_options(Some(r#"{"dryRun":true}"#)).unwrap();
+        assert!(parsed_camel.dry_run);
+        assert!(parse_route_options(Some("[]")).is_err());
+        assert!(parse_route_options(Some(r#"{"chase":[1]}"#)).is_err());
+        assert!(parse_route_options(Some(r#"{"riser":"1,2"}"#)).is_err());
+        assert!(parse_route_options(Some(r#"{"dry_run":"yes"}"#)).is_err());
+        assert!(parse_route_options(Some("{bad")).is_err());
+    }
+
+    #[test]
+    fn compose_sheet_export_model_and_route_system_core() {
+        let mut session = Session::new();
+        let ops_json = r##"{
+            "schema": 3,
+            "ops": [
+                {"op": "create", "id": "L0", "kind": "Level", "props": {"elevation": 0.0, "name": "Ground Floor"}},
+                {"op": "create", "id": "M1", "kind": "Material", "props": {"name": "brick", "base_color": "#a84632"}},
+                {"op": "create", "id": "WT", "kind": "WallType", "props": {"layer_thickness": [0.2], "layer_material": [{"ref": "M1"}]}},
+                {"op": "create", "id": "W1", "kind": "Wall", "props": {"level": {"ref": "L0"}, "x1": 0, "y1": 0, "x2": 5, "y2": 0, "height": 2.8, "type": {"ref": "WT"}}},
+                {"op": "create", "id": "SYS", "kind": "MepSystem", "props": {"name": "CW", "service": "cold_water", "medium": "water", "density": 998.2, "viscosity": 0.001}},
+                {"op": "create", "id": "P1", "kind": "Port", "props": {"system": {"ref": "SYS"}, "x": 0.5, "y": 1.0, "z": 1.0, "kind": "source", "pressure": 300000.0}},
+                {"op": "create", "id": "P2", "kind": "Port", "props": {"system": {"ref": "SYS"}, "x": 4.0, "y": 2.5, "z": 1.0, "kind": "sink", "flow": 0.001}}
+            ]
+        }"##;
+        let (doc_ops, _) = ops::validate_and_prepare(session.document(), ops_json).unwrap();
+        session.apply(doc_ops);
+
+        // compose_sheet check
+        let spec_json = r#"{"size":"A3","viewports":[{"view":"plan:L0@1.2,auto_dims=on","scale":"auto","x":15,"y":72,"w":235,"h":208}],"title":{"project":"Test","number":"A101","scale":"AUTO"}}"#;
+        let spec = bim_draw::sheet::parse_sheet_spec(spec_json).unwrap();
+        let doc = session.document();
+        let model = session.model();
+        let sheet = bim_draw::sheet::compose_sheet(doc, &model, &spec).unwrap();
+        assert!(bim_draw::sheet::to_svg(&sheet).contains("<svg"));
+        assert!(bim_draw::sheet::to_dxf(&sheet).contains("SECTION"));
+        assert!(bim_draw::sheet::to_pdf(&sheet).starts_with(b"%PDF-"));
+
+        // export_model check
+        assert!(bim_ifc::export::export_ifc4_string(doc, "model.ifc").starts_with("ISO-10303-21;"));
+        assert!(bim_ifc::ifcjson::export_ifcjson_string(doc).unwrap().contains("\"type\": \"ifcJSON\""));
+        assert!(bim_model::gltf::model_to_gltf_with_doc(doc, &model).contains("\"asset\""));
+        assert!(bim_model::gltf::model_to_glb_with_doc(doc, &model).starts_with(b"glTF"));
+
+        // route_system check (dry_run vs commit)
+        let dry = bim_mep::route::route_document_with_model(
+            doc,
+            &model,
+            "SYS",
+            bim_mep::route::RouteOptions { dry_run: true, ..Default::default() },
+        )
+        .unwrap();
+        assert!(dry.ops.is_empty());
+        assert!(!dry.output.synthesized_segments.is_empty());
+
+        let plan = bim_mep::route::route_document_with_model(
+            doc,
+            &model,
+            "SYS",
+            bim_mep::route::RouteOptions::default(),
+        )
+        .unwrap();
+        assert!(!plan.ops.is_empty());
+        let hash_before = doc.content_hash();
+        session.apply(plan.ops);
+        assert_ne!(session.document().content_hash(), hash_before);
     }
 }

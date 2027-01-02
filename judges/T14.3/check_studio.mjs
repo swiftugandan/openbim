@@ -50,7 +50,7 @@ async function run() {
   const { server, url } = await startServer();
   const browser = await chromium.launch({
     headless: true,
-    executablePath: process.env.CHROME_BIN || undefined,
+    executablePath: process.env.CHROME_BIN || ["/usr/bin/google-chrome-stable", "/usr/bin/google-chrome", "/usr/bin/chromium", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"].find((p) => fs.existsSync(p)),
     args: ["--no-sandbox", "--disable-gpu-sandbox", "--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"],
   });
   const errors = [];

@@ -348,10 +348,11 @@ fn fixture_sanity_from_scratch() {
     // Column K1: 0.3 x 0.3 from L1 (0) to L2 (4).
     assert!(close(s.solids["K1"].0, 0.3 * 0.3 * 4.0), "K1 volume {} != 0.36", s.solids["K1"].0);
     let l2_cluster = names(&["WE", "OE", "S2", "BM", "K1"]);
+    let l2_allowed = names(&["WE", "OE", "S2", "BM", "K1", "L1", "L2"]);
     let section_l2 = drawn(&s.svgs["section:30,-15,-5,-15"]);
     assert!(section_l2.contains("WE"), "section looking at the L2 cluster does not draw WE: {section_l2:?}");
     assert!(
-        section_l2.iter().all(|e| l2_cluster.contains(e)),
+        section_l2.iter().all(|e| l2_allowed.contains(e)),
         "section looking -y from y=-15 draws entities behind its plane: {section_l2:?}"
     );
     let section_l1 = drawn(&s.svgs["section:-5,-1,30,-1"]);

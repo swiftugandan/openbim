@@ -72,7 +72,7 @@ def main():
         create("W1_N", "Wall", {"level": ref("L1"), "x1": 8, "y1": 6, "x2": 0, "y2": 6, "height": 3.0, "type": ref("WT_MULTI")}),
         create("W1_W", "Wall", {"level": ref("L1"), "x1": 0, "y1": 6, "x2": 0, "y2": 0, "height": 3.0, "type": ref("WT_MULTI")}),
     ]
-    b.apply(d, ops_doc(*ops, schema=2))
+    b.apply(d, ops_doc(*ops, schema=3))
 
     # 1. Upper-floor plan: ZERO downstairs-only wall bleed-through
     p_l1 = os.path.join(TMP, "plan_l1.svg")

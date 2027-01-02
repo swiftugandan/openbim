@@ -20,12 +20,12 @@ use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
 use crate::bvh::InstanceBvh;
-use crate::{BufferKind, DirtyRange, MaterialUniform, RenderScene};
+use crate::{BufferKind, DirtyRange, MaterialUniform, RenderScene, WallLayerCap};
 
 /// Background color (light cool slate, used when `Site` terrain overrides the sky gradient).
 const BG_COLOR: [f32; 4] = [224.0 / 255.0, 232.0 / 255.0, 240.0 / 255.0, 0.0];
-/// Default terracotta cap accent color (used for neutral materials and clay style).
-const CAP_ACCENT_SRGB: [f32; 3] = [224.0 / 255.0, 92.0 / 255.0, 58.0 / 255.0];
+/// Neutral placeholder cap color (every active cap draw sets its material-faithful tint).
+const CAP_FALLBACK_SRGB: [f32; 3] = [0.40, 0.40, 0.40];
 
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -206,6 +206,8 @@ struct MeshVertex {
     mat_id: u32,
 }
 
+const MAX_POINT_LIGHTS: usize = 8;
+
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 struct InstanceData {
@@ -214,7 +216,9 @@ struct InstanceData {
     col2: [f32; 4],
     col3: [f32; 4],
     id_val: u32,
-    _pad: [u32; 3],
+    /// Bit 0 = belongs to a `Site` terrain entity (enables radial horizon fade).
+    inst_flags: u32,
+    _pad: [u32; 2],
 }
 
 #[repr(C)]
@@ -223,6 +227,8 @@ struct GpuMaterial {
     base_color: [f32; 4],
     /// x = roughness, y = metallic, z = transmission, w = hatch
     pbr: [f32; 4],
+    /// x = texture_id, y = texture_scale, z = 0.0, w = 0.0
+    tex: [f32; 4],
 }
 
 impl From<MaterialUniform> for GpuMaterial {
@@ -230,6 +236,7 @@ impl From<MaterialUniform> for GpuMaterial {
         Self {
             base_color: m.base_color,
             pbr: [m.roughness, m.metallic, m.transmission, m.hatch],
+            tex: [m.texture_id, m.texture_scale, 0.0, 0.0],
         }
     }
 }
@@ -250,6 +257,12 @@ struct FrameUniforms {
     /// x = style (0 realistic, 1 clay, 2 technical), y = quality (0 interactive, 1 presentation),
     /// z = inv_shadow_size, w = has_site_terrain (0/1)
     mode: [f32; 4],
+    /// xy = site center XY, z = fade inner radius, w = fade outer radius (0 = disabled)
+    terrain_fade: [f32; 4],
+    /// x = active luminaire point light count (0..=MAX_POINT_LIGHTS), yzw = reserved
+    light_info: [f32; 4],
+    /// World-space luminaire fill lights: xyz = position, w = intensity
+    point_lights: [[f32; 4]; MAX_POINT_LIGHTS],
 }
 
 #[repr(C)]
@@ -280,11 +293,15 @@ struct FrameUniforms {
     cap_color: vec4<f32>,
     bg_color: vec4<f32>,
     mode: vec4<f32>,
+    terrain_fade: vec4<f32>,
+    light_info: vec4<f32>,
+    point_lights: array<vec4<f32>, 8>,
 };
 
 struct GpuMaterial {
     base_color: vec4<f32>,
     pbr: vec4<f32>, // x = roughness, y = metallic, z = transmission, w = hatch
+    tex: vec4<f32>, // x = texture_id, y = texture_scale, z = 0, w = 0
 };
 
 @group(0) @binding(0)
@@ -305,6 +322,7 @@ struct VsIn {
     @location(5) c2: vec4<f32>,
     @location(6) c3: vec4<f32>,
     @location(7) id_val: u32,
+    @location(8) inst_flags: u32,
 };
 
 struct VsOut {
@@ -314,6 +332,7 @@ struct VsOut {
     @location(2) view_n: vec3<f32>,
     @location(3) @interpolate(flat) id_val: u32,
     @location(4) @interpolate(flat) mat_id: u32,
+    @location(5) @interpolate(flat) inst_flags: u32,
 };
 
 @vertex
@@ -329,6 +348,7 @@ fn vs_main(in: VsIn) -> VsOut {
     out.view_n = vn;
     out.id_val = in.id_val;
     out.mat_id = in.mat_id;
+    out.inst_flags = in.inst_flags;
     return out;
 }
 
@@ -398,6 +418,267 @@ fn clip_section_box(wp: vec3<f32>) {
     }
 }
 
+fn hash12(p: vec2<f32>) -> f32 {
+    var p3 = fract(vec3<f32>(p.xyx) * 0.1031);
+    p3 = p3 + dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+fn hash22(p: vec2<f32>) -> vec2<f32> {
+    var p3 = fract(vec3<f32>(p.xyx) * vec3<f32>(0.1031, 0.1030, 0.0973));
+    p3 = p3 + dot(p3, p3.yzx + 33.33);
+    return fract((p3.xx + p3.yz) * p3.zy);
+}
+
+fn value_noise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let s = f * f * (3.0 - 2.0 * f);
+    let a = hash12(i);
+    let b = hash12(i + vec2<f32>(1.0, 0.0));
+    let c = hash12(i + vec2<f32>(0.0, 1.0));
+    let d = hash12(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, s.x), mix(c, d, s.x), s.y);
+}
+
+fn fbm3(p_in: vec2<f32>) -> f32 {
+    var p = p_in;
+    var v = 0.0;
+    var a = 0.5;
+    for (var i: i32 = 0; i < 3; i = i + 1) {
+        v = v + a * value_noise(p);
+        p = p * 2.03 + vec2<f32>(17.1, 31.7);
+        a = a * 0.5;
+    }
+    return v;
+}
+
+struct ProcSample {
+    albedo: vec3<f32>,
+    roughness: f32,
+    height: f32,
+};
+
+fn eval_procedural_2d(
+    uv: vec2<f32>,
+    tex_id: u32,
+    base_col: vec3<f32>,
+    base_rough: f32,
+) -> ProcSample {
+    if (tex_id == 1u) {
+        // 1: Running-bond brick (4 x 11 courses per 0.85m tile ≈ 215x65mm + 10mm mortar).
+        let grid = vec2<f32>(4.0, 11.0);
+        let row_f = floor(uv.y * grid.y);
+        let stagger = select(0.0, 0.5, fract(row_f * 0.5) > 0.25);
+        let bp = vec2<f32>(uv.x * grid.x + stagger, uv.y * grid.y);
+        let bid = floor(bp);
+        let cell = fract(bp);
+        let rnd = hash22(bid);
+        let jitter = (value_noise(uv * 36.0) - 0.5) * 0.012;
+        let edge_u = min(cell.x, 1.0 - cell.x) + jitter * 0.45;
+        let edge_v = min(cell.y, 1.0 - cell.y) + jitter;
+        let mortar_u = 1.0 - smoothstep(0.022, 0.036, edge_u);
+        let mortar_v = 1.0 - smoothstep(0.065, 0.092, edge_v);
+        let mortar = clamp(max(mortar_u, mortar_v), 0.0, 1.0);
+        let grain = fbm3(uv * 22.0 + rnd * 5.7);
+        let val = 0.78 + 0.38 * rnd.x;
+        let warm = (rnd.y - 0.5) * 0.18;
+        let brick_mul = val * vec3<f32>(1.0 + warm, 1.0 - warm * 0.35, 1.0 - warm * 0.65) * (0.88 + 0.24 * grain);
+        let brick_col = base_col * brick_mul;
+        let mortar_col = vec3<f32>(0.42, 0.40, 0.36) * (0.86 + 0.28 * fbm3(uv * 16.0));
+        return ProcSample(
+            mix(brick_col, mortar_col, mortar),
+            mix(clamp(base_rough - 0.04 + (rnd.x - 0.5) * 0.10, 0.45, 0.96), 0.96, mortar),
+            (1.0 - mortar) * (0.82 + 0.18 * grain),
+        );
+    }
+    if (tex_id == 2u) {
+        // 2: Overlapping coursed roof slates with riven cleavage striations & edge lap bump.
+        let grid = vec2<f32>(3.0, 5.0);
+        let row_f = floor(uv.y * grid.y);
+        let stagger = select(0.0, 0.5, fract(row_f * 0.5) > 0.25);
+        let sp = vec2<f32>(uv.x * grid.x + stagger, uv.y * grid.y);
+        let sid = floor(sp);
+        let cell = fract(sp);
+        let rnd = hash22(sid);
+        let seam_u = 1.0 - smoothstep(0.012, 0.026, min(cell.x, 1.0 - cell.x));
+        let seam_v = 1.0 - smoothstep(0.020, 0.055, cell.y);
+        let seam = clamp(max(seam_u, seam_v), 0.0, 1.0);
+        let cleave = fbm3(vec2<f32>(uv.x * 9.0, uv.y * 38.0) + rnd * 11.3);
+        let val = 0.72 + 0.52 * rnd.x;
+        let tint = vec3<f32>(0.96 + rnd.y * 0.08, 0.97 + rnd.y * 0.04, 1.00 + rnd.y * 0.10);
+        let col = base_col * val * tint * (0.84 + 0.30 * cleave) * (1.0 - seam * 0.50);
+        let h = (0.28 + 0.62 * (1.0 - cell.y) + 0.10 * cleave) * (1.0 - seam * 0.85);
+        return ProcSample(
+            col,
+            clamp(base_rough + (rnd.x - 0.5) * 0.24 + (cleave - 0.5) * 0.12 + seam * 0.22, 0.30, 0.96),
+            h,
+        );
+    }
+    if (tex_id == 3u) {
+        // 3: Timber planks with elongated directional grain fibers and warm tonal variation.
+        let planks = 6.0;
+        let py = uv.y * planks;
+        let row_f = floor(py);
+        let cell_y = fract(py);
+        let butt_shift = hash12(vec2<f32>(row_f, 3.7)) * 3.0;
+        let px = uv.x * 0.5 + butt_shift;
+        let col_f = floor(px);
+        let cell_x = fract(px);
+        let rnd = hash22(vec2<f32>(col_f, row_f));
+        let seam_y = 1.0 - smoothstep(0.018, 0.042, min(cell_y, 1.0 - cell_y));
+        let seam_x = 1.0 - smoothstep(0.004, 0.010, min(cell_x, 1.0 - cell_x));
+        let seam = clamp(max(seam_y, seam_x), 0.0, 1.0);
+        let g = fbm3(vec2<f32>(uv.x * 3.2, uv.y * 44.0) + rnd * 19.3);
+        let rings = 0.5 + 0.5 * sin(py * 6.2 + g * 5.2 + rnd.y * 6.28318);
+        let fiber = value_noise(vec2<f32>(uv.x * 6.0, uv.y * 120.0) + rnd * 7.1);
+        let grain = 0.55 * rings + 0.45 * fiber;
+        let delta = grain - 0.5;
+        let tone = 0.78 + 0.32 * rnd.x;
+        let warm_shift = vec3<f32>(1.0 + delta * 0.24, 1.0 + delta * 0.07, 1.0 - delta * 0.18);
+        return ProcSample(
+            base_col * tone * warm_shift * (1.0 - seam * 0.52),
+            clamp(base_rough + delta * 0.20 + (rnd.y - 0.5) * 0.10 + seam * 0.24, 0.25, 0.96),
+            (0.76 + 0.24 * grain) * (1.0 - seam * 0.90),
+        );
+    }
+    if (tex_id == 4u) {
+        // 4: Cast concrete with mottled multi-octave formwork noise, joints & aggregate speckle.
+        let macro_n = fbm3(uv * 2.1);
+        let speckle = value_noise(uv * 36.0) * 0.62 + value_noise(uv * 88.0) * 0.38;
+        let form_u = 1.0 - smoothstep(0.004, 0.011, min(fract(uv.x), 1.0 - fract(uv.x)));
+        let form_v = 1.0 - smoothstep(0.005, 0.014, min(fract(uv.y * 2.0), 1.0 - fract(uv.y * 2.0)));
+        let joint = clamp(max(form_u, form_v), 0.0, 1.0);
+        let shade = (0.80 + 0.34 * macro_n) * (0.90 + 0.20 * speckle) * (1.0 - joint * 0.16);
+        return ProcSample(
+            base_col * shade,
+            clamp(base_rough + (macro_n - 0.5) * 0.16 + (speckle - 0.5) * 0.12, 0.55, 0.98),
+            0.55 * macro_n + 0.35 * speckle + 0.10 - joint * 0.30,
+        );
+    }
+    if (tex_id == 5u) {
+        // 5: Fine subtle stucco/plaster trowel micro-grain.
+        let trowel = fbm3(uv * 3.0);
+        let micro = value_noise(uv * 44.0);
+        let shade = 0.93 + 0.08 * trowel + 0.05 * micro;
+        return ProcSample(
+            base_col * shade,
+            clamp(base_rough + (micro - 0.5) * 0.08, 0.72, 0.98),
+            0.45 * trowel + 0.55 * micro,
+        );
+    }
+    if (tex_id == 6u) {
+        // 6: Organic turf grass dapple and fine blade variation.
+        let turf_patch = fbm3(uv * 2.4);
+        let clump = fbm3(uv * 11.0 + vec2<f32>(5.2, 1.3));
+        let blade = value_noise(uv * 56.0);
+        let bot = vec3<f32>(0.76 + turf_patch * 0.46, 0.84 + clump * 0.38, 0.66 + turf_patch * 0.24);
+        let micro = 0.80 + 0.38 * blade;
+        return ProcSample(
+            base_col * bot * micro,
+            clamp(0.86 + (1.0 - clump) * 0.12, 0.80, 0.99),
+            0.35 * clump + 0.65 * blade,
+        );
+    }
+    // 7: Regular ceramic/terracotta tile grid with crisp grout lines.
+    let grid = vec2<f32>(2.0, 2.0);
+    let tp = uv * grid;
+    let tid = floor(tp);
+    let cell = fract(tp);
+    let rnd = hash22(tid);
+    let edge = min(min(cell.x, 1.0 - cell.x), min(cell.y, 1.0 - cell.y));
+    let grout = 1.0 - smoothstep(0.022, 0.036, edge);
+    let pillow = smoothstep(0.022, 0.09, edge);
+    let glz = value_noise(uv * 14.0 + rnd * 9.1);
+    let tile_col = base_col * (0.86 + 0.28 * rnd.x) * (0.93 + 0.14 * glz)
+        * vec3<f32>(1.0 + (rnd.y - 0.5) * 0.07, 1.0, 1.0 - (rnd.y - 0.5) * 0.07);
+    let grout_col = vec3<f32>(0.44, 0.43, 0.41) * (0.90 + 0.20 * value_noise(uv * 32.0));
+    return ProcSample(
+        mix(tile_col, grout_col, grout),
+        mix(clamp(base_rough - 0.14 + (rnd.x - 0.5) * 0.08, 0.18, 0.90), 0.94, grout),
+        (0.75 + 0.25 * pillow) * (1.0 - grout),
+    );
+}
+
+struct TriplanarSample {
+    albedo: vec3<f32>,
+    roughness: f32,
+    normal: vec3<f32>,
+};
+
+fn sample_triplanar(
+    world_pos: vec3<f32>,
+    n: vec3<f32>,
+    tex_id: u32,
+    tex_scale: f32,
+    base_col: vec3<f32>,
+    base_rough: f32,
+    cam_dist: f32,
+) -> TriplanarSample {
+    let scale = max(tex_scale, 0.05);
+    let an = max(abs(n), vec3<f32>(1e-5));
+    let p4 = (an * an) * (an * an); // pow(abs(n), 4.0)
+    let w = p4 / max(p4.x + p4.y + p4.z, 1e-5);
+    let eps = 0.008;
+    let bump_gain = select(
+        select(
+            select(
+                select(
+                    select(
+                        select(1.10, 0.95, tex_id == 6u),
+                        0.32,
+                        tex_id == 5u,
+                    ),
+                    0.75,
+                    tex_id == 4u,
+                ),
+                0.85,
+                tex_id == 3u,
+            ),
+            1.15,
+            tex_id == 2u,
+        ),
+        1.45,
+        tex_id == 1u,
+    );
+    let detail_fade = 1.0 - smoothstep(18.0, 58.0, cam_dist);
+
+    var acc_col = vec3<f32>(0.0);
+    var acc_rough = 0.0;
+    var acc_pert = vec3<f32>(0.0);
+
+    if (w.x > 0.01) {
+        let uv = vec2<f32>(world_pos.y, world_pos.z) / scale;
+        let s0 = eval_procedural_2d(uv, tex_id, base_col, base_rough);
+        let sx = eval_procedural_2d(uv + vec2<f32>(eps, 0.0), tex_id, base_col, base_rough).height - s0.height;
+        let sy = eval_procedural_2d(uv + vec2<f32>(0.0, eps), tex_id, base_col, base_rough).height - s0.height;
+        acc_col = acc_col + s0.albedo * w.x;
+        acc_rough = acc_rough + s0.roughness * w.x;
+        acc_pert = acc_pert + vec3<f32>(0.0, -sx, -sy) * w.x;
+    }
+    if (w.y > 0.01) {
+        let uv = vec2<f32>(world_pos.x, world_pos.z) / scale;
+        let s0 = eval_procedural_2d(uv, tex_id, base_col, base_rough);
+        let sx = eval_procedural_2d(uv + vec2<f32>(eps, 0.0), tex_id, base_col, base_rough).height - s0.height;
+        let sy = eval_procedural_2d(uv + vec2<f32>(0.0, eps), tex_id, base_col, base_rough).height - s0.height;
+        acc_col = acc_col + s0.albedo * w.y;
+        acc_rough = acc_rough + s0.roughness * w.y;
+        acc_pert = acc_pert + vec3<f32>(-sx, 0.0, -sy) * w.y;
+    }
+    if (w.z > 0.01) {
+        let uv = vec2<f32>(world_pos.x, world_pos.y) / scale;
+        let s0 = eval_procedural_2d(uv, tex_id, base_col, base_rough);
+        let sx = eval_procedural_2d(uv + vec2<f32>(eps, 0.0), tex_id, base_col, base_rough).height - s0.height;
+        let sy = eval_procedural_2d(uv + vec2<f32>(0.0, eps), tex_id, base_col, base_rough).height - s0.height;
+        acc_col = acc_col + s0.albedo * w.z;
+        acc_rough = acc_rough + s0.roughness * w.z;
+        acc_pert = acc_pert + vec3<f32>(-sx, -sy, 0.0) * w.z;
+    }
+
+    let n_pert = normalize(n + acc_pert * (bump_gain * detail_fade));
+    return TriplanarSample(clamp(acc_col, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(acc_rough, 0.05, 1.0), n_pert);
+}
+
 fn distribution_ggx(ndh: f32, roughness: f32) -> f32 {
     let a = max(roughness * roughness, 0.002);
     let a2 = a * a;
@@ -429,6 +710,19 @@ fn sample_sky_linear(dir: vec3<f32>) -> vec3<f32> {
         return mix(horizon, zenith, pow(clamp(dir.z, 0.0, 1.0), 0.65));
     }
     return mix(horizon * 0.75, ground, clamp(-dir.z * 2.5, 0.0, 1.0));
+}
+
+fn sky_color_srgb_dir(dir: vec3<f32>, has_site: f32) -> vec3<f32> {
+    let horizon = vec3<f32>(0.86, 0.90, 0.95);
+    let zenith = vec3<f32>(0.50, 0.68, 0.88);
+    let ground = vec3<f32>(0.68, 0.71, 0.75);
+    if (dir.z >= 0.0) {
+        return mix(horizon, zenith, pow(clamp(dir.z, 0.0, 1.0), 0.7));
+    }
+    if (has_site > 0.5) {
+        return horizon * 0.98;
+    }
+    return mix(horizon * 0.96, ground, clamp(-dir.z * 2.2, 0.0, 1.0));
 }
 
 fn sample_shadow_pcf(world_pos: vec3<f32>, n: vec3<f32>, ndl: f32) -> f32 {
@@ -463,12 +757,9 @@ fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     return select(hi, lo, x <= vec3<f32>(0.0031308));
 }
 
-fn soft_tonemap(c: vec3<f32>) -> vec3<f32> {
-    // Gentle shoulder above 0.85 preserves faithful midtone material hues while preventing clipping.
-    let knee = vec3<f32>(0.85);
-    let over = max(c - knee, vec3<f32>(0.0));
-    let compressed = knee + over / (vec3<f32>(1.0) + over * 2.5);
-    return clamp(select(compressed, c, c <= knee), vec3<f32>(0.0), vec3<f32>(1.0));
+fn aces_filmic(x_in: vec3<f32>) -> vec3<f32> {
+    let x = max(x_in, vec3<f32>(0.0));
+    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn get_material(mat_id: u32) -> GpuMaterial {
@@ -477,12 +768,21 @@ fn get_material(mat_id: u32) -> GpuMaterial {
     return materials[idx];
 }
 
-fn eval_pbr_rgb(world_pos: vec3<f32>, n_in: vec3<f32>, mat_id: u32) -> vec3<f32> {
+fn eval_pbr_rgb(world_pos: vec3<f32>, n_in: vec3<f32>, mat_id: u32, inst_flags: u32) -> vec3<f32> {
     let mat = get_material(mat_id);
     let style = u.mode.x;
+    let is_presentation = u.mode.y > 0.5;
+    let n_geom = normalize(n_in);
+    let cam_vec = u.cam_pos.xyz - world_pos;
+    let cam_dist = length(cam_vec);
+    let v = cam_vec / max(cam_dist, 1e-5);
+
     var albedo = mat.base_color.rgb;
     var roughness = clamp(mat.pbr.x, 0.05, 1.0);
     var metallic = clamp(mat.pbr.y, 0.0, 1.0);
+    var n = n_geom;
+    // Procedural textures strictly disabled in Clay and Technical render styles.
+    let raw_tex_id = select(0u, u32(max(mat.tex.x + 0.5, 0.0)), style < 0.5);
 
     if (style > 0.5 && style < 1.5) {
         // Clay: uniform warm neutral matte architectural clay.
@@ -494,29 +794,32 @@ fn eval_pbr_rgb(world_pos: vec3<f32>, n_in: vec3<f32>, mat_id: u32) -> vec3<f32>
         albedo = vec3<f32>(0.88, 0.90, 0.93);
         roughness = 0.95;
         metallic = 0.0;
+    } else if (raw_tex_id >= 1u && raw_tex_id <= 7u) {
+        let s = sample_triplanar(world_pos, n_geom, raw_tex_id, mat.tex.y, albedo, roughness, cam_dist);
+        albedo = s.albedo;
+        roughness = s.roughness;
+        n = s.normal;
     }
 
-    let n = normalize(n_in);
-    let v = normalize(u.cam_pos.xyz - world_pos);
     let ndv = max(dot(n, v), 0.001);
     let sun_dir = normalize(u.sun_dir.xyz);
     let fill_dir = normalize(vec3<f32>(-sun_dir.x, -sun_dir.y, max(0.35, sun_dir.z * 0.85)));
-
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
 
     // Key sun light (Cook-Torrance BRDF + PCF shadows in presentation tier).
     let ndl_sun = max(dot(n, sun_dir), 0.0);
+    let ndl_geom = max(dot(n_geom, sun_dir), 0.0);
     let h_sun = normalize(sun_dir + v);
     let d_sun = distribution_ggx(max(dot(n, h_sun), 0.0), roughness);
     let g_sun = geometry_smith(ndv, ndl_sun, roughness);
     let f_sun = fresnel_schlick(max(dot(h_sun, v), 0.0), f0);
     let spec_sun = (d_sun * g_sun * f_sun) / max(4.0 * ndv * max(ndl_sun, 0.001), 1e-4);
     let kd_sun = (vec3<f32>(1.0) - f_sun) * (1.0 - metallic);
-    let sun_radiance = vec3<f32>(1.38, 1.33, 1.24);
-    let shadow = select(1.0, sample_shadow_pcf(world_pos, n, ndl_sun), ndl_sun > 0.0);
+    let sun_radiance = vec3<f32>(1.28, 1.22, 1.12);
+    let shadow = select(1.0, sample_shadow_pcf(world_pos, n_geom, ndl_geom), ndl_geom > 0.0);
     let lo_sun = (kd_sun * albedo + spec_sun * 0.35) * sun_radiance * ndl_sun * shadow;
 
-    // Soft cool fill light opposite the sun so shadowed facades retain clear form and color.
+    // Soft cool sky-bounce fill opposite the sun so shadowed facades retain clear form and hue.
     let ndl_fill = max(dot(n, fill_dir), 0.0);
     let h_fill = normalize(fill_dir + v);
     let d_fill = distribution_ggx(max(dot(n, h_fill), 0.0), roughness);
@@ -524,26 +827,69 @@ fn eval_pbr_rgb(world_pos: vec3<f32>, n_in: vec3<f32>, mat_id: u32) -> vec3<f32>
     let f_fill = fresnel_schlick(max(dot(h_fill, v), 0.0), f0);
     let spec_fill = (d_fill * g_fill * f_fill) / max(4.0 * ndv * max(ndl_fill, 0.001), 1e-4);
     let kd_fill = (vec3<f32>(1.0) - f_fill) * (1.0 - metallic);
-    let fill_radiance = vec3<f32>(0.42, 0.46, 0.54);
-    let lo_fill = (kd_fill * albedo + spec_fill * 0.25) * fill_radiance * ndl_fill;
+    let fill_radiance = vec3<f32>(0.30, 0.34, 0.42);
+    let lo_fill = (kd_fill * albedo + spec_fill * 0.22) * fill_radiance * ndl_fill;
 
-    // Hemisphere sky/ground ambient + environment specular reflection for metals.
+    // Subtle warm interior fill lights extracted from luminaire fixtures (presentation + realistic).
+    var lo_lights = vec3<f32>(0.0);
+    let lcount = u32(max(u.light_info.x, 0.0));
+    if (is_presentation && style < 0.5 && lcount > 0u) {
+        for (var li: u32 = 0u; li < lcount; li = li + 1u) {
+            let lp = u.point_lights[li];
+            let to_l = lp.xyz - world_pos;
+            let dist2 = dot(to_l, to_l);
+            let range = 8.0;
+            if (dist2 < range * range) {
+                let dist = sqrt(max(dist2, 1e-4));
+                let ldir = to_l / dist;
+                let ndl_l = max(dot(n, ldir), 0.0);
+                if (ndl_l > 0.0) {
+                    let dr = dist / range;
+                    let dr2 = dr * dr;
+                    let win = clamp(1.0 - dr2 * dr2, 0.0, 1.0);
+                    let atten = (win * win) / (0.65 + 0.35 * dist2);
+                    let h_l = normalize(ldir + v);
+                    let d_l = distribution_ggx(max(dot(n, h_l), 0.0), roughness);
+                    let g_l = geometry_smith(ndv, ndl_l, roughness);
+                    let f_l = fresnel_schlick(max(dot(h_l, v), 0.0), f0);
+                    let spec_l = (d_l * g_l * f_l) / max(4.0 * ndv * max(ndl_l, 0.001), 1e-4);
+                    let kd_l = (vec3<f32>(1.0) - f_l) * (1.0 - metallic);
+                    let lum_rad = vec3<f32>(1.0, 0.84, 0.64) * (1.15 * lp.w * atten);
+                    lo_lights = lo_lights + (kd_l * albedo + spec_l * 0.20) * lum_rad * ndl_l;
+                }
+            }
+        }
+    }
+
+    // Balanced sky-to-ground indirect hemisphere bounce + environment reflection for metals.
     let hemi_t = clamp(0.5 * n.z + 0.5, 0.0, 1.0);
-    let hemi_light = mix(vec3<f32>(0.24, 0.22, 0.20), vec3<f32>(0.42, 0.46, 0.54), hemi_t);
+    let hemi_light = mix(vec3<f32>(0.26, 0.24, 0.20), vec3<f32>(0.44, 0.49, 0.58), hemi_t);
     let f_env = fresnel_schlick(ndv, f0);
     let kd_env = (vec3<f32>(1.0) - f_env) * (1.0 - metallic);
     let refl_dir = reflect(-v, n);
     let env_col = sample_sky_linear(refl_dir);
-    let refl_weight = (1.0 - roughness * 0.65);
+    let refl_weight = 1.0 - roughness * 0.65;
     let ambient = kd_env * albedo * hemi_light + f_env * mix(env_col, albedo * 0.95, metallic * 0.55) * refl_weight * 0.65;
 
-    var color = ambient + lo_sun + lo_fill;
+    var color = ambient + lo_sun + lo_fill + lo_lights;
+    var srgb = linear_to_srgb(aces_filmic(color));
     if (style >= 1.5) {
-        // Slightly flatter high-key lighting for technical drafting style.
+        // Flatter high-key lighting for technical drafting style.
         let flat_l = clamp(0.76 + 0.14 * ndl_sun + 0.08 * hemi_t, 0.72, 1.0);
-        color = vec3<f32>(0.88, 0.90, 0.93) * flat_l;
+        srgb = linear_to_srgb(aces_filmic(vec3<f32>(0.88, 0.90, 0.93) * flat_l));
     }
-    return linear_to_srgb(soft_tonemap(color));
+
+    // Smooth radial terrain horizon fade blending distant Site edges into the sky horizon.
+    if ((inst_flags & 1u) != 0u && u.terrain_fade.w > u.terrain_fade.z && n_geom.z > 0.35 && u.box_min.w < 0.5 && style < 1.5) {
+        let r = length(world_pos.xy - u.terrain_fade.xy);
+        let fade = smoothstep(u.terrain_fade.z, u.terrain_fade.w, r);
+        if (fade > 0.0) {
+            let view_dir = -v;
+            let sky_srgb = sky_color_srgb_dir(view_dir, u.mode.w);
+            srgb = mix(srgb, sky_srgb, fade);
+        }
+    }
+    return srgb;
 }
 
 struct MrtOut {
@@ -555,7 +901,7 @@ struct MrtOut {
 @fragment
 fn fs_geom_mrt(in: VsOut) -> MrtOut {
     clip_section_box(in.world_pos);
-    let rgb = eval_pbr_rgb(in.world_pos, in.world_n, in.mat_id);
+    let rgb = eval_pbr_rgb(in.world_pos, in.world_n, in.mat_id, in.inst_flags);
     let id = in.id_val;
     var out: MrtOut;
     out.color = vec4<f32>(rgb, 1.0);
@@ -567,7 +913,7 @@ fn fs_geom_mrt(in: VsOut) -> MrtOut {
 @fragment
 fn fs_color_only(in: VsOut) -> @location(0) vec4<f32> {
     clip_section_box(in.world_pos);
-    let rgb = eval_pbr_rgb(in.world_pos, in.world_n, in.mat_id);
+    let rgb = eval_pbr_rgb(in.world_pos, in.world_n, in.mat_id, in.inst_flags);
     return vec4<f32>(rgb, 1.0);
 }
 
@@ -610,7 +956,7 @@ fn fs_glass(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<
         col = vec3<f32>(0.68, 0.82, 0.92);
         alpha = 0.24;
     }
-    return vec4<f32>(linear_to_srgb(soft_tonemap(col)), alpha);
+    return vec4<f32>(linear_to_srgb(aces_filmic(col)), alpha);
 }
 
 struct CapVsOut {
@@ -895,9 +1241,18 @@ struct GpuMeshBuffer {
     opaque_count: u32,
     primary_mat_id: u32,
     is_closed: bool,
+    has_site_inst: bool,
     trans_range: Option<(u32, u32)>,
     shadow: Vec<InstanceData>,
     tail_cluster: Option<u32>,
+}
+
+struct GpuLayerCap {
+    vbuf: wgpu::Buffer,
+    ibuf: wgpu::Buffer,
+    index_count: u32,
+    mat_id: u32,
+    bounds: Aabb,
 }
 
 /// Reusable headless `wgpu` two-tier PBR renderer holding compiled device, queue, and pipelines.
@@ -1113,6 +1468,11 @@ impl GpuRenderer {
                 wgpu::VertexAttribute {
                     offset: 64,
                     shader_location: 7,
+                    format: wgpu::VertexFormat::Uint32,
+                },
+                wgpu::VertexAttribute {
+                    offset: 68,
+                    shader_location: 8,
                     format: wgpu::VertexFormat::Uint32,
                 },
             ],
@@ -1616,10 +1976,15 @@ impl GpuRenderer {
                 col2: [m[8], m[9], m[10], m[11]],
                 col3: [m[12], m[13], m[14], m[15]],
                 id_val: (inst as u32) + 1,
-                _pad: [0; 3],
+                inst_flags: if scene.is_site_instance(inst) { 1 } else { 0 },
+                _pad: [0; 2],
             };
+            if gpu.layer_cap_entities.contains(&gpu.entity_ids[inst]) {
+                gpu.clear_layer_caps();
+            }
             if new_mesh == old_mesh {
                 let gm = &mut gpu.meshes[old_mesh as usize];
+                gm.has_site_inst |= (data.inst_flags & 1) != 0;
                 gm.shadow[old_slot as usize] = data;
                 if !grown_meshes.contains(&(old_mesh as usize)) {
                     let off = (old_slot as u64) * inst_stride;
@@ -1649,6 +2014,7 @@ impl GpuRenderer {
             }
 
             let gm = &mut gpu.meshes[new_mesh as usize];
+            gm.has_site_inst |= (data.inst_flags & 1) != 0;
             let new_slot = gm.shadow.len() as u32;
             gm.shadow.push(data);
             if gm.shadow.len() > gm.inst_cap as usize {
@@ -1779,6 +2145,51 @@ impl GpuRenderer {
         });
         coalesce_cluster_ranges(&gpu.clusters, &mut vis_clusters, &mut gpu.visible_ranges);
 
+        // Compute radial Site terrain horizon fade parameters from visible Site instances.
+        let mut site_bounds = Aabb::EMPTY;
+        if opts.has_site_terrain {
+            let inst_bounds = scene.instance_bounds();
+            for (inst, b) in inst_bounds.iter().enumerate() {
+                if !b.is_empty() && scene.is_site_instance(inst) {
+                    site_bounds = site_bounds.union(b);
+                }
+            }
+        }
+        let terrain_fade = if !site_bounds.is_empty() {
+            let cx = 0.5 * (site_bounds.min[0] + site_bounds.max[0]);
+            let cy = 0.5 * (site_bounds.min[1] + site_bounds.max[1]);
+            let hx = 0.5 * (site_bounds.max[0] - site_bounds.min[0]);
+            let hy = 0.5 * (site_bounds.max[1] - site_bounds.min[1]);
+            let min_half = hx.min(hy);
+            if min_half >= 2.0 {
+                [cx as f32, cy as f32, (min_half * 0.62) as f32, (min_half * 0.99) as f32]
+            } else {
+                [0.0; 4]
+            }
+        } else {
+            [0.0; 4]
+        };
+
+        // Select up to MAX_POINT_LIGHTS luminaire fill lights closest to camera target.
+        let mut sorted_lights: Vec<(f64, [f32; 4])> = scene
+            .point_lights()
+            .iter()
+            .copied()
+            .filter(|l| l[3] > 0.0 && l[0].is_finite() && l[1].is_finite() && l[2].is_finite())
+            .map(|l| {
+                let dx = l[0] as f64 - opts.camera.target[0];
+                let dy = l[1] as f64 - opts.camera.target[1];
+                let dz = l[2] as f64 - opts.camera.target[2];
+                (dx * dx + dy * dy + dz * dz, l)
+            })
+            .collect();
+        sorted_lights.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut point_lights = [[0.0f32; 4]; MAX_POINT_LIGHTS];
+        let light_count = sorted_lights.len().min(MAX_POINT_LIGHTS);
+        for (i, &(_, lp)) in sorted_lights.iter().take(light_count).enumerate() {
+            point_lights[i] = lp;
+        }
+
         // Prepare section-box cap planes and per-material uniform records.
         let align = self.uniform_align;
         let base_uniform = FrameUniforms {
@@ -1800,16 +2211,30 @@ impl GpuRenderer {
             box_min,
             box_max,
             clip_plane: [0.0; 4],
-            cap_color: [CAP_ACCENT_SRGB[0], CAP_ACCENT_SRGB[1], CAP_ACCENT_SRGB[2], 0.0],
+            cap_color: [CAP_FALLBACK_SRGB[0], CAP_FALLBACK_SRGB[1], CAP_FALLBACK_SRGB[2], 0.0],
             bg_color: BG_COLOR,
             mode: [style_id, quality_id, 1.0 / (SHADOW_SIZE as f32), has_site_f],
+            terrain_fade,
+            light_info: [light_count as f32, 0.0, 0.0, 0.0],
+            point_lights,
         };
 
         let mats = scene.material_uniforms();
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        struct CapKey {
+            mat_id: u32,
+            site_earth: bool,
+        }
+        #[derive(Default)]
+        struct CapBatch {
+            mesh_ranges: Vec<(u32, u32, u32)>,
+            layer_cap_indices: Vec<usize>,
+        }
         struct ActiveCapDraw {
             face_idx: usize,
-            mat_id: u32,
             slot: u32,
+            mesh_ranges: Vec<(u32, u32, u32)>,
+            layer_cap_indices: Vec<usize>,
         }
         let mut active_caps = 0usize;
         let mut cap_draws: Vec<ActiveCapDraw> = Vec::new();
@@ -1819,16 +2244,17 @@ impl GpuRenderer {
         if let Some(b) = opts.section_box {
             let eye = opts.camera.eye;
             let [x0, y0, z0, x1, y1, z1] = b;
-            let faces: [([f64; 3], [f64; 3], [[f64; 3]; 4]); 6] = [
-                ([-1.0, 0.0, 0.0], [x0, y0, z0], [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]]),
-                ([1.0, 0.0, 0.0], [x1, y0, z0], [[x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]]),
-                ([0.0, -1.0, 0.0], [x0, y0, z0], [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]]),
-                ([0.0, 1.0, 0.0], [x0, y1, z0], [[x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0]]),
-                ([0.0, 0.0, -1.0], [x0, y0, z0], [[x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [x1, y0, z0]]),
-                ([0.0, 0.0, 1.0], [x0, y0, z1], [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]]),
+            let faces: [(usize, f64, [f64; 3], [f64; 3], [[f64; 3]; 4]); 6] = [
+                (0, x0, [-1.0, 0.0, 0.0], [x0, y0, z0], [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]]),
+                (0, x1, [1.0, 0.0, 0.0], [x1, y0, z0], [[x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]]),
+                (1, y0, [0.0, -1.0, 0.0], [x0, y0, z0], [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]]),
+                (1, y1, [0.0, 1.0, 0.0], [x0, y1, z0], [[x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0]]),
+                (2, z0, [0.0, 0.0, -1.0], [x0, y0, z0], [[x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [x1, y0, z0]]),
+                (2, z1, [0.0, 0.0, 1.0], [x0, y0, z1], [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]]),
             ];
             let view_dir = normalize3(sub3(opts.camera.target, eye)).unwrap_or([0.0, 1.0, 0.0]);
-            for (n, p0, verts_f64) in faces {
+            let mut active_faces: Vec<(usize, f64, [f32; 4])> = Vec::with_capacity(3);
+            for (axis, val, n, p0, verts_f64) in faces {
                 let side = if opts.camera.ortho_height.is_some() {
                     -dot3(view_dir, n)
                 } else {
@@ -1865,31 +2291,169 @@ impl GpuRenderer {
                 });
                 gpu.cap_ranges[active_caps].clear();
                 coalesce_cluster_ranges(&gpu.clusters, &mut vis_clusters, &mut gpu.cap_ranges[active_caps]);
+                active_faces.push((axis, val, clip_plane));
+                active_caps += 1;
+            }
 
-                // Collect distinct primary opaque materials of closed meshes straddling this cap plane.
-                let mut cap_mats = BTreeSet::new();
-                for &(mesh_id, _, _) in &gpu.cap_ranges[active_caps] {
-                    let gm = &gpu.meshes[mesh_id as usize];
-                    if gm.is_closed && gm.opaque_count > 0 {
-                        cap_mats.insert(gm.primary_mat_id);
+            // Lazily upload per-layer WallLayer(i) cap buffers ONLY for walls actively cut by an
+            // active camera-facing section-box plane.
+            let mut excluded_insts: BTreeSet<(u32, u32)> = BTreeSet::new();
+            if scene.has_wall_layer_caps() && !active_faces.is_empty() {
+                let inst_bounds = scene.instance_bounds();
+                let mut active_walls: Vec<EntityId> = Vec::new();
+                for &eid in scene.wall_layer_cap_ids() {
+                    let Some(inst) = scene.entity_instance(eid) else {
+                        continue;
+                    };
+                    if !scene.is_instance_visible(inst) {
+                        continue;
+                    }
+                    let wb = &inst_bounds[inst];
+                    if active_faces
+                        .iter()
+                        .any(|&(axis, val, _)| aabb_intersects_box_face(wb, &b, axis, val))
+                    {
+                        active_walls.push(eid);
                     }
                 }
-                for mat_id in cap_mats {
+                active_walls.sort_unstable();
+                let cache_key = (scene.layer_caps_gen(), active_walls);
+                if gpu.layer_caps_cache_key.as_ref() != Some(&cache_key) {
+                    gpu.clear_layer_caps();
+                    for &eid in &cache_key.1 {
+                        let Some(layers) = scene.wall_layer_caps(eid) else {
+                            continue;
+                        };
+                        let mut built_any = false;
+                        for layer in layers {
+                            let mat = mats.get(layer.material_id as usize).copied().unwrap_or_default();
+                            if mat.is_transmissive() {
+                                continue;
+                            }
+                            if let Some(glc) = build_layer_cap_geometry(&self.device, layer) {
+                                gpu.layer_caps.push(glc);
+                                built_any = true;
+                            }
+                        }
+                        if built_any {
+                            gpu.layer_cap_entities.insert(eid);
+                        }
+                    }
+                    if !gpu.layer_caps.is_empty() {
+                        let identity = InstanceData {
+                            col0: [1.0, 0.0, 0.0, 0.0],
+                            col1: [0.0, 1.0, 0.0, 0.0],
+                            col2: [0.0, 0.0, 1.0, 0.0],
+                            col3: [0.0, 0.0, 0.0, 1.0],
+                            id_val: 0,
+                            inst_flags: 0,
+                            _pad: [0; 2],
+                        };
+                        gpu.identity_inst_buf = Some(self.device.create_buffer_init(
+                            &wgpu::util::BufferInitDescriptor {
+                                label: Some("layer-cap-identity-inst"),
+                                contents: bytemuck::bytes_of(&identity),
+                                usage: wgpu::BufferUsages::VERTEX,
+                            },
+                        ));
+                    }
+                    gpu.layer_caps_cache_key = Some(cache_key);
+                }
+                for &eid in &gpu.layer_cap_entities {
+                    if let Some(inst) = scene.entity_instance(eid) {
+                        let (mesh_id, slot, _) = gpu.inst_loc[inst];
+                        excluded_insts.insert((mesh_id, slot));
+                    }
+                }
+            } else if gpu.extra_layer_cap_buffers() > 0 || gpu.layer_caps_cache_key.is_some() {
+                gpu.clear_layer_caps();
+            }
+
+            // Build per-face, per-material cap draws (grouping Site grass skirts into earth caps).
+            for (fi, &(axis, val, clip_plane)) in active_faces.iter().enumerate() {
+                let mut by_key: BTreeMap<CapKey, CapBatch> = BTreeMap::new();
+                for &(mesh_id, start, end) in &gpu.cap_ranges[fi] {
+                    let gm = &gpu.meshes[mesh_id as usize];
+                    if !gm.is_closed || gm.opaque_count == 0 || start >= end {
+                        continue;
+                    }
+                    let mat_id = gm.primary_mat_id;
                     let mat = mats.get(mat_id as usize).copied().unwrap_or_default();
-                    let cap_rgb = cap_tint_srgb(mat, opts.style);
+                    let cut_color = scene.material_cut_color(mat_id);
+                    let grass_no_cut = !has_explicit_cut_color(cut_color) && is_grass_mat(mat);
+                    if !gm.has_site_inst && excluded_insts.is_empty() {
+                        by_key
+                            .entry(CapKey { mat_id, site_earth: false })
+                            .or_default()
+                            .mesh_ranges
+                            .push((mesh_id, start, end));
+                        continue;
+                    }
+                    let mut run_start: Option<(u32, bool)> = None;
+                    for slot in start..end {
+                        if excluded_insts.contains(&(mesh_id, slot)) {
+                            if let Some((rs, se)) = run_start.take() {
+                                by_key
+                                    .entry(CapKey { mat_id, site_earth: se })
+                                    .or_default()
+                                    .mesh_ranges
+                                    .push((mesh_id, rs, slot));
+                            }
+                            continue;
+                        }
+                        let se = grass_no_cut && (gm.shadow[slot as usize].inst_flags & 1) != 0;
+                        match run_start {
+                            Some((rs, prev_se)) if prev_se != se => {
+                                by_key
+                                    .entry(CapKey { mat_id, site_earth: prev_se })
+                                    .or_default()
+                                    .mesh_ranges
+                                    .push((mesh_id, rs, slot));
+                                run_start = Some((slot, se));
+                            }
+                            None => run_start = Some((slot, se)),
+                            _ => {}
+                        }
+                    }
+                    if let Some((rs, se)) = run_start {
+                        by_key
+                            .entry(CapKey { mat_id, site_earth: se })
+                            .or_default()
+                            .mesh_ranges
+                            .push((mesh_id, rs, end));
+                    }
+                }
+                for (li, lc) in gpu.layer_caps.iter().enumerate() {
+                    if aabb_intersects_box_face(&lc.bounds, &b, axis, val) {
+                        by_key
+                            .entry(CapKey {
+                                mat_id: lc.mat_id,
+                                site_earth: false,
+                            })
+                            .or_default()
+                            .layer_cap_indices
+                            .push(li);
+                    }
+                }
+                for (key, batch) in by_key {
+                    let mat = mats.get(key.mat_id as usize).copied().unwrap_or_default();
+                    let cut_color = scene.material_cut_color(key.mat_id);
+                    let cap_rgb = cap_tint_srgb(mat, cut_color, opts.style, key.site_earth);
                     let slot = uniform_slots.len() as u32;
                     let mut u = base_uniform;
                     u.clip_plane = clip_plane;
                     u.cap_color = [cap_rgb[0], cap_rgb[1], cap_rgb[2], 0.0];
                     uniform_slots.push(u);
                     cap_draws.push(ActiveCapDraw {
-                        face_idx: active_caps,
-                        mat_id,
+                        face_idx: fi,
                         slot,
+                        mesh_ranges: batch.mesh_ranges,
+                        layer_cap_indices: batch.layer_cap_indices,
                     });
                 }
-                active_caps += 1;
             }
+        } else if gpu.extra_layer_cap_buffers() > 0 || gpu.layer_caps_cache_key.is_some() {
+            gpu.clear_layer_caps();
         }
         gpu.vis_scratch = vis_clusters;
 
@@ -2225,7 +2789,14 @@ impl GpuRenderer {
                     });
                     pass.set_pipeline(&self.stencil_msaa_pipeline);
                     pass.set_bind_group(0, &t.geom_noshadow_bg, &dyn_off);
-                    draw_closed_primary_material_ranges(&mut pass, &gpu.meshes, &gpu.cap_ranges[cd.face_idx], cd.mat_id);
+                    draw_cap_stencil_batch(
+                        &mut pass,
+                        &gpu.meshes,
+                        &gpu.layer_caps,
+                        gpu.identity_inst_buf.as_ref(),
+                        &cd.mesh_ranges,
+                        &cd.layer_cap_indices,
+                    );
                 }
                 {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2283,7 +2854,14 @@ impl GpuRenderer {
                     });
                     pass.set_pipeline(&self.stencil_1x_pipeline);
                     pass.set_bind_group(0, &t.geom_noshadow_bg, &dyn_off);
-                    draw_closed_primary_material_ranges(&mut pass, &gpu.meshes, &gpu.cap_ranges[cd.face_idx], cd.mat_id);
+                    draw_cap_stencil_batch(
+                        &mut pass,
+                        &gpu.meshes,
+                        &gpu.layer_caps,
+                        gpu.identity_inst_buf.as_ref(),
+                        &cd.mesh_ranges,
+                        &cd.layer_cap_indices,
+                    );
                 }
                 {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2341,7 +2919,14 @@ impl GpuRenderer {
                     });
                     pass.set_pipeline(&self.stencil_1x_pipeline);
                     pass.set_bind_group(0, &t.geom_noshadow_bg, &dyn_off);
-                    draw_closed_primary_material_ranges(&mut pass, &gpu.meshes, &gpu.cap_ranges[cd.face_idx], cd.mat_id);
+                    draw_cap_stencil_batch(
+                        &mut pass,
+                        &gpu.meshes,
+                        &gpu.layer_caps,
+                        gpu.identity_inst_buf.as_ref(),
+                        &cd.mesh_ranges,
+                        &cd.layer_cap_indices,
+                    );
                 }
                 {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2516,38 +3101,150 @@ impl GpuRenderer {
     }
 }
 
+#[inline]
+fn linear_to_srgb_f32(x: f32) -> f32 {
+    let c = x.clamp(0.0, 1.0);
+    if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+#[inline]
+fn has_explicit_cut_color(cut_color: [f32; 4]) -> bool {
+    cut_color[3] > 0.0 && (cut_color[0] > 0.0 || cut_color[1] > 0.0 || cut_color[2] > 0.0)
+}
+
+#[inline]
+fn is_grass_mat(mat: MaterialUniform) -> bool {
+    (mat.texture_id - 6.0).abs() < 0.1
+}
+
 /// Computes the unlit sRGB section-box cap tint for `mat` under `style`.
-fn cap_tint_srgb(mat: MaterialUniform, style: RenderStyle) -> [f32; 3] {
+///
+/// Honors explicit `Material.cut_color` (linear RGBA with `alpha > 0` and non-zero RGB) first;
+/// otherwise renders default `Site` grass skirts with dark earth-brown soil, or darkens the
+/// material's own linear albedo directly (`* 0.32` in linear space → sRGB) with zero forced
+/// terracotta tint on neutral solids.
+fn cap_tint_srgb(
+    mat: MaterialUniform,
+    cut_color: [f32; 4],
+    style: RenderStyle,
+    site_earth: bool,
+) -> [f32; 3] {
     match style {
         RenderStyle::Clay => [0.50, 0.46, 0.42],
         RenderStyle::Technical => [0.22, 0.25, 0.30],
         RenderStyle::Realistic => {
-            let lin_to_srgb = |x: f32| {
-                let c = x.clamp(0.0, 1.0);
-                if c <= 0.0031308 {
-                    c * 12.92
-                } else {
-                    1.055 * c.powf(1.0 / 2.4) - 0.055
-                }
+            const LINEAR_CAP_DARKEN: f32 = 0.32;
+            let lin = if has_explicit_cut_color(cut_color) {
+                [cut_color[0], cut_color[1], cut_color[2]]
+            } else if site_earth {
+                // Default Site grass skirt cut faces show dark soil rather than turf green.
+                [0.22 * LINEAR_CAP_DARKEN, 0.14 * LINEAR_CAP_DARKEN, 0.08 * LINEAR_CAP_DARKEN]
+            } else {
+                [
+                    mat.base_color[0] * LINEAR_CAP_DARKEN,
+                    mat.base_color[1] * LINEAR_CAP_DARKEN,
+                    mat.base_color[2] * LINEAR_CAP_DARKEN,
+                ]
             };
-            let s = [
-                lin_to_srgb(mat.base_color[0]),
-                lin_to_srgb(mat.base_color[1]),
-                lin_to_srgb(mat.base_color[2]),
-            ];
-            let mx = s[0].max(s[1]).max(s[2]);
-            let mn = s[0].min(s[1]).min(s[2]);
-            let sat = if mx > 1e-3 { (mx - mn) / mx } else { 0.0 };
-            // Neutral materials get a crisp terracotta architectural cut; chromatic materials keep
-            // a darkened tint of their own hue so multi-material cuts read clearly.
-            let t = 0.65 * (1.0 - sat);
             [
-                s[0] * 0.58 * (1.0 - t) + CAP_ACCENT_SRGB[0] * t,
-                s[1] * 0.58 * (1.0 - t) + CAP_ACCENT_SRGB[1] * t,
-                s[2] * 0.58 * (1.0 - t) + CAP_ACCENT_SRGB[2] * t,
+                linear_to_srgb_f32(lin[0]),
+                linear_to_srgb_f32(lin[1]),
+                linear_to_srgb_f32(lin[2]),
             ]
         }
     }
+}
+
+fn aabb_intersects_box_face(b: &Aabb, sbox: &[f64; 6], axis: usize, val: f64) -> bool {
+    if b.is_empty() {
+        return false;
+    }
+    let eps = 1e-5;
+    if b.max[0] < sbox[0] - eps
+        || b.min[0] > sbox[3] + eps
+        || b.max[1] < sbox[1] - eps
+        || b.min[1] > sbox[4] + eps
+        || b.max[2] < sbox[2] - eps
+        || b.min[2] > sbox[5] + eps
+    {
+        return false;
+    }
+    b.min[axis] < val - eps && b.max[axis] > val + eps
+}
+
+fn build_layer_cap_geometry(device: &wgpu::Device, cap: &WallLayerCap) -> Option<GpuLayerCap> {
+    if cap.positions.is_empty() || cap.triangles.is_empty() {
+        return None;
+    }
+    let nv = cap.positions.len();
+    let mut accum_n = vec![[0.0f32; 3]; nv];
+    let mut bounds = Aabb::EMPTY;
+    let mut net_normal = [0.0f64; 3];
+    let mut total_area2 = 0.0f64;
+    let mut indices_out: Vec<u32> = Vec::with_capacity(cap.triangles.len() * 3);
+
+    for p in &cap.positions {
+        bounds.add_point([p.x, p.y, p.z]);
+    }
+    for &[i0, i1, i2] in &cap.triangles {
+        let (a, b, c) = (i0 as usize, i1 as usize, i2 as usize);
+        if a >= nv || b >= nv || c >= nv {
+            return None;
+        }
+        let p0 = [cap.positions[a].x, cap.positions[a].y, cap.positions[a].z];
+        let p1 = [cap.positions[b].x, cap.positions[b].y, cap.positions[b].z];
+        let p2 = [cap.positions[c].x, cap.positions[c].y, cap.positions[c].z];
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let fnrm = cross3(e1, e2);
+        net_normal[0] += fnrm[0];
+        net_normal[1] += fnrm[1];
+        net_normal[2] += fnrm[2];
+        total_area2 += norm3(fnrm);
+        let fnrm_f = [fnrm[0] as f32, fnrm[1] as f32, fnrm[2] as f32];
+        for &vi in &[a, b, c] {
+            accum_n[vi][0] += fnrm_f[0];
+            accum_n[vi][1] += fnrm_f[1];
+            accum_n[vi][2] += fnrm_f[2];
+        }
+        indices_out.extend_from_slice(&[i0, i1, i2]);
+    }
+    let net_norm = norm3(net_normal);
+    if !(total_area2 > 1e-12 && net_norm <= 1e-4 * total_area2) || indices_out.is_empty() {
+        return None;
+    }
+
+    let verts: Vec<MeshVertex> = cap
+        .positions
+        .iter()
+        .zip(accum_n.into_iter())
+        .map(|(p, n)| MeshVertex {
+            pos: [p.x as f32, p.y as f32, p.z as f32],
+            normal: normalize3_f32(n),
+            mat_id: cap.material_id,
+        })
+        .collect();
+    let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("layer-cap-vb"),
+        contents: bytemuck::cast_slice(&verts),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("layer-cap-ib"),
+        contents: bytemuck::cast_slice(&indices_out),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+    Some(GpuLayerCap {
+        vbuf,
+        ibuf,
+        index_count: indices_out.len() as u32,
+        mat_id: cap.material_id,
+        bounds,
+    })
 }
 
 fn build_mesh_geometry(
@@ -2714,6 +3411,7 @@ fn create_mesh_buffer(
         opaque_count,
         primary_mat_id,
         is_closed,
+        has_site_inst: false,
         trans_range,
         shadow: Vec::new(),
         tail_cluster: None,
@@ -2770,6 +3468,14 @@ pub struct GpuScene {
     vis_scratch: Vec<u32>,
     visible_ranges: Vec<(u32, u32, u32)>,
     cap_ranges: [Vec<(u32, u32, u32)>; 3],
+    /// Lazily uploaded closed per-layer cap buffers (empty whenever `section_box` is `None`).
+    layer_caps: Vec<GpuLayerCap>,
+    /// Walls currently replaced in Pass 3 by `layer_caps`.
+    layer_cap_entities: BTreeSet<EntityId>,
+    /// `(scene.layer_caps_gen(), sorted_active_wall_ids)` key for cached `layer_caps`.
+    layer_caps_cache_key: Option<(u64, Vec<EntityId>)>,
+    /// Shared identity instance buffer bound for `layer_caps` (`None` when `layer_caps` empty).
+    identity_inst_buf: Option<wgpu::Buffer>,
 }
 
 impl GpuScene {
@@ -2786,7 +3492,24 @@ impl GpuScene {
             vis_scratch: Vec::new(),
             visible_ranges: Vec::new(),
             cap_ranges: [Vec::new(), Vec::new(), Vec::new()],
+            layer_caps: Vec::new(),
+            layer_cap_entities: BTreeSet::new(),
+            layer_caps_cache_key: None,
+            identity_inst_buf: None,
         }
+    }
+
+    /// Number of extra GPU buffers currently allocated for lazy per-layer wall section-box caps.
+    /// Always `0` when `section_box` is `None` or no multi-layer wall is actively cut.
+    pub fn extra_layer_cap_buffers(&self) -> usize {
+        self.layer_caps.len() * 2 + usize::from(self.identity_inst_buf.is_some())
+    }
+
+    fn clear_layer_caps(&mut self) {
+        self.layer_caps.clear();
+        self.layer_cap_entities.clear();
+        self.layer_caps_cache_key = None;
+        self.identity_inst_buf = None;
     }
 
     fn rebuild_from_scene(&mut self, device: &wgpu::Device, scene: &RenderScene) {
@@ -2794,6 +3517,7 @@ impl GpuScene {
         self.clusters.clear();
         self.cluster_bounds.clear();
         self.cluster_members.clear();
+        self.clear_layer_caps();
 
         let inst_mats = scene.instances();
         let inst_meshes = scene.instance_mesh();
@@ -2841,6 +3565,7 @@ impl GpuScene {
                     opaque_count,
                     primary_mat_id,
                     is_closed,
+                    has_site_inst: false,
                     trans_range,
                     shadow: Vec::new(),
                     tail_cluster: None,
@@ -2851,6 +3576,7 @@ impl GpuScene {
             list.sort_unstable_by_key(|&(m, i)| (m, i));
             let mut inst_data = Vec::with_capacity(list.len());
             let mut last_ci = None;
+            let mut has_site_inst = false;
             for chunk in list.chunks(CLUSTER_SIZE) {
                 let ci = self.clusters.len() as u32;
                 let start = inst_data.len() as u32;
@@ -2860,13 +3586,16 @@ impl GpuScene {
                     let inst = inst_u32 as usize;
                     let slot = inst_data.len() as u32;
                     let m = &inst_mats[inst * 16..inst * 16 + 16];
+                    let is_site = scene.is_site_instance(inst);
+                    has_site_inst |= is_site;
                     inst_data.push(InstanceData {
                         col0: [m[0], m[1], m[2], m[3]],
                         col1: [m[4], m[5], m[6], m[7]],
                         col2: [m[8], m[9], m[10], m[11]],
                         col3: [m[12], m[13], m[14], m[15]],
                         id_val: inst_u32 + 1,
-                        _pad: [0; 3],
+                        inst_flags: if is_site { 1 } else { 0 },
+                        _pad: [0; 2],
                     });
                     cb = cb.union(&inst_bounds[inst]);
                     self.inst_loc[inst] = (mesh_id as u32, slot, ci);
@@ -2897,6 +3626,7 @@ impl GpuScene {
                 opaque_count,
                 primary_mat_id,
                 is_closed,
+                has_site_inst,
                 trans_range,
                 shadow: inst_data,
                 tail_cluster: last_ci,
@@ -3212,16 +3942,18 @@ fn draw_opaque_ranges<'a>(
     }
 }
 
-fn draw_closed_primary_material_ranges<'a>(
+fn draw_cap_stencil_batch<'a>(
     pass: &mut wgpu::RenderPass<'a>,
     meshes: &'a [GpuMeshBuffer],
-    ranges: &[(u32, u32, u32)],
-    mat_id: u32,
+    layer_caps: &'a [GpuLayerCap],
+    identity_inst_buf: Option<&'a wgpu::Buffer>,
+    mesh_ranges: &[(u32, u32, u32)],
+    layer_cap_indices: &[usize],
 ) {
     let mut bound_mesh: Option<u32> = None;
-    for &(mesh_id, start, end) in ranges {
+    for &(mesh_id, start, end) in mesh_ranges {
         let m = &meshes[mesh_id as usize];
-        if !m.is_closed || m.primary_mat_id != mat_id || m.opaque_count == 0 || start >= end {
+        if !m.is_closed || m.opaque_count == 0 || start >= end {
             continue;
         }
         if bound_mesh != Some(mesh_id) {
@@ -3231,6 +3963,18 @@ fn draw_closed_primary_material_ranges<'a>(
             bound_mesh = Some(mesh_id);
         }
         pass.draw_indexed(0..m.opaque_count, 0, start..end);
+    }
+    if let (Some(id_buf), false) = (identity_inst_buf, layer_cap_indices.is_empty()) {
+        pass.set_vertex_buffer(1, id_buf.slice(..));
+        for &li in layer_cap_indices {
+            let lc = &layer_caps[li];
+            if lc.index_count == 0 {
+                continue;
+            }
+            pass.set_vertex_buffer(0, lc.vbuf.slice(..));
+            pass.set_index_buffer(lc.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..lc.index_count, 0, 0..1);
+        }
     }
 }
 
@@ -3704,5 +4448,158 @@ mod tests {
         let cached_out2 = renderer.render_cached(&mut gpu, &scene, &opts, true).unwrap().unwrap();
         assert_eq!(ref_out2.id_rgb, cached_out2.id_rgb, "ID buffer mismatch after update");
         assert_eq!(ref_out2.color_rgb, cached_out2.color_rgb, "color buffer mismatch after update");
+    }
+
+    #[test]
+    fn cap_tint_srgb_is_material_faithful_and_honors_cut_color() {
+        let unset = [0.0, 0.0, 0.0, 1.0];
+        let mk = |rgb: [f32; 3], tex_id: f32| MaterialUniform {
+            base_color: [rgb[0], rgb[1], rgb[2], 1.0],
+            texture_id: tex_id,
+            ..Default::default()
+        };
+
+        // Neutral concrete, porcelain, gypsum, and steel must have zero forced terracotta tint.
+        for (name, rgb) in [
+            ("concrete", [0.50, 0.50, 0.48]),
+            ("porcelain", [0.90, 0.90, 0.88]),
+            ("gypsum", [0.81, 0.77, 0.69]),
+            ("steel", [0.22, 0.24, 0.26]),
+        ] {
+            let cap = cap_tint_srgb(mk(rgb, 0.0), unset, RenderStyle::Realistic, false);
+            let spread = cap[0].max(cap[1]).max(cap[2]) - cap[0].min(cap[1]).min(cap[2]);
+            let want_r = linear_to_srgb_f32(rgb[0] * 0.32);
+            let want_g = linear_to_srgb_f32(rgb[1] * 0.32);
+            let want_b = linear_to_srgb_f32(rgb[2] * 0.32);
+            assert!(
+                (cap[0] - want_r).abs() < 1e-5
+                    && (cap[1] - want_g).abs() < 1e-5
+                    && (cap[2] - want_b).abs() < 1e-5,
+                "{name} cap drifted from darkened linear albedo: {cap:?}"
+            );
+            assert!(spread < 0.08, "{name} neutral cap gained chromatic tint: {cap:?}");
+        }
+
+        // Brick stays deep terracotta, timber stays warm brown, Site grass skirt becomes soil brown.
+        let brick = cap_tint_srgb(mk([0.39, 0.06, 0.03], 1.0), unset, RenderStyle::Realistic, false);
+        assert!(brick[0] > brick[1] * 2.0 && brick[1] > brick[2]);
+        let timber = cap_tint_srgb(mk([0.42, 0.26, 0.13], 3.0), unset, RenderStyle::Realistic, false);
+        assert!(timber[0] > timber[1] && timber[1] > timber[2]);
+        let site_soil = cap_tint_srgb(mk([0.10, 0.25, 0.05], 6.0), unset, RenderStyle::Realistic, true);
+        assert!(site_soil[0] > site_soil[1] && site_soil[1] > site_soil[2], "Site skirt cap should be soil brown, got {site_soil:?}");
+
+        // Explicit cut_color overrides darkened albedo and Site grass soil fallback.
+        let explicit = [0.05, 0.25, 0.65, 1.0];
+        let cut = cap_tint_srgb(mk([0.5, 0.5, 0.5], 6.0), explicit, RenderStyle::Realistic, true);
+        assert!((cut[0] - linear_to_srgb_f32(explicit[0])).abs() < 1e-5);
+        assert!((cut[1] - linear_to_srgb_f32(explicit[1])).abs() < 1e-5);
+        assert!((cut[2] - linear_to_srgb_f32(explicit[2])).abs() < 1e-5);
+
+        // Zero-alpha cut_color is treated as unset.
+        let zero_a = cap_tint_srgb(mk([0.5, 0.5, 0.5], 0.0), [0.9, 0.1, 0.1, 0.0], RenderStyle::Realistic, false);
+        let fallback = cap_tint_srgb(mk([0.5, 0.5, 0.5], 0.0), unset, RenderStyle::Realistic, false);
+        assert_eq!(zero_a, fallback);
+
+        // Clay and Technical styles preserve flat architectural cut colors.
+        assert_eq!(cap_tint_srgb(mk([0.9, 0.1, 0.1], 1.0), explicit, RenderStyle::Clay, false), [0.50, 0.46, 0.42]);
+        assert_eq!(cap_tint_srgb(mk([0.9, 0.1, 0.1], 1.0), explicit, RenderStyle::Technical, false), [0.22, 0.25, 0.30]);
+    }
+
+    #[test]
+    fn lazy_layer_caps_zero_buffers_without_section_box_or_uncut_wall() {
+        use bim_geom::Point3;
+
+        let solid_to_cap = |s: &Solid, mat_id: u32| -> WallLayerCap {
+            let positions: Vec<Point3> = s.vertices.iter().map(|v| v.point).collect();
+            let mut triangles = Vec::new();
+            for f in &s.faces {
+                for t in &f.triangles {
+                    triangles.push([t[0] as u32, t[1] as u32, t[2] as u32]);
+                }
+            }
+            WallLayerCap { material_id: mat_id, positions, triangles }
+        };
+
+        let mut scene = RenderScene::new();
+        scene.set_materials(&[
+            MaterialUniform::default(),
+            MaterialUniform { base_color: [0.45, 0.08, 0.04, 1.0], ..Default::default() }, // brick
+            MaterialUniform { base_color: [0.80, 0.60, 0.12, 1.0], ..Default::default() }, // insulation
+            MaterialUniform { base_color: [0.28, 0.30, 0.32, 1.0], ..Default::default() }, // block
+        ]);
+        let wid = EntityId::derive("cavity_wall");
+        let whole = box_solid(0.0, -0.3, 0.0, 4.0, 0.6, 2.0);
+        scene.set_entity_with_material(
+            wid,
+            &whole,
+            1,
+            crate::EntityMeta { discipline: "arch".into(), kind: "Wall".into(), level: Some("L0".into()) },
+        );
+        scene.set_wall_layer_caps(
+            wid,
+            vec![
+                solid_to_cap(&box_solid(0.0, -0.3, 0.0, 4.0, 0.2, 2.0), 1),
+                solid_to_cap(&box_solid(0.0, -0.1, 0.0, 4.0, 0.2, 2.0), 2),
+                solid_to_cap(&box_solid(0.0, 0.1, 0.0, 4.0, 0.2, 2.0), 3),
+            ],
+        );
+        scene.flush();
+
+        let renderer = GpuRenderer::new().expect("headless wgpu adapter");
+        let mut gpu = renderer.upload_scene(&scene);
+        assert_eq!(gpu.extra_layer_cap_buffers(), 0, "upload_scene must allocate zero layer cap buffers");
+
+        let base_opts = RenderOptions {
+            width: 192,
+            height: 128,
+            camera: Camera {
+                eye: [-3.0, 0.0, 1.0],
+                target: [2.0, 0.0, 1.0],
+                up: [0.0, 0.0, 1.0],
+                fovy_deg: 45.0,
+                ortho_height: Some(1.0),
+            },
+            section_box: None,
+            ssao: false,
+            sun: DEFAULT_SUN,
+            style: RenderStyle::Realistic,
+            quality: RenderQuality::Presentation,
+            has_site_terrain: false,
+        };
+
+        // 1. No section box -> zero extra layer cap buffers.
+        renderer.render_cached(&mut gpu, &scene, &base_opts, false).unwrap();
+        assert_eq!(gpu.extra_layer_cap_buffers(), 0);
+
+        // 2. Section box strictly enclosing the wall (no plane cuts it) -> zero extra layer cap buffers.
+        let enclosing = RenderOptions {
+            section_box: Some([-1.0, -2.0, -1.0, 6.0, 2.0, 4.0]),
+            ..base_opts
+        };
+        renderer.render_cached(&mut gpu, &scene, &enclosing, false).unwrap();
+        assert_eq!(gpu.extra_layer_cap_buffers(), 0);
+
+        // 3. Section box cutting the wall at x = 2.0 facing the camera -> layer cap buffers uploaded & distinct stripes rendered.
+        let cutting = RenderOptions {
+            section_box: Some([2.0, -2.0, -1.0, 6.0, 2.0, 4.0]),
+            ..base_opts
+        };
+        let out = renderer.render_cached(&mut gpu, &scene, &cutting, true).unwrap().unwrap();
+        assert!(gpu.extra_layer_cap_buffers() > 0, "active cut wall must upload layer cap buffers");
+        let cy = (out.height / 2) as usize;
+        let px = |x: usize| {
+            let i = (cy * (out.width as usize) + x) * 3;
+            [out.color_rgb[i] as i32, out.color_rgb[i + 1] as i32, out.color_rgb[i + 2] as i32]
+        };
+        let p_left = px((out.width as usize) / 2 - 22);
+        let p_mid = px((out.width as usize) / 2);
+        let p_right = px((out.width as usize) / 2 + 22);
+        let dist = |a: [i32; 3], b: [i32; 3]| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()).max((a[2] - b[2]).abs());
+        assert!(dist(p_left, p_mid) > 30 && dist(p_mid, p_right) > 30 && dist(p_left, p_right) > 30,
+            "expected 3 distinct layer cap stripes, got left={p_left:?} mid={p_mid:?} right={p_right:?}");
+
+        // 4. Turning section box back off frees extra layer cap buffers back to zero.
+        renderer.render_cached(&mut gpu, &scene, &base_opts, false).unwrap();
+        assert_eq!(gpu.extra_layer_cap_buffers(), 0);
     }
 }

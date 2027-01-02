@@ -63,6 +63,13 @@ impl Input for SlabOpeningsOfInput {
     type Value = Vec<EntityId>;
 }
 
+/// Input: the RoofOpenings hosted by a Roof or RoofPlane, in name order (maintained incrementally by `Session`).
+pub struct RoofOpeningsOfInput;
+impl Input for RoofOpeningsOfInput {
+    type Key = EntityId;
+    type Value = Vec<EntityId>;
+}
+
 /// Input: the RoofPlanes belonging to a Roof, in name order (maintained incrementally by `Session`).
 pub struct RoofPlanesOfInput;
 impl Input for RoofPlanesOfInput {
@@ -126,11 +133,27 @@ impl Input for KindOnLevelInput {
     type Value = Vec<(String, EntityId)>;
 }
 
-/// Input: `(name, id)` of entities of a global kind (`Site`, `Grid`, `Scene`, `Level`), sorted by name then id.
+/// Input: `(name, id)` of entities of a global kind (`Site`, `Grid`, `Scene`, `Level`, `SectionMarker`), sorted by name then id.
 pub struct GlobalKindInput;
 impl Input for GlobalKindInput {
     type Key = String;
     type Value = Vec<(String, EntityId)>;
+}
+
+/// Input: sorted `Slab` ids whose 3D AABB strictly overlaps a `Wall`'s 3D AABB (maintained
+/// incrementally by `Session`'s `WallSlabIndex`).
+pub struct IntersectingSlabsInput;
+impl Input for IntersectingSlabsInput {
+    type Key = EntityId;
+    type Value = Rc<Vec<EntityId>>;
+}
+
+/// Input: sorted `Wall` ids whose 3D AABB strictly overlaps a `Slab`'s 3D AABB (maintained
+/// incrementally by `Session`'s `WallSlabIndex`).
+pub struct IntersectingWallsInput;
+impl Input for IntersectingWallsInput {
+    type Key = EntityId;
+    type Value = Rc<Vec<EntityId>>;
 }
 
 /// Extracts the geometry templates of all extension kinds from `kinds`.
@@ -147,7 +170,7 @@ pub(crate) fn extension_geometries(kinds: &KindRegistry) -> BTreeMap<String, Geo
 }
 
 /// The core kinds compiled to drawable elements (everything [`crate::Model::compile`] lists).
-pub const ELEMENT_KINDS: [&str; 19] = [
+pub const ELEMENT_KINDS: [&str; 20] = [
     "Wall",
     "Slab",
     "Column",
@@ -160,6 +183,7 @@ pub const ELEMENT_KINDS: [&str; 19] = [
     "Ramp",
     "Roof",
     "RoofPlane",
+    "Chimney",
     "Furniture",
     "Foundation",
     "Site",
@@ -171,7 +195,7 @@ pub const ELEMENT_KINDS: [&str; 19] = [
 
 /// The element kinds whose solids are drawn in 2D views: [`ELEMENT_KINDS`] minus `Opening` (an
 /// opening's void is already cut from its host; its own symbology is T11.2's) and `Site`.
-pub const DRAWN_KINDS: [&str; 17] = [
+pub const DRAWN_KINDS: [&str; 18] = [
     "Wall",
     "Slab",
     "Column",
@@ -184,6 +208,7 @@ pub const DRAWN_KINDS: [&str; 17] = [
     "Ramp",
     "Roof",
     "RoofPlane",
+    "Chimney",
     "Furniture",
     "Foundation",
     "Segment",
@@ -200,6 +225,8 @@ pub struct CatalogData {
     pub openings: BTreeMap<EntityId, Vec<EntityId>>,
     /// SlabOpenings by host, in name order.
     pub slab_openings: BTreeMap<EntityId, Vec<EntityId>>,
+    /// RoofOpenings by host (`Roof` or `RoofPlane`), in name order.
+    pub roof_openings: BTreeMap<EntityId, Vec<EntityId>>,
     /// RoofPlanes by parent Roof, in name order.
     pub roof_planes: BTreeMap<EntityId, Vec<EntityId>>,
     /// StairFlights by parent Stair, in name order.
@@ -230,6 +257,7 @@ impl Query for Catalog {
                 match e.kind.as_str() {
                     "Opening" => data.openings.entry(*host).or_default().push(e.id),
                     "SlabOpening" => data.slab_openings.entry(*host).or_default().push(e.id),
+                    "RoofOpening" => data.roof_openings.entry(*host).or_default().push(e.id),
                     _ => {}
                 }
             }
@@ -287,6 +315,16 @@ impl Query for SlabOpeningsOf {
     type Value = Vec<EntityId>;
     fn execute(db: &Db, host: &EntityId) -> Self::Value {
         db.get::<Catalog>(&()).slab_openings.get(host).cloned().unwrap_or_default()
+    }
+}
+
+/// The RoofOpenings hosted by a Roof or RoofPlane, in name order.
+pub struct RoofOpeningsOf;
+impl Query for RoofOpeningsOf {
+    type Key = EntityId;
+    type Value = Vec<EntityId>;
+    fn execute(db: &Db, host: &EntityId) -> Self::Value {
+        db.get::<Catalog>(&()).roof_openings.get(host).cloned().unwrap_or_default()
     }
 }
 
@@ -469,6 +507,29 @@ impl Query for MaxThickness {
             .iter()
             .filter_map(|(_, id)| db.get::<WallInput>(id).as_ref().as_ref().map(|w| w.t))
             .fold(0.0, f64::max)
+    }
+}
+
+/// Raw 2D footprint (`boundary` minus `SlabOpening`s), vertical span, and join priority of a `Slab`.
+/// Has ZERO dependency on walls, keeping `bim-incr` strictly acyclic.
+pub struct SlabRawFootprint;
+impl Query for SlabRawFootprint {
+    type Key = EntityId;
+    type Value = Option<Rc<build::SlabRawFootprintData>>;
+    fn execute(db: &Db, id: &EntityId) -> Self::Value {
+        build::slab_raw_footprint(&Cx { db }, *id).map(Rc::new)
+    }
+}
+
+/// Continuous outer-leaf 2D polygons (`layer_role` in `cladding`/`cavity`/`insulation`, or
+/// `join_priority > 600.0` when omitted) and vertical span of a `Wall` from `Wall` + `WallJoins`.
+/// Has ZERO dependency on slabs, keeping `bim-incr` strictly acyclic.
+pub struct WallOuterLeafFootprint;
+impl Query for WallOuterLeafFootprint {
+    type Key = EntityId;
+    type Value = Option<Rc<build::WallOuterLeafData>>;
+    fn execute(db: &Db, id: &EntityId) -> Self::Value {
+        build::wall_outer_leaf_footprint(&Cx { db }, *id).map(Rc::new)
     }
 }
 

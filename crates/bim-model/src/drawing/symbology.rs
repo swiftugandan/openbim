@@ -3,16 +3,18 @@
 //! Emits format-agnostic [`Item`] primitives on `SYMBOL`, `GRID`, `HIDDEN`, `DIMENSION`, and
 //! `ANNOTATION` layers so SVG, DXF, PDF, and Vector IR JSON achieve 100% parity.
 
-use std::collections::BTreeMap;
-use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::collections::{BTreeMap, BTreeSet};
+use std::f64::consts::{FRAC_PI_2, PI};
 use std::rc::Rc;
 
-use bim_doc::{Entity, EntityId, Value};
+use bim_doc::{Document, Entity, EntityId, Value};
 use bim_geom::Point3;
 use bim_schema::{kind_plan_repr, PlanRepr};
 
-use super::ir::{format_area, format_elevation, format_length};
-use super::rooms::space_net_areas;
+use super::auto_dim::extend_grid_for_auto_dims;
+use super::ir::{format_area, format_datum_elevation, format_length};
+use super::layout::{LayoutHints, OpeningTagHint, SpaceHint, StairLabelHint};
+use super::rooms::space_rooms;
 use super::{Item, Layer, Shape, SymbolPrim, TextAnchor, ViewKind, ViewSpec, P2};
 use crate::entity_name;
 
@@ -35,6 +37,69 @@ fn ref_prop(e: &Entity, key: &str) -> Option<EntityId> {
         Some(Value::Ref(id)) => Some(*id),
         _ => None,
     }
+}
+
+fn eff_text_prop<'a>(e: &'a Entity, key: &str, get: &impl Fn(EntityId) -> Option<Rc<Entity>>) -> Option<String> {
+    text_prop(e, key).map(str::to_owned).or_else(|| {
+        ref_prop(e, "product")
+            .filter(|&pid| pid != e.id)
+            .and_then(get)
+            .and_then(|p| text_prop(&p, key).map(str::to_owned))
+    })
+}
+
+/// Resolve deterministic opening tags (`D01`, `D02`, … for doors; `W01`, `W02`, … for windows).
+///
+/// Honors any explicit non-empty `Opening.tag` authored directly on the entity (not inherited from
+/// `Product`). Remaining openings are sorted deterministically by `(name, id)` and assigned the
+/// lowest unused `{prefix}{n:02}` tag (`W` for `kind == "window"`, `D` otherwise). Identical rule to
+/// `bim_arch::opening_tags`.
+pub fn opening_tags(doc: &Document) -> BTreeMap<EntityId, String> {
+    let all: Vec<Rc<Entity>> = doc.entities().filter(|e| e.kind == "Opening").cloned().map(Rc::new).collect();
+    opening_tags_from(&all, &|id| doc.get(id).cloned().map(Rc::new))
+}
+
+pub(crate) fn opening_tags_from(
+    openings_in: &[Rc<Entity>],
+    get: &impl Fn(EntityId) -> Option<Rc<Entity>>,
+) -> BTreeMap<EntityId, String> {
+    let mut openings: Vec<(String, EntityId, &Rc<Entity>)> = openings_in
+        .iter()
+        .filter(|e| e.kind == "Opening")
+        .map(|e| (entity_name(e), e.id, e))
+        .collect();
+    openings.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+
+    let mut used = BTreeSet::new();
+    let mut out = BTreeMap::new();
+    for (_, id, e) in &openings {
+        if let Some(Value::Text(t)) = e.props.get("tag") {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() {
+                used.insert(trimmed.to_string());
+                out.insert(*id, trimmed.to_string());
+            }
+        }
+    }
+
+    let mut next_d: usize = 1;
+    let mut next_w: usize = 1;
+    for (_, id, e) in &openings {
+        if out.contains_key(id) {
+            continue;
+        }
+        let kind = eff_text_prop(e, "kind", get).unwrap_or_else(|| "door".into());
+        let (prefix, counter) = if kind == "window" { ("W", &mut next_w) } else { ("D", &mut next_d) };
+        let tag = loop {
+            let candidate = format!("{prefix}{:02}", *counter);
+            *counter += 1;
+            if used.insert(candidate.clone()) {
+                break candidate;
+            }
+        };
+        out.insert(*id, tag);
+    }
+    out
 }
 
 fn level_elevation(e: &Entity, key: &str, get: &impl Fn(EntityId) -> Option<Rc<Entity>>) -> Option<f64> {
@@ -135,20 +200,26 @@ fn furniture_has_symbol(e: &Entity, get: &impl Fn(EntityId) -> Option<Rc<Entity>
     false
 }
 
-/// Emits all plan-view architectural symbology and annotations (doors, windows, stairs,
-/// catalogue `plan_symbol`s, automatic `Space` room name + net area tags, `Grid` lines/bubbles,
-/// and section callouts) in deterministic entity order.
+/// Emits all plan-view architectural symbology and annotations (doors, windows, `D01`/`W01` opening
+/// tags, stairs, stairwell void crosses, catalogue `plan_symbol`s, automatic `Space` room name +
+/// net area tags, `Grid` lines/bubbles, `SectionMarker`s, and `Scene` section callouts) in
+/// deterministic entity order, along with [`LayoutHints`] whose indices are offset by `base_idx`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_plan_items(
     view: &ViewSpec,
     ents: &[Rc<Entity>],
     display_units: &str,
+    opening_tags: &BTreeMap<EntityId, String>,
+    auto_grid_extent: Option<(P2, P2)>,
+    base_idx: usize,
     get: &impl Fn(EntityId) -> Option<Rc<Entity>>,
-) -> Vec<Item> {
-    let ViewKind::Plan { level: plan_level, z: cut_z, .. } = view.kind else {
-        return Vec::new();
+) -> (Vec<Item>, LayoutHints) {
+    let ViewKind::Plan { level: plan_level, z: cut_z, level_z } = view.kind else {
+        return (Vec::new(), LayoutHints::default());
     };
     let scale = view.paper_scale();
     let mut out = Vec::new();
+    let mut hints = LayoutHints::default();
 
     // 1. Pre-compute StairFlight riser counts per parent Stair for auto riser heights.
     let mut stair_total_risers: BTreeMap<EntityId, u64> = BTreeMap::new();
@@ -162,47 +233,72 @@ pub(crate) fn collect_plan_items(
         }
     }
 
-    // 2. Doors, windows, catalogue furniture symbols, and stairs.
+    // 2. Doors, windows (+ D01/W01 tag bubbles), catalogue furniture symbols, and stairs (UP / DN).
     for e in ents {
         if !view.allows_kind(&e.kind) {
             continue;
         }
         match e.kind.as_str() {
-            "Opening" => emit_opening_plan(view, e, get, &mut out),
+            "Opening" => emit_opening_plan(view, e, opening_tags, base_idx, get, &mut out, &mut hints),
             "Furniture" => emit_furniture_plan(view, e, get, &mut out),
-            "StairFlight" => emit_stair_flight_plan(view, cut_z, e, &stair_total_risers, get, &mut out),
+            "StairFlight" => emit_stair_flight_plan(
+                view,
+                plan_level,
+                level_z,
+                cut_z,
+                e,
+                &stair_total_risers,
+                base_idx,
+                get,
+                &mut out,
+                &mut hints,
+            ),
             "Stair" => {
                 if !stair_total_risers.contains_key(&e.id) {
-                    emit_standalone_stair_plan(view, cut_z, e, get, &mut out);
+                    emit_standalone_stair_plan(view, plan_level, level_z, cut_z, e, base_idx, get, &mut out, &mut hints);
                 }
             }
             _ => {}
         }
     }
 
+    // 2b. Stairwell / SlabOpening void crosses on this level.
+    if view.allows_kind("SlabOpening") {
+        emit_slab_openings_plan(plan_level, ents, get, &mut out);
+    }
+
     // 3. Automatic Space room name + net area tags (subtracting SlabOpenings on plan_level).
     if view.allows_kind("Space") {
-        emit_space_tags(plan_level, ents, display_units, scale, get, &mut out);
+        emit_space_tags(plan_level, ents, display_units, scale, base_idx, get, &mut out, &mut hints);
     }
 
-    // 4. Grid lines & bubbles on GRID layer.
+    // 4. Grid lines & bubbles on GRID layer (light drafting grey, honoring Grid.bubbles).
     if view.allows_kind("Grid") {
-        emit_plan_grids(ents, scale, &mut out);
+        emit_plan_grids(ents, scale, auto_grid_extent, &mut out);
     }
 
-    // 5. Section callout markers from Scene entities defining a section line.
+    // 5. SectionMarker cut lines, directional view arrows, and callout bubbles (A / A201).
+    if view.allows_kind("SectionMarker") {
+        emit_section_markers(ents, scale, &mut out);
+    }
+
+    // 6. Legacy section callout markers from Scene entities defining a section line.
     if view.allows_kind("Scene") {
         emit_section_callouts(ents, scale, &mut out);
     }
 
-    out
+    (out, hints)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_opening_plan(
     view: &ViewSpec,
     e: &Entity,
+    opening_tags: &BTreeMap<EntityId, String>,
+    base_idx: usize,
     get: &impl Fn(EntityId) -> Option<Rc<Entity>>,
     out: &mut Vec<Item>,
+    hints: &mut LayoutHints,
 ) {
     let Some(host_id) = ref_prop(e, "host") else { return };
     let Some(host) = get(host_id).filter(|h| h.kind == "Wall") else { return };
@@ -246,8 +342,10 @@ fn emit_opening_plan(
 
     let ent_name = entity_name(e);
     let origin = xform(offset + width * 0.5, 0.0);
-    let is_window = text_prop(e, "kind") == Some("window");
+    let is_window = eff_text_prop(e, "kind", get).as_deref() == Some("window");
     let mut prims: Vec<SymbolPrim> = Vec::new();
+    let mut preferred_sign = -1.0f64;
+    let mut extra_perp = 0.0f64;
 
     if is_window {
         let s0 = offset;
@@ -268,6 +366,7 @@ fn emit_opening_plan(
             prims.push(SymbolPrim::Line([xform(s0, sp), xform(s1, sp)]));
             prims.push(SymbolPrim::Line([xform(s0, -ht), xform(s0, sp)]));
             prims.push(SymbolPrim::Line([xform(s1, -ht), xform(s1, sp)]));
+            extra_perp = sill_proj;
         }
         // Double glazing lines.
         let gl = 0.01f64.min(hd * 0.4);
@@ -285,7 +384,7 @@ fn emit_opening_plan(
         }
         out.push(Item {
             layer: Layer::Symbol,
-            entity: ent_name,
+            entity: ent_name.clone(),
             shape: Shape::Symbol { symbol_type: "window".into(), origin, rotation: theta, primitives: prims },
         });
     } else {
@@ -305,6 +404,7 @@ fn emit_opening_plan(
         let swing = text_prop(e, "swing").unwrap_or("left_in");
         match swing {
             "left_out" => {
+                preferred_sign = 1.0;
                 let hinge = xform(cs0, -hd);
                 rect_prims(cs0, cs0 + lt, -hd - cw, -hd, &mut prims);
                 prims.push(SymbolPrim::Arc {
@@ -327,6 +427,7 @@ fn emit_opening_plan(
                 });
             }
             "right_out" => {
+                preferred_sign = 1.0;
                 let hinge = xform(cs1, -hd);
                 rect_prims(cs1 - lt, cs1, -hd - cw, -hd, &mut prims);
                 prims.push(SymbolPrim::Arc {
@@ -359,6 +460,7 @@ fn emit_opening_plan(
                 });
             }
             "sliding" => {
+                preferred_sign = 1.0;
                 let mid = (cs0 + cs1) * 0.5;
                 rect_prims(cs0, mid + 0.02, -lt * 0.75, 0.0, &mut prims);
                 rect_prims(mid - 0.02, cs1, 0.0, lt * 0.75, &mut prims);
@@ -389,8 +491,47 @@ fn emit_opening_plan(
         }
         out.push(Item {
             layer: Layer::Symbol,
-            entity: ent_name,
+            entity: ent_name.clone(),
             shape: Shape::Symbol { symbol_type: "door".into(), origin, rotation: theta, primitives: prims },
+        });
+    }
+
+    // Crisp D01 / W01 opening tag bubble on ANNOTATION layer (positioned by layout.rs).
+    if let Some(tag) = opening_tags.get(&e.id) {
+        let sc = view.paper_scale().max(1e-6);
+        let r_mm = (tag.chars().count() as f64 * 0.68 + 0.55).max(2.5);
+        let r_m = r_mm / sc;
+        let wall_half_t = wall_t * 0.5 + extra_perp;
+        let bubble_c = xform(offset + width * 0.5, preferred_sign * (wall_half_t + r_m + 1.2 / sc));
+        let item_idx = base_idx + out.len();
+        out.push(Item {
+            layer: Layer::Annotation,
+            entity: ent_name.clone(),
+            shape: Shape::Symbol {
+                symbol_type: "opening_tag".into(),
+                origin: bubble_c,
+                rotation: 0.0,
+                primitives: vec![
+                    SymbolPrim::Circle { center: bubble_c, radius: r_m, fill: Some("#ffffff".into()) },
+                    SymbolPrim::Text {
+                        at: bubble_c,
+                        text: tag.clone(),
+                        height_mm: 1.9,
+                        anchor: TextAnchor::Center,
+                        rotation: 0.0,
+                    },
+                ],
+            },
+        });
+        hints.opening_tags.push(OpeningTagHint {
+            entity: ent_name,
+            item_idx,
+            wall_mid_model: origin,
+            host_dir: [ux, uy],
+            host_normal: [lx, ly],
+            preferred_sign,
+            wall_half_t,
+            radius_mm: r_mm,
         });
     }
 }
@@ -497,13 +638,18 @@ fn emit_furniture_plan(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_stair_flight_plan(
     view: &ViewSpec,
+    plan_level: EntityId,
+    level_z: f64,
     cut_z: f64,
     e: &Entity,
     stair_total_risers: &BTreeMap<EntityId, u64>,
+    base_idx: usize,
     get: &impl Fn(EntityId) -> Option<Rc<Entity>>,
     out: &mut Vec<Item>,
+    hints: &mut LayoutHints,
 ) {
     let Some(sid) = ref_prop(e, "stair") else { return };
     let Some(stair) = get(sid).filter(|s| s.kind == "Stair") else { return };
@@ -525,15 +671,21 @@ fn emit_stair_flight_plan(
     let rh = num_prop(e, "riser_height")
         .filter(|v| *v > 0.0)
         .unwrap_or_else(|| ((zt - zb) / total_r as f64).max(0.05));
-    emit_stair_geometry(view, cut_z, &entity_name(e), x, y, z0, angle, width, risers, tread, rh, out);
+    let is_top_level = ref_prop(&stair, "top") == Some(plan_level);
+    emit_stair_geometry(view, level_z, cut_z, is_top_level, &entity_name(e), x, y, z0, angle, width, risers, tread, rh, base_idx, out, hints);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_standalone_stair_plan(
     view: &ViewSpec,
+    plan_level: EntityId,
+    level_z: f64,
     cut_z: f64,
     e: &Entity,
+    base_idx: usize,
     get: &impl Fn(EntityId) -> Option<Rc<Entity>>,
     out: &mut Vec<Item>,
+    hints: &mut LayoutHints,
 ) {
     let (Some(zb), Some(zt)) = (level_elevation(e, "base", get), level_elevation(e, "top", get)) else {
         return;
@@ -549,13 +701,16 @@ fn emit_standalone_stair_plan(
     }
     let risers = rc as usize;
     let rh = (zt - zb) / risers as f64;
-    emit_stair_geometry(view, cut_z, &entity_name(e), x, y, zb, angle, width, risers, tread, rh, out);
+    let is_top_level = ref_prop(e, "top") == Some(plan_level);
+    emit_stair_geometry(view, level_z, cut_z, is_top_level, &entity_name(e), x, y, zb, angle, width, risers, tread, rh, base_idx, out, hints);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn emit_stair_geometry(
     view: &ViewSpec,
+    level_z: f64,
     cut_z: f64,
+    is_top_level: bool,
     ent_name: &str,
     x: f64,
     y: f64,
@@ -565,10 +720,16 @@ fn emit_stair_geometry(
     risers: usize,
     tread: f64,
     rh: f64,
+    base_idx: usize,
     out: &mut Vec<Item>,
+    hints: &mut LayoutHints,
 ) {
     let z_top = z0 + risers as f64 * rh;
-    if !view.in_plan_range("StairFlight", z0, z_top) {
+    let descending = z_top > z0 + 1e-4
+        && z0 < level_z - 0.05
+        && z_top <= level_z + 0.05
+        && z_top >= level_z - if is_top_level { 0.35 } else { 0.25 };
+    if !descending && !view.in_plan_range("StairFlight", z0, z_top) {
         return;
     }
     let (ca, sa) = (angle.cos(), angle.sin());
@@ -576,6 +737,61 @@ fn emit_stair_geometry(
     let hw = width * 0.5;
     let run_len = risers as f64 * tread;
     let xform = |s: f64, l: f64| -> P2 { [x + s * ca + l * lx, y + s * sa + l * ly] };
+
+    if descending {
+        let mut sym_prims: Vec<SymbolPrim> = Vec::new();
+        // Side stringers and full descending treads drawn solid below the upper-floor cut plane.
+        sym_prims.push(SymbolPrim::Line([xform(0.0, -hw), xform(run_len, -hw)]));
+        sym_prims.push(SymbolPrim::Line([xform(0.0, hw), xform(run_len, hw)]));
+        for k in 0..=risers {
+            let sk = k as f64 * tread;
+            sym_prims.push(SymbolPrim::Line([xform(sk, -hw), xform(sk, hw)]));
+        }
+        // Centerline DN arrow pointing downhill from top nosing (s = run_len) toward bottom (s = 0).
+        let arrow_start = (run_len - tread * 0.35).max(run_len * 0.75);
+        let arrow_end = (tread * 0.45).min(run_len * 0.25);
+        let head_len = (tread * 0.45).min(width * 0.22);
+        let head_w = (width * 0.14).min(0.14);
+        sym_prims.push(SymbolPrim::Line([xform(arrow_start, 0.0), xform(arrow_end, 0.0)]));
+        sym_prims.push(SymbolPrim::Line([xform(arrow_end, 0.0), xform(arrow_end + head_len, head_w)]));
+        sym_prims.push(SymbolPrim::Line([xform(arrow_end, 0.0), xform(arrow_end + head_len, -head_w)]));
+
+        out.push(Item {
+            layer: Layer::Symbol,
+            entity: ent_name.to_string(),
+            shape: Shape::Symbol {
+                symbol_type: "stair".into(),
+                origin: [x, y],
+                rotation: angle,
+                primitives: sym_prims,
+            },
+        });
+        let label_s = (arrow_start - (arrow_start - arrow_end) * 0.3).max(arrow_end + head_len * 0.8).min(run_len - 0.1);
+        let anchor_model = xform(label_s, 0.0);
+        let item_idx = base_idx + out.len();
+        out.push(Item {
+            layer: Layer::Annotation,
+            entity: ent_name.to_string(),
+            shape: Shape::Text {
+                at: anchor_model,
+                text: "DN".into(),
+                height_mm: 2.2,
+                anchor: TextAnchor::Center,
+                rotation: 0.0,
+            },
+        });
+        hints.stair_labels.push(StairLabelHint {
+            entity: ent_name.to_string(),
+            item_idx,
+            anchor_model,
+            run_dir: [ca, sa],
+            run_perp: [lx, ly],
+            text: "DN".into(),
+            height_mm: 2.2,
+            half_run: run_len * 0.5,
+        });
+        return;
+    }
 
     // Determine diagonal break line position along the run at cut_z.
     let crosses_cut = z0 < cut_z && z_top > cut_z;
@@ -668,26 +884,115 @@ fn emit_stair_geometry(
 
     // "UP" label near the start of the run centerline.
     let label_s = (arrow_start + (arrow_end - arrow_start) * 0.4).min(arrow_end - head_len * 0.5).max(0.1);
+    let anchor_model = xform(label_s, 0.0);
+    let item_idx = base_idx + out.len();
     out.push(Item {
         layer: Layer::Annotation,
         entity: ent_name.to_string(),
         shape: Shape::Text {
-            at: xform(label_s, 0.0),
+            at: anchor_model,
             text: "UP".into(),
             height_mm: 2.2,
             anchor: TextAnchor::Center,
             rotation: 0.0,
         },
     });
+    hints.stair_labels.push(StairLabelHint {
+        entity: ent_name.to_string(),
+        item_idx,
+        anchor_model,
+        run_dir: [ca, sa],
+        run_perp: [lx, ly],
+        text: "UP".into(),
+        height_mm: 2.2,
+        half_run: run_len * 0.5,
+    });
 }
 
+/// Emits perimeter + diagonal void cross lines across every `SlabOpening` on `plan_level`.
+fn emit_slab_openings_plan(
+    plan_level: EntityId,
+    ents: &[Rc<Entity>],
+    get: &impl Fn(EntityId) -> Option<Rc<Entity>>,
+    out: &mut Vec<Item>,
+) {
+    let mut slab_levels: BTreeMap<EntityId, EntityId> = BTreeMap::new();
+    for e in ents {
+        if e.kind == "Slab" {
+            if let Some(lid) = ref_prop(e, "level") {
+                slab_levels.insert(e.id, lid);
+            }
+        }
+    }
+    for e in ents {
+        if e.kind != "SlabOpening" {
+            continue;
+        }
+        let Some(hid) = ref_prop(e, "host") else { continue };
+        let host_lvl = slab_levels.get(&hid).copied().or_else(|| get(hid).and_then(|s| ref_prop(&s, "level")));
+        if host_lvl != Some(plan_level) {
+            continue;
+        }
+        let Some(pts) = parse_boundary(e) else { continue };
+        let n = pts.len();
+        if n < 3 {
+            continue;
+        }
+        let mut prims: Vec<SymbolPrim> = Vec::with_capacity(n + 4);
+        let (mut cx, mut cy) = (0.0, 0.0);
+        let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for i in 0..n {
+            prims.push(SymbolPrim::Line([pts[i], pts[(i + 1) % n]]));
+            cx += pts[i][0];
+            cy += pts[i][1];
+            x0 = x0.min(pts[i][0]);
+            y0 = y0.min(pts[i][1]);
+            x1 = x1.max(pts[i][0]);
+            y1 = y1.max(pts[i][1]);
+        }
+        if n == 4 {
+            prims.push(SymbolPrim::Line([pts[0], pts[2]]));
+            prims.push(SymbolPrim::Line([pts[1], pts[3]]));
+        } else if x1 > x0 + 1e-6 && y1 > y0 + 1e-6 {
+            let rings = [pts];
+            let (dx, dy) = (x1 - x0, y1 - y0);
+            let len = dx.hypot(dy);
+            let t1 = [dx / len, dy / len];
+            let n1 = [-t1[1], t1[0]];
+            let c1 = x0 * n1[0] + y0 * n1[1];
+            for seg in super::clip_line(&rings, n1, t1, c1) {
+                prims.push(SymbolPrim::Line(seg));
+            }
+            let t2 = [dx / len, -dy / len];
+            let n2 = [-t2[1], t2[0]];
+            let c2 = x0 * n2[0] + y1 * n2[1];
+            for seg in super::clip_line(&rings, n2, t2, c2) {
+                prims.push(SymbolPrim::Line(seg));
+            }
+        }
+        out.push(Item {
+            layer: Layer::Symbol,
+            entity: entity_name(e),
+            shape: Shape::Symbol {
+                symbol_type: "stair_void".into(),
+                origin: [cx / n as f64, cy / n as f64],
+                rotation: 0.0,
+                primitives: prims,
+            },
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_space_tags(
     plan_level: EntityId,
     ents: &[Rc<Entity>],
     display_units: &str,
     scale: f64,
+    base_idx: usize,
     get: &impl Fn(EntityId) -> Option<Rc<Entity>>,
     out: &mut Vec<Item>,
+    hints: &mut LayoutHints,
 ) {
     // Collect spaces on this level.
     let mut spaces: Vec<(String, String, P2)> = Vec::new();
@@ -706,13 +1011,21 @@ fn emit_space_tags(
     // Collect walls on this level (centreline + half thickness) and SlabOpenings on Slabs of this level.
     let mut walls: Vec<(P2, P2, f64)> = Vec::new();
     let mut slab_levels: BTreeMap<EntityId, EntityId> = BTreeMap::new();
+    let (mut b_lo, mut b_hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
     for e in ents {
         match e.kind.as_str() {
             "Wall" if ref_prop(e, "level") == Some(plan_level) => {
                 if let (Some(x1), Some(y1), Some(x2), Some(y2)) =
                     (num_prop(e, "x1"), num_prop(e, "y1"), num_prop(e, "x2"), num_prop(e, "y2"))
                 {
-                    walls.push(([x1, y1], [x2, y2], wall_thickness(e, get) * 0.5));
+                    let ht = wall_thickness(e, get) * 0.5;
+                    walls.push(([x1, y1], [x2, y2], ht));
+                    for p in [[x1 - ht, y1 - ht], [x1 + ht, y1 + ht], [x2 - ht, y2 - ht], [x2 + ht, y2 + ht]] {
+                        b_lo[0] = b_lo[0].min(p[0]);
+                        b_lo[1] = b_lo[1].min(p[1]);
+                        b_hi[0] = b_hi[0].max(p[0]);
+                        b_hi[1] = b_hi[1].max(p[1]);
+                    }
                 }
             }
             "Slab" => {
@@ -722,6 +1035,9 @@ fn emit_space_tags(
             }
             _ => {}
         }
+    }
+    if b_lo[0].is_finite() {
+        hints.building_bounds_model = Some([b_lo, b_hi]);
     }
     let mut slab_openings: Vec<Vec<P2>> = Vec::new();
     for e in ents {
@@ -738,38 +1054,67 @@ fn emit_space_tags(
     }
 
     let pts: Vec<P2> = spaces.iter().map(|(_, _, p)| *p).collect();
-    let areas = space_net_areas(&walls, &slab_openings, &pts);
+    let rooms = space_rooms(&walls, &slab_openings, &pts);
     let line_gap = (2.8 / scale.max(1e-6)).max(0.18);
 
-    for ((ent_id, label, pt), net_area) in spaces.into_iter().zip(areas) {
+    for ((ent_id, label, pt), room_info) in spaces.into_iter().zip(rooms) {
+        let name_idx = base_idx + out.len();
         out.push(Item {
             layer: Layer::Annotation,
             entity: ent_id.clone(),
             shape: Shape::Text {
                 at: [pt[0], pt[1] + line_gap * 0.5],
-                text: label,
+                text: label.clone(),
                 height_mm: 2.8,
                 anchor: TextAnchor::Center,
                 rotation: 0.0,
             },
         });
-        if let Some(a) = net_area {
+        let (room_poly, area_idx, area_text) = if let Some((poly, _gross, net_area)) = room_info {
+            let txt = format_area(net_area, display_units);
+            let a_idx = base_idx + out.len();
             out.push(Item {
                 layer: Layer::Annotation,
-                entity: ent_id,
+                entity: ent_id.clone(),
                 shape: Shape::Text {
                     at: [pt[0], pt[1] - line_gap * 0.6],
-                    text: format_area(a, display_units),
+                    text: txt.clone(),
                     height_mm: 2.2,
                     anchor: TextAnchor::Center,
                     rotation: 0.0,
                 },
             });
-        }
+            (Some(poly), Some(a_idx), Some(txt))
+        } else {
+            (None, None, None)
+        };
+        hints.spaces.push(SpaceHint {
+            entity: ent_id,
+            name_idx,
+            area_idx,
+            anchor_model: pt,
+            line_gap_m: line_gap,
+            room_poly,
+            label_text: label,
+            area_text,
+        });
     }
 }
 
-fn emit_plan_grids(ents: &[Rc<Entity>], scale: f64, out: &mut Vec<Item>) {
+fn grid_bubble_flags(e: &Entity) -> (bool, bool) {
+    match text_prop(e, "bubbles").map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("start") => (true, false),
+        Some("end") => (false, true),
+        _ => (true, true), // "both" default per spec/schema.md
+    }
+}
+
+fn emit_plan_grids(
+    ents: &[Rc<Entity>],
+    scale: f64,
+    auto_grid_extent: Option<(P2, P2)>,
+    out: &mut Vec<Item>,
+) {
     let bubble_r = 3.5 / scale.max(1e-6); // 3.5 mm paper radius
     for e in ents {
         if e.kind != "Grid" {
@@ -780,34 +1125,152 @@ fn emit_plan_grids(ents: &[Rc<Entity>], scale: f64, out: &mut Vec<Item>) {
         else {
             continue;
         };
-        let len = (x2 - x1).hypot(y2 - y1);
+        let (p0, p1) = match auto_grid_extent {
+            Some((lo, hi)) => extend_grid_for_auto_dims([x1, y1], [x2, y2], lo, hi, bubble_r),
+            None => ([x1, y1], [x2, y2]),
+        };
+        let len = (p1[0] - p0[0]).hypot(p1[1] - p0[1]);
         if !(len > 1e-6) {
             continue;
         }
-        let (ux, uy) = ((x2 - x1) / len, (y2 - y1) / len);
+        let (ux, uy) = ((p1[0] - p0[0]) / len, (p1[1] - p0[1]) / len);
         let ent = entity_name(e);
         let label = text_prop(e, "label").map(str::to_owned).unwrap_or_else(|| ent.clone());
-        let bubble_c = [x2 + ux * bubble_r, y2 + uy * bubble_r];
+        let (show_start, show_end) = grid_bubble_flags(e);
 
         out.push(Item {
             layer: Layer::Grid,
             entity: ent.clone(),
-            shape: Shape::Lines(vec![[[x1, y1], [x2, y2]]]),
+            shape: Shape::Lines(vec![[p0, p1]]),
         });
+        for (enabled, bc) in [
+            (show_start, [p0[0] - ux * bubble_r, p0[1] - uy * bubble_r]),
+            (show_end, [p1[0] + ux * bubble_r, p1[1] + uy * bubble_r]),
+        ] {
+            if !enabled {
+                continue;
+            }
+            out.push(Item {
+                layer: Layer::Grid,
+                entity: ent.clone(),
+                shape: Shape::Circle { center: bc, radius: bubble_r, fill: Some("#ffffff".into()) },
+            });
+            out.push(Item {
+                layer: Layer::Grid,
+                entity: ent.clone(),
+                shape: Shape::Text {
+                    at: bc,
+                    text: label.clone(),
+                    height_mm: 2.8,
+                    anchor: TextAnchor::Center,
+                    rotation: 0.0,
+                },
+            });
+        }
+    }
+}
+
+/// Emits ISO cutting-plane `SectionMarker` symbols on plans: dashed/chain cut line, heavy end
+/// ticks, directional view arrows (`direction`: `left`/`right`, default `left`), and white-filled
+/// callout bubbles (`A / A201` with horizontal divider bar, or `A`).
+fn emit_section_markers(ents: &[Rc<Entity>], scale: f64, out: &mut Vec<Item>) {
+    let sc = scale.max(1e-6);
+    for e in ents {
+        if e.kind != "SectionMarker" {
+            continue;
+        }
+        let (Some(x1), Some(y1), Some(x2), Some(y2)) =
+            (num_prop(e, "x1"), num_prop(e, "y1"), num_prop(e, "x2"), num_prop(e, "y2"))
+        else {
+            continue;
+        };
+        let p0 = [x1, y1];
+        let p1 = [x2, y2];
+        let len = (p1[0] - p0[0]).hypot(p1[1] - p0[1]);
+        if !(len > 1e-6) {
+            continue;
+        }
+        let (ux, uy) = ((p1[0] - p0[0]) / len, (p1[1] - p0[1]) / len);
+        let dir = text_prop(e, "direction").unwrap_or("left").trim();
+        let (nx, ny) = if dir.eq_ignore_ascii_case("right") {
+            (uy, -ux)
+        } else {
+            (-uy, ux)
+        };
+        let ent = entity_name(e);
+        let label = text_prop(e, "label")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| ent.clone());
+        let sheet_ref = text_prop(e, "sheet_ref").map(str::trim).filter(|s| !s.is_empty());
+        let bubble_r = if sheet_ref.is_some() { 4.5 / sc } else { 3.6 / sc };
+
+        let mut prims: Vec<SymbolPrim> = Vec::new();
+        // Chain (long-dash / gap / short-dash / gap) cutting-plane line along p0 -> p1.
+        let dash = 5.0 / sc;
+        let gap = 1.6 / sc;
+        let short = 1.2 / sc;
+        let mut s = 0.0;
+        let mut is_long = true;
+        while s < len - 1e-6 {
+            let seg_len = if is_long { dash } else { short };
+            let s_end = (s + seg_len).min(len);
+            prims.push(SymbolPrim::Line([
+                [p0[0] + ux * s, p0[1] + uy * s],
+                [p0[0] + ux * s_end, p0[1] + uy * s_end],
+            ]));
+            s = s_end + gap;
+            is_long = !is_long;
+        }
+        // Short perpendicular end ticks pointing into the view direction.
+        let tick = 3.2 / sc;
+        for end in [p0, p1] {
+            prims.push(SymbolPrim::Line([end, [end[0] + nx * tick, end[1] + ny * tick]]));
+        }
+        // Callout bubbles and directional arrow pointers at both ends.
+        for (end, sign) in [(p0, -1.0), (p1, 1.0)] {
+            let bc = [end[0] + ux * sign * bubble_r, end[1] + uy * sign * bubble_r];
+            // Arrow triangle emitted before white-filled bubble so it hugs the circle cleanly.
+            let tip = [bc[0] + nx * (bubble_r * 1.65), bc[1] + ny * (bubble_r * 1.65)];
+            let b_l = [bc[0] - ux * (bubble_r * 0.72) + nx * (bubble_r * 0.72), bc[1] - uy * (bubble_r * 0.72) + ny * (bubble_r * 0.72)];
+            let b_r = [bc[0] + ux * (bubble_r * 0.72) + nx * (bubble_r * 0.72), bc[1] + uy * (bubble_r * 0.72) + ny * (bubble_r * 0.72)];
+            prims.push(SymbolPrim::Polygon { pts: vec![tip, b_l, b_r], filled: true });
+            prims.push(SymbolPrim::Circle { center: bc, radius: bubble_r, fill: Some("#ffffff".into()) });
+            if let Some(sr) = sheet_ref {
+                prims.push(SymbolPrim::Line([[bc[0] - bubble_r, bc[1]], [bc[0] + bubble_r, bc[1]]]));
+                prims.push(SymbolPrim::Text {
+                    at: [bc[0], bc[1] + bubble_r * 0.44],
+                    text: label.clone(),
+                    height_mm: 2.5,
+                    anchor: TextAnchor::Center,
+                    rotation: 0.0,
+                });
+                prims.push(SymbolPrim::Text {
+                    at: [bc[0], bc[1] - bubble_r * 0.44],
+                    text: sr.to_string(),
+                    height_mm: 1.85,
+                    anchor: TextAnchor::Center,
+                    rotation: 0.0,
+                });
+            } else {
+                prims.push(SymbolPrim::Text {
+                    at: bc,
+                    text: label.clone(),
+                    height_mm: 2.7,
+                    anchor: TextAnchor::Center,
+                    rotation: 0.0,
+                });
+            }
+        }
         out.push(Item {
-            layer: Layer::Grid,
-            entity: ent.clone(),
-            shape: Shape::Circle { center: bubble_c, radius: bubble_r, fill: None },
-        });
-        out.push(Item {
-            layer: Layer::Grid,
+            layer: Layer::Annotation,
             entity: ent,
-            shape: Shape::Text {
-                at: bubble_c,
-                text: label,
-                height_mm: 2.8,
-                anchor: TextAnchor::Center,
-                rotation: 0.0,
+            shape: Shape::Symbol {
+                symbol_type: "section_marker".into(),
+                origin: [(p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5],
+                rotation: uy.atan2(ux),
+                primitives: prims,
             },
         });
     }
@@ -865,8 +1328,9 @@ fn emit_section_callouts(ents: &[Rc<Entity>], scale: f64, out: &mut Vec<Item>) {
     }
 }
 
-/// Emits elevation & section annotations: `Level` datum markers (`+0.00`, `+3.00`, …) on
-/// `Layer::Annotation` and perpendicular vertical `Grid` lines/bubbles on `Layer::Grid`.
+/// Emits elevation & section annotations: `Level` datum markers using `Level.name`
+/// (`Ground Floor +0.000`, `First Floor +3.000`, …) on `Layer::Annotation` and perpendicular
+/// vertical `Grid` lines/bubbles on `Layer::Grid`.
 pub(crate) fn collect_vertical_annotations(
     view: &ViewSpec,
     ents: &[Rc<Entity>],
@@ -878,31 +1342,47 @@ pub(crate) fn collect_vertical_annotations(
         return Vec::new();
     }
     let scale = view.paper_scale();
+    let sc = scale.max(1e-6);
     let (u_min, u_max) = geom_u_bounds.unwrap_or((0.0, 4.0));
     let mut out = Vec::new();
 
-    // 1. Level datum markers on ANNOTATION layer.
+    // 1. Level datum markers on ANNOTATION layer using Level.name (falling back to _name).
     if view.allows_kind("Level") {
-        let mut levels: Vec<(f64, String)> = ents
+        let mut levels: Vec<(f64, String, String)> = ents
             .iter()
             .filter(|e| e.kind == "Level")
-            .filter_map(|e| Some((num_prop(e, "elevation")?, entity_name(e))))
+            .filter_map(|e| {
+                let z = num_prop(e, "elevation")?;
+                let id_name = entity_name(e);
+                let display = text_prop(e, "name")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| id_name.clone());
+                Some((z, display, id_name))
+            })
             .collect();
-        levels.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let arm_start = u_max + (3.0 / scale.max(1e-6)).max(0.25);
-        let arm_end = arm_start + (16.0 / scale.max(1e-6)).max(1.4);
-        let mark_u = arm_start + (3.5 / scale.max(1e-6)).max(0.3);
-        let tri_h = (2.2 / scale.max(1e-6)).max(0.18);
-        let text_dy = (1.8 / scale.max(1e-6)).max(0.16);
-        let text_u = mark_u + (3.0 / scale.max(1e-6)).max(0.25);
-        for (z, name) in levels {
-            let elev_txt = format_elevation(z, display_units);
-            let label = format!("{name} {elev_txt}");
+        levels.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+        let arm_start = u_max + (3.0 / sc).max(0.25);
+        let mark_u = arm_start + (3.5 / sc).max(0.3);
+        let tri_h = (2.4 / sc).max(0.18);
+        let text_dy = (1.8 / sc).max(0.16);
+        let text_u = mark_u + (3.0 / sc).max(0.25);
+        for (z, display, id_name) in levels {
+            let elev_txt = format_datum_elevation(z, display_units);
+            let label = format!("{display} {elev_txt}");
+            let est_w = (label.chars().count() as f64 * 1.55) / sc;
+            let arm_end = (text_u + est_w).max(arm_start + (18.0 / sc).max(1.4));
             let prims = vec![
                 SymbolPrim::Line([[arm_start, z], [arm_end, z]]),
+                // Classic half-filled ISO level datum triangle sitting on the datum line.
                 SymbolPrim::Line([[mark_u - tri_h * 0.7, z + tri_h], [mark_u + tri_h * 0.7, z + tri_h]]),
                 SymbolPrim::Line([[mark_u - tri_h * 0.7, z + tri_h], [mark_u, z]]),
                 SymbolPrim::Line([[mark_u + tri_h * 0.7, z + tri_h], [mark_u, z]]),
+                SymbolPrim::Polygon {
+                    pts: vec![[mark_u, z], [mark_u + tri_h * 0.7, z + tri_h], [mark_u, z + tri_h]],
+                    filled: true,
+                },
                 SymbolPrim::Text {
                     at: [text_u, z + text_dy],
                     text: label,
@@ -913,7 +1393,7 @@ pub(crate) fn collect_vertical_annotations(
             ];
             out.push(Item {
                 layer: Layer::Annotation,
-                entity: String::new(),
+                entity: id_name,
                 shape: Shape::Symbol {
                     symbol_type: "level_datum".into(),
                     origin: [mark_u, z],
@@ -956,28 +1436,36 @@ pub(crate) fn collect_vertical_annotations(
             let u = view.project(mid)[0];
             let ent = entity_name(e);
             let label = text_prop(e, "label").map(str::to_owned).unwrap_or_else(|| ent.clone());
-            let bc = [u, z_hi + bubble_r];
+            let (show_start, show_end) = grid_bubble_flags(e);
             out.push(Item {
                 layer: Layer::Grid,
                 entity: ent.clone(),
                 shape: Shape::Lines(vec![[[u, z_lo], [u, z_hi]]]),
             });
-            out.push(Item {
-                layer: Layer::Grid,
-                entity: ent.clone(),
-                shape: Shape::Circle { center: bc, radius: bubble_r, fill: None },
-            });
-            out.push(Item {
-                layer: Layer::Grid,
-                entity: ent,
-                shape: Shape::Text {
-                    at: bc,
-                    text: label,
-                    height_mm: 2.8,
-                    anchor: TextAnchor::Center,
-                    rotation: 0.0,
-                },
-            });
+            for (enabled, bc) in [
+                (show_start, [u, z_lo - bubble_r]),
+                (show_end, [u, z_hi + bubble_r]),
+            ] {
+                if !enabled {
+                    continue;
+                }
+                out.push(Item {
+                    layer: Layer::Grid,
+                    entity: ent.clone(),
+                    shape: Shape::Circle { center: bc, radius: bubble_r, fill: Some("#ffffff".into()) },
+                });
+                out.push(Item {
+                    layer: Layer::Grid,
+                    entity: ent.clone(),
+                    shape: Shape::Text {
+                        at: bc,
+                        text: label.clone(),
+                        height_mm: 2.8,
+                        anchor: TextAnchor::Center,
+                        rotation: 0.0,
+                    },
+                });
+            }
         }
     }
 
@@ -1070,7 +1558,3 @@ pub(crate) fn dimension_items_with_units(
     }
     out
 }
-
-/// Silence unused import warning when TAU is referenced elsewhere.
-#[allow(dead_code)]
-const _TAU_REF: f64 = TAU;

@@ -238,6 +238,174 @@ pub fn intersection_area(subject: &[[f64; 2]], clip: &[[f64; 2]]) -> f64 {
     }
 }
 
+/// Overlap tolerance (m) for projecting opening spans onto room boundary edges (matches `JOIN_TOL`).
+pub const SPAN_TOL: f64 = 1e-6;
+
+/// One room boundary edge projected onto its owning wall's centreline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WallSpan {
+    /// Owning `Wall` entity id.
+    pub wall: bim_doc::EntityId,
+    /// Start offset along the owning wall's centreline from `(x1, y1)` (metres).
+    pub start: f64,
+    /// End offset along the owning wall's centreline from `(x1, y1)` (metres, `>= start`).
+    pub end: f64,
+    /// `true` when the opposite side of this edge does not face another valid room on the level.
+    pub exterior: bool,
+}
+
+/// Project face edge `v0 -> v1` onto a wall centreline `a -> b`, returning the clamped
+/// `[start, end]` interval in metres from `a`. Returns `None` for degenerate walls or zero-length
+/// projections.
+pub fn project_edge_onto_wall(a: [f64; 2], b: [f64; 2], v0: [f64; 2], v1: [f64; 2]) -> Option<(f64, f64)> {
+    let d = sub(b, a);
+    let len = norm(d);
+    if !(len > 0.0 && len.is_finite()) {
+        return None;
+    }
+    let u = [d[0] / len, d[1] / len];
+    let t0 = dot(sub(v0, a), u).clamp(0.0, len);
+    let t1 = dot(sub(v1, a), u).clamp(0.0, len);
+    let (lo, hi) = (t0.min(t1), t0.max(t1));
+    (hi > lo && lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+}
+
+/// Merge touching or overlapping spans that share the same `(wall, exterior)` flag.
+pub fn merge_wall_spans(mut spans: Vec<WallSpan>) -> Vec<WallSpan> {
+    spans.sort_by(|a, b| {
+        a.wall
+            .cmp(&b.wall)
+            .then(a.exterior.cmp(&b.exterior))
+            .then(a.start.total_cmp(&b.start))
+            .then(a.end.total_cmp(&b.end))
+    });
+    let mut out: Vec<WallSpan> = Vec::with_capacity(spans.len());
+    for sp in spans {
+        if !(sp.end > sp.start && sp.start.is_finite() && sp.end.is_finite()) {
+            continue;
+        }
+        if let Some(last) = out.last_mut() {
+            if last.wall == sp.wall && last.exterior == sp.exterior && sp.start <= last.end + SPAN_TOL {
+                last.end = last.end.max(sp.end);
+                continue;
+            }
+        }
+        out.push(sp);
+    }
+    out
+}
+
+/// Total clipped width (m) of an opening spanning `[offset, offset + width]` along `wall`'s
+/// centreline that overlaps `spans` (optionally restricting to exterior spans). Overlaps `<=
+/// SPAN_TOL` are ignored so flush partition joints do not bleed into neighbouring rooms.
+pub fn clipped_opening_width(
+    spans: &[WallSpan],
+    wall: bim_doc::EntityId,
+    offset: f64,
+    width: f64,
+    exterior_only: bool,
+) -> f64 {
+    if !(width > 0.0 && offset.is_finite() && width.is_finite()) {
+        return 0.0;
+    }
+    let op_lo = offset;
+    let op_hi = offset + width;
+    let mut total = 0.0;
+    for sp in spans {
+        if sp.wall != wall || (exterior_only && !sp.exterior) {
+            continue;
+        }
+        let overlap = op_hi.min(sp.end) - op_lo.max(sp.start);
+        if overlap > SPAN_TOL {
+            total += overlap;
+        }
+    }
+    total
+}
+
+/// Raw directed face edge emitted by a room polygon on a single level.
+#[derive(Debug, Clone, Copy)]
+pub struct RoomFaceEdge {
+    pub wall: bim_doc::EntityId,
+    pub half: f64,
+    pub room: usize,
+    pub a: [f64; 2],
+    pub b: [f64; 2],
+    pub start: f64,
+    pub end: f64,
+}
+
+fn pt_key(p: [f64; 2]) -> [u64; 2] {
+    let bits = |x: f64| if x == 0.0 { 0.0_f64.to_bits() } else { x.to_bits() };
+    [bits(p[0]), bits(p[1])]
+}
+
+/// Classify each face edge on a level as exterior or shared with another valid room (via opposite
+/// directed half-edge or, for nested island rooms, a probe just past the opposite wall face).
+/// Returns `(per_room_spans, internal_walls)`.
+pub fn classify_level_wall_spans(
+    num_rooms: usize,
+    boundaries: &[Vec<[f64; 2]>],
+    edges: &[RoomFaceEdge],
+    tol: f64,
+) -> (Vec<Vec<WallSpan>>, std::collections::HashSet<bim_doc::EntityId>) {
+    use std::collections::{HashMap, HashSet};
+
+    let mut directed: HashMap<([u64; 2], [u64; 2]), Vec<usize>> = HashMap::new();
+    for edge in edges {
+        directed.entry((pt_key(edge.a), pt_key(edge.b))).or_default().push(edge.room);
+    }
+
+    let mut per_room: Vec<Vec<WallSpan>> = vec![Vec::new(); num_rooms];
+    let mut wall_all_internal: HashMap<bim_doc::EntityId, bool> = HashMap::new();
+
+    for edge in edges {
+        let d = sub(edge.b, edge.a);
+        let len = norm(d);
+        if !(len > 0.0) {
+            continue;
+        }
+        let shared_half_edge = directed
+            .get(&(pt_key(edge.b), pt_key(edge.a)))
+            .is_some_and(|rooms| rooms.iter().any(|&r| r != edge.room));
+        let is_internal = if shared_half_edge {
+            true
+        } else {
+            // Bounded faces are CCW, so the room lies on the left of a -> b; probe just past the
+            // opposite (right) wall face to catch nested island rooms whose CW outer cycle is dropped.
+            let offset = edge.half + tol;
+            let probe = [
+                (edge.a[0] + edge.b[0]) * 0.5 + (d[1] / len) * offset,
+                (edge.a[1] + edge.b[1]) * 0.5 - (d[0] / len) * offset,
+            ];
+            boundaries
+                .iter()
+                .enumerate()
+                .any(|(i, bnd)| i != edge.room && contains(bnd, probe))
+        };
+        let exterior = !is_internal;
+        let entry = wall_all_internal.entry(edge.wall).or_insert(true);
+        if exterior {
+            *entry = false;
+        }
+        if edge.room < per_room.len() && edge.end > edge.start {
+            per_room[edge.room].push(WallSpan {
+                wall: edge.wall,
+                start: edge.start,
+                end: edge.end,
+                exterior,
+            });
+        }
+    }
+
+    let merged: Vec<Vec<WallSpan>> = per_room.into_iter().map(merge_wall_spans).collect();
+    let internal_walls: HashSet<bim_doc::EntityId> = wall_all_internal
+        .into_iter()
+        .filter_map(|(wid, all_int)| all_int.then_some(wid))
+        .collect();
+    (merged, internal_walls)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

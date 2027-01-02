@@ -144,7 +144,7 @@ def write(name, text):
 
 
 def ops_json(name, ops):
-    return write(name, json.dumps({"schema": 2, "ops": ops}))
+    return write(name, json.dumps({"schema": 3, "ops": ops}))
 
 
 def show(d, i):

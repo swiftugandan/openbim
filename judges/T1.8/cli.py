@@ -17,10 +17,10 @@ BIM = sys.argv[1]
 
 # spec/schema.md "Entity kinds" table, ConflictDiagnostic included (sorted).
 CORE = sorted([
-    "Level", "WallType", "Wall", "Opening", "Slab", "SlabOpening", "CurtainWall", "Stair", "Ramp", "Roof", "Furniture",
-    "Product", "Space", "Point", "Material", "Column", "Beam", "Support", "PointLoad", "AreaLoad", "LoadCombination",
-    "MepSystem", "Port", "Segment", "Circuit", "Constraint", "Dimension", "Issue", "Shape", "ComponentDefinition",
-    "ComponentInstance", "Guide", "Scene", "ConflictDiagnostic",
+    "Level", "WallType", "Wall", "Opening", "Slab", "SlabOpening", "CurtainWall", "Stair", "Ramp", "Roof",
+    "RoofOpening", "Chimney", "SectionMarker", "Furniture", "Product", "Space", "Point", "Material", "Column", "Beam",
+    "Support", "PointLoad", "AreaLoad", "LoadCombination", "MepSystem", "Port", "Segment", "Circuit", "Constraint",
+    "Dimension", "Issue", "Shape", "ComponentDefinition", "ComponentInstance", "Guide", "Scene", "ConflictDiagnostic",
     "StairFlight", "StairLanding", "Railing", "RoofPlane", "Foundation", "LineLoad", "Site", "Grid",
 ])
 AUTHORED = [k for k in CORE if k != "ConflictDiagnostic"]  # "never authored": not created here
@@ -73,7 +73,7 @@ def write(path, content):
 
 
 def ops(*o):
-    return {"schema": 2, "ops": list(o)}
+    return {"schema": 3, "ops": list(o)}
 
 
 def create(i, kind, **props):

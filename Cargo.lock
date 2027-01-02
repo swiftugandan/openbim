@@ -199,6 +199,7 @@ version = "0.1.0"
 dependencies = [
  "bim-arch",
  "bim-doc",
+ "bim-mep",
  "bim-model",
  "bim-plugin",
  "bim-struct",
@@ -221,10 +222,15 @@ version = "0.1.0"
 name = "bim-draw"
 version = "0.1.0"
 dependencies = [
+ "bim-arch",
  "bim-doc",
  "bim-geom",
  "bim-incr",
+ "bim-mep",
  "bim-model",
+ "bim-plugin",
+ "bim-struct",
+ "serde_json",
 ]
 
 [[package]]
@@ -271,6 +277,7 @@ name = "bim-mep"
 version = "0.1.0"
 dependencies = [
  "bim-doc",
+ "bim-model",
  "bim-plugin",
  "serde_json",
 ]
@@ -388,6 +395,7 @@ dependencies = [
  "bim-codes",
  "bim-doc",
  "bim-draw",
+ "bim-ifc",
  "bim-mep",
  "bim-model",
  "bim-plugin",
