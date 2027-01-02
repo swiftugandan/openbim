@@ -495,3 +495,83 @@ fn genuine_foreign_collisions_are_still_reported_as_hard_clashes() {
     assert!(pairs.contains(&("BEAM_HIT", "RISER_RECT")), "expected beam-riser clash: {pairs:?}");
     assert!(pairs.contains(&("PIPE_HIT_SLAB", "S1")), "expected horizontal pipe-slab clash: {pairs:?}");
 }
+
+#[test]
+fn column_slab_join_and_stair_railing_flush_contact() {
+    let mut doc = full_auto_void_doc();
+    // 1. Column terminating cleanly at S1 (L0 -> L1) -> ColumnSlabJoin, NOT a hard clash.
+    add(
+        &mut doc,
+        "COL_SUP",
+        "Column",
+        &[
+            ("x", n(5.0)),
+            ("y", n(5.0)),
+            ("base", r("L0")),
+            ("top", r("L1")),
+            ("section_b", n(0.25)),
+            ("section_h", n(0.25)),
+            ("material", r("MC")),
+        ],
+    );
+    // 2. Mid-span column piercing right through S1 (L0 -> L2, neither end at L1) -> MUST still clash!
+    add(
+        &mut doc,
+        "COL_PIERCE",
+        "Column",
+        &[
+            ("x", n(7.0)),
+            ("y", n(5.0)),
+            ("base", r("L0")),
+            ("top", r("L2")),
+            ("section_b", n(0.25)),
+            ("section_h", n(0.25)),
+            ("material", r("MC")),
+        ],
+    );
+    // 3. Railing hosted on ST1 (which penetrates S1) -> FlushContact with S1, NOT a hard clash.
+    add(
+        &mut doc,
+        "RAIL_ST1",
+        "Railing",
+        &[
+            ("stair", r("ST1")),
+            ("side", t("right")),
+            ("height", n(1.0)),
+            ("post_spacing", n(1.1)),
+            ("rail_radius", n(0.025)),
+            ("material", r("MC")),
+        ],
+    );
+
+    let session = Session::from_document(&doc);
+    let model = session.model();
+    let hig = &model.host_interface_graph;
+    let id = |s: &str| EntityId::parse(s);
+
+    assert!(
+        hig.edges.iter().any(|e| e.kind == InterfaceKind::ColumnSlabJoin
+            && e.a == id("COL_SUP").min(id("S1"))
+            && e.b == id("COL_SUP").max(id("S1"))),
+        "expected ColumnSlabJoin edge for COL_SUP–S1"
+    );
+    assert!(
+        !hig.edges.iter().any(|e| e.kind == InterfaceKind::ColumnSlabJoin
+            && e.a == id("COL_PIERCE").min(id("S1"))
+            && e.b == id("COL_PIERCE").max(id("S1"))),
+        "mid-span COL_PIERCE must NOT receive ColumnSlabJoin with S1"
+    );
+    assert!(
+        hig.edges.iter().any(|e| e.kind == InterfaceKind::FlushContact
+            && e.source == id("RAIL_ST1")
+            && e.target == id("S1")),
+        "expected FlushContact edge for RAIL_ST1 -> S1"
+    );
+
+    let rep = clash::clash(&doc, &model, 0.0);
+    let pairs: Vec<(&str, &str)> = rep.hard.iter().map(|c| (c.a.as_str(), c.b.as_str())).collect();
+    assert!(!pairs.contains(&("COL_SUP", "S1")), "COL_SUP–S1 should be excluded: {pairs:?}");
+    assert!(!pairs.contains(&("RAIL_ST1", "S1")), "RAIL_ST1–S1 should be excluded: {pairs:?}");
+    assert!(pairs.contains(&("COL_PIERCE", "S1")), "mid-span COL_PIERCE–S1 must still clash: {pairs:?}");
+}
+

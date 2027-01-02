@@ -1,0 +1,528 @@
+create PH_EXISTING Phase
+set PH_EXISTING name text Existing
+set PH_EXISTING order num 0.0
+create PH_RENOVATION Phase
+set PH_RENOVATION name text Renovation
+set PH_RENOVATION order num 1.0
+create PH_EXTENSION Phase
+set PH_EXTENSION name text Extension
+set PH_EXTENSION order num 2.0
+create OPT_PAV_VAULT DesignOption
+{"op":"set","id":"OPT_PAV_VAULT","key":"name","value":"Barrel Vault Pavilion"}
+set OPT_PAV_VAULT set text PavilionRoof
+{"op":"set","id":"OPT_PAV_VAULT","key":"is_primary","value":true}
+create OPT_PAV_FLAT DesignOption
+{"op":"set","id":"OPT_PAV_FLAT","key":"name","value":"Alternate Timber Canopy"}
+set OPT_PAV_FLAT set text PavilionRoof
+{"op":"set","id":"OPT_PAV_FLAT","key":"is_primary","value":false}
+create T_SITE ScheduleTask
+set T_SITE wbs text 1.0
+{"op":"set","id":"T_SITE","key":"name","value":"Campus Grading & Services"}
+set T_SITE start_day num 0.0
+set T_SITE duration_days num 14.0
+create T_PAV ScheduleTask
+set T_PAV wbs text 2.0
+{"op":"set","id":"T_PAV","key":"name","value":"Pavilion Structure & Vault"}
+set T_PAV start_day num 14.0
+set T_PAV duration_days num 22.0
+{"op":"set","id":"T_PAV","key":"predecessors","value":[{"ref":"T_SITE"}]}
+create T_ELEC ScheduleTask
+set T_ELEC wbs text 3.0
+{"op":"set","id":"T_ELEC","key":"name","value":"3-Phase Feeder & EV Bay"}
+set T_ELEC start_day num 26.0
+set T_ELEC duration_days num 10.0
+{"op":"set","id":"T_ELEC","key":"predecessors","value":[{"ref":"T_SITE"}]}
+create T_HAND ScheduleTask
+set T_HAND wbs text 4.0
+{"op":"set","id":"T_HAND","key":"name","value":"Landscaping & Commissioning"}
+set T_HAND start_day num 36.0
+set T_HAND duration_days num 8.0
+{"op":"set","id":"T_HAND","key":"predecessors","value":[{"ref":"T_PAV"},{"ref":"T_ELEC"}]}
+create MAT_CAMPUS_GRASS Material
+{"op":"set","id":"MAT_CAMPUS_GRASS","key":"name","value":"Campus parkland turf"}
+set MAT_CAMPUS_GRASS embodied_carbon num 0.0
+set MAT_CAMPUS_GRASS cost_rate num 10.0
+set MAT_CAMPUS_GRASS join_priority num 100.0
+set MAT_CAMPUS_GRASS base_color text #5c8244
+set MAT_CAMPUS_GRASS roughness num 0.94
+set MAT_CAMPUS_GRASS texture text grass
+set MAT_CAMPUS_GRASS texture_scale num 3.0
+set MAT_CAMPUS_GRASS hatch_pattern text solid
+create MAT_CAMPUS_CONC Material
+{"op":"set","id":"MAT_CAMPUS_CONC","key":"name","value":"C35/45 campus concrete"}
+set MAT_CAMPUS_CONC density num 2400.0
+set MAT_CAMPUS_CONC conductivity num 1.65
+set MAT_CAMPUS_CONC E num 32000000000.0
+set MAT_CAMPUS_CONC G num 13000000000.0
+set MAT_CAMPUS_CONC fy num 35000000.0
+set MAT_CAMPUS_CONC fc num 35000000.0
+set MAT_CAMPUS_CONC bearing_capacity num 180000.0
+set MAT_CAMPUS_CONC embodied_carbon num 0.14
+set MAT_CAMPUS_CONC cost_rate num 190.0
+set MAT_CAMPUS_CONC join_priority num 600.0
+set MAT_CAMPUS_CONC base_color text #8e9499
+set MAT_CAMPUS_CONC roughness num 0.84
+set MAT_CAMPUS_CONC texture text concrete
+set MAT_CAMPUS_CONC texture_scale num 2.0
+set MAT_CAMPUS_CONC hatch_pattern text concrete
+create MAT_CAMPUS_BRICK Material
+{"op":"set","id":"MAT_CAMPUS_BRICK","key":"name","value":"Kiln-fired buff brick"}
+set MAT_CAMPUS_BRICK density num 1900.0
+set MAT_CAMPUS_BRICK conductivity num 0.77
+set MAT_CAMPUS_BRICK fc num 12000000.0
+set MAT_CAMPUS_BRICK embodied_carbon num 0.22
+set MAT_CAMPUS_BRICK cost_rate num 245.0
+set MAT_CAMPUS_BRICK acoustic_rw num 46.0
+set MAT_CAMPUS_BRICK solar_absorptance num 0.58
+set MAT_CAMPUS_BRICK join_priority num 750.0
+set MAT_CAMPUS_BRICK base_color text #b38764
+set MAT_CAMPUS_BRICK roughness num 0.86
+set MAT_CAMPUS_BRICK texture text brick
+set MAT_CAMPUS_BRICK texture_scale num 0.85
+set MAT_CAMPUS_BRICK hatch_pattern text brick
+create MAT_CAMPUS_INSUL Material
+{"op":"set","id":"MAT_CAMPUS_INSUL","key":"name","value":"Wood-fibre insulation"}
+set MAT_CAMPUS_INSUL density num 110.0
+set MAT_CAMPUS_INSUL conductivity num 0.038
+set MAT_CAMPUS_INSUL embodied_carbon num 0.09
+set MAT_CAMPUS_INSUL cost_rate num 120.0
+set MAT_CAMPUS_INSUL join_priority num 700.0
+set MAT_CAMPUS_INSUL base_color text #d9be7a
+set MAT_CAMPUS_INSUL roughness num 0.92
+set MAT_CAMPUS_INSUL hatch_pattern text insulation
+create MAT_CAMPUS_GLULAM Material
+{"op":"set","id":"MAT_CAMPUS_GLULAM","key":"name","value":"Glulam GL28h timber"}
+set MAT_CAMPUS_GLULAM density num 500.0
+set MAT_CAMPUS_GLULAM conductivity num 0.13
+set MAT_CAMPUS_GLULAM E num 12600000000.0
+set MAT_CAMPUS_GLULAM G num 780000000.0
+set MAT_CAMPUS_GLULAM fy num 28000000.0
+set MAT_CAMPUS_GLULAM fc num 28000000.0
+set MAT_CAMPUS_GLULAM embodied_carbon num 0.2
+set MAT_CAMPUS_GLULAM cost_rate num 620.0
+set MAT_CAMPUS_GLULAM join_priority num 800.0
+set MAT_CAMPUS_GLULAM base_color text #9c6c42
+set MAT_CAMPUS_GLULAM roughness num 0.55
+set MAT_CAMPUS_GLULAM texture text wood
+set MAT_CAMPUS_GLULAM texture_scale num 1.2
+set MAT_CAMPUS_GLULAM hatch_pattern text wood
+create MAT_CAMPUS_ZINC Material
+{"op":"set","id":"MAT_CAMPUS_ZINC","key":"name","value":"Pre-weathered zinc standing-seam warm roof"}
+set MAT_CAMPUS_ZINC density num 7100.0
+set MAT_CAMPUS_ZINC conductivity num 0.025
+set MAT_CAMPUS_ZINC embodied_carbon num 1.9
+set MAT_CAMPUS_ZINC cost_rate num 440.0
+set MAT_CAMPUS_ZINC solar_absorptance num 0.5
+set MAT_CAMPUS_ZINC join_priority num 750.0
+set MAT_CAMPUS_ZINC base_color text #5f6f7f
+set MAT_CAMPUS_ZINC roughness num 0.4
+set MAT_CAMPUS_ZINC metallic num 0.7
+set MAT_CAMPUS_ZINC hatch_pattern text steel
+create MAT_CAMPUS_STEEL Material
+{"op":"set","id":"MAT_CAMPUS_STEEL","key":"name","value":"Galvanised S355 steel"}
+set MAT_CAMPUS_STEEL density num 7850.0
+set MAT_CAMPUS_STEEL conductivity num 50.0
+set MAT_CAMPUS_STEEL E num 210000000000.0
+set MAT_CAMPUS_STEEL G num 81000000000.0
+set MAT_CAMPUS_STEEL fy num 355000000.0
+set MAT_CAMPUS_STEEL embodied_carbon num 1.55
+set MAT_CAMPUS_STEEL cost_rate num 2300.0
+set MAT_CAMPUS_STEEL join_priority num 800.0
+set MAT_CAMPUS_STEEL base_color text #4c5a69
+set MAT_CAMPUS_STEEL roughness num 0.35
+set MAT_CAMPUS_STEEL metallic num 0.82
+set MAT_CAMPUS_STEEL hatch_pattern text steel
+create MAT_CAMPUS_GLASS Material
+{"op":"set","id":"MAT_CAMPUS_GLASS","key":"name","value":"Solar-control double glazing"}
+set MAT_CAMPUS_GLASS density num 2500.0
+set MAT_CAMPUS_GLASS conductivity num 1.1
+set MAT_CAMPUS_GLASS embodied_carbon num 0.85
+set MAT_CAMPUS_GLASS cost_rate num 650.0
+set MAT_CAMPUS_GLASS shgc num 0.42
+set MAT_CAMPUS_GLASS base_color text #bddbe8
+set MAT_CAMPUS_GLASS roughness num 0.08
+set MAT_CAMPUS_GLASS transmission num 0.76
+set MAT_CAMPUS_GLASS hatch_pattern text glass
+create SITE_CAMPUS Site
+{"op":"set","id":"SITE_CAMPUS","key":"name","value":"Oakridge Campus — North Meadow"}
+set SITE_CAMPUS ground_elevation num -0.3
+set SITE_CAMPUS true_north_angle num 0.2618
+set SITE_CAMPUS display_units text mm
+set SITE_CAMPUS crs text EPSG:27700
+{"op":"set","id":"SITE_CAMPUS","key":"survey_point","value":[530210.0,180420.0,14.5]}
+{"op":"set","id":"SITE_CAMPUS","key":"project_base_point","value":[0.0,0.0,0.0,0.2618]}
+set SITE_CAMPUS latitude num 51.5074
+set SITE_CAMPUS longitude num -0.1278
+{"op":"set","id":"SITE_CAMPUS","key":"terrain_vertices","value":[23.2,-12.0,-0.36,42.0,-12.0,-0.36,42.0,22.0,-0.32,23.2,22.0,-0.32]}
+{"op":"set","id":"SITE_CAMPUS","key":"terrain_triangles","value":[0.0,1.0,2.0,0.0,2.0,3.0]}
+set SITE_CAMPUS earth_depth num 1.8
+set SITE_CAMPUS material ref MAT_CAMPUS_GRASS
+create GP_PAVILION GradingPad
+set GP_PAVILION site ref SITE_CAMPUS
+set GP_PAVILION elevation num -0.32
+{"op":"set","id":"GP_PAVILION","key":"boundary","value":[23.4,-1.5,34.0,-1.5,34.0,8.5,23.4,8.5]}
+set GP_PAVILION batter_slope num 2.5
+set GP_PAVILION phase_created ref PH_EXISTING
+set GP_PAVILION wbs_task ref T_SITE
+create LINK_HOUSE ModelLink
+set LINK_HOUSE path text oakridge-house
+set LINK_HOUSE discipline text arch
+{"op":"set","id":"LINK_HOUSE","key":"transform","value":[1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0]}
+{"op":"set","id":"LINK_HOUSE","key":"active","value":true}
+set LINK_HOUSE phase_created ref PH_EXISTING
+create CL0_GROUND Level
+set CL0_GROUND elevation num 0.0
+{"op":"set","id":"CL0_GROUND","key":"name","value":"Campus Ground"}
+create CL1_EAVES Level
+set CL1_EAVES elevation num 3.1
+{"op":"set","id":"CL1_EAVES","key":"name","value":"Pavilion Eaves"}
+create CGRID_E Grid
+set CGRID_E label text E
+set CGRID_E x1 num 24.0
+set CGRID_E y1 num -2.0
+set CGRID_E x2 num 24.0
+set CGRID_E y2 num 8.5
+set CGRID_E bubbles text both
+create CGRID_F Grid
+set CGRID_F label text F
+set CGRID_F x1 num 31.5
+set CGRID_F y1 num -2.0
+set CGRID_F x2 num 31.5
+set CGRID_F y2 num 8.5
+set CGRID_F bubbles text both
+create CGRID_G1 Grid
+set CGRID_G1 label text 10
+set CGRID_G1 x1 num 22.5
+set CGRID_G1 y1 num 0.0
+set CGRID_G1 x2 num 33.5
+set CGRID_G1 y2 num 0.0
+set CGRID_G1 bubbles text both
+create CGRID_G2 Grid
+set CGRID_G2 label text 11
+set CGRID_G2 x1 num 22.5
+set CGRID_G2 y1 num 6.0
+set CGRID_G2 x2 num 33.5
+set CGRID_G2 y2 num 6.0
+set CGRID_G2 bubbles text both
+create WT_PAV_EXT WallType
+{"op":"set","id":"WT_PAV_EXT","key":"layer_thickness","value":[0.1,0.16,0.1]}
+{"op":"set","id":"WT_PAV_EXT","key":"layer_material","value":[{"ref":"MAT_CAMPUS_CONC"},{"ref":"MAT_CAMPUS_INSUL"},{"ref":"MAT_CAMPUS_BRICK"}]}
+{"op":"set","id":"WT_PAV_EXT","key":"layer_role","value":["core","insulation","cladding"]}
+create SLAB_PAV_FLOOR Slab
+set SLAB_PAV_FLOOR level ref CL0_GROUND
+{"op":"set","id":"SLAB_PAV_FLOOR","key":"boundary","value":[24.0,0.0,31.5,0.0,31.5,6.0,24.0,6.0]}
+set SLAB_PAV_FLOOR thickness num 0.25
+set SLAB_PAV_FLOOR slope num 0.02
+set SLAB_PAV_FLOOR slope_angle num 0.0
+set SLAB_PAV_FLOOR material ref MAT_CAMPUS_CONC
+set SLAB_PAV_FLOOR phase_created ref PH_EXTENSION
+set SLAB_PAV_FLOOR design_option ref OPT_PAV_VAULT
+set SLAB_PAV_FLOOR wbs_task ref T_PAV
+create W_PAV_S Wall
+set W_PAV_S level ref CL0_GROUND
+set W_PAV_S x1 num 24.0
+set W_PAV_S y1 num 0.0
+set W_PAV_S x2 num 31.5
+set W_PAV_S y2 num 0.0
+set W_PAV_S height num 3.1
+set W_PAV_S type ref WT_PAV_EXT
+set W_PAV_S grid_a ref CGRID_E
+set W_PAV_S phase_created ref PH_EXTENSION
+set W_PAV_S design_option ref OPT_PAV_VAULT
+set W_PAV_S wbs_task ref T_PAV
+create W_PAV_ARC_E Wall
+set W_PAV_ARC_E level ref CL0_GROUND
+set W_PAV_ARC_E x1 num 31.5
+set W_PAV_ARC_E y1 num 0.0
+set W_PAV_ARC_E x2 num 31.5
+set W_PAV_ARC_E y2 num 6.0
+set W_PAV_ARC_E height num 3.1
+set W_PAV_ARC_E type ref WT_PAV_EXT
+set W_PAV_ARC_E arc_bulge num 0.65
+set W_PAV_ARC_E grid_a ref CGRID_F
+set W_PAV_ARC_E phase_created ref PH_EXTENSION
+set W_PAV_ARC_E design_option ref OPT_PAV_VAULT
+set W_PAV_ARC_E wbs_task ref T_PAV
+create W_PAV_N Wall
+set W_PAV_N level ref CL0_GROUND
+set W_PAV_N x1 num 31.5
+set W_PAV_N y1 num 6.0
+set W_PAV_N x2 num 24.0
+set W_PAV_N y2 num 6.0
+set W_PAV_N height num 3.1
+set W_PAV_N type ref WT_PAV_EXT
+set W_PAV_N phase_created ref PH_EXTENSION
+set W_PAV_N design_option ref OPT_PAV_VAULT
+set W_PAV_N wbs_task ref T_PAV
+create W_PAV_W Wall
+set W_PAV_W level ref CL0_GROUND
+set W_PAV_W x1 num 24.0
+set W_PAV_W y1 num 6.0
+set W_PAV_W x2 num 24.0
+set W_PAV_W y2 num 0.0
+set W_PAV_W height num 3.1
+set W_PAV_W type ref WT_PAV_EXT
+set W_PAV_W grid_a ref CGRID_E
+set W_PAV_W phase_created ref PH_EXTENSION
+set W_PAV_W design_option ref OPT_PAV_VAULT
+set W_PAV_W wbs_task ref T_PAV
+create D_PAV_MAIN Opening
+set D_PAV_MAIN host ref W_PAV_S
+set D_PAV_MAIN kind text door
+set D_PAV_MAIN tag text PD01
+set D_PAV_MAIN offset num 1.8
+set D_PAV_MAIN sill num 0.0
+set D_PAV_MAIN width num 1.8
+set D_PAV_MAIN height num 2.2
+set D_PAV_MAIN swing text double
+set D_PAV_MAIN panel_style text full_glazed
+set D_PAV_MAIN glazing_ratio num 0.75
+set D_PAV_MAIN frame_material ref MAT_CAMPUS_STEEL
+set D_PAV_MAIN leaf_material ref MAT_CAMPUS_GLULAM
+set D_PAV_MAIN glass_material ref MAT_CAMPUS_GLASS
+set D_PAV_MAIN phase_created ref PH_EXTENSION
+set D_PAV_MAIN design_option ref OPT_PAV_VAULT
+create W_PAV_NORTH Opening
+set W_PAV_NORTH host ref W_PAV_N
+set W_PAV_NORTH kind text window
+set W_PAV_NORTH tag text PW01
+set W_PAV_NORTH offset num 2.0
+set W_PAV_NORTH sill num 0.9
+set W_PAV_NORTH width num 2.4
+set W_PAV_NORTH height num 1.4
+set W_PAV_NORTH mullions_x num 2.0
+set W_PAV_NORTH mullions_y num 1.0
+set W_PAV_NORTH frame_material ref MAT_CAMPUS_STEEL
+set W_PAV_NORTH glass_material ref MAT_CAMPUS_GLASS
+set W_PAV_NORTH phase_created ref PH_EXTENSION
+set W_PAV_NORTH design_option ref OPT_PAV_VAULT
+create FND_PAV_S Foundation
+set FND_PAV_S kind text strip
+set FND_PAV_S host ref W_PAV_S
+set FND_PAV_S width num 0.55
+set FND_PAV_S depth num 0.3
+set FND_PAV_S thickness num 0.3
+set FND_PAV_S material ref MAT_CAMPUS_CONC
+set FND_PAV_S phase_created ref PH_EXTENSION
+set FND_PAV_S wbs_task ref T_SITE
+create FND_PAV_N Foundation
+set FND_PAV_N kind text strip
+set FND_PAV_N host ref W_PAV_N
+set FND_PAV_N width num 0.55
+set FND_PAV_N depth num 0.3
+set FND_PAV_N thickness num 0.3
+set FND_PAV_N material ref MAT_CAMPUS_CONC
+set FND_PAV_N phase_created ref PH_EXTENSION
+set FND_PAV_N wbs_task ref T_SITE
+create SP_PAVILION Space
+set SP_PAVILION level ref CL0_GROUND
+set SP_PAVILION x num 27.75
+set SP_PAVILION y num 3.0
+{"op":"set","id":"SP_PAVILION","key":"name","value":"Mobility Pavilion (18.0 °C)"}
+set SP_PAVILION use text office
+set SP_PAVILION phase_created ref PH_EXTENSION
+set SP_PAVILION design_option ref OPT_PAV_VAULT
+create ROOF_PAVILION Roof
+set ROOF_PAVILION level ref CL1_EAVES
+set ROOF_PAVILION material ref MAT_CAMPUS_ZINC
+set ROOF_PAVILION fascia_depth num 0.0
+set ROOF_PAVILION soffit_width num 0.0
+set ROOF_PAVILION bargeboard_depth num 0.0
+{"op":"set","id":"ROOF_PAVILION","key":"gutter","value":false}
+{"op":"set","id":"ROOF_PAVILION","key":"ridge_cap","value":false}
+{"op":"set","id":"ROOF_PAVILION","key":"downpipe","value":false}
+set ROOF_PAVILION framing text none
+set ROOF_PAVILION phase_created ref PH_EXTENSION
+set ROOF_PAVILION design_option ref OPT_PAV_VAULT
+set ROOF_PAVILION wbs_task ref T_PAV
+create RP_PAV_VAULT RoofPlane
+set RP_PAV_VAULT roof ref ROOF_PAVILION
+{"op":"set","id":"RP_PAV_VAULT","key":"boundary","value":[23.7,-0.3,31.8,-0.3,31.8,6.3,23.7,6.3]}
+set RP_PAV_VAULT slope num 0.16
+set RP_PAV_VAULT angle num 0.0
+set RP_PAV_VAULT thickness num 0.2
+set RP_PAV_VAULT eave_elevation num 0.05
+set RP_PAV_VAULT vault_radius num 5.2
+set RP_PAV_VAULT phase_created ref PH_EXTENSION
+set RP_PAV_VAULT design_option ref OPT_PAV_VAULT
+set RP_PAV_VAULT wbs_task ref T_PAV
+create SLAB_PAV_ALT_CANOPY Slab
+set SLAB_PAV_ALT_CANOPY level ref CL1_EAVES
+{"op":"set","id":"SLAB_PAV_ALT_CANOPY","key":"boundary","value":[24.0,0.0,31.5,0.0,31.5,6.0,24.0,6.0]}
+set SLAB_PAV_ALT_CANOPY thickness num 0.18
+set SLAB_PAV_ALT_CANOPY material ref MAT_CAMPUS_GLULAM
+set SLAB_PAV_ALT_CANOPY phase_created ref PH_EXTENSION
+set SLAB_PAV_ALT_CANOPY design_option ref OPT_PAV_FLAT
+set SLAB_PAV_ALT_CANOPY wbs_task ref T_PAV
+create CC_PAV_PAR Constraint
+set CC_PAV_PAR kind text parallel
+set CC_PAV_PAR a ref W_PAV_S
+set CC_PAV_PAR b ref W_PAV_N
+create CC_PAV_SPAN Constraint
+set CC_PAV_SPAN kind text distance
+set CC_PAV_SPAN a ref W_PAV_S
+set CC_PAV_SPAN b ref W_PAV_N
+set CC_PAV_SPAN value num 6.0
+create W_LANDSCAPE_ARC Wall
+set W_LANDSCAPE_ARC level ref CL0_GROUND
+set W_LANDSCAPE_ARC x1 num 22.5
+set W_LANDSCAPE_ARC y1 num -3.2
+set W_LANDSCAPE_ARC x2 num 30.5
+set W_LANDSCAPE_ARC y2 num -3.2
+set W_LANDSCAPE_ARC height num 0.75
+set W_LANDSCAPE_ARC type ref WT_PAV_EXT
+set W_LANDSCAPE_ARC arc_bulge num -0.6
+set W_LANDSCAPE_ARC phase_created ref PH_RENOVATION
+set W_LANDSCAPE_ARC wbs_task ref T_HAND
+create SH_POST_TPL Column
+set SH_POST_TPL x num 0.0
+set SH_POST_TPL y num 0.0
+set SH_POST_TPL base ref CL0_GROUND
+set SH_POST_TPL top ref CL1_EAVES
+set SH_POST_TPL section_b num 0.16
+set SH_POST_TPL section_h num 0.16
+set SH_POST_TPL material ref MAT_CAMPUS_STEEL
+create ASM_SHELTER_POST AssemblyDefinition
+{"op":"set","id":"ASM_SHELTER_POST","key":"name","value":"Cycle Shelter Portal Post"}
+{"op":"set","id":"ASM_SHELTER_POST","key":"members","value":[{"ref":"SH_POST_TPL"}]}
+create SHELTER_POST_1 AssemblyInstance
+set SHELTER_POST_1 definition ref ASM_SHELTER_POST
+{"op":"set","id":"SHELTER_POST_1","key":"transform","value":[1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,25.0,7.6,0.0,1.0]}
+set SHELTER_POST_1 level ref CL0_GROUND
+set SHELTER_POST_1 phase_created ref PH_EXTENSION
+set SHELTER_POST_1 wbs_task ref T_HAND
+create SHELTER_POST_2 AssemblyInstance
+set SHELTER_POST_2 definition ref ASM_SHELTER_POST
+{"op":"set","id":"SHELTER_POST_2","key":"transform","value":[1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,27.5,7.6,0.0,1.0]}
+set SHELTER_POST_2 level ref CL0_GROUND
+set SHELTER_POST_2 phase_created ref PH_EXTENSION
+set SHELTER_POST_2 wbs_task ref T_HAND
+create SHELTER_POST_3 AssemblyInstance
+set SHELTER_POST_3 definition ref ASM_SHELTER_POST
+{"op":"set","id":"SHELTER_POST_3","key":"transform","value":[1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,30.0,7.6,0.0,1.0]}
+set SHELTER_POST_3 level ref CL0_GROUND
+set SHELTER_POST_3 phase_created ref PH_EXTENSION
+set SHELTER_POST_3 wbs_task ref T_HAND
+create CMEP_ELEC MepSystem
+{"op":"set","id":"CMEP_ELEC","key":"name","value":"Campus 3-Phase Feeder"}
+set CMEP_ELEC service text electrical
+set CMEP_ELEC medium text electricity
+create CP_EL_SRC Port
+set CP_EL_SRC system ref CMEP_ELEC
+set CP_EL_SRC kind text source
+set CP_EL_SRC x num 24.4
+set CP_EL_SRC y num 0.45
+set CP_EL_SRC z num 1.5
+create CP_EV_1 Port
+set CP_EV_1 system ref CMEP_ELEC
+set CP_EV_1 kind text sink
+set CP_EV_1 x num 26.0
+set CP_EV_1 y num 5.4
+set CP_EV_1 z num 1.4
+create CP_EV_2 Port
+set CP_EV_2 system ref CMEP_ELEC
+set CP_EV_2 kind text sink
+set CP_EV_2 x num 29.0
+set CP_EV_2 y num 5.4
+set CP_EV_2 z num 1.4
+create PB_CAMPUS_3P Panelboard
+set PB_CAMPUS_3P system ref CMEP_ELEC
+set PB_CAMPUS_3P level ref CL0_GROUND
+set PB_CAMPUS_3P x num 24.4
+set PB_CAMPUS_3P y num 0.45
+set PB_CAMPUS_3P z num 1.5
+set PB_CAMPUS_3P voltage num 400.0
+set PB_CAMPUS_3P max_amps num 125.0
+set PB_CAMPUS_3P demand_factor num 0.85
+set PB_CAMPUS_3P phases num 3.0
+set PB_CAMPUS_3P circuit_breaker_amps num 63.0
+set PB_CAMPUS_3P phase_created ref PH_EXTENSION
+set PB_CAMPUS_3P wbs_task ref T_ELEC
+create CIRC_EV_3P Circuit
+set CIRC_EV_3P panel ref PB_CAMPUS_3P
+set CIRC_EV_3P voltage num 400.0
+{"op":"set","id":"CIRC_EV_3P","key":"loads","value":[{"ref":"CP_EV_1"},{"ref":"CP_EV_2"}]}
+{"op":"set","id":"CIRC_EV_3P","key":"load_watts","value":[7400.0,7400.0]}
+set CIRC_EV_3P conductor_area num 1e-5
+set CIRC_EV_3P resistivity num 1.68e-8
+set CIRC_EV_3P length num 24.0
+create LOAD_PAV_AREA AreaLoad
+set LOAD_PAV_AREA host ref SLAB_PAV_FLOOR
+set LOAD_PAV_AREA pressure num 2500.0
+set LOAD_PAV_AREA case text live
+create CCOMB_ULS LoadCombination
+set CCOMB_ULS name text ULS_CAMPUS
+{"op":"set","id":"CCOMB_ULS","key":"cases","value":["dead","live"]}
+{"op":"set","id":"CCOMB_ULS","key":"factors","value":[1.35,1.5]}
+create CSEC_AA SectionMarker
+set CSEC_AA label text B
+set CSEC_AA x1 num 22.0
+set CSEC_AA y1 num 3.0
+set CSEC_AA x2 num 33.5
+set CSEC_AA y2 num 3.0
+set CSEC_AA direction text left
+set CSEC_AA sheet_ref text C101
+set CSEC_AA view text plan:CL0_GROUND@1.2
+create CMEP_ELEC_j_0 Port
+set CMEP_ELEC_j_0 system ref CMEP_ELEC
+set CMEP_ELEC_j_0 x num 26.7
+set CMEP_ELEC_j_0 y num 3.7625
+set CMEP_ELEC_j_0 z num 2.8575
+set CMEP_ELEC_j_0 kind text junction
+create CMEP_ELEC_j_1 Port
+set CMEP_ELEC_j_1 system ref CMEP_ELEC
+set CMEP_ELEC_j_1 x num 29.0
+set CMEP_ELEC_j_1 y num 3.7625
+set CMEP_ELEC_j_1 z num 2.8575
+set CMEP_ELEC_j_1 kind text junction
+create CMEP_ELEC_j_2 Port
+set CMEP_ELEC_j_2 system ref CMEP_ELEC
+set CMEP_ELEC_j_2 x num 26.0
+set CMEP_ELEC_j_2 y num 3.7625
+set CMEP_ELEC_j_2 z num 2.8575
+set CMEP_ELEC_j_2 kind text junction
+create CMEP_ELEC_seg_0 Segment
+set CMEP_ELEC_seg_0 from ref CP_EL_SRC
+set CMEP_ELEC_seg_0 to ref CMEP_ELEC_j_0
+set CMEP_ELEC_seg_0 shape text round
+set CMEP_ELEC_seg_0 diameter num 0.025
+set CMEP_ELEC_seg_0 roughness num 1.5e-5
+set CMEP_ELEC_seg_0 minor_k num 0.0
+set CMEP_ELEC_seg_0 service text electrical
+{"op":"set","id":"CMEP_ELEC_seg_0","key":"waypoints","value":[24.4,0.45,2.8575,26.7,0.45,2.8575]}
+create CMEP_ELEC_seg_1 Segment
+set CMEP_ELEC_seg_1 from ref CMEP_ELEC_j_0
+set CMEP_ELEC_seg_1 to ref CMEP_ELEC_j_1
+set CMEP_ELEC_seg_1 shape text round
+set CMEP_ELEC_seg_1 diameter num 0.025
+set CMEP_ELEC_seg_1 roughness num 1.5e-5
+set CMEP_ELEC_seg_1 minor_k num 0.0
+set CMEP_ELEC_seg_1 service text electrical
+{"op":"set","id":"CMEP_ELEC_seg_1","key":"waypoints","value":[]}
+create CMEP_ELEC_seg_2 Segment
+set CMEP_ELEC_seg_2 from ref CMEP_ELEC_j_1
+set CMEP_ELEC_seg_2 to ref CP_EV_2
+set CMEP_ELEC_seg_2 shape text round
+set CMEP_ELEC_seg_2 diameter num 0.02
+set CMEP_ELEC_seg_2 roughness num 1.5e-5
+set CMEP_ELEC_seg_2 minor_k num 0.0
+set CMEP_ELEC_seg_2 service text electrical
+{"op":"set","id":"CMEP_ELEC_seg_2","key":"waypoints","value":[29.0,5.4,2.8575]}
+create CMEP_ELEC_seg_3 Segment
+set CMEP_ELEC_seg_3 from ref CMEP_ELEC_j_0
+set CMEP_ELEC_seg_3 to ref CMEP_ELEC_j_2
+set CMEP_ELEC_seg_3 shape text round
+set CMEP_ELEC_seg_3 diameter num 0.025
+set CMEP_ELEC_seg_3 roughness num 1.5e-5
+set CMEP_ELEC_seg_3 minor_k num 0.0
+set CMEP_ELEC_seg_3 service text electrical
+{"op":"set","id":"CMEP_ELEC_seg_3","key":"waypoints","value":[]}
+create CMEP_ELEC_seg_4 Segment
+set CMEP_ELEC_seg_4 from ref CMEP_ELEC_j_2
+set CMEP_ELEC_seg_4 to ref CP_EV_1
+set CMEP_ELEC_seg_4 shape text round
+set CMEP_ELEC_seg_4 diameter num 0.02
+set CMEP_ELEC_seg_4 roughness num 1.5e-5
+set CMEP_ELEC_seg_4 minor_k num 0.0
+set CMEP_ELEC_seg_4 service text electrical
+{"op":"set","id":"CMEP_ELEC_seg_4","key":"waypoints","value":[26.0,5.4,2.8575]}

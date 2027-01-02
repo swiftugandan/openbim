@@ -507,6 +507,14 @@ export class ToolbarPanel {
 
     const syncStatus = this.store.getSyncStatus();
     this.authBtn.textContent = syncStatus === "synced" ? "Synced" : syncStatus === "connecting" ? "Connecting…" : "Sync";
+    this.authBtn.setAttribute(
+      "aria-label",
+      syncStatus === "synced"
+        ? "Synced — manage sync server"
+        : syncStatus === "connecting"
+          ? "Connecting… to sync server"
+          : "Connect sync server",
+    );
     this.authBtn.classList.toggle("is-active", syncStatus === "synced");
   }
 }
