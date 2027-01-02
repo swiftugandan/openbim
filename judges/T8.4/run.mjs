@@ -222,11 +222,13 @@ try {
   bim(["bcf", issuePeer, "create", "--title", TITLE, "--entity", wall1]);
   bim(["sync", issuePeer, `ws://127.0.0.1:${port}`], { timeout: 30_000 });
   await select(A);
+  await reveal(A, "issues");
   const iss = await until(async () => (await A.locator(tid("issues")).first().innerText()).includes(TITLE), 10_000, 400);
   check(iss, `issues panel does not list the BCF topic '${TITLE}' linked to the selected wall`);
 
   // ----------------------------------------------- 5. Validate panel lists code violations
   await A.keyboard.press("Escape");
+  await reveal(A, "validate");
   await A.locator(tid("validate")).first().click();
   const vtext = await until(async () => {
     const t = await A.locator(tid("violations")).first().innerText();
