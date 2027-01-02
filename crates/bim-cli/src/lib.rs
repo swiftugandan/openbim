@@ -63,6 +63,7 @@ mod inspect;
 pub mod json;
 mod links;
 pub mod ops;
+pub mod preflight;
 pub mod project;
 mod query;
 pub mod render;

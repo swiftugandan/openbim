@@ -212,8 +212,42 @@ fn parse_steps_args<'a>(args: &'a [OsString], cmd: &str) -> Result<(&'a OsString
 /// (`cascade`/`rebind`) are desugared into concrete primitive `Set`/`Delete` ops against a copy of
 /// the live document, and only when every op passes are the journal and store written atomically.
 pub(crate) fn apply(args: &[OsString], out: &mut dyn Write) -> Outcome {
-    let (positional, as_json) = split_json_flag(args);
-    let [dir, file] = operands::<2>(&positional, "apply <dir> <ops-file|-> [--json]")?;
+    let form = "apply <dir> <ops-file|-> [--dry-run] [--with-trades] [--json]";
+    let usage = |what: String| CliError::Usage(format!("`bim {form}`: {what}"));
+    let mut as_json = false;
+    let mut dry_run = false;
+    let mut with_trades = false;
+    let mut positional = Vec::new();
+    for arg in args {
+        match arg.to_str() {
+            Some("--json") => {
+                if as_json {
+                    return Err(usage("`--json` given twice".into()));
+                }
+                as_json = true;
+            }
+            Some("--dry-run") => {
+                if dry_run {
+                    return Err(usage("`--dry-run` given twice".into()));
+                }
+                dry_run = true;
+            }
+            Some("--with-trades") => {
+                if with_trades {
+                    return Err(usage("`--with-trades` given twice".into()));
+                }
+                with_trades = true;
+            }
+            Some(s) if s.starts_with("--") => return Err(usage(format!("unknown option `{s}`"))),
+            _ => positional.push(arg),
+        }
+    }
+    if with_trades && !dry_run {
+        return Err(usage("`--with-trades` requires `--dry-run`".into()));
+    }
+    let [dir, file] = positional[..] else {
+        return Err(usage(format!("takes 2 operand(s), got {}", positional.len())));
+    };
     let (dir, file) = (Path::new(dir), Path::new(file));
     let parsed = match read_ops_input(file) {
         Ok(p) => p,
@@ -233,8 +267,43 @@ pub(crate) fn apply(args: &[OsString], out: &mut dyn Write) -> Outcome {
             return Err(e);
         }
     };
-    let mut scratch = project.doc.clone();
     let authored: Vec<(String, AuthoredOp)> = parsed.into_iter().map(|fo| (fo.at, fo.op)).collect();
+
+    if dry_run {
+        let report = crate::preflight::preflight_ops(&project, &authored, with_trades)
+            .map_err(CliError::Input)?;
+        if as_json {
+            emit(
+                out,
+                &serde_json::to_string(&report.to_json())
+                    .map_err(|e| CliError::Internal(e.to_string()))?,
+            )?;
+        } else if report.valid {
+            emit(
+                out,
+                &format!(
+                    "valid ops={} hash={} clashes={}->{} diagnostics={}->{} warnings={}",
+                    report.ops.len(),
+                    report.after_hash,
+                    report.clashes_before,
+                    report.clashes_after,
+                    report.diagnostics_before,
+                    report.diagnostics_after,
+                    report.warnings.len()
+                ),
+            )?;
+            for w in &report.warnings {
+                emit(out, &format!("warning {} {}: {}", w.entity, w.code, w.message))?;
+            }
+        }
+        return if report.valid {
+            Ok(0)
+        } else {
+            Err(CliError::Input(report.reasons.join("\n  ")))
+        };
+    }
+
+    let mut scratch = project.doc.clone();
     let ops = match ops::desugar_and_validate_all(&authored, &mut scratch, &project.kinds, project.names_map()) {
         Ok(ops) => ops,
         Err(errs) => {
