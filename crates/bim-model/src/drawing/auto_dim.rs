@@ -21,8 +21,10 @@ use super::{Drawing, Item, Layer, Shape, ViewKind, ViewSpec, P2};
 /// Paper-mm offset from the outermost exterior projection to Tier 1 dimension line.
 /// Sized to leave clean breathing room for exterior `D01`/`W01` opening tag bubbles.
 pub(crate) const TIER1_MM: f64 = 9.5;
-/// Paper-mm spacing between consecutive exterior dimension tiers.
+/// Paper-mm spacing between consecutive exterior horizontal dimension tiers.
 pub(crate) const TIER_STEP_MM: f64 = 7.0;
+/// Paper-mm spacing between consecutive vertical dimension tiers (wide enough for horizontal 4–5 digit mm labels).
+pub(crate) const VERT_TIER_STEP_MM: f64 = 12.5;
 /// Paper-mm offset of Tier 3 dimension line from outermost exterior projection.
 pub(crate) const TIER3_MM: f64 = TIER1_MM + 2.0 * TIER_STEP_MM;
 /// Extra paper-mm margin outside Tier 3 for framing grid bubbles when `auto_dims=on`.
@@ -263,8 +265,10 @@ pub(crate) fn plan_envelope(
 
 /// Returns the `(lo, hi)` plan bounding box outside Tier 3 where grid bubbles sit when `auto_dims=on`.
 pub(crate) fn plan_grid_extent(env: &ExtEnvelope, scale: f64) -> (P2, P2) {
-    let m = GRID_CLEAR_MM / scale.max(1e-6);
-    ([env.proj_lo[0] - m, env.proj_lo[1] - m], [env.proj_hi[0] + m, env.proj_hi[1] + m])
+    let sc = scale.max(1e-6);
+    let mx = (TIER1_MM + 2.0 * VERT_TIER_STEP_MM + 4.5) / sc;
+    let my = GRID_CLEAR_MM / sc;
+    ([env.proj_lo[0] - mx, env.proj_lo[1] - my], [env.proj_hi[0] + mx, env.proj_hi[1] + my])
 }
 
 /// Deduplicates and sorts coordinates within `tol`, keeping `lo` and `hi` exact endpoints.
@@ -338,6 +342,9 @@ pub(crate) fn emit_plan_auto_dims(
     let d1 = TIER1_MM / sc;
     let d2 = (TIER1_MM + TIER_STEP_MM) / sc;
     let d3 = TIER3_MM / sc;
+    let dx1 = TIER1_MM / sc;
+    let dx2 = (TIER1_MM + VERT_TIER_STEP_MM) / sc;
+    let dx3 = (TIER1_MM + 2.0 * VERT_TIER_STEP_MM) / sc;
 
     struct WallRec {
         id: EntityId,
@@ -443,13 +450,15 @@ pub(crate) fn emit_plan_auto_dims(
 
     // If a facade has no openings, fall back to wall-bay breaks on Tier 1 only when bays differ from Tier 3;
     // otherwise include building corners so Tier 1 stays clean and non-empty.
-    let bay_x = dedup_breaks(env.wall_lo[0], env.wall_hi[0], t2_x, 0.05);
-    let bay_y = dedup_breaks(env.wall_lo[1], env.wall_hi[1], t2_y, 0.05);
+    let tol_t1 = (2.8 / sc).max(0.25);
+    let tol_t2 = (3.2 / sc).max(0.30);
+    let bay_x = dedup_breaks(env.wall_lo[0], env.wall_hi[0], t2_x, tol_t2);
+    let bay_y = dedup_breaks(env.wall_lo[1], env.wall_hi[1], t2_y, tol_t2);
 
-    let open_s = dedup_breaks(env.wall_lo[0], env.wall_hi[0], if t1_s.is_empty() { bay_x.clone() } else { t1_s }, 0.03);
-    let open_n = dedup_breaks(env.wall_lo[0], env.wall_hi[0], if t1_n.is_empty() { bay_x.clone() } else { t1_n }, 0.03);
-    let open_w = dedup_breaks(env.wall_lo[1], env.wall_hi[1], if t1_w.is_empty() { bay_y.clone() } else { t1_w }, 0.03);
-    let open_e = dedup_breaks(env.wall_lo[1], env.wall_hi[1], if t1_e.is_empty() { bay_y.clone() } else { t1_e }, 0.03);
+    let open_s = dedup_breaks(env.wall_lo[0], env.wall_hi[0], if t1_s.is_empty() { bay_x.clone() } else { t1_s }, tol_t1);
+    let open_n = dedup_breaks(env.wall_lo[0], env.wall_hi[0], if t1_n.is_empty() { bay_x.clone() } else { t1_n }, tol_t1);
+    let open_w = dedup_breaks(env.wall_lo[1], env.wall_hi[1], if t1_w.is_empty() { bay_y.clone() } else { t1_w }, tol_t1);
+    let open_e = dedup_breaks(env.wall_lo[1], env.wall_hi[1], if t1_e.is_empty() { bay_y.clone() } else { t1_e }, tol_t1);
 
     let all_x = [env.wall_lo[0], env.wall_hi[0]];
     let all_y = [env.wall_lo[1], env.wall_hi[1]];
@@ -465,13 +474,13 @@ pub(crate) fn emit_plan_auto_dims(
     push_chain(&mut out, &bay_x, true, env.proj_hi[1], env.proj_hi[1] + d2, display_units);
     push_chain(&mut out, &all_x, true, env.proj_hi[1], env.proj_hi[1] + d3, display_units);
     // West (-x)
-    push_chain(&mut out, &open_w, false, env.proj_lo[0], env.proj_lo[0] - d1, display_units);
-    push_chain(&mut out, &bay_y, false, env.proj_lo[0], env.proj_lo[0] - d2, display_units);
-    push_chain(&mut out, &all_y, false, env.proj_lo[0], env.proj_lo[0] - d3, display_units);
+    push_chain(&mut out, &open_w, false, env.proj_lo[0], env.proj_lo[0] - dx1, display_units);
+    push_chain(&mut out, &bay_y, false, env.proj_lo[0], env.proj_lo[0] - dx2, display_units);
+    push_chain(&mut out, &all_y, false, env.proj_lo[0], env.proj_lo[0] - dx3, display_units);
     // East (+x)
-    push_chain(&mut out, &open_e, false, env.proj_hi[0], env.proj_hi[0] + d1, display_units);
-    push_chain(&mut out, &bay_y, false, env.proj_hi[0], env.proj_hi[0] + d2, display_units);
-    push_chain(&mut out, &all_y, false, env.proj_hi[0], env.proj_hi[0] + d3, display_units);
+    push_chain(&mut out, &open_e, false, env.proj_hi[0], env.proj_hi[0] + dx1, display_units);
+    push_chain(&mut out, &bay_y, false, env.proj_hi[0], env.proj_hi[0] + dx2, display_units);
+    push_chain(&mut out, &all_y, false, env.proj_hi[0], env.proj_hi[0] + dx3, display_units);
 
     out
 }
@@ -596,8 +605,8 @@ pub(crate) fn emit_vertical_auto_dims(
         kept.sort_by(f64::total_cmp);
         kept
     };
-    let tol_t1 = (5.0 / sc).max(0.55);
-    let tol_t2 = (6.0 / sc).max(0.65);
+    let tol_t1 = (5.5 / sc).max(0.65);
+    let tol_t2 = (7.0 / sc).max(0.85);
     let mut t1_sec = eave_ridge_zs.clone();
     t1_sec.extend_from_slice(&sill_head_zs);
 
@@ -607,8 +616,8 @@ pub(crate) fn emit_vertical_auto_dims(
 
     let mut out = Vec::new();
     let d1 = TIER1_MM / sc;
-    let d2 = (TIER1_MM + TIER_STEP_MM) / sc;
-    let d3 = TIER3_MM / sc;
+    let d2 = (TIER1_MM + VERT_TIER_STEP_MM) / sc;
+    let d3 = (TIER1_MM + 2.0 * VERT_TIER_STEP_MM) / sc;
 
     // Strictly to the left of proj_u_min so Level datums on the right stay completely clear.
     push_chain(&mut out, &t1, false, proj_u_min, proj_u_min - d1, display_units);

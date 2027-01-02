@@ -964,7 +964,7 @@ set SLAB_PATIO thickness num 0.18
 set SLAB_PATIO material ref MAT_CONCRETE
 create SLAB_FIRST Slab
 set SLAB_FIRST level ref L1_FIRST
-{"op":"set","id":"SLAB_FIRST","key":"boundary","value":[-0.18,-0.18,11.18,-0.18,11.18,8.78,-0.18,8.78]}
+{"op":"set","id":"SLAB_FIRST","key":"boundary","value":[0.0,0.0,11.0,0.0,11.0,8.6,0.0,8.6]}
 set SLAB_FIRST thickness num 0.25
 set SLAB_FIRST material ref MAT_SLAB_OAK
 set SLAB_FIRST finish_top ref oakridge:fin-oak

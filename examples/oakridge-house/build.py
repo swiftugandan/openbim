@@ -379,7 +379,7 @@ def build_ops() -> list[dict]:
         }),
         create("SLAB_FIRST", "Slab", {
             "level": ref("L1_FIRST"),
-            "boundary": [-0.18, -0.18, 11.18, -0.18, 11.18, 8.78, -0.18, 8.78],
+            "boundary": [0.0, 0.0, 11.0, 0.0, 11.0, 8.6, 0.0, 8.6],
             "thickness": 0.25,
             "material": ref("MAT_SLAB_OAK"),
             "finish_top": ref("oakridge:fin-oak"),

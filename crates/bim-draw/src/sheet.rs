@@ -2261,10 +2261,35 @@ fn north_arrow(sheet: &Sheet) -> Option<NorthArrow> {
     let m = if sheet.width > 30.0 && sheet.height > 30.0 { 10.0 } else { 0.0 };
     let r = 7.5_f64;
     let tb_top = title_block_rect(sheet.width, sheet.height, &sheet.title).map(|tb| tb[3]).unwrap_or(m);
-    let cx = sheet.width - m - r - 4.0;
-    let cy = tb_top + r + 8.0;
+    let mut cx = sheet.width - m - r - 4.0;
+    let mut cy = tb_top + r + 8.0;
     if cy + r + 5.0 > sheet.height - m {
         return None;
+    }
+    let overlaps_table = |px: f64, py: f64| -> bool {
+        let bx0 = px - r - 2.0;
+        let by0 = py - r - 2.0;
+        let bx1 = px + r + 2.0;
+        let by1 = py + r + 4.5;
+        sheet.tables.iter().any(|t| bx0 < t.x + t.w && bx1 > t.x && by0 < t.y + t.h && by1 > t.y)
+    };
+    if overlaps_table(cx, cy) {
+        if let Some(vp) = sheet
+            .viewports
+            .iter()
+            .filter(|vp| {
+                let v = vp.view.trim_start();
+                v.len() >= 5 && v[..5].eq_ignore_ascii_case("plan:")
+            })
+            .max_by(|a, b| (a.x + a.w).total_cmp(&(b.x + b.w)))
+        {
+            let fx = vp.x + vp.w - r - 6.0;
+            let fy = vp.y + vp.h - r - 8.0;
+            if !overlaps_table(fx, fy) && fx - r >= m && fy + r + 4.5 <= sheet.height - m {
+                cx = fx;
+                cy = fy;
+            }
+        }
     }
     // 0 rad = +y north, rotated CCW by `true_north_angle`.
     let theta = sheet.true_north_angle;

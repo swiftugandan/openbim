@@ -921,6 +921,7 @@ fn build_downpipes(
     specs: &[RoofPlaneSpec],
     all_rings: &[Vec<Vec<[f64; 2]>>],
     fascia_depth: f64,
+    soffit_width: f64,
     has_gutter: bool,
     z_roof_level: f64,
 ) -> Mesh {
@@ -956,14 +957,16 @@ fn build_downpipes(
                     continue;
                 }
                 let (tx, ty) = (dx / len, dy / len);
-                let inset = 0.18_f64.min(0.25 * len);
+                let inset = (soffit_width + 0.25).min(0.25 * len);
                 let ends = [
                     [p0[0] + inset * tx + u_dp * out_n[0], p0[1] + inset * ty + u_dp * out_n[1]],
                     [p1[0] - inset * tx + u_dp * out_n[0], p1[1] - inset * ty + u_dp * out_n[1]],
                 ];
                 let z_base_eaves = [spec.eval(p0[0], p0[1]), spec.eval(p1[0], p1[1])];
-                for (dp, ze) in ends.into_iter().zip(z_base_eaves) {
-                    if placed.iter().any(|q| (q[0] - dp[0]).hypot(q[1] - dp[1]) < 0.5) {
+                let pull_in = if soffit_width > 0.05 { (soffit_width - 0.05).max(0.0) + u_dp } else { 0.0 };
+                for (dp_gutter, ze) in ends.into_iter().zip(z_base_eaves) {
+                    let dp_wall = [dp_gutter[0] - pull_in * out_n[0], dp_gutter[1] - pull_in * out_n[1]];
+                    if placed.iter().any(|q| (q[0] - dp_wall[0]).hypot(q[1] - dp_wall[1]) < 0.5) {
                         continue;
                     }
                     let cover_t = 0.04_f64.min(spec.thickness * 0.35);
@@ -979,9 +982,28 @@ fn build_downpipes(
                         (z_roof_level.min(0.0)).min(z_top - 2.0)
                     };
                     if z_top - z_bot > 0.1 {
-                        if let Some(m) = segment_mesh([dp[0], dp[1], z_bot], [dp[0], dp[1], z_top], Section::Round { diameter: 2.0 * r_dp }) {
+                        let mesh_opt = if pull_in > 0.02 {
+                            let z_neck = (ze - fascia_depth).min(z_top) - 0.04;
+                            let z_elbow = z_neck - 0.28;
+                            if z_elbow > z_bot + 0.15 && z_neck < z_top - 0.01 {
+                                crate::segment::segment_polyline_mesh(
+                                    &[
+                                        [dp_gutter[0], dp_gutter[1], z_top],
+                                        [dp_gutter[0], dp_gutter[1], z_neck],
+                                        [dp_wall[0], dp_wall[1], z_elbow],
+                                        [dp_wall[0], dp_wall[1], z_bot],
+                                    ],
+                                    Section::Round { diameter: 2.0 * r_dp },
+                                )
+                            } else {
+                                segment_mesh([dp_wall[0], dp_wall[1], z_bot], [dp_wall[0], dp_wall[1], z_top], Section::Round { diameter: 2.0 * r_dp })
+                            }
+                        } else {
+                            segment_mesh([dp_gutter[0], dp_gutter[1], z_bot], [dp_gutter[0], dp_gutter[1], z_top], Section::Round { diameter: 2.0 * r_dp })
+                        };
+                        if let Some(m) = mesh_opt {
                             out.append(&m);
-                            placed.push(dp);
+                            placed.push(dp_wall);
                         }
                     }
                 }
@@ -1422,8 +1444,9 @@ fn build_roof(cx: &Cx, e: &Entity) -> Option<Built> {
     let has_downpipe = matches!(prop(cx, &roof_rc, "downpipe"), Some(Value::Bool(true)));
     if has_downpipe {
         let fascia_depth = num_or(cx, &roof_rc, "fascia_depth", 0.20).unwrap_or(0.20).max(0.0);
+        let soffit_width = num_or(cx, &roof_rc, "soffit_width", 0.0).unwrap_or(0.0).max(0.0);
         let has_gutter = matches!(prop(cx, &roof_rc, "gutter"), Some(Value::Bool(true)));
-        let dp_mesh = build_downpipes(cx, &specs, &all_rings, fascia_depth, has_gutter, z_level);
+        let dp_mesh = build_downpipes(cx, &specs, &all_rings, fascia_depth, soffit_width, has_gutter, z_level);
         let gutter_mat = explicit_or_builtin(cx, &roof_rc, "gutter_material", material::builtin("RoofPlane", PartRole::Gutter, None));
         push_part(&mut combined, &mut palette, PartRole::Gutter, &gutter_mat, dp_mesh);
     }
