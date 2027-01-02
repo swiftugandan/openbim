@@ -15,7 +15,7 @@ class Model {
   indices(): Uint32Array;                                 // view, triangles
   triangleEntity(): Uint32Array;                          // view, entity index per triangle
   triangleMaterial(): Uint32Array;                        // view, material index per triangle
-  materials(): Float32Array;                              // view, packed PBR table (base RGBA, roughness, metallic, transmission, hatch, texture_id, texture_scale)
+  materials(): Float32Array;                              // view, packed PBR table: 12 floats (3 × vec4<f32>, 48 B) per material: [r, g, b, a, roughness, metallic, transmission, hatch, texture_id, texture_scale, 0, 0]
   entityName(index: number): string;                      // index → id string
   instances(): Float32Array;                              // view, 16 floats (column-major mat4) per instance
   instanceMesh(): Uint32Array;                            // view, family mesh index per instance
