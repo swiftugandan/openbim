@@ -296,7 +296,7 @@ pub fn hlr(solids: &[Solid], view: &OrthoView) -> HlrResult {
                 .map(|m| m.1)
                 .unwrap_or(0);
             let seg = Seg2 { a: proj(line.o + line.t * c0), b: proj(line.o + line.t * c1), solid: owner };
-            if ctx.hidden(p, proj(p), &mut scratch) {
+            if ctx.hidden(p, proj(p), owner, &mut scratch) {
                 out.hidden.push(seg);
             } else {
                 out.visible.push(seg);
@@ -337,6 +337,12 @@ struct CapComp {
     end: usize,
 }
 
+struct WindingComp {
+    aabb: [Vec3; 2],
+    start: usize,
+    end: usize,
+}
+
 struct SolidInfo {
     /// Unit outward normal of each face (`None` for a degenerate face).
     normals: Vec<Option<Vec3>>,
@@ -352,6 +358,8 @@ struct SolidInfo {
     aabb: [Vec3; 2],
     /// Pre-fanned face loops for fallback winding-number evaluation without chasing half-edges.
     winding_faces: Vec<WindingFace>,
+    /// Optional connected-component ranges into `winding_faces` for closed multi-shell solids.
+    winding_comps: Vec<WindingComp>,
     /// Flat triangle storage referenced by `winding_faces`.
     winding_tris: Vec<[Point3; 3]>,
     /// Optional virtual cap closing the algebraic boundary `∂S` of an open solid via Stokes'
@@ -527,6 +535,7 @@ fn analyse(s: &Solid, w: Vec3, r: Vec3, v: Vec3) -> SolidInfo {
         w_max = w_max.max(pw);
     }
     let mut winding_faces = Vec::with_capacity(s.faces.len());
+    let mut winding_face_orig = Vec::with_capacity(s.faces.len());
     let mut winding_tris = Vec::new();
     for (fi, face) in s.faces.iter().enumerate() {
         let Some(n) = normals[fi] else {
@@ -552,6 +561,7 @@ fn analyse(s: &Solid, w: Vec3, r: Vec3, v: Vec3) -> SolidInfo {
             }
         }
         winding_faces.push(WindingFace { n, p0, tri_start, tri_end: winding_tris.len() });
+        winding_face_orig.push(fi);
     }
     let (cap_comps, cap_tris) = if !closed && !s.faces.is_empty() {
         let (geom_closed, comps, tris) = build_cap(s, &normals, w, r, v, winding_tris.len());
@@ -562,7 +572,102 @@ fn analyse(s: &Solid, w: Vec3, r: Vec3, v: Vec3) -> SolidInfo {
     } else {
         (Vec::new(), Vec::new())
     };
-    SolidInfo { normals, feature, closed, w_min, w_max, aabb: [lo3, hi3], winding_faces, winding_tris, cap_comps, cap_tris }
+    let mut winding_comps = Vec::new();
+    if closed && winding_faces.len() > 32 && !s.vertices.is_empty() {
+        let n_v = s.vertices.len();
+        let mut parent: Vec<usize> = (0..n_v).collect();
+        let mut rank: Vec<u8> = vec![0; n_v];
+        let find = |parent: &mut [usize], mut x: usize| -> usize {
+            while parent[x] != x {
+                let p = parent[x];
+                parent[x] = parent[p];
+                x = p;
+            }
+            x
+        };
+        let union = |parent: &mut [usize], rank: &mut [u8], a: usize, b: usize| {
+            let (ra, rb) = (find(parent, a), find(parent, b));
+            if ra == rb {
+                return;
+            }
+            if rank[ra] < rank[rb] {
+                parent[ra] = rb;
+            } else if rank[ra] > rank[rb] {
+                parent[rb] = ra;
+            } else {
+                parent[rb] = ra;
+                rank[ra] += 1;
+            }
+        };
+        for face in &s.faces {
+            for &start in &face.loops {
+                let mut h = start;
+                let mut prev = s.half_edges[h].origin;
+                let mut guard = 0;
+                loop {
+                    h = s.half_edges[h].next;
+                    let cur = s.half_edges[h].origin;
+                    union(&mut parent, &mut rank, prev, cur);
+                    prev = cur;
+                    guard += 1;
+                    if h == start || guard >= s.half_edges.len() {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut root_map: Vec<usize> = vec![usize::MAX; n_v];
+        let mut buckets: Vec<Vec<WindingFace>> = Vec::new();
+        for (wf, fi) in winding_faces.into_iter().zip(winding_face_orig) {
+            let Some(&start) = s.faces[fi].loops.first() else { continue };
+            let r = find(&mut parent, s.half_edges[start].origin);
+            let bi = if root_map[r] == usize::MAX {
+                let id = buckets.len();
+                root_map[r] = id;
+                buckets.push(Vec::new());
+                id
+            } else {
+                root_map[r]
+            };
+            buckets[bi].push(wf);
+        }
+        let mut grouped = Vec::new();
+        if buckets.len() > 1 {
+            for bucket in buckets {
+                let start = grouped.len();
+                let (mut clo, mut chi) = (inf, -inf);
+                for wf in bucket {
+                    for t in &winding_tris[wf.tri_start..wf.tri_end] {
+                        for p in t {
+                            clo = Vec3::new(clo.x.min(p.x), clo.y.min(p.y), clo.z.min(p.z));
+                            chi = Vec3::new(chi.x.max(p.x), chi.y.max(p.y), chi.z.max(p.z));
+                        }
+                    }
+                    grouped.push(wf);
+                }
+                let end = grouped.len();
+                if end > start {
+                    winding_comps.push(WindingComp { aabb: [clo, chi], start, end });
+                }
+            }
+        } else if let Some(bucket) = buckets.into_iter().next() {
+            grouped = bucket;
+        }
+        winding_faces = grouped;
+    }
+    SolidInfo {
+        normals,
+        feature,
+        closed,
+        w_min,
+        w_max,
+        aabb: [lo3, hi3],
+        winding_faces,
+        winding_comps,
+        winding_tris,
+        cap_comps,
+        cap_tris,
+    }
 }
 
 // -------------------------------------------------------------------------------------------
@@ -905,6 +1010,7 @@ fn solid_angle(a: Vec3, b: Vec3, c: Vec3) -> f64 {
 #[derive(Default)]
 struct Scratch {
     cands: Vec<u32>,
+    groups: Vec<(usize, usize, usize)>,
     events: Vec<f64>,
     kept: Vec<f64>,
     /// `(t, sign(n · w), |n · w|)` for clean `StrictInside` plane crossings.
@@ -926,7 +1032,7 @@ struct Ctx<'a> {
 impl Ctx<'_> {
     /// Whether the open ray from `p` (projecting to `q`) towards the eye passes through the
     /// interior of some solid (see the [module documentation](self)).
-    fn hidden(&self, p: Point3, q: Point2, scratch: &mut Scratch) -> bool {
+    fn hidden(&self, p: Point3, q: Point2, owner: usize, scratch: &mut Scratch) -> bool {
         let band = self.band;
         let pw = p.to_vec().dot(self.w);
         scratch.cands.clear();
@@ -942,6 +1048,7 @@ impl Ctx<'_> {
             scratch.cands.push(fi);
         }
         scratch.cands.sort_unstable_by_key(|&fi| self.faces[fi as usize].solid);
+        scratch.groups.clear();
         let mut i = 0;
         while i < scratch.cands.len() {
             let k = self.faces[scratch.cands[i] as usize].solid;
@@ -949,9 +1056,20 @@ impl Ctx<'_> {
             while j < scratch.cands.len() && self.faces[scratch.cands[j] as usize].solid == k {
                 j += 1;
             }
+            scratch.groups.push((i, j, k));
+            i = j;
+        }
+        // Test front-most non-owner solids first so rays behind exterior walls short-circuit early.
+        scratch.groups.sort_unstable_by(|a, b| {
+            let oa = a.2 == owner;
+            let ob = b.2 == owner;
+            oa.cmp(&ob).then_with(|| self.infos[b.2].w_max.total_cmp(&self.infos[a.2].w_max))
+        });
+        for gi in 0..scratch.groups.len() {
+            let (gs, ge, k) = scratch.groups[gi];
             if self.through_solid(
                 k,
-                &scratch.cands[i..j],
+                &scratch.cands[gs..ge],
                 p,
                 q,
                 pw,
@@ -961,7 +1079,6 @@ impl Ctx<'_> {
             ) {
                 return true;
             }
-            i = j;
         }
         false
     }
@@ -1234,13 +1351,37 @@ impl Ctx<'_> {
     fn winding_flat(&self, k: usize, m: Point3) -> f64 {
         let info = &self.infos[k];
         let tris = &info.winding_tris;
+        let eps = self.eps;
         let mut total = 0.0;
-        for wf in &info.winding_faces {
-            if wf.n.dot(m - wf.p0).abs() <= self.eps {
-                continue;
+        if info.winding_comps.is_empty() {
+            for wf in &info.winding_faces {
+                if wf.n.dot(m - wf.p0).abs() <= eps {
+                    continue;
+                }
+                for t in &tris[wf.tri_start..wf.tri_end] {
+                    total += solid_angle(t[0] - m, t[1] - m, t[2] - m);
+                }
             }
-            for t in &tris[wf.tri_start..wf.tri_end] {
-                total += solid_angle(t[0] - m, t[1] - m, t[2] - m);
+        } else {
+            for comp in &info.winding_comps {
+                let [lo, hi] = comp.aabb;
+                if m.x < lo.x - eps
+                    || m.x > hi.x + eps
+                    || m.y < lo.y - eps
+                    || m.y > hi.y + eps
+                    || m.z < lo.z - eps
+                    || m.z > hi.z + eps
+                {
+                    continue;
+                }
+                for wf in &info.winding_faces[comp.start..comp.end] {
+                    if wf.n.dot(m - wf.p0).abs() <= eps {
+                        continue;
+                    }
+                    for t in &tris[wf.tri_start..wf.tri_end] {
+                        total += solid_angle(t[0] - m, t[1] - m, t[2] - m);
+                    }
+                }
             }
         }
         total / (4.0 * std::f64::consts::PI)

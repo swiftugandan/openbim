@@ -503,6 +503,35 @@ impl<'a> RouteEnv<'a> {
         false
     }
 
+    /// Fast per-leg clash count using convex `segment_mesh` prisms, aborting early once `clashes`
+    /// exceeds `limit`. Returns `None` when a candidate is strictly worse than `limit`.
+    fn count_clashes_legs_bounded(&self, pts: &[[f64; 3]], section: Section, limit: u64) -> Option<u64> {
+        let mut hit = vec![false; self.obstacles.len()];
+        let mut clashes = 0u64;
+        for w in pts.windows(2) {
+            if dist3(w[0], w[1]) <= 1e-6 {
+                continue;
+            }
+            let Some(leg) = segment_mesh(w[0], w[1], section) else { continue };
+            let (l_min, l_max) = mesh_aabb(&leg);
+            for (oi, obs) in self.obstacles.iter().enumerate() {
+                if hit[oi] {
+                    continue;
+                }
+                if aabb_overlaps(l_min, l_max, obs.min, obs.max)
+                    && intersection_volume(&leg, obs.mesh) > HARD_MIN_VOLUME
+                {
+                    hit[oi] = true;
+                    clashes += 1;
+                    if clashes > limit {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(clashes)
+    }
+
     /// Picks the best orthogonal collision-free polyline from `a` to `b`.
     fn route_pair(&self, a: [f64; 3], b: [f64; 3], section: Section, apply_hints: bool) -> (Vec<[f64; 3]>, u64) {
         if dist3(a, b) <= 1e-6 {
@@ -526,13 +555,44 @@ impl<'a> RouteEnv<'a> {
             if pts.len() < 2 {
                 return;
             }
-            let Some(mesh) = segment_polyline_mesh(&pts, section) else { return };
-            let clashes = self.count_clashes(&mesh);
             let (len, _) = polyline_length_and_elbow_k(&pts);
             let elbows = pts.len().saturating_sub(2) as f64;
             let uses_hint = matches_hints(&pts, seg_chase, seg_riser);
             let hint_penalty: u8 = if uses_hint { 0 } else { 1 };
             let cost = len + 0.1 * elbows;
+            // Branch-and-bound: skip meshing/clash checks if even 0 clashes could not beat best.
+            if best_score.0 == 0
+                && (hint_penalty > best_score.1
+                    || (hint_penalty == best_score.1 && cost >= best_score.2))
+            {
+                return;
+            }
+            let limit = if best_score.0 == u64::MAX {
+                u64::MAX
+            } else if hint_penalty < best_score.1
+                || (hint_penalty == best_score.1 && cost < best_score.2)
+            {
+                best_score.0
+            } else {
+                best_score.0.saturating_sub(1)
+            };
+            let Some(leg_clashes) = self.count_clashes_legs_bounded(&pts, section, limit) else {
+                return;
+            };
+            let leg_score = (leg_clashes, hint_penalty, cost);
+            let better = leg_score.0 < best_score.0
+                || (leg_score.0 == best_score.0 && leg_score.1 < best_score.1)
+                || (leg_score.0 == best_score.0
+                    && leg_score.1 == best_score.1
+                    && leg_score.2 < best_score.2);
+            if !better {
+                return;
+            }
+            let clashes = if let Some(mesh) = segment_polyline_mesh(&pts, section) {
+                self.count_clashes(&mesh)
+            } else {
+                leg_clashes
+            };
             let score = (clashes, hint_penalty, cost);
             if score.0 < best_score.0
                 || (score.0 == best_score.0 && score.1 < best_score.1)

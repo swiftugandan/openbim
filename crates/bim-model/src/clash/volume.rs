@@ -89,23 +89,6 @@ impl Poly {
         }
         six / 6.0
     }
-
-    /// The tetrahedron from the origin to the triangle `a b c`, and the sign of its orientation
-    /// (the triangle's winding seen from the origin); `None` if it is flat.
-    fn cone(a: V3, b: V3, c: V3) -> Option<(Poly, f64)> {
-        let det = dot(a, cross(b, c));
-        if !(det.abs() > 1e-300) || !det.is_finite() {
-            return None;
-        }
-        let (sign, b, c) = if det > 0.0 { (1.0, b, c) } else { (-1.0, c, b) };
-        let o = [0.0; 3];
-        Some((Poly { faces: vec![vec![a, b, c], vec![o, c, b], vec![o, a, c], vec![o, b, a]] }, sign))
-    }
-
-    /// The outward planes of the faces (flat faces left out).
-    fn planes(&self) -> Vec<Plane> {
-        self.faces.iter().filter_map(|f| Plane::of_triangle(f[0], f[1], f[2])).collect()
-    }
 }
 
 /// `poly ∩ {x : plane.side(x) ≤ 0}`, for a convex `poly`. Vertices within `eps` of the plane count
@@ -249,50 +232,268 @@ pub fn is_convex(m: &Mesh) -> bool {
     m.is_closed() && convex_planes(&to_v3(m), &m.triangles).is_some()
 }
 
+/// Lightweight tetrahedron cone `(0, a, b, c)` with cached AABB and outward face planes so
+/// disjoint cone pairs are rejected without heap allocations.
+struct ConeRec {
+    verts: [V3; 3],
+    lo: V3,
+    hi: V3,
+    sign: f64,
+    planes: [Option<Plane>; 4],
+}
+
+impl ConeRec {
+    fn from_tri(a: V3, b: V3, c: V3) -> Option<Self> {
+        let det = dot(a, cross(b, c));
+        if !(det.abs() > 1e-300) || !det.is_finite() {
+            return None;
+        }
+        let (sign, b, c) = if det > 0.0 { (1.0, b, c) } else { (-1.0, c, b) };
+        let o = [0.0; 3];
+        let lo = [
+            0.0f64.min(a[0]).min(b[0]).min(c[0]),
+            0.0f64.min(a[1]).min(b[1]).min(c[1]),
+            0.0f64.min(a[2]).min(b[2]).min(c[2]),
+        ];
+        let hi = [
+            0.0f64.max(a[0]).max(b[0]).max(c[0]),
+            0.0f64.max(a[1]).max(b[1]).max(c[1]),
+            0.0f64.max(a[2]).max(b[2]).max(c[2]),
+        ];
+        let planes = [
+            Plane::of_triangle(a, b, c),
+            Plane::of_triangle(o, c, b),
+            Plane::of_triangle(o, a, c),
+            Plane::of_triangle(o, b, a),
+        ];
+        Some(ConeRec { verts: [a, b, c], lo, hi, sign, planes })
+    }
+
+    fn separated_by(&self, plane: &Plane, eps: f64) -> bool {
+        let o = [0.0; 3];
+        plane.side(o) >= -eps
+            && plane.side(self.verts[0]) >= -eps
+            && plane.side(self.verts[1]) >= -eps
+            && plane.side(self.verts[2]) >= -eps
+    }
+
+    fn to_poly(&self) -> Poly {
+        let o = [0.0; 3];
+        let [a, b, c] = self.verts;
+        Poly { faces: vec![vec![a, b, c], vec![o, c, b], vec![o, a, c], vec![o, b, a]] }
+    }
+}
+
 /// The cones from the origin to the triangles of `m` (see the module docs).
-fn cones(points: &[V3], triangles: &[[u32; 3]]) -> Vec<(Poly, f64)> {
+fn cones(points: &[V3], triangles: &[[u32; 3]]) -> Vec<ConeRec> {
     triangles
         .iter()
         .filter_map(|t| {
             let [a, b, c] = t.map(|i| points[i as usize]);
-            Poly::cone(a, b, c)
+            ConeRec::from_tri(a, b, c)
         })
         .collect()
 }
 
 /// `Σ_i s_i · vol(cone_i ∩ ⋂ planes)`.
-fn fan_vs_planes(fan: &[(Poly, f64)], planes: &[Plane], eps: f64) -> f64 {
+fn fan_vs_planes(fan: &[ConeRec], planes: &[Plane], eps: f64) -> f64 {
     let mut total = 0.0;
-    for (cone, sign) in fan {
-        let mut piece = cone.clone();
+    for cone in fan {
+        if planes.iter().any(|p| cone.separated_by(p, eps)) {
+            continue;
+        }
+        let mut piece = cone.to_poly();
         for plane in planes {
             piece = clip(piece, plane, eps);
             if piece.is_empty() {
                 break;
             }
         }
-        total += sign * piece.volume();
+        total += cone.sign * piece.volume();
     }
     total
 }
 
 /// `Σ_i Σ_j s_i s_j · vol(cone_i ∩ cone_j)`.
-fn fan_vs_fan(a: &[(Poly, f64)], b: &[(Poly, f64)], eps: f64) -> f64 {
-    let planes: Vec<Vec<Plane>> = b.iter().map(|(cone, _)| cone.planes()).collect();
+fn fan_vs_fan(a: &[ConeRec], b: &[ConeRec], eps: f64) -> f64 {
     let mut total = 0.0;
-    for (cone, sa) in a {
-        for ((_, sb), planes) in b.iter().zip(&planes) {
-            let mut piece = cone.clone();
-            for plane in planes {
+    for ca in a {
+        for cb in b {
+            if (0..3).any(|k| ca.hi[k] <= cb.lo[k] || cb.hi[k] <= ca.lo[k]) {
+                continue;
+            }
+            if cb.planes.iter().flatten().any(|p| ca.separated_by(p, eps)) {
+                continue;
+            }
+            if ca.planes.iter().flatten().any(|p| cb.separated_by(p, eps)) {
+                continue;
+            }
+            let mut piece = ca.to_poly();
+            for plane in cb.planes.iter().flatten() {
                 piece = clip(piece, plane, eps);
                 if piece.is_empty() {
                     break;
                 }
             }
-            total += sa * sb * piece.volume();
+            total += ca.sign * cb.sign * piece.volume();
         }
     }
     total
+}
+
+/// Disjoint-set union-find used to split closed multi-shell meshes into connected components.
+struct Dsu {
+    parent: Vec<u32>,
+    rank: Vec<u8>,
+}
+
+impl Dsu {
+    fn new(n: usize) -> Self {
+        Dsu { parent: (0..n as u32).collect(), rank: vec![0; n] }
+    }
+    fn find(&mut self, mut x: u32) -> u32 {
+        while self.parent[x as usize] != x {
+            let p = self.parent[x as usize];
+            self.parent[x as usize] = self.parent[p as usize];
+            x = p;
+        }
+        x
+    }
+    fn union(&mut self, a: u32, b: u32) {
+        let (ra, rb) = (self.find(a), self.find(b));
+        if ra == rb {
+            return;
+        }
+        if self.rank[ra as usize] < self.rank[rb as usize] {
+            self.parent[ra as usize] = rb;
+        } else if self.rank[ra as usize] > self.rank[rb as usize] {
+            self.parent[rb as usize] = ra;
+        } else {
+            self.parent[rb as usize] = ra;
+            self.rank[ra as usize] += 1;
+        }
+    }
+}
+
+/// One closed connected shell extracted from a mesh, compacted to local vertex indices and
+/// oriented outward (`sign = -1.0` for inward-wound cavity shells).
+struct Shell {
+    points: Vec<V3>,
+    triangles: Vec<[u32; 3]>,
+    lo: V3,
+    hi: V3,
+    sign: f64,
+}
+
+fn split_shells(m: &Mesh, clip_lo: V3, clip_hi: V3) -> Vec<Shell> {
+    let n_verts = m.positions.len();
+    let mut dsu = Dsu::new(n_verts);
+    for t in &m.triangles {
+        dsu.union(t[0], t[1]);
+        dsu.union(t[1], t[2]);
+    }
+    let mut comp_id: Vec<u32> = vec![u32::MAX; n_verts];
+    let mut comps: Vec<Vec<[u32; 3]>> = Vec::new();
+    for &t in &m.triangles {
+        let r = dsu.find(t[0]) as usize;
+        let idx = if comp_id[r] == u32::MAX {
+            let id = comps.len() as u32;
+            comp_id[r] = id;
+            comps.push(Vec::new());
+            id as usize
+        } else {
+            comp_id[r] as usize
+        };
+        comps[idx].push(t);
+    }
+
+    let mut out = Vec::new();
+    let mut remap: Vec<u32> = vec![u32::MAX; n_verts];
+    let mut used: Vec<u32> = Vec::new();
+    for tris in comps {
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for &t in &tris {
+            for &vi in &t {
+                let p = m.positions[vi as usize];
+                lo = [lo[0].min(p.x), lo[1].min(p.y), lo[2].min(p.z)];
+                hi = [hi[0].max(p.x), hi[1].max(p.y), hi[2].max(p.z)];
+            }
+        }
+        if (0..3).any(|k| !(hi[k].min(clip_hi[k]) > lo[k].max(clip_lo[k]))) {
+            continue;
+        }
+        let mut points = Vec::new();
+        let mut local_tris = Vec::with_capacity(tris.len());
+        used.clear();
+        for &t in &tris {
+            let mut lt = [0u32; 3];
+            for k in 0..3 {
+                let vi = t[k] as usize;
+                let li = if remap[vi] == u32::MAX {
+                    let id = points.len() as u32;
+                    remap[vi] = id;
+                    used.push(t[k]);
+                    let p = m.positions[vi];
+                    points.push([p.x, p.y, p.z]);
+                    id
+                } else {
+                    remap[vi]
+                };
+                lt[k] = li;
+            }
+            local_tris.push(lt);
+        }
+        for &vi in &used {
+            remap[vi as usize] = u32::MAX;
+        }
+        // Shift to shell's AABB centre for numerically stable signed-volume computation.
+        let c = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5];
+        let mut six = 0.0;
+        for t in &local_tris {
+            let a = sub(points[t[0] as usize], c);
+            let b = sub(points[t[1] as usize], c);
+            let d = sub(points[t[2] as usize], c);
+            six += dot(a, cross(b, d));
+        }
+        let sign = if six < 0.0 {
+            for t in &mut local_tris {
+                t.swap(1, 2);
+            }
+            -1.0
+        } else {
+            1.0
+        };
+        out.push(Shell { points, triangles: local_tris, lo, hi, sign });
+    }
+    out
+}
+
+/// Signed exact volume of the intersection of two outward-oriented point/triangle meshes whose
+/// bounding boxes strictly overlap on `[lo, hi]`.
+fn pair_volume(pts_a: &[V3], tris_a: &[[u32; 3]], pts_b: &[V3], tris_b: &[[u32; 3]], lo: V3, hi: V3) -> f64 {
+    // The origin at the centre of the boxes' overlap keeps every number small and relevant.
+    let o = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
+    let pa: Vec<V3> = pts_a.iter().map(|&p| sub(p, o)).collect();
+    let pb: Vec<V3> = pts_b.iter().map(|&p| sub(p, o)).collect();
+    let extent = pa.iter().chain(&pb).flatten().fold(0.0f64, |m, x| m.max(x.abs()));
+    if !extent.is_finite() || extent == 0.0 {
+        return 0.0;
+    }
+    let eps = 1e-12 * extent;
+    let (convex_a, convex_b) = (convex_planes(&pa, tris_a), convex_planes(&pb, tris_b));
+    match (convex_a, convex_b) {
+        (Some(planes_a), Some(planes_b)) => {
+            // Fan the mesh that costs less against the other's planes.
+            if tris_a.len() * planes_b.len() <= tris_b.len() * planes_a.len() {
+                fan_vs_planes(&cones(&pa, tris_a), &planes_b, eps)
+            } else {
+                fan_vs_planes(&cones(&pb, tris_b), &planes_a, eps)
+            }
+        }
+        (_, Some(planes_b)) => fan_vs_planes(&cones(&pa, tris_a), &planes_b, eps),
+        (Some(planes_a), None) => fan_vs_planes(&cones(&pb, tris_b), &planes_a, eps),
+        (None, None) => fan_vs_fan(&cones(&pa, tris_a), &cones(&pb, tris_b), eps),
+    }
 }
 
 /// The exact volume of `a ∩ b` for two closed, consistently outward-oriented meshes (see
@@ -307,30 +508,27 @@ pub fn intersection_volume(a: &Mesh, b: &Mesh) -> f64 {
     if (0..3).any(|k| !(hi[k] > lo[k])) {
         return 0.0;
     }
-    // The origin at the centre of the boxes' overlap keeps every number small and relevant.
-    let o = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
-    let shifted = |m: &Mesh| -> Vec<V3> { to_v3(m).into_iter().map(|p| sub(p, o)).collect() };
-    let (pa, pb) = (shifted(a), shifted(b));
-    let extent = pa.iter().chain(&pb).flatten().fold(0.0f64, |m, x| m.max(x.abs()));
-    if !extent.is_finite() || extent == 0.0 {
-        return 0.0;
-    }
-    let eps = 1e-12 * extent;
-    let (convex_a, convex_b) = (convex_planes(&pa, &a.triangles), convex_planes(&pb, &b.triangles));
-    let volume = match (convex_a, convex_b) {
-        (Some(planes_a), Some(planes_b)) => {
-            // Fan the mesh that costs less against the other's planes.
-            if a.triangles.len() * planes_b.len() <= b.triangles.len() * planes_a.len() {
-                fan_vs_planes(&cones(&pa, &a.triangles), &planes_b, eps)
-            } else {
-                fan_vs_planes(&cones(&pb, &b.triangles), &planes_a, eps)
+    if a.triangles.len() > 24 || b.triangles.len() > 24 {
+        let shells_a = split_shells(a, lo, hi);
+        let shells_b = split_shells(b, lo, hi);
+        if shells_a.is_empty() || shells_b.is_empty() {
+            return 0.0;
+        }
+        let mut total = 0.0;
+        for sa in &shells_a {
+            for sb in &shells_b {
+                let plo = [sa.lo[0].max(sb.lo[0]), sa.lo[1].max(sb.lo[1]), sa.lo[2].max(sb.lo[2])];
+                let phi = [sa.hi[0].min(sb.hi[0]), sa.hi[1].min(sb.hi[1]), sa.hi[2].min(sb.hi[2])];
+                if (0..3).any(|k| !(phi[k] > plo[k])) {
+                    continue;
+                }
+                total += sa.sign * sb.sign * pair_volume(&sa.points, &sa.triangles, &sb.points, &sb.triangles, plo, phi);
             }
         }
-        (_, Some(planes_b)) => fan_vs_planes(&cones(&pa, &a.triangles), &planes_b, eps),
-        (Some(planes_a), None) => fan_vs_planes(&cones(&pb, &b.triangles), &planes_a, eps),
-        (None, None) => fan_vs_fan(&cones(&pa, &a.triangles), &cones(&pb, &b.triangles), eps),
-    };
-    volume.max(0.0)
+        return total.max(0.0);
+    }
+    let (pa, pb) = (to_v3(a), to_v3(b));
+    pair_volume(&pa, &a.triangles, &pb, &b.triangles, lo, hi).max(0.0)
 }
 
 #[cfg(test)]

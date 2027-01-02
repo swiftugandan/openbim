@@ -1428,6 +1428,35 @@ impl Query for OpeningTagOf {
     }
 }
 
+/// The list of `(EntityId, Cut)` contributions for a view string, isolating `ViewQuery` from
+/// `ElementIdsInput` / `SolidIdsInput` membership changes behind the view plane via early cutoff.
+pub struct ViewPartsQuery;
+impl Query for ViewPartsQuery {
+    type Key = String;
+    type Value = Rc<Vec<(EntityId, Rc<Cut>)>>;
+    fn execute(db: &Db, text: &String) -> Self::Value {
+        let Some(view) = db.get::<ViewGeometry>(text).as_ref().clone() else {
+            return Rc::new(Vec::new());
+        };
+        let is_plan = matches!(view.kind, ViewKind::Plan { .. });
+        let elem_ids = if is_plan {
+            db.input::<ElementIdsInput>(&()).unwrap_or_default()
+        } else {
+            db.input::<SolidIdsInput>(&()).unwrap_or_default()
+        };
+        let parts = elem_ids
+            .iter()
+            .filter_map(|(_, id)| {
+                db.get::<ElementCut>(&(text.clone(), *id))
+                    .as_ref()
+                    .clone()
+                    .map(|c| (*id, c))
+            })
+            .collect();
+        Rc::new(parts)
+    }
+}
+
 /// The drawing of a view string over the session's current solids (`None` when the view is
 /// invalid): [`compose`] over the [`ElementCut`] of every element, in element order, plus the
 /// Dimensions, symbology, annotations, optional `auto_dims`, and layout solver.
@@ -1438,25 +1467,13 @@ impl Query for ViewQuery {
     fn execute(db: &Db, text: &String) -> Self::Value {
         let view = db.get::<ViewGeometry>(text).as_ref().clone()?;
         let is_plan = matches!(view.kind, ViewKind::Plan { .. });
-        let elem_ids = if is_plan {
-            db.input::<ElementIdsInput>(&()).unwrap_or_default()
-        } else {
-            db.input::<SolidIdsInput>(&()).unwrap_or_default()
-        };
-        let parts_with_ids: Vec<(EntityId, Rc<Cut>)> = elem_ids
-            .iter()
-            .filter_map(|(_, id)| {
-                db.get::<ElementCut>(&(text.clone(), *id))
-                    .as_ref()
-                    .clone()
-                    .map(|c| (*id, c))
-            })
-            .collect();
+        let parts_rc = db.get::<ViewPartsQuery>(text);
+        let parts_with_ids: &[(EntityId, Rc<Cut>)] = parts_rc.as_ref().as_ref();
         let mut parts: Vec<Rc<Cut>> = parts_with_ids.iter().map(|(_, c)| Rc::clone(c)).collect();
         let cx = Cx { db };
         let far_depth = view.far_depth(None);
         if !is_plan && !view.effective_hidden() {
-            for (id, _) in &parts_with_ids {
+            for (id, _) in parts_with_ids {
                 if let Some(occl) = double_door_astragal_cut(&view, *id, far_depth, &|rid| cx.get(rid)) {
                     parts.push(Rc::new(occl));
                 }
@@ -1498,7 +1515,7 @@ impl Query for ViewQuery {
                     }
                 }
             }
-            for &(id, _) in &parts_with_ids {
+            for &(id, _) in parts_with_ids {
                 if let Some(e) = cx.get(id) {
                     match e.kind.as_str() {
                         "Wall" => {
@@ -2046,14 +2063,125 @@ fn subtract_interval(list: &mut Vec<(f64, f64)>, rem: (f64, f64)) {
     *list = next;
 }
 
+/// Uniform 2D spatial grid over projected occluder triangles with a `big` overflow list for
+/// oversized triangles (e.g. terrain skirts) so cell insertion stays bounded.
+struct OccGrid<'a> {
+    tris: Vec<TriRec<'a>>,
+    x0: f64,
+    y0: f64,
+    inv: f64,
+    nx: usize,
+    ny: usize,
+    cells: Vec<Vec<u32>>,
+    big: Vec<u32>,
+}
+
+impl<'a> OccGrid<'a> {
+    fn new(tris: Vec<TriRec<'a>>) -> Self {
+        if tris.is_empty() {
+            return OccGrid { tris, x0: 0.0, y0: 0.0, inv: 0.0, nx: 1, ny: 1, cells: vec![Vec::new()], big: Vec::new() };
+        }
+        let mut bb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        for t in &tris {
+            bb = [bb[0].min(t.bb[0]), bb[1].min(t.bb[1]), bb[2].max(t.bb[2]), bb[3].max(t.bb[3])];
+        }
+        let (w, h) = ((bb[2] - bb[0]).max(1e-3), (bb[3] - bb[1]).max(1e-3));
+        let k = ((tris.len() as f64).sqrt().ceil() as usize).clamp(1, 64) as f64;
+        let cell = (w.max(h) / k).max(1e-3);
+        let nx = ((w / cell).ceil() as usize).clamp(1, 64);
+        let ny = ((h / cell).ceil() as usize).clamp(1, 64);
+        let mut grid = OccGrid {
+            tris,
+            x0: bb[0],
+            y0: bb[1],
+            inv: 1.0 / cell,
+            nx,
+            ny,
+            cells: vec![Vec::new(); nx * ny],
+            big: Vec::new(),
+        };
+        for i in 0..grid.tris.len() {
+            let tbb = grid.tris[i].bb;
+            let (cx0, cy0) = grid.cell(tbb[0], tbb[1]);
+            let (cx1, cy1) = grid.cell(tbb[2], tbb[3]);
+            let span = (cx1 - cx0 + 1) * (cy1 - cy0 + 1);
+            if span > 64 {
+                grid.big.push(i as u32);
+            } else {
+                for cy in cy0..=cy1 {
+                    for cx in cx0..=cx1 {
+                        grid.cells[cy * nx + cx].push(i as u32);
+                    }
+                }
+            }
+        }
+        grid
+    }
+
+    fn cell(&self, x: f64, y: f64) -> (usize, usize) {
+        let cx = (((x - self.x0) * self.inv).floor().max(0.0) as usize).min(self.nx - 1);
+        let cy = (((y - self.y0) * self.inv).floor().max(0.0) as usize).min(self.ny - 1);
+        (cx, cy)
+    }
+
+    /// Visits every triangle whose 2D bounding box overlaps `bb` at most once, stopping early when
+    /// `f` returns `true`.
+    fn query_aabb(&self, bb: [f64; 4], stamp: &mut [u32], cur: &mut u32, mut f: impl FnMut(&TriRec<'a>) -> bool) -> bool {
+        if self.tris.is_empty() {
+            return false;
+        }
+        *cur = cur.wrapping_add(1);
+        if *cur == 0 {
+            stamp.fill(0);
+            *cur = 1;
+        }
+        let s = *cur;
+        for &idx in &self.big {
+            let i = idx as usize;
+            let t = &self.tris[i];
+            if t.bb[2] < bb[0] || t.bb[0] > bb[2] || t.bb[3] < bb[1] || t.bb[1] > bb[3] {
+                continue;
+            }
+            if f(t) {
+                return true;
+            }
+        }
+        let (cx0, cy0) = self.cell(bb[0], bb[1]);
+        let (cx1, cy1) = self.cell(bb[2], bb[3]);
+        for cy in cy0..=cy1 {
+            let row = cy * self.nx;
+            for cx in cx0..=cx1 {
+                for &idx in &self.cells[row + cx] {
+                    let i = idx as usize;
+                    if stamp[i] == s {
+                        continue;
+                    }
+                    stamp[i] = s;
+                    let t = &self.tris[i];
+                    if t.bb[2] < bb[0] || t.bb[0] > bb[2] || t.bb[3] < bb[1] || t.bb[1] > bb[3] {
+                        continue;
+                    }
+                    if f(t) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
 /// Clips the segment `[a, b]` (lying on depth varying linearly from `da` to `db`) against all
-/// strictly closer triangles in `occluders` (`skip_entity` excluded when `Some`).
+/// strictly closer triangles in `grid` (`skip_entity` excluded when `Some`).
+#[allow(clippy::too_many_arguments)]
 fn visible_subsegments(
     a: P2,
     da: f64,
     b: P2,
     db: f64,
-    occluders: &[TriRec<'_>],
+    grid: &OccGrid<'_>,
+    stamp: &mut [u32],
+    cur_stamp: &mut u32,
     skip_entity: Option<&str>,
     tol: f64,
 ) -> Vec<[P2; 2]> {
@@ -2062,17 +2190,11 @@ fn visible_subsegments(
     let d_max = da.max(db);
     let at = |t: f64| [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
     let d_at = |t: f64| da + t * (db - da);
-    for tri in occluders {
-        if skip_entity == Some(tri.entity) {
-            continue;
+    grid.query_aabb(sbb, stamp, cur_stamp, |tri| {
+        if skip_entity == Some(tri.entity) || tri.d_min > d_max - tol {
+            return false;
         }
-        if tri.d_min > d_max - tol {
-            continue;
-        }
-        if tri.bb[2] < sbb[0] || tri.bb[0] > sbb[2] || tri.bb[3] < sbb[1] || tri.bb[1] > sbb[3] {
-            continue;
-        }
-        let Some((t0, t1)) = tri.clip_seg(a, b) else { continue };
+        let Some((t0, t1)) = tri.clip_seg(a, b) else { return false };
         let f0 = tri.depth_at(at(t0)) - d_at(t0) + tol;
         let f1 = tri.depth_at(at(t1)) - d_at(t1) + tol;
         if f0 < 0.0 && f1 < 0.0 {
@@ -2084,10 +2206,8 @@ fn visible_subsegments(
             let s = f0 / (f0 - f1);
             subtract_interval(&mut vis, (t0 + s * (t1 - t0), t1));
         }
-        if vis.is_empty() {
-            break;
-        }
-    }
+        vis.is_empty()
+    });
     vis.into_iter().map(|(t0, t1)| [at(t0), at(t1)]).collect()
 }
 
@@ -2206,6 +2326,10 @@ fn elevation_surface_details(
         }
     }
 
+    let occ_grid = OccGrid::new(occluders);
+    let mut occ_stamp = vec![0u32; occ_grid.tris.len()];
+    let mut occ_cur = 0u32;
+
     let mut out = Vec::new();
 
     // 1. Subtle diagonal glazing reflection ticks on visible front-facing Opening glass panes.
@@ -2298,7 +2422,7 @@ fn elevation_surface_details(
                 if (b[0] - a[0]).hypot(b[1] - a[1]) < 0.03 {
                     continue;
                 }
-                for seg in visible_subsegments(a, d_pane, b, d_pane, &occluders, Some(name), 1e-3) {
+                for seg in visible_subsegments(a, d_pane, b, d_pane, &occ_grid, &mut occ_stamp, &mut occ_cur, Some(name), 1e-3) {
                     if (seg[1][0] - seg[0][0]).hypot(seg[1][1] - seg[0][1]) >= 0.03 {
                         tick_segs.push(seg);
                     }
@@ -2432,7 +2556,7 @@ fn elevation_surface_details(
                     if xb - xa < 0.06 {
                         continue;
                     }
-                    for seg in visible_subsegments([xa, y], da, [xb, y], db, &occluders, Some(name), 1.5e-3) {
+                    for seg in visible_subsegments([xa, y], da, [xb, y], db, &occ_grid, &mut occ_stamp, &mut occ_cur, Some(name), 1.5e-3) {
                         if (seg[1][0] - seg[0][0]).hypot(seg[1][1] - seg[0][1]) >= 0.06 {
                             segs.push(seg);
                         }
@@ -2471,7 +2595,7 @@ fn elevation_surface_details(
                         if (pb[1] - pa[1]).abs() < dy * 0.5 {
                             continue;
                         }
-                        for seg in visible_subsegments(pa, t.depth_at(pa), pb, t.depth_at(pb), &occluders, Some(name), 1.5e-3) {
+                        for seg in visible_subsegments(pa, t.depth_at(pa), pb, t.depth_at(pb), &occ_grid, &mut occ_stamp, &mut occ_cur, Some(name), 1.5e-3) {
                             if (seg[1][1] - seg[0][1]).abs() >= dy * 0.45 {
                                 segs.push(seg);
                             }
@@ -2751,10 +2875,25 @@ fn suppress_seam_occluded_projection(
         ([pv.dot(r), pv.dot(v)], pv.dot(f))
     };
 
+    struct EdgeRec {
+        u_min: f64,
+        u_max: f64,
+        v_min: f64,
+        v_max: f64,
+        qa: P2,
+        da: f64,
+        qb: P2,
+        db: f64,
+    }
+    struct EdgeIndex {
+        edges: Vec<EdgeRec>,
+        prefix_max_u: Vec<f64>,
+    }
+
     let mut occluders: Vec<TriRec<'_>> = Vec::new();
-    let mut edge_map: std::collections::HashMap<&str, Vec<(P2, f64, P2, f64)>> = std::collections::HashMap::new();
+    let mut raw_edges: std::collections::HashMap<&str, Vec<EdgeRec>> = std::collections::HashMap::new();
     for &(name, _kind, mesh, _pal) in elems {
-        let entry = edge_map.entry(name).or_default();
+        let entry = raw_edges.entry(name).or_default();
         for tri in &mesh.triangles {
             let p0 = mesh.positions[tri[0] as usize];
             let p1 = mesh.positions[tri[1] as usize];
@@ -2772,12 +2911,37 @@ fn suppress_seam_occluded_projection(
                     let (qa, da) = proj(st[e]);
                     let (qb, db) = proj(st[(e + 1) % 3]);
                     if (qb[0] - qa[0]).hypot(qb[1] - qa[1]) > 1e-6 {
-                        entry.push((qa, da, qb, db));
+                        entry.push(EdgeRec {
+                            u_min: qa[0].min(qb[0]),
+                            u_max: qa[0].max(qb[0]),
+                            v_min: qa[1].min(qb[1]),
+                            v_max: qa[1].max(qb[1]),
+                            qa,
+                            da,
+                            qb,
+                            db,
+                        });
                     }
                 }
             }
         }
     }
+    let edge_map: std::collections::HashMap<&str, EdgeIndex> = raw_edges
+        .into_iter()
+        .map(|(name, mut edges)| {
+            edges.sort_by(|a, b| a.u_min.total_cmp(&b.u_min));
+            let mut prefix_max_u = Vec::with_capacity(edges.len());
+            let mut cur_max = f64::NEG_INFINITY;
+            for e in &edges {
+                cur_max = cur_max.max(e.u_max);
+                prefix_max_u.push(cur_max);
+            }
+            (name, EdgeIndex { edges, prefix_max_u })
+        })
+        .collect();
+    let occ_grid = OccGrid::new(occluders);
+    let mut occ_stamp = vec![0u32; occ_grid.tris.len()];
+    let mut occ_cur = 0u32;
 
     let point_in_tri_padded = |t: &TriRec<'_>, p: P2, pad: f64| -> bool {
         if p[0] < t.bb[0] - pad || p[0] > t.bb[2] + pad || p[1] < t.bb[1] - pad || p[1] > t.bb[3] + pad {
@@ -2801,9 +2965,19 @@ fn suppress_seam_occluded_projection(
     };
 
     let depth_on_entity = |name: &str, p: P2| -> Option<f64> {
-        let edges = edge_map.get(name)?;
+        let idx = edge_map.get(name)?;
+        let tol = 1.5e-3;
+        let end = idx.edges.partition_point(|e| e.u_min <= p[0] + tol);
         let mut best: Option<f64> = None;
-        for &(qa, da, qb, db) in edges {
+        for i in (0..end).rev() {
+            if idx.prefix_max_u[i] < p[0] - tol {
+                break;
+            }
+            let e = &idx.edges[i];
+            if e.u_max < p[0] - tol || e.v_max < p[1] - tol || e.v_min > p[1] + tol {
+                continue;
+            }
+            let (qa, da, qb, db) = (e.qa, e.da, e.qb, e.db);
             let (dx, dy) = (qb[0] - qa[0], qb[1] - qa[1]);
             let l2 = dx * dx + dy * dy;
             if l2 <= 1e-12 {
@@ -2815,7 +2989,7 @@ fn suppress_seam_occluded_projection(
             }
             let t = t.clamp(0.0, 1.0);
             let dist = (p[0] - (qa[0] + t * dx)).hypot(p[1] - (qa[1] + t * dy));
-            if dist <= 1.5e-3 {
+            if dist <= tol {
                 let d = da + t * (db - da);
                 best = Some(best.map_or(d, |b| b.min(d)));
             }
@@ -2823,17 +2997,20 @@ fn suppress_seam_occluded_projection(
         best
     };
 
-    let is_occluded_pt = |name: &str, p: P2| -> bool {
+    let mut is_occluded_pt = |name: &str, p: P2| -> bool {
         let Some(d_self) = depth_on_entity(name, p) else { return false };
-        for tri in &occluders {
-            if tri.entity == name || tri.d_min > d_self - 0.01 {
-                continue;
-            }
-            if point_in_tri_padded(tri, p, 5e-4) && tri.depth_at(p) < d_self - 0.01 {
-                return true;
-            }
-        }
-        false
+        let pad = 5e-4;
+        occ_grid.query_aabb(
+            [p[0] - pad, p[1] - pad, p[0] + pad, p[1] + pad],
+            &mut occ_stamp,
+            &mut occ_cur,
+            |tri| {
+                if tri.entity == name || tri.d_min > d_self - 0.01 {
+                    return false;
+                }
+                point_in_tri_padded(tri, p, pad) && tri.depth_at(p) < d_self - 0.01
+            },
+        )
     };
 
     for item in &mut drawing.items {
