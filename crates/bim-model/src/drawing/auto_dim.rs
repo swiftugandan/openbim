@@ -581,17 +581,28 @@ pub(crate) fn emit_vertical_auto_dims(
         return Vec::new();
     }
 
-    let mut t1_raw = Vec::new();
-    t1_raw.extend_from_slice(&level_zs);
-    t1_raw.extend_from_slice(&sill_head_zs);
-    t1_raw.extend_from_slice(&eave_ridge_zs);
+    let dedup_prioritized = |lo: f64, hi: f64, primary: &[f64], secondary: &[f64], tol: f64| -> Vec<f64> {
+        if hi <= lo + 0.04 {
+            return Vec::new();
+        }
+        let mut kept: Vec<f64> = vec![lo, hi];
+        for list in [primary, secondary] {
+            for &x in list {
+                if x.is_finite() && x > lo + tol && x < hi - tol && kept.iter().all(|&k| (x - k).abs() >= tol) {
+                    kept.push(x);
+                }
+            }
+        }
+        kept.sort_by(f64::total_cmp);
+        kept
+    };
+    let tol_t1 = (5.0 / sc).max(0.55);
+    let tol_t2 = (6.0 / sc).max(0.65);
+    let mut t1_sec = eave_ridge_zs.clone();
+    t1_sec.extend_from_slice(&sill_head_zs);
 
-    let mut t2_raw = Vec::new();
-    t2_raw.extend_from_slice(&level_zs);
-    t2_raw.extend_from_slice(&eave_ridge_zs);
-
-    let t1 = dedup_breaks(z_min_bldg, z_max_bldg, t1_raw, 0.04);
-    let t2 = dedup_breaks(z_min_bldg, z_max_bldg, t2_raw, 0.05);
+    let t1 = dedup_prioritized(z_min_bldg, z_max_bldg, &level_zs, &t1_sec, tol_t1);
+    let t2 = dedup_prioritized(z_min_bldg, z_max_bldg, &level_zs, &eave_ridge_zs, tol_t2);
     let t3 = [z_min_bldg, z_max_bldg];
 
     let mut out = Vec::new();

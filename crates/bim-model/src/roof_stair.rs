@@ -717,8 +717,12 @@ fn collinear_overlap(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> Opti
     Some(([a[0] + t0 * ux, a[1] + t0 * uy], [a[0] + t1 * ux, a[1] + t1 * uy]))
 }
 
-/// Builds profiled saddle ridge/hip cap tiles along shared ridge/hip edges (excluding valleys).
-fn build_ridge_caps(specs: &[RoofPlaneSpec], all_rings: &[Vec<Vec<[f64; 2]>>]) -> Mesh {
+/// Horizontal width of a chimney lead step-flashing collar extending past the shaft footprint.
+const CHIMNEY_FLASHING_W: f64 = 0.06;
+
+/// Builds profiled saddle ridge/hip cap tiles along shared ridge/hip edges (excluding valleys),
+/// trimmed cleanly around any `RoofOpening` holes (with per-hole clearance margin).
+fn build_ridge_caps(specs: &[RoofPlaneSpec], all_rings: &[Vec<Vec<[f64; 2]>>], holes: &[(Vec<[f64; 2]>, f64)]) -> Mesh {
     struct RidgeSeg {
         p0: [f64; 2],
         p1: [f64; 2],
@@ -826,7 +830,6 @@ fn build_ridge_caps(specs: &[RoofPlaneSpec], all_rings: &[Vec<Vec<[f64; 2]>>]) -
             continue;
         }
         let q0 = [s.p0[0] + trim0 * ux, s.p0[1] + trim0 * uy];
-        let q1 = [s.p1[0] - trim1 * ux, s.p1[1] - trim1 * uy];
         let perp = [-uy, ux];
         let (si, sj) = (&specs[s.i], &specs[s.j]);
         let mp_i = si.gx * perp[0] + si.gy * perp[1];
@@ -851,36 +854,58 @@ fn build_ridge_caps(specs: &[RoofPlaneSpec], all_rings: &[Vec<Vec<[f64; 2]>>]) -
         }
         let m = prof.len();
         let mu = m as u32;
-        let mut positions = Vec::with_capacity(m * 2);
-        for &pt in &[q0, q1] {
-            let z_top = (si.eval(pt[0], pt[1]) + si.thickness).max(sj.eval(pt[0], pt[1]) + sj.thickness);
-            for &[u, dz] in &prof {
-                positions.push(Point3::new(pt[0] + u * perp[0], pt[1] + u * perp[1], z_top + dz));
+        let sub_len = len - trim0 - trim1;
+        let mut occ: Vec<(f64, f64)> = Vec::new();
+        for (h, margin) in holes {
+            let (mut s_min, mut s_max) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut t_min, mut t_max) = (f64::INFINITY, f64::NEG_INFINITY);
+            for &p in h {
+                let dp = [p[0] - q0[0], p[1] - q0[1]];
+                let t = dp[0] * ux + dp[1] * uy;
+                let s = dp[0] * perp[0] + dp[1] * perp[1];
+                s_min = s_min.min(s);
+                s_max = s_max.max(s);
+                t_min = t_min.min(t);
+                t_max = t_max.max(t);
+            }
+            if s_max >= -(w_half + *margin) && s_min <= (w_half + *margin) {
+                occ.push((t_min - *margin, t_max + *margin));
             }
         }
-        let mut triangles = Vec::with_capacity(cap_tris.len() * 2 + m * 2);
-        for t in cap_tris {
-            let [a, b, c] = t.map(|k| k as u32);
-            triangles.push([a, c, b]);
-            triangles.push([mu + a, mu + b, mu + c]);
-        }
-        for k in 0..mu {
-            let kn = (k + 1) % mu;
-            triangles.push([k, kn, mu + kn]);
-            triangles.push([k, mu + kn, mu + k]);
-        }
-        let mut piece = Mesh::new(positions, triangles);
-        if piece.volume() < 0.0 {
-            for t in &mut piece.triangles {
-                t.swap(1, 2);
+        for (ta, tb) in subtract_intervals(sub_len, &occ, 0.02) {
+            let ra = [q0[0] + ta * ux, q0[1] + ta * uy];
+            let rb = [q0[0] + tb * ux, q0[1] + tb * uy];
+            let mut positions = Vec::with_capacity(m * 2);
+            for &pt in &[ra, rb] {
+                let z_top = (si.eval(pt[0], pt[1]) + si.thickness).max(sj.eval(pt[0], pt[1]) + sj.thickness);
+                for &[u, dz] in &prof {
+                    positions.push(Point3::new(pt[0] + u * perp[0], pt[1] + u * perp[1], z_top + dz));
+                }
             }
+            let mut triangles = Vec::with_capacity(cap_tris.len() * 2 + m * 2);
+            for t in &cap_tris {
+                let [a, b, c] = t.map(|k| k as u32);
+                triangles.push([a, c, b]);
+                triangles.push([mu + a, mu + b, mu + c]);
+            }
+            for k in 0..mu {
+                let kn = (k + 1) % mu;
+                triangles.push([k, kn, mu + kn]);
+                triangles.push([k, mu + kn, mu + k]);
+            }
+            let mut piece = Mesh::new(positions, triangles);
+            if piece.volume() < 0.0 {
+                for t in &mut piece.triangles {
+                    t.swap(1, 2);
+                }
+            }
+            out.append(&piece);
         }
-        out.append(&piece);
     }
 
-    // Place neat closed 8-sided finial caps over interior ridge/hip junctions (strictly clear of trimmed caps).
+    // Place neat closed 8-sided finial caps over interior ridge/hip junctions (strictly clear of trimmed caps and openings).
     for &(pt, z_apex, deg) in &nodes {
-        if deg >= 2 {
+        if deg >= 2 && !holes.iter().any(|(h, margin)| point_in_or_near_ring(h, pt, 0.13 + *margin)) {
             let z0 = z_apex + peak_lift;
             if let Some(cap) = tapered_pot_mesh(pt[0], pt[1], z0, z0 + 0.075, 0.13, 0.07) {
                 out.append(&cap);
@@ -1035,12 +1060,14 @@ fn timber_member_prism(
 }
 
 /// Builds parametric attic `framing` (`"rafters"` or Fink `"trusses"`), strictly inset `5 mm`
-/// beneath the roof underside and inside any attached gable/eave walls.
+/// beneath the roof underside, inside any attached gable/eave walls, and clear of `RoofOpening`s.
+#[allow(clippy::too_many_arguments)]
 fn build_attic_framing(
     cx: &Cx,
     roof_id: EntityId,
     specs: &[RoofPlaneSpec],
     all_rings: &[Vec<Vec<[f64; 2]>>],
+    holes: &[Vec<[f64; 2]>],
     mode: &str,
     rafter_spacing: f64,
     rafter_depth: f64,
@@ -1151,7 +1178,38 @@ fn build_attic_framing(
         if z.is_finite() { z } else { fallback }
     };
 
+    let hole_bounds: Vec<(f64, f64, f64, f64)> = holes
+        .iter()
+        .filter(|h| !h.is_empty())
+        .map(|h| {
+            let (mut hr_lo, mut hr_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut hu_lo, mut hu_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for &p in h {
+                let sr = p[0] * u_ridge[0] + p[1] * u_ridge[1];
+                let su = p[0] * u_run[0] + p[1] * u_run[1];
+                hr_lo = hr_lo.min(sr);
+                hr_hi = hr_hi.max(sr);
+                hu_lo = hu_lo.min(su);
+                hu_hi = hu_hi.max(su);
+            }
+            (hr_lo, hr_hi, hu_lo, hu_hi)
+        })
+        .collect();
+
     for &sr in &stations {
+        let station_holes: Vec<(f64, f64)> = hole_bounds
+            .iter()
+            .filter(|&&(hr_lo, hr_hi, hu_lo, hu_hi)| {
+                hr_hi >= sr - mw / 2.0 - INSET
+                    && hr_lo <= sr + mw / 2.0 + INSET
+                    && hu_hi >= frame_u_min
+                    && hu_lo <= frame_u_max
+            })
+            .map(|&(_, _, hu_lo, hu_hi)| (hu_lo - INSET, hu_hi + INSET))
+            .collect();
+        if mode == "trusses" && !station_holes.is_empty() {
+            continue;
+        }
         // Collect sloped rafter intervals across all roof planes at this station.
         let mut chord_spans: Vec<(usize, f64, f64, f64, f64)> = Vec::new();
         for (pi, rings) in all_rings.iter().enumerate() {
@@ -1169,18 +1227,31 @@ fn build_attic_framing(
                     if g_hi - g_lo <= 0.10 {
                         continue;
                     }
-                    // Clamp top corners against both edges of the timber width (±mw/2) for strict 5 mm clearance.
-                    let z0 = z_min_envelope(sr - mw / 2.0, g_lo, z_eval(spec, sr, g_lo))
-                        .min(z_min_envelope(sr + mw / 2.0, g_lo, z_eval(spec, sr, g_lo)))
-                        .min(z_eval(spec, sr, g_lo));
-                    let z1 = z_min_envelope(sr - mw / 2.0, g_hi, z_eval(spec, sr, g_hi))
-                        .min(z_min_envelope(sr + mw / 2.0, g_hi, z_eval(spec, sr, g_hi)))
-                        .min(z_eval(spec, sr, g_hi));
-                    let zt0 = z0 - INSET;
-                    let zt1 = z1 - INSET;
-                    if let Some(m) = timber_member_prism(u_ridge, u_run, sr, mw, g_lo, g_hi, zt0 - rd, zt0, zt1 - rd, zt1) {
-                        out.append(&m);
-                        chord_spans.push((pi, g_lo, g_hi, zt0, zt1));
+                    let occ: Vec<(f64, f64)> = station_holes
+                        .iter()
+                        .map(|&(h_lo, h_hi)| (h_lo - g_lo, h_hi - g_lo))
+                        .collect();
+                    let sub_spans = if occ.is_empty() {
+                        vec![(0.0, g_hi - g_lo)]
+                    } else {
+                        subtract_intervals(g_hi - g_lo, &occ, 0.10)
+                    };
+                    for (sa, sb) in sub_spans {
+                        let s_lo = g_lo + sa;
+                        let s_hi = g_lo + sb;
+                        // Clamp top corners against both edges of the timber width (±mw/2) for strict 5 mm clearance.
+                        let z0 = z_min_envelope(sr - mw / 2.0, s_lo, z_eval(spec, sr, s_lo))
+                            .min(z_min_envelope(sr + mw / 2.0, s_lo, z_eval(spec, sr, s_lo)))
+                            .min(z_eval(spec, sr, s_lo));
+                        let z1 = z_min_envelope(sr - mw / 2.0, s_hi, z_eval(spec, sr, s_hi))
+                            .min(z_min_envelope(sr + mw / 2.0, s_hi, z_eval(spec, sr, s_hi)))
+                            .min(z_eval(spec, sr, s_hi));
+                        let zt0 = z0 - INSET;
+                        let zt1 = z1 - INSET;
+                        if let Some(m) = timber_member_prism(u_ridge, u_run, sr, mw, s_lo, s_hi, zt0 - rd, zt0, zt1 - rd, zt1) {
+                            out.append(&m);
+                            chord_spans.push((pi, s_lo, s_hi, zt0, zt1));
+                        }
                     }
                 }
             }
@@ -1291,11 +1362,14 @@ fn build_roof(cx: &Cx, e: &Entity) -> Option<Built> {
         return None;
     }
     let all_rings: Vec<Vec<Vec<[f64; 2]>>> = (0..specs.len()).map(|i| clipped_plane_rings(i, &specs)).collect();
+    let mut all_holes: Vec<Vec<[f64; 2]>> = roof_holes.clone();
     let mut total_area = 0.0;
     let mut total_volume = 0.0;
     for i in 0..specs.len() {
+        let plane_holes = roof_opening_holes(cx, specs[i].id);
         let mut holes = roof_holes.clone();
-        holes.extend(roof_opening_holes(cx, specs[i].id));
+        holes.extend(plane_holes.iter().cloned());
+        all_holes.extend(plane_holes);
         let regions = subtract_roof_openings(&all_rings[i], &holes);
         let plan_area: f64 = regions.iter().map(|r| poly2d::region_area(r).max(0.0)).sum();
         total_area += plan_area * (1.0 + specs[i].slope * specs[i].slope).sqrt();
@@ -1316,7 +1390,31 @@ fn build_roof(cx: &Cx, e: &Entity) -> Option<Built> {
     let mut palette: Vec<MaterialDef> = Vec::new();
     let has_ridge_cap = !matches!(prop(cx, &roof_rc, "ridge_cap"), Some(Value::Bool(false)));
     if has_ridge_cap && specs.len() >= 2 {
-        let cap_mesh = build_ridge_caps(&specs, &all_rings);
+        let mut chimney_bbs: Vec<[f64; 4]> = Vec::new();
+        for (_, cid) in cx.db.get::<KindList>(&"Chimney".to_string()).iter() {
+            let Some(ce) = cx.get(*cid) else { continue };
+            if matches!(prop(cx, &ce, "flashing"), Some(Value::Bool(false))) {
+                continue;
+            }
+            if let (Some(cx_p), Some(cy_p), Some(cw), Some(cd)) = (
+                num(cx, &ce, "x"),
+                num(cx, &ce, "y"),
+                num(cx, &ce, "width"),
+                num(cx, &ce, "depth"),
+            ) {
+                chimney_bbs.push([cx_p - cw * 0.5, cy_p - cd * 0.5, cx_p + cw * 0.5, cy_p + cd * 0.5]);
+            }
+        }
+        let ridge_holes: Vec<(Vec<[f64; 2]>, f64)> = all_holes
+            .iter()
+            .map(|h| {
+                let hbb = poly2d::poly_bbox(h);
+                let hits_chimney = chimney_bbs.iter().any(|&cbb| poly2d::bbox_overlaps(hbb, cbb, 0.02));
+                let margin = if hits_chimney { CHIMNEY_FLASHING_W + 0.005 } else { 0.005 };
+                (h.clone(), margin)
+            })
+            .collect();
+        let cap_mesh = build_ridge_caps(&specs, &all_rings, &ridge_holes);
         let cover_mat = material::resolve(cx, &roof_rc, "material", &["covering"], PartRole::RoofCover);
         push_part(&mut combined, &mut palette, PartRole::RoofCover, &cover_mat, cap_mesh);
     }
@@ -1337,7 +1435,7 @@ fn build_roof(cx: &Cx, e: &Entity) -> Option<Built> {
     if framing_mode == "rafters" || framing_mode == "trusses" {
         let rafter_spacing = num_or(cx, &roof_rc, "rafter_spacing", 0.60).unwrap_or(0.60);
         let rafter_depth = num_or(cx, &roof_rc, "rafter_depth", 0.15).unwrap_or(0.15);
-        let fr_mesh = build_attic_framing(cx, e.id, &specs, &all_rings, &framing_mode, rafter_spacing, rafter_depth);
+        let fr_mesh = build_attic_framing(cx, e.id, &specs, &all_rings, &all_holes, &framing_mode, rafter_spacing, rafter_depth);
         let fr_mat = explicit_or_builtin(cx, &roof_rc, "framing_material", material::roof_framing_builtin());
         push_part(&mut combined, &mut palette, PartRole::Solid, &fr_mat, fr_mesh);
     }
@@ -1693,7 +1791,7 @@ fn build_chimney(cx: &Cx, e: &Entity) -> Option<Built> {
     // 4. Lead step-flashing collar where the shaft passes through any RoofPlane.
     if has_flashing {
         let shaft_bb = [x0, y0, x1, y1];
-        let fl_w = 0.06;
+        let fl_w = CHIMNEY_FLASHING_W;
         let fl_h = 0.15;
         // Collect all RoofPlanes overlapping the shaft XY footprint.
         let mut hit_planes: Vec<(RoofPlaneSpec, Vec<Vec<[f64; 2]>>)> = Vec::new();

@@ -554,7 +554,8 @@ mod tests {
 
     #[test]
     fn clipping_a_tetrahedron_by_a_plane() {
-        let (tet, sign) = Poly::cone([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]).unwrap();
+        let rec = ConeRec::from_tri([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]).unwrap();
+        let (tet, sign) = (rec.to_poly(), rec.sign);
         assert_eq!(sign, 1.0);
         assert!((tet.volume() - 1.0 / 6.0).abs() < 1e-15);
         let eps = 1e-12;
