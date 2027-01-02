@@ -44,6 +44,7 @@ export function defaultWallTypeOp(id: string = DEFAULT_WALL_TYPE_ID, materialId:
     props: {
       layer_thickness: [0.2],
       layer_material: [{ ref: materialId }],
+      layer_role: ["core"],
     },
   };
 }
@@ -64,7 +65,7 @@ export function defaultProjectOps(): DocOp[] {
 }
 
 export function serializeOps(ops: readonly DocOp[]): string {
-  const doc: JsonOpsDoc = { schema: 3, ops };
+  const doc: JsonOpsDoc = { schema: 4, ops };
   return JSON.stringify(doc);
 }
 

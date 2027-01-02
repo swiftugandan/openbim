@@ -239,15 +239,18 @@ fn pipe_doc() -> Doc {
 fn power_doc() -> Doc {
     let mut d = Doc::new();
     d.add("PWR", "MepSystem", &[("name", t("power")), ("medium", t("water")), ("density", n(1000.0)), ("viscosity", n(1e-3))]);
-    for (i, (x, y)) in [(0.0, 0.0), (5.0, 0.0), (10.0, 0.0), (15.0, 0.0), (0.0, 8.0), (6.0, 8.0)].into_iter().enumerate() {
+    for (i, x, y) in [(1, 5.0, 0.0), (2, 10.0, 0.0), (3, 15.0, 0.0), (5, 6.0, 8.0)] {
         d.add(&format!("e{i}"), "Port", &[("system", r("PWR")), ("x", n(x)), ("y", n(y)), ("z", n(0.0)), ("kind", t("junction"))]);
     }
+    d.add("L0", "Level", &[("elevation", n(0.0))]);
+    d.add("PB0", "Panelboard", &[("system", r("PWR")), ("level", r("L0")), ("x", n(0.0)), ("y", n(0.0)), ("z", n(1.5)), ("voltage", n(230.0)), ("max_amps", n(100.0))]);
+    d.add("PB4", "Panelboard", &[("system", r("PWR")), ("level", r("L0")), ("x", n(0.0)), ("y", n(8.0)), ("z", n(1.5)), ("voltage", n(120.0)), ("max_amps", n(100.0))]);
     d.add("C1", "Circuit", &[
-        ("panel", r("e0")), ("voltage", n(230.0)), ("loads", rl(&["e1", "e2", "e3"])), ("load_watts", nl(&[1000.0, 2000.0, 1500.0])),
+        ("panel", r("PB0")), ("voltage", n(230.0)), ("loads", rl(&["e1", "e2", "e3"])), ("load_watts", nl(&[1000.0, 2000.0, 1500.0])),
         ("conductor_area", n(2.5e-6)), ("resistivity", n(1.72e-8)), ("length", n(30.0)),
     ]);
     d.add("C2", "Circuit", &[
-        ("panel", r("e4")), ("voltage", n(120.0)), ("loads", rl(&["e5"])), ("load_watts", nl(&[3680.0])),
+        ("panel", r("PB4")), ("voltage", n(120.0)), ("loads", rl(&["e5"])), ("load_watts", nl(&[3680.0])),
         ("conductor_area", n(6e-6)), ("resistivity", n(2.82e-8)), ("length", n(18.5)),
     ]);
     d
@@ -295,7 +298,7 @@ fn circuits_are_reported_by_name_and_their_ports_are_not_a_network() {
 fn a_circuit_port_without_a_system_is_fine_and_a_hydraulic_port_keeps_its_place() {
     let mut d = pipe_doc();
     // The circuit's ports carry no `system` (and no position) at all.
-    d.add("pnl", "Port", &[]);
+    d.add("pnl", "Panelboard", &[]);
     d.add("ld", "Port", &[]);
     d.add("C", "Circuit", &[
         ("panel", r("pnl")), ("voltage", n(400.0)), ("loads", rl(&["ld"])), ("load_watts", nl(&[8000.0])),
@@ -305,9 +308,9 @@ fn a_circuit_port_without_a_system_is_fine_and_a_hydraulic_port_keeps_its_place(
     assert_eq!(out["circuits"][0]["current"], 20.0);
     let ports: Vec<&str> = out["ports"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
     assert_eq!(ports, ["k", "s"]);
-    // A port a segment uses stays hydraulic even if a circuit refers to it too.
+    // A hydraulic port stays hydraulic even when referenced by a circuit's loads.
     d.add("C3", "Circuit", &[
-        ("panel", r("s")), ("voltage", n(230.0)), ("loads", rl(&["k"])), ("load_watts", nl(&[230.0])),
+        ("panel", r("pnl")), ("voltage", n(230.0)), ("loads", rl(&["k"])), ("load_watts", nl(&[230.0])),
         ("conductor_area", n(1e-6)), ("resistivity", n(1e-8)), ("length", n(1.0)),
     ]);
     let out = d.solve().unwrap();
@@ -351,8 +354,8 @@ fn invalid_circuits_are_input_errors() {
         }
     };
     assert!(bad(&|d| d.set("C1", "panel", r("nope"))).contains("missing entity"));
-    assert!(bad(&|d| d.set("C1", "panel", r("PWR"))).contains("not a Port"));
-    assert!(bad(&|d| d.set("C1", "panel", n(1.0))).contains("Ref to a Port"));
+    assert!(bad(&|d| d.set("C1", "panel", r("PWR"))).contains("not a Panelboard"));
+    assert!(bad(&|d| d.set("C1", "panel", n(1.0))).contains("Ref to a Panelboard"));
     assert!(bad(&|d| d.set("C1", "loads", rl(&["e1", "PWR"]))).contains("not a Port"));
     assert!(bad(&|d| d.set("C1", "loads", Value::List(vec![n(1.0)]))).contains("list of Refs"));
     assert!(bad(&|d| d.set("C1", "loads", n(1.0))).contains("list of Refs"));
@@ -371,12 +374,13 @@ fn electrical_system_skips_hydraulics_and_ignores_missing_fluid_props() {
     // No density or viscosity on electrical system.
     d.add("EL", "MepSystem", &[("name", t("Power")), ("service", t("electrical")), ("medium", t("electricity"))]);
     d.add("pnl", "Port", &[("system", r("EL")), ("x", n(0.0)), ("y", n(0.0)), ("z", n(1.5)), ("kind", t("source"))]);
+    d.add("pb", "Panelboard", &[("system", r("EL")), ("x", n(0.0)), ("y", n(0.0)), ("z", n(1.5)), ("voltage", n(230.0)), ("max_amps", n(100.0))]);
     d.add("l1", "Port", &[("system", r("EL")), ("x", n(5.0)), ("y", n(0.0)), ("z", n(1.2)), ("kind", t("sink"))]);
     d.add("c1", "Segment", &[
         ("from", r("pnl")), ("to", r("l1")), ("shape", t("round")), ("diameter", n(0.025)), ("roughness", n(1.5e-5)),
     ]);
     d.add("C1", "Circuit", &[
-        ("panel", r("pnl")), ("voltage", n(230.0)), ("loads", rl(&["l1"])), ("load_watts", nl(&[2300.0])),
+        ("panel", r("pb")), ("voltage", n(230.0)), ("loads", rl(&["l1"])), ("load_watts", nl(&[2300.0])),
         ("conductor_area", n(4e-6)), ("resistivity", n(1.72e-8)), ("length", n(10.0)),
     ]);
     let out = d.solve().unwrap();

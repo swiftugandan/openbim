@@ -95,14 +95,14 @@ pub(crate) fn parse(dir_name: &str, text: &str) -> Result<Package, String> {
     let root = Members::new(&root, "the top level")?;
 
     let package = string(root.require("package")?, "`package`")?;
+    if RESERVED_PACKAGES.contains(&package) {
+        return Err(format!("package `{package}` is reserved (a built-in trade or a shipped pack)"));
+    }
     if !is_package_name(package) {
         return Err(format!("package name `{package}` must match [a-z][a-z0-9-]*"));
     }
     if package != dir_name {
         return Err(format!("package `{package}` does not match its directory name `{dir_name}`"));
-    }
-    if RESERVED_PACKAGES.contains(&package) {
-        return Err(format!("package `{package}` is reserved (a built-in trade or a shipped pack)"));
     }
     let version = string(root.require("version")?, "`version`")?;
     if version.is_empty() {
@@ -414,7 +414,7 @@ mod tests {
         let mep = r#"{"package": "mep", "version": "1", "abi": "openbim:trade@0.1.0", "kinds": {"mep:H": {}}}"#;
         assert!(defect("fire2", &doc("{}")).contains("does not match its directory name `fire2`"));
         assert!(defect("mep", mep).contains("reserved"));
-        for name in ["arch", "struct", "mep", "ibc", "eurocode", "uk-regs", "accessibility"] {
+        for name in ["arch", "struct", "mep", "energy", "carbon", "cost_schedule", "ibc", "eurocode", "uk-regs", "accessibility"] {
             let text = format!(r#"{{"package": "{name}", "version": "1", "abi": "openbim:trade@0.1.0", "kinds": {{}}}}"#);
             assert!(defect(name, &text).contains("reserved"), "{name}");
         }

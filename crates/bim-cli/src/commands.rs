@@ -3,7 +3,7 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::Path;
 
 use bim_doc::Document;
@@ -11,7 +11,7 @@ use bim_schema::{KindRegistry, SchemaError};
 use bim_store::{store_path, Store, STORE_FILE};
 use bim_sync::SyncDb;
 
-use crate::ops::{self, LineOp, Located};
+use crate::ops::{self, AuthoredOp, LineOp};
 use crate::json;
 use crate::project::{self, Project};
 use crate::store::{existing_store, store_error};
@@ -77,28 +77,23 @@ pub(crate) fn sync(args: &[OsString], out: &mut dyn Write) -> Outcome {
     sync::client(Path::new(dir), url)
 }
 
-/// `bim apply <dir> <ops-file>`: appends the file's ops to the journal and the store, all or none.
-/// Prints nothing.
+/// `bim apply <dir> <ops-file|->`: appends the file's (or stdin's) ops to the journal and the store,
+/// all or none. Prints nothing.
 ///
-/// `*.json` files are JSON ops (spec/cli.md), anything else the line format. The whole file is
-/// parsed and checked first, then applied to a copy of the live document; only when every op has
-/// applied are the journal and the store written, in one SQLite transaction
-/// ([`Project::apply_ops`]). Any failure before that point leaves both untouched, and a file with
-/// no ops does not even open the store.
-///
-/// Each op is also checked against the project's kind registry (core kinds plus the trade packages
-/// in `<dir>/plugins`; spec/schema.md, Extension kinds), see [`check_kinds`].
+/// `*.json` files are JSON ops (`"schema": 4`, spec/cli.md), anything else the line format, and
+/// `-` reads JSON or line ops from stdin. The whole input is parsed and strictly validated against
+/// the project's kind registry (55 core kinds plus `<dir>/plugins`), delete modes
+/// (`cascade`/`rebind`) are desugared into concrete primitive `Set`/`Delete` ops against a copy of
+/// the live document, and only when every op passes are the journal and store written atomically.
 pub(crate) fn apply(args: &[OsString], _out: &mut dyn Write) -> Outcome {
-    let [dir, file] = operands::<2>(args, "apply <dir> <ops-file>")?;
+    let [dir, file] = operands::<2>(args, "apply <dir> <ops-file|->")?;
     let (dir, file) = (Path::new(dir), Path::new(file));
-    let parsed = read_ops_file(file)?;
+    let parsed = read_ops_input(file)?;
     let project = Project::open(dir)?;
     let mut scratch = project.doc.clone();
-    for FileOp { at, op } in &parsed {
-        check_kinds(&project.kinds, &scratch, op).map_err(|e| CliError::Input(format!("{at}: {e}")))?;
-        op.apply_to(&mut scratch).map_err(|e| CliError::Input(format!("{at}: {}", op.describe_error(&e))))?;
-    }
-    let ops: Vec<LineOp> = parsed.into_iter().map(|file_op| file_op.op).collect();
+    let authored: Vec<(String, AuthoredOp)> = parsed.into_iter().map(|fo| (fo.at, fo.op)).collect();
+    let ops = ops::desugar_and_validate(&authored, &mut scratch, &project.kinds, project.names_map())
+        .map_err(CliError::Input)?;
     project.apply_ops(&ops, &scratch)?;
     Ok(0)
 }
@@ -190,7 +185,7 @@ pub(crate) fn import(args: &[OsString], _out: &mut dyn Write) -> Outcome {
             ops.push(LineOp::Set { seed: ent.seed.clone(), key: key.clone(), value: ops::LineValue::from_value(value, &name) });
         }
         for op in ops {
-            check_kinds(&project.kinds, &scratch, &op).map_err(|e| CliError::Input(format!("{shown}: {e}")))?;
+            check_import_kinds(&project.kinds, &scratch, &op).map_err(|e| CliError::Input(format!("{shown}: {e}")))?;
             op.apply_to(&mut scratch).map_err(|e| CliError::Input(format!("{shown}: {}", op.describe_error(&e))))?;
             ops_out.push(op);
         }
@@ -212,11 +207,17 @@ pub(crate) fn import(args: &[OsString], _out: &mut dyn Write) -> Outcome {
 /// A `delete` is not checked. A `set` on an entity that does not exist is left for the document to
 /// refuse (``entity `x` not found``), and so is a `set` on an entity whose kind the registry no
 /// longer knows (its package was removed): there is nothing to check it against.
-fn check_kinds(kinds: &KindRegistry, doc: &Document, op: &LineOp) -> Result<(), SchemaError> {
+fn check_import_kinds(kinds: &KindRegistry, doc: &Document, op: &LineOp) -> Result<(), SchemaError> {
     match op {
-        LineOp::Create { kind, .. } => kinds.check_create(kind, &[]),
+        LineOp::Create { kind, .. } => kinds.check_author_create(kind, &[]),
         LineOp::Set { seed, key, value } => match doc.get(ops::resolve_id(seed)) {
-            Some(entity) if kinds.kind(&entity.kind).is_some() => kinds.check_set(&entity.kind, key, &value.to_value()),
+            Some(entity) if kinds.kind(&entity.kind).is_some() => {
+                // Imported IFC property sets use `<PsetName>.<PropName>` dotted keys on core kinds.
+                if key.contains('.') && bim_schema::core_spec(&entity.kind).is_some() {
+                    return Ok(());
+                }
+                kinds.check_author_set(&entity.kind, key, &value.to_value())
+            }
             _ => Ok(()),
         },
         LineOp::Delete { .. } => Ok(()),
@@ -533,7 +534,65 @@ pub(crate) fn emit(out: &mut dyn Write, line: &str) -> Result<(), CliError> {
 #[derive(Debug)]
 struct FileOp {
     at: String,
-    op: LineOp,
+    op: AuthoredOp,
+}
+
+fn read_ops_input(file: &Path) -> Result<Vec<FileOp>, CliError> {
+    if file == Path::new("-") {
+        let mut bytes = Vec::new();
+        io::stdin()
+            .read_to_end(&mut bytes)
+            .map_err(|e| CliError::Input(format!("stdin: {e}")))?;
+        let text = String::from_utf8(bytes)
+            .map_err(|_| CliError::Input("stdin: not valid UTF-8".to_string()))?;
+        return parse_stdin_ops(&text);
+    }
+    read_ops_file(file)
+}
+
+fn parse_stdin_ops(text: &str) -> Result<Vec<FileOp>, CliError> {
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text).trim_start();
+    // Distinguish a JSON ops document (`{"schema": ..., "ops": [...]}`) from single-line JSON ops
+    // (`{"op": "set", ...}`) and word-form ops.
+    let is_json_doc = body.starts_with('{') && !is_single_line_json_op(body);
+    let parsed: Vec<FileOp> = if is_json_doc {
+        ops::parse_authored_json_ops(text)
+            .map_err(|reason| CliError::Input(format!("stdin: {reason}")))?
+            .into_iter()
+            .map(|(index, op)| FileOp { at: format!("stdin: ops[{index}]"), op })
+            .collect()
+    } else {
+        ops::parse_authored_text(text)
+            .map_err(|e| CliError::Input(format!("stdin:{}: {}", e.line, e.reason)))?
+            .into_iter()
+            .map(|(line, op)| FileOp { at: format!("stdin:{line}"), op })
+            .collect()
+    };
+    check_reserved_file_ops(&parsed)?;
+    Ok(parsed)
+}
+
+fn is_single_line_json_op(trimmed: &str) -> bool {
+    let Some(first_line) = trimmed.lines().next() else { return false };
+    let t = first_line.trim();
+    if !t.starts_with('{') || !t.ends_with('}') {
+        return false;
+    }
+    matches!(
+        json::parse(t),
+        Ok(json::Json::Object(members)) if members.iter().any(|(k, _)| k == "op") && !members.iter().any(|(k, _)| k == "schema")
+    )
+}
+
+fn check_reserved_file_ops(parsed: &[FileOp]) -> Result<(), CliError> {
+    for FileOp { at, op } in parsed {
+        if let Some(key) = op.key().filter(|key| key.starts_with('_')) {
+            return Err(CliError::Input(format!(
+                "{at}: key `{key}` is reserved (keys starting with `_` are set by bim itself)"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Reads and parses an ops file, and checks the rules that belong to `bim apply` rather than to the
@@ -545,27 +604,19 @@ fn read_ops_file(file: &Path) -> Result<Vec<FileOp>, CliError> {
         .map_err(|_| CliError::Input(format!("{shown}: not valid UTF-8")))?;
     // spec/cli.md: `*.json` is the JSON ops format; anything else is the line format.
     let parsed: Vec<FileOp> = if file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json")) {
-        ops::parse_json_ops(&text)
+        ops::parse_authored_json_ops(&text)
             .map_err(|reason| CliError::Input(format!("{shown}: {reason}")))?
             .into_iter()
             .map(|(index, op)| FileOp { at: format!("{shown}: ops[{index}]"), op })
             .collect()
     } else {
-        ops::parse_text(&text)
+        ops::parse_authored_text(&text)
             .map_err(|e| CliError::Input(format!("{shown}:{}: {}", e.line, e.reason)))?
             .into_iter()
-            .map(|Located { line, op }| FileOp { at: format!("{shown}:{line}"), op })
+            .map(|(line, op)| FileOp { at: format!("{shown}:{line}"), op })
             .collect()
     };
-    // spec/schema.md: op files reject creates/sets of reserved keys (a leading `_`); bim owns those.
-    // A JSON create's props arrive here as sets.
-    for FileOp { at, op } in &parsed {
-        if let Some(key) = op.key().filter(|key| key.starts_with('_')) {
-            return Err(CliError::Input(format!(
-                "{at}: key `{key}` is reserved (keys starting with `_` are set by bim itself)"
-            )));
-        }
-    }
+    check_reserved_file_ops(&parsed)?;
     Ok(parsed)
 }
 
@@ -615,13 +666,13 @@ mod tests {
         let tmp = TempDir::new();
         for name in ["ops.json", "OPS.JSON"] {
             let file = tmp.path().join(name);
-            fs::write(&file, r#"{"schema": 3, "ops": [{"op": "create", "id": "a", "kind": "W", "props": {"h": 1}}]}"#)
+            fs::write(&file, r#"{"schema": 4, "ops": [{"op": "create", "id": "a", "kind": "W", "props": {"h": 1}}]}"#)
                 .unwrap();
             assert_eq!(read_ops_file(&file).unwrap().len(), 2, "create + one prop set");
         }
         // The same text under another extension is the line format.
         let file = tmp.path().join("ops.txt");
-        fs::write(&file, r#"{"schema": 3, "ops": []}"#).unwrap();
+        fs::write(&file, r#"{"schema": 4, "ops": []}"#).unwrap();
         assert!(input_error(read_ops_file(&file).map(|_| 0)).contains(":1: missing member `op`"));
     }
 
@@ -631,9 +682,9 @@ mod tests {
         let file = tmp.path().join("r.json");
         for op in [
             r#"{"op": "create", "id": "b", "kind": "W", "props": {"ok": 1, "_name": "x"}}"#,
-            r#"{"op": "set", "id": "a", "key": "_schema", "value": 3}"#,
+            r#"{"op": "set", "id": "a", "key": "_schema", "value": 4}"#,
         ] {
-            fs::write(&file, format!(r#"{{"schema": 3, "ops": [{{"op": "create", "id": "a", "kind": "W"}}, {op}]}}"#)).unwrap();
+            fs::write(&file, format!(r#"{{"schema": 4, "ops": [{{"op": "create", "id": "a", "kind": "W"}}, {op}]}}"#)).unwrap();
             let message = input_error(read_ops_file(&file).map(|_| 0));
             assert!(message.contains(": ops[1]: key `_") && message.contains("is reserved"), "{message}");
         }
@@ -643,7 +694,7 @@ mod tests {
     fn json_errors_name_the_file_and_op() {
         let tmp = TempDir::new();
         let file = tmp.path().join("bad.json");
-        fs::write(&file, r#"{"schema": 3, "ops": [{"op": "delete", "id": "a"}, {"op": "set", "id": "a", "key": "k", "value": null}]}"#).unwrap();
+        fs::write(&file, r#"{"schema": 4, "ops": [{"op": "delete", "id": "a"}, {"op": "set", "id": "a", "key": "k", "value": null}]}"#).unwrap();
         let message = input_error(read_ops_file(&file).map(|_| 0));
         assert!(message.starts_with(&format!("{}: ops[1]: `value`: null", file.display())), "{message}");
     }
@@ -680,11 +731,11 @@ mod tests {
         let ops = p("m.json");
         fs::write(
             &ops,
-            r#"{"schema":3,"ops":[
+            r#"{"schema":4,"ops":[
               {"op":"create","id":"L0","kind":"Level","props":{"elevation":0}},
               {"op":"create","id":"L1","kind":"Level","props":{"elevation":3}},
               {"op":"create","id":"MC","kind":"Material","props":{"name":"C"}},
-              {"op":"create","id":"WT","kind":"WallType","props":{"layer_thickness":[0.2],"layer_material":[{"ref":"MC"}]}},
+              {"op":"create","id":"WT","kind":"WallType","props":{"layer_thickness":[0.2],"layer_material":[{"ref":"MC"}],"layer_role":["core"]}},
               {"op":"create","id":"W1","kind":"Wall","props":{"level":{"ref":"L0"},"type":{"ref":"WT"},"x1":0,"y1":0,"x2":5,"y2":0,"height":3}},
               {"op":"create","id":"D1","kind":"Opening","props":{"host":{"ref":"W1"},"kind":"door","offset":1,"sill":0,"width":0.9,"height":2.1}},
               {"op":"create","id":"S1","kind":"Slab","props":{"level":{"ref":"L1"},"boundary":[0,0,5,0,5,4,2,4,2,2,0,2],"thickness":0.2}}
@@ -722,7 +773,7 @@ mod tests {
         assert_eq!(journal(), after);
         // An id the project holds as another kind is refused.
         let clash = p("clash.json");
-        fs::write(&clash, format!(r#"{{"schema":3,"ops":[{{"op":"create","id":"{}","kind":"Level","props":{{}}}}]}}"#, bim_doc::EntityId::derive("W1").to_ulid_string())).unwrap();
+        fs::write(&clash, format!(r#"{{"schema":4,"ops":[{{"op":"create","id":"{}","kind":"Level","props":{{}}}}]}}"#, bim_doc::EntityId::derive("W1").to_ulid_string())).unwrap();
         let other = p("other");
         assert_eq!(run(&["init", &other]).0, 0);
         assert_eq!(run(&["apply", &other, &clash]).0, 0);
@@ -761,12 +812,12 @@ mod tests {
         fs::write(
             &ops,
             format!(
-                r#"{{"schema":3,"ops":[
+                r#"{{"schema":4,"ops":[
               {{"op":"create","id":"L0","kind":"Level","props":{{"elevation":0}}}},
               {{"op":"create","id":"L1","kind":"Level","props":{{"elevation":3.1}}}},
               {{"op":"create","id":"MB","kind":"Material","props":{{"name":"Brick","conductivity":0.77}}}},
               {{"op":"create","id":"MW","kind":"Material","props":{{"name":"Mineral wool","conductivity":0.04}}}},
-              {{"op":"create","id":"WT","kind":"WallType","props":{{"layer_thickness":[0.1,0.15],"layer_material":[{{"ref":"MB"}},{{"ref":"MW"}}]}}}},
+              {{"op":"create","id":"WT","kind":"WallType","props":{{"layer_thickness":[0.1,0.15],"layer_material":[{{"ref":"MB"}},{{"ref":"MW"}}],"layer_role":["cladding","insulation"]}}}},
               {{"op":"create","id":"M","kind":"Material","props":{{"name":"C30/37","E":3.3e10,"density":2500}}}},
               {{"op":"create","id":"W1","kind":"Wall","props":{{"level":{{"ref":"L0"}},"type":{{"ref":"WT"}},"x1":0,"y1":0,"x2":7,"y2":0.1,"height":3}}}},
               {{"op":"create","id":"{ulid}","kind":"Wall","props":{{"level":{{"ref":"L1"}},"type":{{"ref":"WT"}},"x1":0,"y1":9,"x2":4,"y2":9,"height":2.7,"base_offset":0.05}}}},
@@ -833,7 +884,7 @@ mod tests {
         let other = p("other");
         assert_eq!(run(&["init", &other]).0, 0);
         let clash = p("clash.json");
-        fs::write(&clash, r#"{"schema":3,"ops":[{"op":"create","id":"W1","kind":"Level","props":{}}]}"#).unwrap();
+        fs::write(&clash, r#"{"schema":4,"ops":[{"op":"create","id":"W1","kind":"Level","props":{}}]}"#).unwrap();
         assert_eq!(run(&["apply", &other, &clash]).0, 0);
         let before = journal(&other);
         let (code, err) = run(&["import", &other, &first]);
@@ -849,7 +900,7 @@ mod tests {
         let ds = d.to_str().unwrap();
         assert_eq!(run(&["init", ds]).0, 0);
         let ops = tmp.path().join("ops.json");
-        fs::write(&ops, r#"{"schema":3,"ops":[{"op":"create","id":"L0","kind":"Level","props":{"elevation":0}},{"op":"create","id":"M1","kind":"Material","props":{"name":"Brick"}}]}"#).unwrap();
+        fs::write(&ops, r#"{"schema":4,"ops":[{"op":"create","id":"L0","kind":"Level","props":{"elevation":0}},{"op":"create","id":"M1","kind":"Material","props":{"name":"Brick"}}]}"#).unwrap();
         assert_eq!(run(&["apply", ds, ops.to_str().unwrap()]).0, 0);
         let args: Vec<OsString> = ["list", ds, "--json"].iter().map(OsString::from).collect();
         let (mut out, mut err) = (Vec::new(), Vec::new());

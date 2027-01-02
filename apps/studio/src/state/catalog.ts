@@ -337,6 +337,32 @@ export function productEntityId(catalog: string, sku: string): string {
   return `${catalog}:${sku}`;
 }
 
+const MATERIAL_ONLY_KEYS = new Set<string>([
+  "E",
+  "G",
+  "acoustic_rw",
+  "base_color",
+  "bearing_capacity",
+  "color",
+  "colour",
+  "conductivity",
+  "cost_rate",
+  "cut_color",
+  "density",
+  "embodied_carbon",
+  "fc",
+  "fy",
+  "hatch_pattern",
+  "join_priority",
+  "metallic",
+  "roughness",
+  "shgc",
+  "solar_absorptance",
+  "texture",
+  "texture_scale",
+  "transmission",
+]);
+
 export function productEntityProps(
   catalog: Catalog,
   product: CatalogProduct,
@@ -350,6 +376,7 @@ export function productEntityProps(
     manufacturer: product.manufacturer,
   };
   for (const key of Object.keys(product.props).sort(asciiCmp)) {
+    if (MATERIAL_ONLY_KEYS.has(key)) continue;
     const val = product.props[key];
     if (val !== undefined) {
       out[key] = cloneValue(val);
@@ -562,16 +589,18 @@ function strictValueEqual(a: Value | undefined, b: Value | undefined): boolean {
   return false;
 }
 
-const MATERIAL_PROP_KEYS = ["roughness", "metallic", "transmission", "hatch_pattern", "conductivity", "density"] as const;
-
 function buildMaterialProps(product: CatalogProduct): Record<string, Value> | null {
   const out: Record<string, Value> = {};
   let hasAny = false;
-  if (Object.prototype.hasOwnProperty.call(product.props, "colour")) {
-    out.base_color = cloneValue(product.props.colour!);
-    hasAny = true;
+  for (const colorKey of ["base_color", "colour", "color"] as const) {
+    if (Object.prototype.hasOwnProperty.call(product.props, colorKey)) {
+      out.base_color = cloneValue(product.props[colorKey]!);
+      hasAny = true;
+      break;
+    }
   }
-  for (const key of MATERIAL_PROP_KEYS) {
+  for (const key of MATERIAL_ONLY_KEYS) {
+    if (key === "base_color" || key === "colour" || key === "color") continue;
     if (Object.prototype.hasOwnProperty.call(product.props, key)) {
       out[key] = cloneValue(product.props[key]!);
       hasAny = true;

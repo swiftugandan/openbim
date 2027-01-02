@@ -44,8 +44,8 @@ def check_schema_v3(bim, house, tmp_dir):
         "SEC_AA",
     ):
         shown = run_json(bim, ["show", house, eid, "--json"])
-        if shown.get("props", {}).get("_schema") != 3.0 and shown.get("props", {}).get("_schema") != 3:
-            v2.fail(f"entity {eid} has _schema={shown.get('props', {}).get('_schema')}, want 3")
+        if shown.get("props", {}).get("_schema") != 4.0 and shown.get("props", {}).get("_schema") != 4:
+            v2.fail(f"entity {eid} has _schema={shown.get('props', {}).get('_schema')}, want 4")
     # Also verify _schema == 3 across every entity ID listed in doc.oplog creates (minus deleted)
     live_ids = set()
     with open(os.path.join(house, "doc.oplog")) as f:
@@ -73,17 +73,17 @@ def check_schema_v3(bim, house, tmp_dir):
         v2.fail(f"MEP_ELEC must be canonical electrical/electricity: {elec}")
     if "density" in elec or "viscosity" in elec:
         v2.fail(f"MEP_ELEC must omit density/viscosity: {elec}")
-    print(f"  [ok] schema v3 verified ({len(live_ids)} live entities, _schema == 3)")
+    print(f"  [ok] schema v4 verified ({len(live_ids)} live entities, _schema == 4)")
 
 
 def check_validations(tmp_dir):
     for std in ("ibc", "eurocode", "uk-regs", "accessibility"):
         with open(os.path.join(tmp_dir, f"val-{std}.json")) as f:
             data = json.load(f)
-        for key in ("violations", "dangling", "conflicts"):
+        for key in ("violations", "dangling", "conflicts", "geometry_diagnostics"):
             if data.get(key):
                 v2.fail(f"{std}: non-empty {key}: {data[key][:3]}")
-    print("  [ok] 0 violations, 0 dangling refs, 0 conflicts across ibc, eurocode, uk-regs, accessibility")
+    print("  [ok] 0 violations, 0 dangling refs, 0 conflicts, 0 geometry_diagnostics across ibc, eurocode, uk-regs, accessibility")
 
 
 def check_clashes(tmp_dir):

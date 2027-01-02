@@ -179,6 +179,11 @@ impl Project {
         self.names.get(&id).map(String::as_str)
     }
 
+    /// Map of known entity names read from the journal (for delete-mode desugaring).
+    pub fn names_map(&self) -> &HashMap<EntityId, String> {
+        &self.names
+    }
+
     /// Every dangling ref, in `bim-doc`'s order (by source id, then key); a prop whose value holds
     /// several missing targets (in a List) gives one entry per distinct target, in value order.
     pub fn dangling(&self) -> Vec<Dangling> {
@@ -367,7 +372,7 @@ mod tests {
         let p = project("create wall Wall\n");
         let e = p.doc.get(id("wall")).unwrap();
         assert_eq!(e.props.get("_name"), Some(&Value::Text("wall".into())));
-        assert_eq!(e.props.get("_schema"), Some(&Value::Num(3.0)));
+        assert_eq!(e.props.get("_schema"), Some(&Value::Num(4.0)));
         assert_eq!(p.doc.log().len(), 3);
     }
 
@@ -376,7 +381,7 @@ mod tests {
         let reserved = |seed: &str| {
             [
                 Op::Set { id: id(seed), key: "_name".into(), value: Value::Text(seed.into()) },
-                Op::Set { id: id(seed), key: "_schema".into(), value: Value::Num(3.0) },
+                Op::Set { id: id(seed), key: "_schema".into(), value: Value::Num(4.0) },
             ]
         };
         let [w1, w2] = reserved("wall");

@@ -931,14 +931,37 @@ pub(crate) fn wall_frame(cx: &Cx, e: &Entity) -> Option<WallFrame> {
                         let op_name = cx.get(*op_id).map(|oe| entity_name(&oe)).unwrap_or_else(|| op_id.to_string());
                         diagnostics.push(ModelDiagnostic {
                             entity: op_name.clone(),
-                            rule: "arch.opening.roof_pierce".to_string(),
+                            code: "arch.opening.roof_pierce".to_string(),
+                            prop: Some("height".to_string()),
                             message: format!(
                                 "diagnostic: Opening `{}` on Wall `{}` pierces attached roof underside (opening top {:.3} m exceeds roof underside {:.3} m)",
                                 op_name, w.name, slot.z1, min_roof_z
                             ),
                         });
+                    } else if slot.z1 > w.z0 + w.h + 1e-6 {
+                        let op_name = cx.get(*op_id).map(|oe| entity_name(&oe)).unwrap_or_else(|| op_id.to_string());
+                        diagnostics.push(ModelDiagnostic {
+                            entity: op_name.clone(),
+                            code: "geom.opening_exceeds_wall".to_string(),
+                            prop: Some("height".to_string()),
+                            message: format!(
+                                "diagnostic: Opening `{}` on Wall `{}` exceeds wall top (opening top {:.3} m exceeds wall top {:.3} m)",
+                                op_name, w.name, slot.z1, w.z0 + w.h
+                            ),
+                        });
                     }
                 }
+            } else if slot.z1 > w.z0 + w.h + 1e-6 {
+                let op_name = cx.get(*op_id).map(|oe| entity_name(&oe)).unwrap_or_else(|| op_id.to_string());
+                diagnostics.push(ModelDiagnostic {
+                    entity: op_name.clone(),
+                    code: "geom.opening_exceeds_wall".to_string(),
+                    prop: Some("height".to_string()),
+                    message: format!(
+                        "diagnostic: Opening `{}` on Wall `{}` exceeds wall top (opening top {:.3} m exceeds wall top {:.3} m)",
+                        op_name, w.name, slot.z1, w.z0 + w.h
+                    ),
+                });
             }
         }
     }

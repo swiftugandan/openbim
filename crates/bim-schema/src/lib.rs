@@ -3,25 +3,31 @@
 //! A [`KindRegistry`] knows every kind an entity may have:
 //!
 //! * the **core kinds**, [`CORE_KINDS`]: every row of the spec/schema.md kinds table, the direct-modelling
-//!   kinds it delegates to spec/sketch.md and the kernel-materialized `ConflictDiagnostic`. Their props
-//!   are not declared here and are never type-checked;
+//!   kinds it delegates to spec/sketch.md, and the kernel-materialized `ConflictDiagnostic` and
+//!   `GeometryDiagnostic`. All 55 core kinds carry complete built-in typed schemas (54 strictly closed;
+//!   `Product` validates declared props strictly plus an open typed manufacturer extension bag);
 //! * the **extension kinds** that trade packages declare in `<dir>/plugins/<package>/trade.json`
 //!   (spec/plugins.md, Trade packages): `<package>:<Kind>` with typed props and an optional geometry
 //!   template.
 //!
 //! [`KindRegistry::load`] reads a project's packages and fails with a [`SchemaError::Package`] naming the
 //! `trade.json` of the first package (in directory-name order) that is malformed or inconsistent.
-//! [`KindRegistry::check_create`] and [`KindRegistry::check_set`] are the op validation of
-//! spec/schema.md: a kind must be declared, and an extension entity may carry only its kind's declared
-//! props, each with its declared type, plus reserved `_` props (which this crate never judges: who may
-//! set them is the front end's rule). Every declared prop is optional.
+//! [`KindRegistry::check_create`] and [`KindRegistry::check_set`] enforce strict typed validation on
+//! both core and extension kinds (plus reserved `_` props, which this crate never judges: who may
+//! set them is the front end's rule).
 //!
 //! The registry is not part of the document: installing a package changes no entity and no hash.
 
 #![forbid(unsafe_code)]
 
+mod core;
 mod json;
 mod package;
+
+pub use core::{
+    check_entity_invariants, check_required_props, core_spec, is_kernel_only, prop_spec, CoreKindSpec, FieldType,
+    PropSpec, CORE_SPECS, KERNEL_ONLY_KINDS, MATERIAL_ONLY_PROPS,
+};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -34,13 +40,26 @@ pub const ABI: &str = "openbim:trade@0.1.0";
 
 /// Names a trade package may not take: the built-in trades and the shipped pack ids
 /// (spec/plugins.md, Trade packages).
-pub const RESERVED_PACKAGES: [&str; 7] = ["arch", "struct", "mep", "ibc", "eurocode", "uk-regs", "accessibility"];
+pub const RESERVED_PACKAGES: [&str; 10] = [
+    "arch",
+    "struct",
+    "mep",
+    "energy",
+    "carbon",
+    "cost_schedule",
+    "ibc",
+    "eurocode",
+    "uk-regs",
+    "accessibility",
+];
 
-/// The core kinds, sorted byte-wise: every row of the spec/schema.md kinds table (spec/sketch.md's
-/// `Shape`, `ComponentDefinition`, `ComponentInstance`, `Guide` and `Scene` included, and the
-/// kernel-materialized `ConflictDiagnostic`).
-pub const CORE_KINDS: [&str; 45] = [
+/// The 55 core kinds, sorted byte-wise: every row of the spec/schema.md kinds table (spec/sketch.md's
+/// `Shape`, `ComponentDefinition`, `ComponentInstance`, `Guide` and `Scene` included, plus the
+/// kernel-materialized `ConflictDiagnostic` and `GeometryDiagnostic`).
+pub const CORE_KINDS: [&str; 55] = [
     "AreaLoad",
+    "AssemblyDefinition",
+    "AssemblyInstance",
     "Beam",
     "Chimney",
     "Circuit",
@@ -50,9 +69,13 @@ pub const CORE_KINDS: [&str; 45] = [
     "ConflictDiagnostic",
     "Constraint",
     "CurtainWall",
+    "DesignOption",
+    "DetailMarker",
     "Dimension",
     "Foundation",
     "Furniture",
+    "GeometryDiagnostic",
+    "GradingPad",
     "Grid",
     "Guide",
     "Issue",
@@ -61,7 +84,10 @@ pub const CORE_KINDS: [&str; 45] = [
     "LoadCombination",
     "Material",
     "MepSystem",
+    "ModelLink",
     "Opening",
+    "Panelboard",
+    "Phase",
     "Point",
     "PointLoad",
     "Port",
@@ -72,6 +98,7 @@ pub const CORE_KINDS: [&str; 45] = [
     "RoofOpening",
     "RoofPlane",
     "Scene",
+    "ScheduleTask",
     "SectionMarker",
     "Segment",
     "Shape",
@@ -138,12 +165,13 @@ pub fn kind_discipline(kind: &str) -> Discipline {
     match kind {
         "Level" | "WallType" | "Wall" | "Opening" | "Slab" | "SlabOpening" | "CurtainWall" | "Stair" | "StairFlight"
         | "StairLanding" | "Ramp" | "Railing" | "Roof" | "RoofPlane" | "RoofOpening" | "Chimney" | "Furniture"
-        | "Product" | "Space" | "Shape" | "ComponentDefinition" | "ComponentInstance" | "Material" => Discipline::Arch,
+        | "Product" | "Space" | "Shape" | "ComponentDefinition" | "ComponentInstance" | "AssemblyDefinition"
+        | "AssemblyInstance" | "Material" | "Phase" | "DesignOption" => Discipline::Arch,
         "Column" | "Beam" | "Foundation" | "Support" | "PointLoad" | "LineLoad" | "AreaLoad" | "LoadCombination" => {
             Discipline::Struct
         }
-        "MepSystem" | "Port" | "Segment" | "Circuit" => Discipline::Mep,
-        "Site" => Discipline::Site,
+        "MepSystem" | "Port" | "Segment" | "Circuit" | "Panelboard" => Discipline::Mep,
+        "Site" | "GradingPad" | "ModelLink" => Discipline::Site,
         _ => Discipline::Annotation,
     }
 }
@@ -162,8 +190,8 @@ pub enum PlanRepr {
 /// The plan representation policy of `kind`: openings (door/window frames + swing/glazing symbols),
 /// curtain walls, stairs, flights and railings are [`PlanRepr::Hybrid`]; rooms, furniture/fixtures and
 /// every non-buildable kind are [`PlanRepr::Symbolic2D`]; every other buildable kind (walls, columns,
-/// slabs, beams, roofs, chimneys, foundations, landings, ramps, segments, shapes, site, extension kinds) is
-/// [`PlanRepr::Cut3D`].
+/// slabs, beams, roofs, chimneys, foundations, landings, ramps, segments, shapes, site, grading pads,
+/// model links, assembly instances, extension kinds) is [`PlanRepr::Cut3D`].
 pub fn kind_plan_repr(kind: &str) -> PlanRepr {
     if kind.contains(':') {
         return PlanRepr::Cut3D;
@@ -171,7 +199,8 @@ pub fn kind_plan_repr(kind: &str) -> PlanRepr {
     match kind {
         "Opening" | "CurtainWall" | "Stair" | "StairFlight" | "Railing" => PlanRepr::Hybrid,
         "Wall" | "Column" | "Beam" | "Slab" | "Foundation" | "StairLanding" | "Ramp" | "Roof" | "RoofPlane"
-        | "Chimney" | "Segment" | "Shape" | "ComponentInstance" | "Site" => PlanRepr::Cut3D,
+        | "Chimney" | "Segment" | "Shape" | "ComponentInstance" | "AssemblyInstance" | "Site" | "GradingPad"
+        | "ModelLink" => PlanRepr::Cut3D,
         _ => PlanRepr::Symbolic2D,
     }
 }
@@ -265,7 +294,7 @@ pub struct KindDef {
     pub name: String,
     /// The package that declares it; `None` for a core kind.
     pub package: Option<String>,
-    /// The declared props and their types. Empty for a core kind: core props are not declared.
+    /// The declared props and their coarse types. For a core kind, populated from [`core_spec`].
     pub props: BTreeMap<String, PropType>,
     /// The solid the kind's entities have; `None` when it has none (always, for a core kind).
     pub geometry: Option<Geometry>,
@@ -295,12 +324,18 @@ pub struct KindRegistry {
 }
 
 impl KindRegistry {
-    /// The core kinds only ([`CORE_KINDS`]).
+    /// The core kinds only ([`CORE_KINDS`]), with declared prop types from [`CORE_SPECS`].
     pub fn core() -> KindRegistry {
         let kinds = CORE_KINDS
             .iter()
             .map(|&name| {
-                let def = KindDef { name: name.to_string(), package: None, props: BTreeMap::new(), geometry: None };
+                let mut props = BTreeMap::new();
+                if let Some(spec) = core::core_spec(name) {
+                    for ps in spec.props {
+                        props.insert(ps.name.to_string(), ps.field.prop_type());
+                    }
+                }
+                let def = KindDef { name: name.to_string(), package: None, props, geometry: None };
                 (name.to_string(), def)
             })
             .collect();
@@ -350,11 +385,34 @@ impl KindRegistry {
         props.iter().try_for_each(|(key, value)| def.check_prop(key, value))
     }
 
-    /// Checks a set of `key` to `value` on an entity of `kind`: the kind must be declared and, for an
-    /// extension kind, `key` must be one of its declared props (or a reserved `_` key) and `value`
-    /// must have the declared type. Core kinds accept any key and value.
+    /// Checks a set of `key` to `value` on an entity of `kind`: the kind must be declared and
+    /// `key` / `value` must pass strict typed validation (for core kinds via [`CORE_SPECS`],
+    /// including `Product`'s open typed extension bag; for extension kinds against `trade.json`).
+    /// Reserved `_` keys are ignored here (front ends reject user writes to them).
     pub fn check_set(&self, kind: &str, key: &str, value: &Value) -> Result<(), SchemaError> {
         self.declared(kind)?.check_prop(key, value)
+    }
+
+    /// Checks a user-authored create (rejecting kernel-materialized kinds `ConflictDiagnostic` and
+    /// `GeometryDiagnostic` in addition to [`Self::check_create`]).
+    pub fn check_author_create(&self, kind: &str, props: &[(String, Value)]) -> Result<(), SchemaError> {
+        if core::is_kernel_only(kind) {
+            return Err(SchemaError::KernelOnlyKind(kind.to_string()));
+        }
+        self.check_create(kind, props)
+    }
+
+    /// Checks a user-authored set (rejecting kernel-materialized kinds in addition to [`Self::check_set`]).
+    pub fn check_author_set(&self, kind: &str, key: &str, value: &Value) -> Result<(), SchemaError> {
+        if core::is_kernel_only(kind) {
+            return Err(SchemaError::KernelOnlyKind(kind.to_string()));
+        }
+        self.check_set(kind, key, value)
+    }
+
+    /// Validates cross-prop and `Ref` target-kind invariants for `entity` against `doc`.
+    pub fn check_entity(&self, doc: &bim_doc::Document, entity: &bim_doc::Entity) -> Result<(), SchemaError> {
+        core::check_entity_invariants(doc, entity)
     }
 
     fn declared(&self, kind: &str) -> Result<&KindDef, SchemaError> {
@@ -363,18 +421,41 @@ impl KindRegistry {
 }
 
 impl KindDef {
-    /// The per-prop rule of an extension kind; core kinds and `_` props pass.
+    /// Strict per-prop check for both core and extension kinds; reserved `_` props pass.
     fn check_prop(&self, key: &str, value: &Value) -> Result<(), SchemaError> {
-        if self.package.is_none() || key.starts_with('_') {
+        if key.starts_with('_') {
             return Ok(());
+        }
+        if self.package.is_none() {
+            let spec = core::core_spec(&self.name)
+                .ok_or_else(|| SchemaError::UnknownKind(self.name.clone()))?;
+            return core::check_core_prop(spec, key, value);
         }
         match self.props.get(key) {
             None => Err(SchemaError::UndeclaredProp { kind: self.name.clone(), key: key.to_string() }),
-            Some(&expected) => match PropType::of(value) {
-                found if found == expected => Ok(()),
-                found => Err(SchemaError::WrongType { kind: self.name.clone(), key: key.to_string(), expected, found }),
-            },
+            Some(&expected) => {
+                check_finite_recursive(&self.name, key, value)?;
+                match PropType::of(value) {
+                    found if found == expected => Ok(()),
+                    found => Err(SchemaError::WrongType { kind: self.name.clone(), key: key.to_string(), expected, found }),
+                }
+            }
         }
+    }
+}
+
+fn check_finite_recursive(kind: &str, key: &str, value: &Value) -> Result<(), SchemaError> {
+    match value {
+        Value::Num(x) if !x.is_finite() => {
+            Err(SchemaError::NonFinite { kind: kind.to_string(), key: key.to_string() })
+        }
+        Value::List(items) => {
+            for item in items {
+                check_finite_recursive(kind, key, item)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
     }
 }
 
@@ -401,7 +482,7 @@ pub enum SchemaError {
     },
     /// A create or set of a declared prop with a value of another type.
     WrongType {
-        /// The extension kind.
+        /// The kind.
         kind: String,
         /// The prop.
         key: String,
@@ -410,6 +491,20 @@ pub enum SchemaError {
         /// The type of the value given.
         found: PropType,
     },
+    /// A number was `NaN`, `Infinity`, or `-Infinity`.
+    NonFinite { kind: String, key: String },
+    /// A numeric value fell outside the declared range bounds.
+    OutOfRange { kind: String, key: String, value: String, constraint: String },
+    /// A value was not in the declared enum set.
+    InvalidEnum { kind: String, key: String, value: String, allowed: Vec<String> },
+    /// A `Ref` or `List[Ref]` pointed to an entity of a disallowed kind.
+    WrongRefKind { kind: String, key: String, expected: Vec<String>, found: String },
+    /// A required prop was missing.
+    MissingRequiredProp { kind: String, key: String },
+    /// A user tried to author a kernel-materialized kind (`ConflictDiagnostic` / `GeometryDiagnostic`).
+    KernelOnlyKind(String),
+    /// Any other structured validation failure (list length, modulo, integer requirement, Product bag).
+    InvalidValue { kind: String, key: String, reason: String },
 }
 
 impl fmt::Display for SchemaError {
@@ -422,6 +517,27 @@ impl fmt::Display for SchemaError {
             SchemaError::UndeclaredProp { kind, key } => write!(f, "kind `{kind}` declares no prop `{key}`"),
             SchemaError::WrongType { kind, key, expected, found } => {
                 write!(f, "prop `{key}` of `{kind}` must be {}, got {}", expected.name(), found.name())
+            }
+            SchemaError::NonFinite { kind, key } => {
+                write!(f, "prop `{key}` of `{kind}` must be finite")
+            }
+            SchemaError::OutOfRange { kind, key, value, constraint } => {
+                write!(f, "prop `{key}` of `{kind}` value {value} is out of range (expected {constraint})")
+            }
+            SchemaError::InvalidEnum { kind, key, value, allowed } => {
+                write!(f, "prop `{key}` of `{kind}` has invalid value `{value}` (expected one of: {})", allowed.join(", "))
+            }
+            SchemaError::WrongRefKind { kind, key, expected, found } => {
+                write!(f, "prop `{key}` of `{kind}` must reference {}, got `{found}`", expected.join(" or "))
+            }
+            SchemaError::MissingRequiredProp { kind, key } => {
+                write!(f, "kind `{kind}` is missing required prop `{key}`")
+            }
+            SchemaError::KernelOnlyKind(kind) => {
+                write!(f, "kind `{kind}` is kernel-materialized and cannot be authored")
+            }
+            SchemaError::InvalidValue { kind, key, reason } => {
+                write!(f, "prop `{key}` of `{kind}` is invalid: {reason}")
             }
         }
     }
@@ -499,18 +615,26 @@ mod tests {
     }
 
     #[test]
-    fn core_kinds_are_the_45_spec_kinds_sorted_and_unchecked() {
-        assert_eq!(CORE_KINDS.len(), 45);
+    fn core_kinds_are_the_55_spec_kinds_sorted_and_typed() {
+        assert_eq!(CORE_KINDS.len(), 55);
+        assert_eq!(CORE_SPECS.len(), 55);
         assert!(CORE_KINDS.windows(2).all(|w| w[0] < w[1]), "sorted and distinct");
+        assert!(CORE_SPECS.windows(2).all(|w| w[0].name < w[1].name), "specs sorted and distinct");
+        for (name, spec) in CORE_KINDS.iter().zip(CORE_SPECS.iter()) {
+            assert_eq!(*name, spec.name);
+        }
         let core = KindRegistry::core();
         assert_eq!(core.kinds(), CORE_KINDS);
         assert!(core.packages().is_empty());
         for name in CORE_KINDS {
             let def = core.kind(name).unwrap();
             assert_eq!(def.name, name);
-            assert!(def.package.is_none() && def.props.is_empty() && def.geometry.is_none(), "{name}");
+            assert!(def.package.is_none() && def.geometry.is_none(), "{name}");
+            assert!(!def.props.is_empty(), "core kind {name} must declare props");
         }
         for name in [
+            "AssemblyDefinition", "AssemblyInstance", "DesignOption", "DetailMarker", "GeometryDiagnostic",
+            "GradingPad", "ModelLink", "Panelboard", "Phase", "ScheduleTask",
             "Roof", "RoofOpening", "Chimney", "SectionMarker", "Furniture", "Product", "Shape", "Scene",
             "ConflictDiagnostic", "Site", "Foundation", "Grid", "LineLoad", "RoofPlane", "StairFlight", "StairLanding",
             "Railing",
@@ -520,15 +644,54 @@ mod tests {
         for name in ["", "wall", "WALL", "Wall ", " Wall", "Wall2", "fire:Sprinkler", "W"] {
             assert!(core.kind(name).is_none(), "{name:?}");
         }
+        let counts: BTreeMap<Discipline, usize> = CORE_KINDS.iter().fold(BTreeMap::new(), |mut acc, k| {
+            *acc.entry(kind_discipline(k)).or_insert(0) += 1;
+            acc
+        });
+        assert_eq!(counts[&Discipline::Arch], 27);
+        assert_eq!(counts[&Discipline::Struct], 8);
+        assert_eq!(counts[&Discipline::Mep], 5);
+        assert_eq!(counts[&Discipline::Site], 3);
+        assert_eq!(counts[&Discipline::Annotation], 12);
     }
 
     #[test]
-    fn core_kinds_accept_any_props_and_reserved_keys_are_not_judged_here() {
+    fn core_kinds_are_strictly_typed_and_product_has_open_typed_bag() {
         let core = KindRegistry::core();
-        let props = [pair("height", text("tall")), pair("height", num(1.0)), pair("_name", num(1.0))];
-        assert_eq!(core.check_create("Wall", &props), Ok(()));
-        assert_eq!(core.check_set("Level", "elevation", &Value::Bool(true)), Ok(()));
+        // Valid core props + lifecycle props on physical kinds.
+        let wall_props = [
+            pair("level", Value::Ref(EntityId::derive("L1"))),
+            pair("height", num(3.0)),
+            pair("phase_created", Value::Ref(EntityId::derive("P1"))),
+            pair("_name", num(1.0)),
+        ];
+        assert_eq!(core.check_create("Wall", &wall_props), Ok(()));
+        // Wrong type, unknown prop, non-finite, out-of-range, invalid enum.
+        assert!(matches!(core.check_set("Wall", "height", &text("tall")), Err(SchemaError::WrongType { .. })));
+        assert!(matches!(core.check_set("Wall", "hieght", &num(3.0)), Err(SchemaError::UndeclaredProp { .. })));
+        assert!(matches!(core.check_set("Wall", "height", &num(-1.0)), Err(SchemaError::OutOfRange { .. })));
+        assert!(matches!(core.check_set("Wall", "height", &num(f64::NAN)), Err(SchemaError::NonFinite { .. })));
+        assert!(matches!(core.check_set("Level", "elevation", &Value::Bool(true)), Err(SchemaError::WrongType { .. })));
+        assert!(matches!(core.check_set("Site", "display_units", &text("cm")), Err(SchemaError::InvalidEnum { .. })));
+        assert!(matches!(core.check_set("RoofPlane", "base", &num(0.0)), Err(SchemaError::UndeclaredProp { .. })));
+        assert!(matches!(core.check_set("Slab", "auto_voids", &Value::Bool(true)), Err(SchemaError::UndeclaredProp { .. })));
+        assert!(matches!(core.check_set("RoofPlane", "auto_voids", &Value::Bool(true)), Err(SchemaError::UndeclaredProp { .. })));
+        // Kernel-only kinds rejected by author APIs.
+        assert!(matches!(core.check_author_create("ConflictDiagnostic", &[]), Err(SchemaError::KernelOnlyKind(_))));
+        assert!(matches!(core.check_author_create("GeometryDiagnostic", &[]), Err(SchemaError::KernelOnlyKind(_))));
         assert_eq!(core.check_create("ConflictDiagnostic", &[]), Ok(()));
+        assert_eq!(core.check_create("GeometryDiagnostic", &[]), Ok(()));
+        // Product open typed extension bag.
+        assert_eq!(core.check_set("Product", "fire_rating", &text("FD30")), Ok(()));
+        assert_eq!(core.check_set("Product", "u_value", &num(1.1)), Ok(()));
+        assert_eq!(core.check_set("Product", "self_closing", &Value::Bool(true)), Ok(()));
+        assert_eq!(core.check_set("Product", "size", &Value::List(vec![num(1.0), num(2.0), num(3.0)])), Ok(()));
+        assert!(core.check_set("Product", "ref_bag", &Value::Ref(EntityId::derive("L1"))).is_err());
+        assert!(core.check_set("Product", "bad_list", &Value::List(vec![text("a")])).is_err());
+        assert!(core.check_set("Product", "nan_bag", &num(f64::INFINITY)).is_err());
+        assert!(core.check_set("Product", "colour", &text("#ff0000")).is_err());
+        assert!(core.check_set("Product", "roughness", &num(0.5)).is_err());
+        // Unknown kinds.
         assert_eq!(core.check_create("Bogus", &[]), Err(SchemaError::UnknownKind("Bogus".to_string())));
         assert_eq!(core.check_set("wall", "h", &num(1.0)), Err(SchemaError::UnknownKind("wall".to_string())));
         assert_eq!(core.check_create("", &[]), Err(SchemaError::UnknownKind(String::new())));
@@ -584,8 +747,9 @@ mod tests {
         assert!(reg.check_create("fire:Hose", &[]).is_err());
         assert!(reg.check_create("acoustic:Sprinkler", &[]).is_err());
         assert_eq!(reg.check_create("acoustic:Panel", &[pair("nrc", num(0.9))]), Ok(()));
-        // Core kinds stay unchecked next to packages.
-        assert_eq!(reg.check_create("Wall", &[pair("x", text("free-form"))]), Ok(()));
+        // Core kinds are strictly validated next to packages.
+        assert!(matches!(reg.check_create("Wall", &[pair("x", text("free-form"))]), Err(SchemaError::UndeclaredProp { .. })));
+        assert!(matches!(reg.check_set("fire:Sprinkler", "x", &num(f64::NAN)), Err(SchemaError::NonFinite { .. })));
     }
 
     #[test]

@@ -193,6 +193,15 @@ pub fn list_tools() -> Value {
                     "properties": {},
                     "additionalProperties": false
                 }
+            },
+            {
+                "name": "geometry_diagnostics",
+                "description": "Return materialized GeometryDiagnostic records matching `bim diagnostics --json`.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }
             }
         ]
     })
@@ -213,6 +222,7 @@ pub fn call_tool(dir: &Path, tx_store: &mut TxStore, name: &str, args: &Value) -
         "route_mep" => run_guarded(|| tool_route_mep(dir, args)),
         "clash_matrix" => run_guarded(|| tool_clash_matrix(dir, args)),
         "structural_utilization" => run_guarded(|| tool_structural_utilization(dir, args)),
+        "geometry_diagnostics" => run_guarded(|| tool_geometry_diagnostics(dir, args)),
         _ => return Err(RpcError::invalid_params(format!("unknown tool `{name}`"))),
     };
     Ok(match result {
@@ -616,6 +626,25 @@ fn tool_structural_utilization(dir: &Path, args: &Value) -> Result<Value, String
         "walls": json_walls,
         "foundations": json_foundations,
     }))
+}
+
+fn tool_geometry_diagnostics(dir: &Path, args: &Value) -> Result<Value, String> {
+    expect_object(args, &[])?;
+    let project = project::open(dir)?;
+    let model = Model::compile_with_kinds(&project.doc, &project.kinds);
+    let diagnostics: Vec<Value> = model
+        .diagnostics
+        .iter()
+        .map(|d| {
+            json!({
+                "entity": d.entity,
+                "code": d.code,
+                "prop": d.prop,
+                "message": d.message,
+            })
+        })
+        .collect();
+    Ok(json!({ "diagnostics": diagnostics }))
 }
 
 fn opt_f64(obj: &Map<String, Value>, key: &str) -> Result<Option<f64>, String> {

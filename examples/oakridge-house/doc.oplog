@@ -6,7 +6,6 @@ create oakridge:door-front Product
 set oakridge:door-front catalog text oakridge
 set oakridge:door-front catalog_version text 2027.1
 set oakridge:door-front category text door
-set oakridge:door-front colour text #3b2a1e
 set oakridge:door-front fire_rating text FD30
 set oakridge:door-front frame_depth num 0.09
 set oakridge:door-front frame_width num 0.065
@@ -19,7 +18,6 @@ set oakridge:door-front material ref oakridge:door-front:mat
 {"op":"set","id":"oakridge:door-front","key":"name","value":"Oak front entrance door 1000 x 2150"}
 set oakridge:door-front open_angle num 0.0
 set oakridge:door-front panel_style text half_glazed
-set oakridge:door-front roughness num 0.5
 set oakridge:door-front sku text door-front
 set oakridge:door-front swing text right_in
 set oakridge:door-front u_value num 1.1
@@ -33,7 +31,6 @@ create oakridge:door-patio Product
 set oakridge:door-patio catalog text oakridge
 set oakridge:door-patio catalog_version text 2027.1
 set oakridge:door-patio category text door
-set oakridge:door-patio colour text #334155
 set oakridge:door-patio frame_depth num 0.085
 set oakridge:door-patio frame_width num 0.06
 set oakridge:door-patio geometry_params text {"panels":2,"glazing_ratio":0.65}
@@ -45,10 +42,8 @@ set oakridge:door-patio material ref oakridge:door-patio:mat
 {"op":"set","id":"oakridge:door-patio","key":"name","value":"Glazed French patio doors 2400 x 2200"}
 set oakridge:door-patio open_angle num 0.0
 set oakridge:door-patio panel_style text french
-set oakridge:door-patio roughness num 0.42
 set oakridge:door-patio sku text door-patio
 set oakridge:door-patio swing text double
-set oakridge:door-patio transmission num 0.78
 set oakridge:door-patio u_value num 1.2
 set oakridge:door-patio width num 2.4
 create oakridge:door-internal:mat Material
@@ -59,7 +54,6 @@ create oakridge:door-internal Product
 set oakridge:door-internal catalog text oakridge
 set oakridge:door-internal catalog_version text 2027.1
 set oakridge:door-internal category text door
-set oakridge:door-internal colour text #a67c52
 set oakridge:door-internal frame_depth num 0.07
 set oakridge:door-internal frame_width num 0.05
 set oakridge:door-internal geometry_params text {"panels":4,"glazing_ratio":0}
@@ -71,7 +65,6 @@ set oakridge:door-internal material ref oakridge:door-internal:mat
 {"op":"set","id":"oakridge:door-internal","key":"name","value":"Solid oak internal door 900 x 2100"}
 set oakridge:door-internal open_angle num 0.25
 set oakridge:door-internal panel_style text solid
-set oakridge:door-internal roughness num 0.55
 set oakridge:door-internal sku text door-internal
 set oakridge:door-internal swing text left_in
 set oakridge:door-internal u_value num 1.3
@@ -85,7 +78,6 @@ create oakridge:win-picture Product
 set oakridge:win-picture catalog text oakridge
 set oakridge:win-picture catalog_version text 2027.1
 set oakridge:win-picture category text window
-set oakridge:win-picture colour text #334155
 set oakridge:win-picture frame_depth num 0.085
 set oakridge:win-picture frame_width num 0.06
 set oakridge:win-picture geometry_params text {"sill_projection":0.06}
@@ -97,10 +89,8 @@ set oakridge:win-picture material ref oakridge:win-picture:mat
 set oakridge:win-picture mullions_x num 2.0
 set oakridge:win-picture mullions_y num 1.0
 {"op":"set","id":"oakridge:win-picture","key":"name","value":"Triple-glazed picture casement 2200 x 1500"}
-set oakridge:win-picture roughness num 0.4
 set oakridge:win-picture sill_projection num 0.06
 set oakridge:win-picture sku text win-picture
-set oakridge:win-picture transmission num 0.78
 set oakridge:win-picture u_value num 1.0
 set oakridge:win-picture width num 2.2
 create oakridge:win-std:mat Material
@@ -112,7 +102,6 @@ create oakridge:win-std Product
 set oakridge:win-std catalog text oakridge
 set oakridge:win-std catalog_version text 2027.1
 set oakridge:win-std category text window
-set oakridge:win-std colour text #334155
 set oakridge:win-std frame_depth num 0.08
 set oakridge:win-std frame_width num 0.055
 set oakridge:win-std geometry_params text {"sill_projection":0.055}
@@ -124,10 +113,8 @@ set oakridge:win-std material ref oakridge:win-std:mat
 set oakridge:win-std mullions_x num 1.0
 set oakridge:win-std mullions_y num 1.0
 {"op":"set","id":"oakridge:win-std","key":"name","value":"Triple-glazed casement window 1400 x 1400"}
-set oakridge:win-std roughness num 0.4
 set oakridge:win-std sill_projection num 0.055
 set oakridge:win-std sku text win-std
-set oakridge:win-std transmission num 0.78
 set oakridge:win-std u_value num 1.1
 set oakridge:win-std width num 1.4
 create oakridge:win-bath:mat Material
@@ -139,7 +126,6 @@ create oakridge:win-bath Product
 set oakridge:win-bath catalog text oakridge
 set oakridge:win-bath catalog_version text 2027.1
 set oakridge:win-bath category text window
-set oakridge:win-bath colour text #334155
 set oakridge:win-bath frame_depth num 0.08
 set oakridge:win-bath frame_width num 0.055
 set oakridge:win-bath geometry_params text {"sill_projection":0.05}
@@ -151,10 +137,8 @@ set oakridge:win-bath material ref oakridge:win-bath:mat
 set oakridge:win-bath mullions_x num 1.0
 set oakridge:win-bath mullions_y num 0.0
 {"op":"set","id":"oakridge:win-bath","key":"name","value":"Obscure triple-glazed bathroom window 900 x 1100"}
-set oakridge:win-bath roughness num 0.4
 set oakridge:win-bath sill_projection num 0.05
 set oakridge:win-bath sku text win-bath
-set oakridge:win-bath transmission num 0.72
 set oakridge:win-bath u_value num 1.1
 set oakridge:win-bath width num 0.9
 create oakridge:fin-plaster:mat Material
@@ -167,12 +151,9 @@ set oakridge:fin-plaster catalog text oakridge
 set oakridge:fin-plaster catalog_version text 2027.1
 set oakridge:fin-plaster category text wall_finish
 set oakridge:fin-plaster coats num 2.0
-set oakridge:fin-plaster colour text #f5f2eb
-set oakridge:fin-plaster hatch_pattern text solid
 {"op":"set","id":"oakridge:fin-plaster","key":"manufacturer","value":"Oakridge Architectural Supply"}
 set oakridge:fin-plaster material ref oakridge:fin-plaster:mat
 {"op":"set","id":"oakridge:fin-plaster","key":"name","value":"Warm white matt emulsion on gypsum skim"}
-set oakridge:fin-plaster roughness num 0.92
 set oakridge:fin-plaster sku text fin-plaster
 create oakridge:fin-oak:mat Material
 set oakridge:fin-oak:mat base_color text #b58b60
@@ -183,12 +164,9 @@ create oakridge:fin-oak Product
 set oakridge:fin-oak catalog text oakridge
 set oakridge:fin-oak catalog_version text 2027.1
 set oakridge:fin-oak category text floor_finish
-set oakridge:fin-oak colour text #b58b60
-set oakridge:fin-oak hatch_pattern text wood
 {"op":"set","id":"oakridge:fin-oak","key":"manufacturer","value":"Oakridge Architectural Supply"}
 set oakridge:fin-oak material ref oakridge:fin-oak:mat
 {"op":"set","id":"oakridge:fin-oak","key":"name","value":"Engineered European oak flooring 18 mm"}
-set oakridge:fin-oak roughness num 0.46
 set oakridge:fin-oak sku text fin-oak
 set oakridge:fin-oak thickness num 0.018
 create oakridge:fin-ceiling:mat Material
@@ -200,12 +178,9 @@ create oakridge:fin-ceiling Product
 set oakridge:fin-ceiling catalog text oakridge
 set oakridge:fin-ceiling catalog_version text 2027.1
 set oakridge:fin-ceiling category text ceiling_finish
-set oakridge:fin-ceiling colour text #fafafa
-set oakridge:fin-ceiling hatch_pattern text solid
 {"op":"set","id":"oakridge:fin-ceiling","key":"manufacturer","value":"Oakridge Architectural Supply"}
 set oakridge:fin-ceiling material ref oakridge:fin-ceiling:mat
 {"op":"set","id":"oakridge:fin-ceiling","key":"name","value":"Smooth white plasterboard ceiling"}
-set oakridge:fin-ceiling roughness num 0.95
 set oakridge:fin-ceiling sku text fin-ceiling
 create oakridge:roof-slate:mat Material
 set oakridge:roof-slate:mat base_color text #3b424c
@@ -216,13 +191,10 @@ create oakridge:roof-slate Product
 set oakridge:roof-slate catalog text oakridge
 set oakridge:roof-slate catalog_version text 2027.1
 set oakridge:roof-slate category text roof_covering
-set oakridge:roof-slate colour text #3b424c
-set oakridge:roof-slate hatch_pattern text ansi31
 {"op":"set","id":"oakridge:roof-slate","key":"manufacturer","value":"Oakridge Architectural Supply"}
 set oakridge:roof-slate mass_per_area num 28.0
 set oakridge:roof-slate material ref oakridge:roof-slate:mat
 {"op":"set","id":"oakridge:roof-slate","key":"name","value":"Natural Welsh slate roofing"}
-set oakridge:roof-slate roughness num 0.62
 set oakridge:roof-slate sku text roof-slate
 create oakridge:sofa-3:mat Material
 set oakridge:sofa-3:mat base_color text #4a647c
@@ -232,13 +204,11 @@ create oakridge:sofa-3 Product
 set oakridge:sofa-3 catalog text oakridge
 set oakridge:sofa-3 catalog_version text 2027.1
 set oakridge:sofa-3 category text furniture
-set oakridge:sofa-3 colour text #4a647c
 set oakridge:sofa-3 geometry_params text {"seats":3}
 set oakridge:sofa-3 geometry_template text sofa
 {"op":"set","id":"oakridge:sofa-3","key":"manufacturer","value":"Oakridge Architectural Supply"}
 set oakridge:sofa-3 material ref oakridge:sofa-3:mat
 {"op":"set","id":"oakridge:sofa-3","key":"name","value":"Three-seat upholstered sofa"}
-set oakridge:sofa-3 roughness num 0.88
 {"op":"set","id":"oakridge:sofa-3","key":"size","value":[2.2,0.92,0.84]}
 set oakridge:sofa-3 sku text sofa-3
 create oakridge:armchair-1:mat Material
@@ -249,13 +219,11 @@ create oakridge:armchair-1 Product
 set oakridge:armchair-1 catalog text oakridge
 set oakridge:armchair-1 catalog_version text 2027.1
 set oakridge:armchair-1 category text furniture
-set oakridge:armchair-1 colour text #5c768e
 set oakridge:armchair-1 geometry_params text {}
 set oakridge:armchair-1 geometry_template text armchair
 {"op":"set","id":"oakridge:armchair-1","key":"manufacturer","value":"Oakridge Architectural Supply"}
 set oakridge:armchair-1 material ref oakridge:armchair-1:mat
 {"op":"set","id":"oakridge:armchair-1","key":"name","value":"Upholstered lounge armchair"}
-set oakridge:armchair-1 roughness num 0.88
 {"op":"set","id":"oakridge:armchair-1","key":"size","value":[0.9,0.88,0.82]}
 set oakridge:armchair-1 sku text armchair-1
 create oakridge:table-coffee:mat Material
@@ -266,13 +234,11 @@ create oakridge:table-coffee Product
 set oakridge:table-coffee catalog text oakridge
 set oakridge:table-coffee catalog_version text 2027.1
 set oakridge:table-coffee category text furniture
-set oakridge:table-coffee colour text #8d6342
 set oakridge:table-coffee geometry_params text {}
 set oakridge:table-coffee geometry_template text table
 {"op":"set","id":"oakridge:table-coffee","key":"manufacturer","value":"Oakridge Architectural Supply"}
 set oakridge:table-coffee material ref oakridge:table-coffee:mat
 {"op":"set","id":"oakridge:table-coffee","key":"name","value":"Oak coffee table"}
-set oakridge:table-coffee roughness num 0.48
 {"op":"set","id":"oakridge:table-coffee","key":"size","value":[1.2,0.65,0.44]}
 set oakridge:table-coffee sku text table-coffee
 create oakridge:table-dining:mat Material
@@ -283,13 +249,11 @@ create oakridge:table-dining Product
 set oakridge:table-dining catalog text oakridge
 set oakridge:table-dining catalog_version text 2027.1
 set oakridge:table-dining category text furniture
-set oakridge:table-dining colour text #8d6342
 set oakridge:table-dining geometry_params text {}
 set oakridge:table-dining geometry_template text table
 {"op":"set","id":"oakridge:table-dining","key":"manufacturer","value":"Oakridge Architectural Supply"}
 set oakridge:table-dining material ref oakridge:table-dining:mat
 {"op":"set","id":"oakridge:table-dining","key":"name","value":"Six-seat oak dining table"}
-set oakridge:table-dining roughness num 0.46
 {"op":"set","id":"oakridge:table-dining","key":"size","value":[1.8,0.95,0.75]}
 set oakridge:table-dining sku text table-dining
 create oakridge:chair-dining:mat Material
@@ -300,13 +264,11 @@ create oakridge:chair-dining Product
 set oakridge:chair-dining catalog text oakridge
 set oakridge:chair-dining catalog_version text 2027.1
 set oakridge:chair-dining category text furniture
-set oakridge:chair-dining colour text #7a5436
 set oakridge:chair-dining geometry_params text {}
 set oakridge:chair-dining geometry_template text chair
 {"op":"set","id":"oakridge:chair-dining","key":"manufacturer","value":"Oakridge Architectural Supply"}
 set oakridge:chair-dining material ref oakridge:chair-dining:mat
 {"op":"set","id":"oakridge:chair-dining","key":"name","value":"Timber dining chair"}
-set oakridge:chair-dining roughness num 0.52
 {"op":"set","id":"oakridge:chair-dining","key":"size","value":[0.46,0.5,0.85]}
 set oakridge:chair-dining sku text chair-dining
 create oakridge:desk-study:mat Material
@@ -317,13 +279,11 @@ create oakridge:desk-study Product
 set oakridge:desk-study catalog text oakridge
 set oakridge:desk-study catalog_version text 2027.1
 set oakridge:desk-study category text furniture
-set oakridge:desk-study colour text #946b47
 set oakridge:desk-study geometry_params text {}
 set oakridge:desk-study geometry_template text desk
 {"op":"set","id":"oakridge:desk-study","key":"manufacturer","value":"Oakridge Architectural Supply"}
 set oakridge:desk-study material ref oakridge:desk-study:mat
 {"op":"set","id":"oakridge:desk-study","key":"name","value":"Home office writing desk"}
-set oakridge:desk-study roughness num 0.48
 {"op":"set","id":"oakridge:desk-study","key":"size","value":[1.4,0.7,0.74]}
 set oakridge:desk-study sku text desk-study
 create oakridge:bed-king:mat Material
@@ -334,13 +294,11 @@ create oakridge:bed-king Product
 set oakridge:bed-king catalog text oakridge
 set oakridge:bed-king catalog_version text 2027.1
 set oakridge:bed-king category text furniture
-set oakridge:bed-king colour text #d8d4cc
 set oakridge:bed-king geometry_params text {}
 set oakridge:bed-king geometry_template text bed
 {"op":"set","id":"oakridge:bed-king","key":"manufacturer","value":"Oakridge Architectural Supply"}
 set oakridge:bed-king material ref oakridge:bed-king:mat
 {"op":"set","id":"oakridge:bed-king","key":"name","value":"King-size upholstered bed"}
-set oakridge:bed-king roughness num 0.9
 {"op":"set","id":"oakridge:bed-king","key":"size","value":[1.85,2.1,1.05]}
 set oakridge:bed-king sku text bed-king
 create oakridge:bed-double:mat Material
@@ -351,13 +309,11 @@ create oakridge:bed-double Product
 set oakridge:bed-double catalog text oakridge
 set oakridge:bed-double catalog_version text 2027.1
 set oakridge:bed-double category text furniture
-set oakridge:bed-double colour text #cfd6de
 set oakridge:bed-double geometry_params text {}
 set oakridge:bed-double geometry_template text bed
 {"op":"set","id":"oakridge:bed-double","key":"manufacturer","value":"Oakridge Architectural Supply"}
 set oakridge:bed-double material ref oakridge:bed-double:mat
 {"op":"set","id":"oakridge:bed-double","key":"name","value":"Double bed"}
-set oakridge:bed-double roughness num 0.9
 {"op":"set","id":"oakridge:bed-double","key":"size","value":[1.55,2.05,1.0]}
 set oakridge:bed-double sku text bed-double
 create oakridge:bed-single:mat Material
@@ -368,13 +324,11 @@ create oakridge:bed-single Product
 set oakridge:bed-single catalog text oakridge
 set oakridge:bed-single catalog_version text 2027.1
 set oakridge:bed-single category text furniture
-set oakridge:bed-single colour text #d4ddd5
 set oakridge:bed-single geometry_params text {}
 set oakridge:bed-single geometry_template text bed
 {"op":"set","id":"oakridge:bed-single","key":"manufacturer","value":"Oakridge Architectural Supply"}
 set oakridge:bed-single material ref oakridge:bed-single:mat
 {"op":"set","id":"oakridge:bed-single","key":"name","value":"Single bed"}
-set oakridge:bed-single roughness num 0.9
 {"op":"set","id":"oakridge:bed-single","key":"size","value":[1.05,2.0,0.95]}
 set oakridge:bed-single sku text bed-single
 create oakridge:wardrobe-150:mat Material
@@ -385,13 +339,11 @@ create oakridge:wardrobe-150 Product
 set oakridge:wardrobe-150 catalog text oakridge
 set oakridge:wardrobe-150 catalog_version text 2027.1
 set oakridge:wardrobe-150 category text furniture
-set oakridge:wardrobe-150 colour text #e6e0d5
 set oakridge:wardrobe-150 geometry_params text {}
 set oakridge:wardrobe-150 geometry_template text wardrobe
 {"op":"set","id":"oakridge:wardrobe-150","key":"manufacturer","value":"Oakridge Architectural Supply"}
 set oakridge:wardrobe-150 material ref oakridge:wardrobe-150:mat
 {"op":"set","id":"oakridge:wardrobe-150","key":"name","value":"Fitted double wardrobe"}
-set oakridge:wardrobe-150 roughness num 0.62
 {"op":"set","id":"oakridge:wardrobe-150","key":"size","value":[1.5,0.6,2.2]}
 set oakridge:wardrobe-150 sku text wardrobe-150
 create oakridge:kitchen-base:mat Material
@@ -402,13 +354,11 @@ create oakridge:kitchen-base Product
 set oakridge:kitchen-base catalog text oakridge
 set oakridge:kitchen-base catalog_version text 2027.1
 set oakridge:kitchen-base category text furniture
-set oakridge:kitchen-base colour text #475b63
 set oakridge:kitchen-base geometry_params text {}
 set oakridge:kitchen-base geometry_template text kitchen_unit
 {"op":"set","id":"oakridge:kitchen-base","key":"manufacturer","value":"Oakridge Architectural Supply"}
 set oakridge:kitchen-base material ref oakridge:kitchen-base:mat
 {"op":"set","id":"oakridge:kitchen-base","key":"name","value":"Kitchen base unit with worktop"}
-set oakridge:kitchen-base roughness num 0.55
 {"op":"set","id":"oakridge:kitchen-base","key":"size","value":[2.4,0.62,0.9]}
 set oakridge:kitchen-base sku text kitchen-base
 create oakridge:kitchen-wall:mat Material
@@ -419,13 +369,11 @@ create oakridge:kitchen-wall Product
 set oakridge:kitchen-wall catalog text oakridge
 set oakridge:kitchen-wall catalog_version text 2027.1
 set oakridge:kitchen-wall category text furniture
-set oakridge:kitchen-wall colour text #e9e6df
 set oakridge:kitchen-wall geometry_params text {}
 set oakridge:kitchen-wall geometry_template text kitchen_unit
 {"op":"set","id":"oakridge:kitchen-wall","key":"manufacturer","value":"Oakridge Architectural Supply"}
 set oakridge:kitchen-wall material ref oakridge:kitchen-wall:mat
 {"op":"set","id":"oakridge:kitchen-wall","key":"name","value":"Kitchen wall cabinet"}
-set oakridge:kitchen-wall roughness num 0.58
 {"op":"set","id":"oakridge:kitchen-wall","key":"size","value":[2.0,0.34,0.72]}
 set oakridge:kitchen-wall sku text kitchen-wall
 create oakridge:bath-170:mat Material
@@ -436,13 +384,11 @@ create oakridge:bath-170 Product
 set oakridge:bath-170 catalog text oakridge
 set oakridge:bath-170 catalog_version text 2027.1
 set oakridge:bath-170 category text furniture
-set oakridge:bath-170 colour text #f7f9fb
 set oakridge:bath-170 geometry_params text {}
 set oakridge:bath-170 geometry_template text bathtub
 {"op":"set","id":"oakridge:bath-170","key":"manufacturer","value":"Oakridge Architectural Supply"}
 set oakridge:bath-170 material ref oakridge:bath-170:mat
 {"op":"set","id":"oakridge:bath-170","key":"name","value":"1700 mm acrylic bathtub"}
-set oakridge:bath-170 roughness num 0.22
 {"op":"set","id":"oakridge:bath-170","key":"size","value":[1.7,0.75,0.56]}
 set oakridge:bath-170 sku text bath-170
 create oakridge:wc-std:mat Material
@@ -453,13 +399,11 @@ create oakridge:wc-std Product
 set oakridge:wc-std catalog text oakridge
 set oakridge:wc-std catalog_version text 2027.1
 set oakridge:wc-std category text furniture
-set oakridge:wc-std colour text #f8fafc
 set oakridge:wc-std geometry_params text {}
 set oakridge:wc-std geometry_template text wc
 {"op":"set","id":"oakridge:wc-std","key":"manufacturer","value":"Oakridge Architectural Supply"}
 set oakridge:wc-std material ref oakridge:wc-std:mat
 {"op":"set","id":"oakridge:wc-std","key":"name","value":"Close-coupled ceramic WC"}
-set oakridge:wc-std roughness num 0.18
 {"op":"set","id":"oakridge:wc-std","key":"size","value":[0.38,0.66,0.78]}
 set oakridge:wc-std sku text wc-std
 create oakridge:basin-std:mat Material
@@ -470,13 +414,11 @@ create oakridge:basin-std Product
 set oakridge:basin-std catalog text oakridge
 set oakridge:basin-std catalog_version text 2027.1
 set oakridge:basin-std category text furniture
-set oakridge:basin-std colour text #f8fafc
 set oakridge:basin-std geometry_params text {}
 set oakridge:basin-std geometry_template text basin
 {"op":"set","id":"oakridge:basin-std","key":"manufacturer","value":"Oakridge Architectural Supply"}
 set oakridge:basin-std material ref oakridge:basin-std:mat
 {"op":"set","id":"oakridge:basin-std","key":"name","value":"Pedestal washbasin"}
-set oakridge:basin-std roughness num 0.18
 {"op":"set","id":"oakridge:basin-std","key":"size","value":[0.56,0.45,0.84]}
 set oakridge:basin-std sku text basin-std
 create oakridge:shower-90:mat Material
@@ -488,16 +430,13 @@ create oakridge:shower-90 Product
 set oakridge:shower-90 catalog text oakridge
 set oakridge:shower-90 catalog_version text 2027.1
 set oakridge:shower-90 category text furniture
-set oakridge:shower-90 colour text #e2eef5
 set oakridge:shower-90 geometry_params text {}
 set oakridge:shower-90 geometry_template text shower
 {"op":"set","id":"oakridge:shower-90","key":"manufacturer","value":"Oakridge Architectural Supply"}
 set oakridge:shower-90 material ref oakridge:shower-90:mat
 {"op":"set","id":"oakridge:shower-90","key":"name","value":"900 x 900 glass shower enclosure"}
-set oakridge:shower-90 roughness num 0.12
 {"op":"set","id":"oakridge:shower-90","key":"size","value":[0.9,0.9,2.05]}
 set oakridge:shower-90 sku text shower-90
-set oakridge:shower-90 transmission num 0.7
 create oakridge:rad-panel:mat Material
 set oakridge:rad-panel:mat base_color text #f1f5f9
 set oakridge:rad-panel:mat metallic num 0.25
@@ -507,14 +446,11 @@ create oakridge:rad-panel Product
 set oakridge:rad-panel catalog text oakridge
 set oakridge:rad-panel catalog_version text 2027.1
 set oakridge:rad-panel category text furniture
-set oakridge:rad-panel colour text #f1f5f9
 set oakridge:rad-panel geometry_params text {}
 set oakridge:rad-panel geometry_template text radiator
 {"op":"set","id":"oakridge:rad-panel","key":"manufacturer","value":"Oakridge Architectural Supply"}
 set oakridge:rad-panel material ref oakridge:rad-panel:mat
-set oakridge:rad-panel metallic num 0.25
 {"op":"set","id":"oakridge:rad-panel","key":"name","value":"Double-convector steel panel radiator"}
-set oakridge:rad-panel roughness num 0.35
 {"op":"set","id":"oakridge:rad-panel","key":"size","value":[1.0,0.1,0.6]}
 set oakridge:rad-panel sku text rad-panel
 create oakridge:lum-pendant:mat Material
@@ -526,14 +462,11 @@ create oakridge:lum-pendant Product
 set oakridge:lum-pendant catalog text oakridge
 set oakridge:lum-pendant catalog_version text 2027.1
 set oakridge:lum-pendant category text furniture
-set oakridge:lum-pendant colour text #e5c07b
 set oakridge:lum-pendant geometry_params text {}
 set oakridge:lum-pendant geometry_template text luminaire
 {"op":"set","id":"oakridge:lum-pendant","key":"manufacturer","value":"Oakridge Architectural Supply"}
 set oakridge:lum-pendant material ref oakridge:lum-pendant:mat
-set oakridge:lum-pendant metallic num 0.65
 {"op":"set","id":"oakridge:lum-pendant","key":"name","value":"Architectural pendant luminaire"}
-set oakridge:lum-pendant roughness num 0.3
 {"op":"set","id":"oakridge:lum-pendant","key":"size","value":[0.36,0.36,0.28]}
 set oakridge:lum-pendant sku text lum-pendant
 create MAT_GRASS Material
@@ -912,14 +845,14 @@ set RP_SOUTH roof ref ROOF_MAIN
 set RP_SOUTH slope num 0.6
 set RP_SOUTH angle num 1.5707963267948966
 set RP_SOUTH thickness num 0.3
-set RP_SOUTH base num 0.16
+set RP_SOUTH eave_elevation num 0.16
 create RP_NORTH RoofPlane
 set RP_NORTH roof ref ROOF_MAIN
 {"op":"set","id":"RP_NORTH","key":"boundary","value":[-0.5,4.3,11.5,4.3,11.5,9.1,-0.5,9.1]}
 set RP_NORTH slope num 0.6
 set RP_NORTH angle num -1.5707963267948966
 set RP_NORTH thickness num 0.3
-set RP_NORTH base num 3.04
+set RP_NORTH eave_elevation num 3.04
 create ROOF_OPEN_CHIMNEY RoofOpening
 set ROOF_OPEN_CHIMNEY host ref ROOF_MAIN
 {"op":"set","id":"ROOF_OPEN_CHIMNEY","key":"boundary","value":[0.1775,3.82,0.8175,3.82,0.8175,4.779999999999999,0.1775,4.779999999999999]}
@@ -942,7 +875,7 @@ set RP_PORCH roof ref ROOF_PORCH
 set RP_PORCH slope num 0.3
 set RP_PORCH angle num 1.5707963267948966
 set RP_PORCH thickness num 0.16
-set RP_PORCH base num 0.0
+set RP_PORCH eave_elevation num 0.0
 create SLAB_GROUND Slab
 set SLAB_GROUND level ref L0_GROUND
 {"op":"set","id":"SLAB_GROUND","key":"boundary","value":[-0.18,-0.18,11.18,-0.18,11.18,8.78,-0.18,8.78]}
@@ -1906,13 +1839,6 @@ set CHIMNEY_MAIN flue_count num 2.0
 {"op":"set","id":"CHIMNEY_MAIN","key":"flashing","value":true}
 set CHIMNEY_MAIN material ref MAT_CHIMNEY
 set CHIMNEY_MAIN coping_material ref MAT_STONE
-create FND_CHIMNEY Foundation
-set FND_CHIMNEY kind text pad
-set FND_CHIMNEY host ref CHIMNEY_MAIN
-set FND_CHIMNEY width num 1.25
-set FND_CHIMNEY depth num 0.3
-set FND_CHIMNEY thickness num 0.3
-set FND_CHIMNEY material ref MAT_CONCRETE
 create SUP_PORCH_W Support
 set SUP_PORCH_W x num 4.0
 set SUP_PORCH_W y num -1.35
@@ -2235,8 +2161,19 @@ set P_EL_KITCH x num 8.2
 set P_EL_KITCH y num 6.2
 set P_EL_KITCH z num 2.65
 set P_EL_KITCH kind text sink
+create PB_GROUND Panelboard
+set PB_GROUND system ref MEP_ELEC
+set PB_GROUND level ref L0_GROUND
+set PB_GROUND x num 4.4
+set PB_GROUND y num 0.45
+set PB_GROUND z num 1.5
+set PB_GROUND voltage num 230.0
+set PB_GROUND max_amps num 100.0
+set PB_GROUND demand_factor num 0.8
+set PB_GROUND phases num 1.0
+set PB_GROUND circuit_breaker_amps num 16.0
 create CIRC_GROUND Circuit
-set CIRC_GROUND panel ref P_EL_PANEL
+set CIRC_GROUND panel ref PB_GROUND
 set CIRC_GROUND voltage num 230.0
 {"op":"set","id":"CIRC_GROUND","key":"loads","value":[{"ref":"P_EL_LIV"},{"ref":"P_EL_KITCH"}]}
 {"op":"set","id":"CIRC_GROUND","key":"load_watts","value":[450.0,1200.0]}

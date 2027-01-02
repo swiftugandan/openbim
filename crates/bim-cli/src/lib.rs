@@ -75,10 +75,11 @@ use std::panic::{self, AssertUnwindSafe};
 /// Printed (to stderr) after a usage error.
 pub const USAGE: &str = "usage:
   bim init <dir>
-  bim apply <dir> <ops-file>
+  bim apply <dir> <ops-file|->
   bim hash <dir>
   bim list <dir> [--json]
   bim show <dir> <id> --json
+  bim diagnostics <dir> [--json]
   bim validate <dir> [--standard <pack>] [--json]
   bim commit <dir> -m <msg>
   bim log <dir> --json
@@ -176,6 +177,7 @@ fn dispatch(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> Resu
         Some("hash") => commands::hash(operands, out),
         Some("list") => commands::list(operands, out),
         Some("show") => commands::show(operands, out),
+        Some("diagnostics") => engines::diagnostics(operands, out),
         Some("validate") => engines::validate(operands, out),
         Some("commit") => commands::commit(operands, out),
         Some("log") => commands::log(operands, out),

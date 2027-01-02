@@ -65,6 +65,7 @@ mod arch;
 mod build;
 mod catalog_geom;
 pub mod clash;
+mod diagnose;
 pub mod drawing;
 pub mod extension;
 mod fenestration;
@@ -90,17 +91,23 @@ pub use session::{RecomputeStats, Session};
 /// Endpoint coincidence tolerance for wall joins (spec/schema.md).
 pub const JOIN_TOL: f64 = 1e-6;
 
-/// A non-fatal geometry diagnostic emitted during compilation (e.g. an `Opening` whose top
-/// pierces an attached `Roof` underside).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelDiagnostic {
+/// A structured geometry diagnostic emitted during compilation (spec/schema.md): covers both
+/// non-fatal degradation (e.g. an `Opening` exceeding a roof-clipped wall top) and entities that
+/// could not compile (missing refs, degenerate boundaries, invalid dimensions).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct GeometryDiagnostic {
     /// `_name` (else id) of the entity.
     pub entity: String,
-    /// Rule identifier (e.g. `"arch.opening.roof_pierce"`).
-    pub rule: String,
+    /// Stable diagnostic code (e.g. `"arch.opening.roof_pierce"`, `"geom.degenerate_boundary"`).
+    pub code: String,
+    /// Optional offending prop name.
+    pub prop: Option<String>,
     /// Human-readable message.
     pub message: String,
 }
+
+/// Backward-compatible alias for [`GeometryDiagnostic`].
+pub type ModelDiagnostic = GeometryDiagnostic;
 
 /// One building element's solid.
 #[derive(Debug, Clone, PartialEq)]

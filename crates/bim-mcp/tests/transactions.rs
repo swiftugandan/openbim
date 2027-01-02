@@ -76,8 +76,14 @@ fn hash(server: &mut Server) -> String {
 const BASE_OPLOG: &str = concat!(
     "create L1 Level\n",
     "set L1 elevation num 0\n",
+    "create M1 Material\n",
+    "set M1 name text concrete\n",
     "create WT WallType\n",
     r#"{"op":"set","id":"WT","key":"layer_thickness","value":[0.2]}"#,
+    "\n",
+    r#"{"op":"set","id":"WT","key":"layer_material","value":[{"ref":"M1"}]}"#,
+    "\n",
+    r#"{"op":"set","id":"WT","key":"layer_role","value":["core"]}"#,
     "\n",
     "create W1 Wall\n",
     "set W1 level ref L1\n",
@@ -135,7 +141,9 @@ fn propose_does_not_mutate_and_commit_enforces_staleness_and_single_use() {
     assert_eq!(sc_a["violations"]["after"], 2);
     assert_eq!(sc_a["violations"]["new"].as_array().unwrap().len(), 2);
     assert_eq!(sc_a["trades"]["arch"]["total_area"], json!({ "before": 0.0, "after": 0.0 }));
-    assert_eq!(sc_a["trades"]["struct"]["max_utilization"], json!({ "before": 0.0, "after": 0.0 }));
+    let su = &sc_a["trades"]["struct"]["max_utilization"];
+    assert!(su["before"].as_f64().unwrap() > 0.0 && su["after"].as_f64().unwrap() > 0.0, "{su}");
+    assert!(su["after"].as_f64().unwrap() < su["before"].as_f64().unwrap(), "{su}");
     assert_eq!(sc_a["trades"]["mep"]["max_dp"], json!({ "before": 0.0, "after": 0.0 }));
     assert_eq!(sc_a["conflicts"], json!([]));
     assert!(rep_a["content"][0]["text"].is_string());
@@ -249,19 +257,24 @@ fn solver_and_conflict_diagnostics_are_reported() {
         "create P1 Point\nset P1 x num 0\nset P1 y num 0\n",
         "create P2 Point\nset P2 x num 1\nset P2 y num 0\n",
         "create C1 Constraint\nset C1 kind text distance\nset C1 a ref P1\nset C1 b ref P2\nset C1 value num 2\n",
+        "create CD1 ConflictDiagnostic\nset CD1 entity ref C1\nset CD1 key text a\nset CD1 target ref P1\nset CD1 reason text dangling_ref\n",
     ));
     let mut server = Server::new(proj.0.clone());
+
+    // Kernel-only kinds may never be authored via MCP.
+    for kind in ["ConflictDiagnostic", "GeometryDiagnostic"] {
+        let rejected = call_tool(
+            &mut server,
+            "propose_transaction",
+            json!({ "ops": [{ "op": "create", "id": "K1", "kind": kind, "props": {} }] }),
+        );
+        assert_eq!(rejected["structuredContent"]["valid"], false, "{kind}: {rejected}");
+    }
 
     let consistent = call_tool(
         &mut server,
         "propose_transaction",
-        json!({
-            "ops": [
-                { "op": "create", "id": "CD1", "kind": "ConflictDiagnostic", "props": {
-                    "entity": { "ref": "C1" }, "key": "a", "target": { "ref": "P1" }, "reason": "dangling_ref"
-                }}
-            ]
-        }),
+        json!({ "ops": [] }),
     );
     let sc = &consistent["structuredContent"];
     assert_eq!(sc["valid"], true);

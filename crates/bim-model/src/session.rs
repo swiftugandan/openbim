@@ -1436,7 +1436,13 @@ impl Session {
             ..Model::default()
         };
         for (_, id) in &self.ids {
-            let Some(raw) = self.db.get::<ElementSolid>(id).as_ref().clone() else { continue };
+            let Some(raw) = self.db.get::<ElementSolid>(id).as_ref().clone() else {
+                if let Some(ent) = self.doc.get(*id) {
+                    let cx = build::Cx { db: &self.db };
+                    model.diagnostics.extend(crate::diagnose::diagnose_missing(&cx, ent));
+                }
+                continue;
+            };
             match &raw.quantities {
                 Quantities::Wall(g) => model.walls.push(g.clone()),
                 Quantities::Slab(g) => model.slabs.push(g.clone()),
@@ -1457,6 +1463,16 @@ impl Session {
                 });
             }
         }
+        {
+            let cx = build::Cx { db: &self.db };
+            for ent in self.doc.entities() {
+                if ent.kind == "SlabOpening" || ent.kind == "RoofOpening" {
+                    model.diagnostics.extend(crate::diagnose::diagnose_auxiliary(&cx, ent));
+                }
+            }
+        }
+        model.diagnostics.sort();
+        model.diagnostics.dedup();
         model
     }
 }

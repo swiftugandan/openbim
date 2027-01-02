@@ -1603,7 +1603,7 @@ fn solve(ctx: &EngineContext<'_>) -> Result<Json, EngineError> {
         let roof_name = ctx.name(roof.id);
         let roof_p = rp.of(roof, &roof_name);
         let Ok((_, roof_lvl_z)) = level_elevation(&roof_p, "level") else { continue };
-        let base = rp.num_or("base", 0.0).unwrap_or(0.0);
+        let base = rp.num_or("eave_elevation", 0.0).unwrap_or(0.0);
         let slope = rp.num_or("slope", 0.0).unwrap_or(0.0).max(0.0);
         let angle = rp.num_or("angle", 0.0).unwrap_or(0.0);
         let thickness = rp.num_or("thickness", 0.0).unwrap_or(0.0).max(0.0);

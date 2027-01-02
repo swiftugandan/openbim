@@ -213,6 +213,49 @@ pub(crate) fn result_text(result: &serde_json::Value) -> String {
     s
 }
 
+/// `bim diagnostics <dir> [--json]`: prints materialized `GeometryDiagnostic` records from
+/// compilation as `{"diagnostics":[{"entity","code","prop","message"}]}` (exit 1 if non-empty).
+pub(crate) fn diagnostics(args: &[OsString], out: &mut dyn Write) -> Outcome {
+    let form = "diagnostics <dir> [--json]";
+    let p = parse(args, &[], form)?;
+    let project = Project::open(Path::new(p.positional[0]))?;
+    let model = bim_model::Model::compile_with_kinds(&project.doc, &project.kinds);
+    if p.json {
+        let mut s = String::from("{\"diagnostics\":[");
+        write_diagnostics(&mut s, &model.diagnostics);
+        s.push_str("]}");
+        emit(out, &s)?;
+    } else {
+        for d in &model.diagnostics {
+            match &d.prop {
+                Some(prop) => emit(out, &format!("diagnostic {} {} {} {}", d.entity, d.code, prop, d.message))?,
+                None => emit(out, &format!("diagnostic {} {} {}", d.entity, d.code, d.message))?,
+            }
+        }
+    }
+    Ok(u8::from(!model.diagnostics.is_empty()))
+}
+
+fn write_diagnostics(s: &mut String, diags: &[bim_model::GeometryDiagnostic]) {
+    for (i, d) in diags.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str("{\"entity\":");
+        json::write_str(s, &d.entity);
+        s.push_str(",\"code\":");
+        json::write_str(s, &d.code);
+        s.push_str(",\"prop\":");
+        match &d.prop {
+            Some(prop) => json::write_str(s, prop),
+            None => s.push_str("null"),
+        }
+        s.push_str(",\"message\":");
+        json::write_str(s, &d.message);
+        s.push('}');
+    }
+}
+
 /// `bim validate <dir> [--standard <pack>] [--json]`.
 pub(crate) fn validate(args: &[OsString], out: &mut dyn Write) -> Outcome {
     let form = "validate <dir> [--standard <pack>] --json";
@@ -254,15 +297,18 @@ pub(crate) fn validate(args: &[OsString], out: &mut dyn Write) -> Outcome {
             }
         }
     }
+    let geometry_diagnostics = &ctx.model().diagnostics;
     if has_top_attach {
-        for d in &ctx.model().diagnostics {
-            violations.push(bim_plugin::Violation {
-                rule: d.rule.clone(),
-                entity: d.entity.clone(),
-                message: d.message.clone(),
-                measured: 0.0,
-                limit: 0.0,
-            });
+        for d in geometry_diagnostics {
+            if d.code == "arch.opening.roof_pierce" {
+                violations.push(bim_plugin::Violation {
+                    rule: d.code.clone(),
+                    entity: d.entity.clone(),
+                    message: d.message.clone(),
+                    measured: 0.0,
+                    limit: 0.0,
+                });
+            }
         }
     }
     let dangling = project.dangling();
@@ -302,6 +348,8 @@ pub(crate) fn validate(args: &[OsString], out: &mut dyn Write) -> Outcome {
             }
             write_json(&mut s, &serde_json::Value::Object(c));
         }
+        s.push_str("],\"geometry_diagnostics\":[");
+        write_diagnostics(&mut s, geometry_diagnostics);
         s.push_str("]}");
         emit(out, &s)?;
     } else {
@@ -314,8 +362,19 @@ pub(crate) fn validate(args: &[OsString], out: &mut dyn Write) -> Outcome {
         for (name, _) in &conflicts {
             emit(out, &format!("conflict {name}"))?;
         }
+        for d in geometry_diagnostics {
+            match &d.prop {
+                Some(prop) => emit(out, &format!("diagnostic {} {} {} {}", d.entity, d.code, prop, d.message))?,
+                None => emit(out, &format!("diagnostic {} {} {}", d.entity, d.code, d.message))?,
+            }
+        }
     }
-    Ok(u8::from(!violations.is_empty() || !dangling.is_empty() || !conflicts.is_empty()))
+    Ok(u8::from(
+        !violations.is_empty()
+            || !dangling.is_empty()
+            || !conflicts.is_empty()
+            || !geometry_diagnostics.is_empty(),
+    ))
 }
 
 /// Resolves `--standard <pack>` to the id of a rule set in `registry`: a registered id as is, else
@@ -457,11 +516,11 @@ mod tests {
         let d = dir.to_str().unwrap();
         assert_eq!(run(&["init", d]).0, 0);
         let ops = tmp.path().join("m.ops.json");
-        fs::write(&ops, r#"{"schema":3,"ops":[
+        fs::write(&ops, r#"{"schema":4,"ops":[
           {"op":"create","id":"L1","kind":"Level","props":{"elevation":0}},
           {"op":"create","id":"MA","kind":"Material","props":{"name":"a"}},
           {"op":"create","id":"MB","kind":"Material","props":{"name":"b"}},
-          {"op":"create","id":"T","kind":"WallType","props":{"layer_thickness":[0.1,0.1],"layer_material":[{"ref":"MA"},{"ref":"MB"}]}},
+          {"op":"create","id":"T","kind":"WallType","props":{"layer_thickness":[0.1,0.1],"layer_material":[{"ref":"MA"},{"ref":"MB"}],"layer_role":["cladding","core"]}},
           {"op":"create","id":"W","kind":"Wall","props":{"level":{"ref":"L1"},"type":{"ref":"T"},"x1":0,"y1":0,"x2":4,"y2":0,"height":3}},
           {"op":"create","id":"S","kind":"Slab","props":{"level":{"ref":"L1"},"boundary":[0,0,4,0,4,4,0,4],"thickness":0.2}}
         ]}"#).unwrap();
@@ -482,8 +541,8 @@ mod tests {
         let d = dir.to_str().unwrap();
         assert_eq!(run(&["init", d]).0, 0);
         let ops = tmp.path().join("m.json");
-        fs::write(&ops, r#"{"schema":3,"ops":[
-          {"op":"create","id":"W","kind":"MepSystem","props":{"name":"W","medium":"water","density":998.2,"viscosity":0.001002}},
+        fs::write(&ops, r#"{"schema":4,"ops":[
+          {"op":"create","id":"W","kind":"MepSystem","props":{"name":"W","service":"cold_water","medium":"water","density":998.2,"viscosity":0.001002}},
           {"op":"create","id":"s","kind":"Port","props":{"system":{"ref":"W"},"x":0,"y":0,"z":0,"kind":"source","pressure":300000}},
           {"op":"create","id":"k","kind":"Port","props":{"system":{"ref":"W"},"x":30,"y":0,"z":0,"kind":"sink","flow":0.003}},
           {"op":"create","id":"p","kind":"Segment","props":{"from":{"ref":"s"},"to":{"ref":"k"},"shape":"round","diameter":0.05,"roughness":0}}
@@ -504,7 +563,7 @@ mod tests {
         assert_eq!(run(&["solve", d, "--trade", "arch", "--method", "newton", "--json"]).0, 2);
         assert_eq!(run(&["solve", d, "--trade", "mep", "--method"]).0, 2);
         // A sink with no source to feed it is invalid input.
-        fs::write(&ops, r#"{"schema":3,"ops":[{"op":"set","id":"s","key":"kind","value":"junction"}]}"#).unwrap();
+        fs::write(&ops, r#"{"schema":4,"ops":[{"op":"set","id":"s","key":"kind","value":"junction"}]}"#).unwrap();
         assert_eq!(run(&["apply", d, ops.to_str().unwrap()]).0, 0);
         assert_eq!(run(&["solve", d, "--trade", "mep", "--json"]).0, 2);
     }
@@ -523,13 +582,14 @@ mod tests {
         let d = dir.to_str().unwrap();
         assert_eq!(run(&["init", d]).0, 0);
         let (code, out, _) = run(&["validate", d, "--json"]);
-        assert_eq!((code, out.as_str()), (0, "{\"violations\":[],\"dangling\":[],\"conflicts\":[]}\n"));
+        assert_eq!((code, out.as_str()), (0, "{\"violations\":[],\"dangling\":[],\"conflicts\":[],\"geometry_diagnostics\":[]}\n"));
         let ops = tmp.path().join("m.json");
-        fs::write(&ops, r#"{"schema":3,"ops":[{"op":"create","id":"a","kind":"Wall","props":{"host":{"ref":"gone"}}}]}"#).unwrap();
+        fs::write(&ops, r#"{"schema":4,"ops":[{"op":"create","id":"a","kind":"Wall","props":{"level":{"ref":"gone"}}}]}"#).unwrap();
         assert_eq!(run(&["apply", d, ops.to_str().unwrap()]).0, 0);
         let (code, out, _) = run(&["validate", "--json", d]);
         assert_eq!(code, 1);
-        assert_eq!(out, "{\"violations\":[],\"dangling\":[{\"source\":\"a\",\"key\":\"host\",\"target\":\"gone\"}],\"conflicts\":[]}\n");
+        assert!(out.contains(r#""dangling":[{"source":"a","key":"level","target":"gone"}]"#), "{out}");
+        assert!(out.contains(r#""geometry_diagnostics":["#) && out.contains(r#""code":"geom.dangling_ref""#), "{out}");
         // Unknown pack ids, missing files and files that are not components all exit 2.
         let junk = tmp.path().join("junk.wasm");
         fs::write(&junk, "not a component").unwrap();
@@ -549,9 +609,10 @@ mod tests {
         let ops = tmp.path().join("door.ops.json");
         fs::write(
             &ops,
-            r#"{"schema":3,"ops":[
+            r#"{"schema":4,"ops":[
               {"op":"create","id":"L","kind":"Level","props":{"elevation":0}},
-              {"op":"create","id":"T","kind":"WallType","props":{"layer_thickness":[0.2]}},
+              {"op":"create","id":"M","kind":"Material","props":{"name":"c"}},
+              {"op":"create","id":"T","kind":"WallType","props":{"layer_thickness":[0.2],"layer_material":[{"ref":"M"}],"layer_role":["core"]}},
               {"op":"create","id":"W","kind":"Wall","props":{"level":{"ref":"L"},"type":{"ref":"T"},"x1":0,"y1":0,"x2":5,"y2":0,"height":3}},
               {"op":"create","id":"D","kind":"Opening","props":{"host":{"ref":"W"},"kind":"door","offset":1,"sill":0,"width":0.8,"height":2.1}}
             ]}"#,
@@ -561,7 +622,7 @@ mod tests {
         d
     }
 
-    const CLEAN: &str = "{\"violations\":[],\"dangling\":[],\"conflicts\":[]}\n";
+    const CLEAN: &str = "{\"violations\":[],\"dangling\":[],\"conflicts\":[],\"geometry_diagnostics\":[]}\n";
 
     fn door_pack(limit: &str) -> String {
         format!(
@@ -584,7 +645,7 @@ mod tests {
         assert_eq!(code, 1, "{err}");
         assert_eq!(
             out,
-            "{\"violations\":[{\"rule\":\"IBC-1010.1.1\",\"entity\":\"D\",\"message\":\"Opening D: min_width 0.8 < limit 0.813\",\"measured\":0.8,\"limit\":0.813}],\"dangling\":[],\"conflicts\":[]}\n"
+            "{\"violations\":[{\"rule\":\"IBC-1010.1.1\",\"entity\":\"D\",\"message\":\"Opening D: min_width 0.8 < limit 0.813\",\"measured\":0.8,\"limit\":0.813}],\"dangling\":[],\"conflicts\":[],\"geometry_diagnostics\":[]}\n"
         );
         let (code, out, _) = run(&["validate", &d, "--standard", "accessibility"]);
         assert_eq!((code, out.as_str()), (1, "violation ACC-door-clear-width D 0.8 0.85 Opening D: min_width 0.8 < limit 0.85\n"));
@@ -602,7 +663,7 @@ mod tests {
         assert_eq!(code, 1, "{err}");
         assert_eq!(
             out,
-            "{\"violations\":[{\"rule\":\"R-door\",\"entity\":\"D\",\"message\":\"Opening D: min_width 0.8 < limit 0.85\",\"measured\":0.8,\"limit\":0.85}],\"dangling\":[],\"conflicts\":[]}\n"
+            "{\"violations\":[{\"rule\":\"R-door\",\"entity\":\"D\",\"message\":\"Opening D: min_width 0.8 < limit 0.85\",\"measured\":0.8,\"limit\":0.85}],\"dangling\":[],\"conflicts\":[],\"geometry_diagnostics\":[]}\n"
         );
         let (code, out, _) = run(&["validate", &d, "--standard", p]);
         assert_eq!((code, out.as_str()), (1, "violation R-door D 0.8 0.85 Opening D: min_width 0.8 < limit 0.85\n"));

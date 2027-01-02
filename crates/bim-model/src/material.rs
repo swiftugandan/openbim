@@ -699,12 +699,9 @@ pub(crate) fn material_entity(cx: &Cx, v: Option<&Value>) -> Option<std::rc::Rc<
     }
 }
 
-/// Step 2 for one product: its `material` Ref, else its optical props.
+/// Step 2 for one product: its linked `Material` entity via `Product.material`.
 fn from_product(cx: &Cx, product: &Entity, fallback: &MaterialDef) -> Option<MaterialDef> {
-    if let Some(m) = material_entity(cx, product.props.get("material")) {
-        return Some(MaterialDef::from_entity(&m, fallback));
-    }
-    MaterialDef::from_product_optics(product, fallback)
+    material_entity(cx, product.props.get("material")).map(|m| MaterialDef::from_entity(&m, fallback))
 }
 
 /// The resolved material of the part of `e` in `role` (spec/schema.md order):

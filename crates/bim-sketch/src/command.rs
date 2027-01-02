@@ -1,4 +1,4 @@
-//! The command file of `bim sketch` (spec/sketch.md): `{"schema": 1, "commands": [...]}` read into
+//! The command file of `bim sketch` (spec/sketch.md): `{"schema": 4, "commands": [...]}` read into
 //! typed [`Command`]s. Every field is checked here, so a malformed file is rejected before any
 //! geometry is touched.
 
@@ -199,8 +199,13 @@ pub fn parse(text: &str) -> Result<Vec<Command>, String> {
     let root = json::parse(text)?;
     let mut top = Fields::new(&root, "command file")?;
     match top.require("schema")? {
-        Json::Num(x) if *x == 1.0 => {}
-        other => return Err(format!("command file: unsupported `schema` {other:?} (expected 1)")),
+        Json::Num(x) if *x == f64::from(bim_doc::Document::SCHEMA_VERSION) => {}
+        other => {
+            return Err(format!(
+                "command file: unsupported `schema` {other:?} (expected {})",
+                bim_doc::Document::SCHEMA_VERSION
+            ))
+        }
     }
     let commands = top.require("commands")?;
     top.finish()?;
@@ -291,36 +296,37 @@ mod tests {
     #[test]
     fn parses_the_spec_example() {
         let cmds = parse(
-            r#"{"schema": 1, "commands": [
+            r#"{"schema": 4, "commands": [
               {"op": "rect", "shape": "box", "corner": [0, 0, 0], "u": [4, 0, 0], "v": [0, 3, 0]},
               {"op": "pushpull", "shape": "box", "face": 1, "distance": 2.5}]}"#,
         )
         .unwrap();
         assert_eq!(cmds.len(), 2);
         assert_eq!(cmds[1].op, Op::PushPull { face: 1, distance: 2.5, new: false });
-        assert_eq!(parse(r#"{"schema": 1, "commands": []}"#).unwrap(), vec![]);
+        assert_eq!(parse(r#"{"schema": 4, "commands": []}"#).unwrap(), vec![]);
     }
 
     #[test]
     fn rejects_bad_files() {
         for (text, want) in [
-            (r#"{"schema": 1}"#, "missing field `commands`"),
-            (r#"{"schema": 2, "commands": []}"#, "schema"),
-            (r#"{"schema": 1, "commands": [ {"op": "rect""#, "invalid JSON"),
-            (r#"{"schema": 1, "commands": [{"op": "extrude-everything", "shape": "b"}]}"#, "unknown op"),
-            (r#"{"schema": 1, "commands": [{"op": "offset", "shape": "b", "face": 1}]}"#, "missing field `distance`"),
-            (r#"{"schema": 1, "commands": [{"op": "move", "shape": "b", "vector": [1, 0, 0]}]}"#, "selection"),
-            (r#"{"schema": 1, "commands": [{"op": "move", "shape": "b", "faces": [1], "vector": [1, 0, 0], "array": 3}]}"#, "`copy: true`"),
-            (r#"{"schema": 1, "commands": [{"op": "rotate", "shape": "b", "faces": [1], "centre": [0, 0, 0], "angle": 1}]}"#, "`axis`"),
-            (r#"{"schema": 1, "commands": [{"op": "paint", "shape": "b", "faces": [1]}]}"#, "`product`"),
-            (r#"{"schema": 1, "commands": [{"op": "followme", "shape": "b", "face": 1, "path": [[0, 0]]}]}"#, "`path`"),
-            (r#"{"schema": 1, "commands": [{"op": "make_component", "shape": "b", "definition": "d", "name": "n"}]}"#, "`instance`"),
-            (r#"{"schema": 1, "commands": [{"op": "rect", "shape": "b", "corner": [0, 0], "u": [1, 0, 0], "v": [0, 1, 0]}]}"#, "`corner`"),
-            (r#"{"schema": 1, "commands": [{"op": "pushpull", "shape": "b", "face": 1.5, "distance": 1}]}"#, "`face`"),
-            (r#"{"schema": 1, "commands": [{"op": "pushpull", "shape": "b", "face": 1, "distance": 1, "extra": 1}]}"#, "unknown field"),
-            (r#"{"schema": 1, "commands": [{"op": "erase", "shape": "b", "edges": [[0]]}]}"#, "`edges`"),
-            (r#"{"schema": 1, "commands": [{"op": "line", "from": [0,0,0], "to": [1,0,0]}]}"#, "missing field `shape`"),
-            (r#"{"schema": 1, "commands": [{"op": "circle", "shape": "c", "centre": [0,0,0], "normal": [0,0,1], "radius": 1, "segments": -2}]}"#, "`segments`"),
+            (r#"{"schema": 4}"#, "missing field `commands`"),
+            (r#"{"schema": 3, "commands": []}"#, "schema"),
+            (r#"{"schema": 1, "commands": []}"#, "schema"),
+            (r#"{"schema": 4, "commands": [ {"op": "rect""#, "invalid JSON"),
+            (r#"{"schema": 4, "commands": [{"op": "extrude-everything", "shape": "b"}]}"#, "unknown op"),
+            (r#"{"schema": 4, "commands": [{"op": "offset", "shape": "b", "face": 1}]}"#, "missing field `distance`"),
+            (r#"{"schema": 4, "commands": [{"op": "move", "shape": "b", "vector": [1, 0, 0]}]}"#, "selection"),
+            (r#"{"schema": 4, "commands": [{"op": "move", "shape": "b", "faces": [1], "vector": [1, 0, 0], "array": 3}]}"#, "`copy: true`"),
+            (r#"{"schema": 4, "commands": [{"op": "rotate", "shape": "b", "faces": [1], "centre": [0, 0, 0], "angle": 1}]}"#, "`axis`"),
+            (r#"{"schema": 4, "commands": [{"op": "paint", "shape": "b", "faces": [1]}]}"#, "`product`"),
+            (r#"{"schema": 4, "commands": [{"op": "followme", "shape": "b", "face": 1, "path": [[0, 0]]}]}"#, "`path`"),
+            (r#"{"schema": 4, "commands": [{"op": "make_component", "shape": "b", "definition": "d", "name": "n"}]}"#, "`instance`"),
+            (r#"{"schema": 4, "commands": [{"op": "rect", "shape": "b", "corner": [0, 0], "u": [1, 0, 0], "v": [0, 1, 0]}]}"#, "`corner`"),
+            (r#"{"schema": 4, "commands": [{"op": "pushpull", "shape": "b", "face": 1.5, "distance": 1}]}"#, "`face`"),
+            (r#"{"schema": 4, "commands": [{"op": "pushpull", "shape": "b", "face": 1, "distance": 1, "extra": 1}]}"#, "unknown field"),
+            (r#"{"schema": 4, "commands": [{"op": "erase", "shape": "b", "edges": [[0]]}]}"#, "`edges`"),
+            (r#"{"schema": 4, "commands": [{"op": "line", "from": [0,0,0], "to": [1,0,0]}]}"#, "missing field `shape`"),
+            (r#"{"schema": 4, "commands": [{"op": "circle", "shape": "c", "centre": [0,0,0], "normal": [0,0,1], "radius": 1, "segments": -2}]}"#, "`segments`"),
         ] {
             let err = parse(text).unwrap_err();
             assert!(err.contains(want), "{text}: {err}");

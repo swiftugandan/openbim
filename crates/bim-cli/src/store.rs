@@ -134,7 +134,7 @@ impl Project {
         let fail = |e| store_error(&self.dir, e);
         let mut store = self.open_store()?;
         let txn = self.begin(&mut store)?;
-        txn.append_ops(canonical_lines(ops).iter().map(String::as_str)).map_err(fail)?;
+        txn.append_tx_ops(canonical_lines(ops).iter().map(String::as_str), "apply", None).map_err(fail)?;
         self.write_entities(&txn, after, touched(ops))?;
         let text = self.appended(ops);
         txn.set_journal_mark(JournalMark::of(text.as_bytes(), (self.ops.len() + ops.len()) as u64)).map_err(fail)?;

@@ -822,7 +822,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
 
 ## M21 Schema v4, parallel incremental kernel and live parametric solver
 
-- [ ] T21.0: `"schema": 4` strict typed 55-kind registry (`GradingPad`, `Product` bag) & `GeometryDiagnostic`
+- [x] T21.0: `"schema": 4` strict typed 55-kind registry (`GradingPad`, `Product` bag) & `GeometryDiagnostic`
   - Files: crates/bim-doc/, crates/bim-schema/, crates/bim-store/, crates/bim-model/src/query.rs, crates/bim-model/src/session.rs, crates/bim-sketch/, crates/bim-cli/, crates/bim-mcp/, crates/bim-wasm/, crates/standards/ifc/, packages/bim-wasm/, apps/studio/src/state/, apps/studio/src/sync/protocol.ts, examples/oakridge-house/, judges/
   - Opens: T20.1
   - Verification: bash judges/T21.0.sh

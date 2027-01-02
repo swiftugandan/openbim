@@ -1008,7 +1008,7 @@ fn walls_with_openings_clash_exactly_with_each_other_and_with_slabs() {
 fn open_surfaces_are_never_hard_but_can_be_soft() {
     let mut doc = Document::new();
     let sketch = |doc: &mut Document, cmds: &str| {
-        for op in bim_sketch::run(doc, &format!(r#"{{"schema": 1, "commands": [{cmds}]}}"#)).unwrap() {
+        for op in bim_sketch::run(doc, &format!(r#"{{"schema": 4, "commands": [{cmds}]}}"#)).unwrap() {
             doc.apply(op).unwrap();
         }
     };
@@ -1158,7 +1158,8 @@ fn site_terrain_foundations_and_material_precedence() {
         ],
     );
     b.add("M_GREEN", "Material", &[("name", t("green-glass")), ("base_color", t("#00ff00")), ("transmission", n(0.5)), ("roughness", n(0.2))]);
-    b.add("P_BLUE", "Product", &[("name", t("blue-win")), ("colour", t("#0000ff")), ("transmission", n(0.4))]);
+    b.add("M_BLUE", "Material", &[("name", t("blue-glass")), ("base_color", t("#0000ff")), ("transmission", n(0.4))]);
+    b.add("P_BLUE", "Product", &[("name", t("blue-win")), ("material", r("M_BLUE"))]);
     b.add("NA", "Opening", &[("host", r("W1")), ("kind", t("window")), ("offset", n(0.5)), ("sill", n(0.9)), ("width", n(1.0)), ("height", n(1.0)), ("product", r("P_BLUE")), ("glass_material", r("M_GREEN"))]);
     b.add("NB", "Opening", &[("host", r("W1")), ("kind", t("window")), ("offset", n(2.0)), ("sill", n(0.9)), ("width", n(1.0)), ("height", n(1.0)), ("product", r("P_BLUE"))]);
     b.add("NC", "Opening", &[("host", r("W1")), ("kind", t("window")), ("offset", n(3.5)), ("sill", n(0.9)), ("width", n(0.8)), ("height", n(1.0))]);
@@ -1200,12 +1201,12 @@ fn top_attach_gable_and_eave_walls_preserve_layers_joins_u_values_and_emit_pierc
     b.add(
         "RPA",
         "RoofPlane",
-        &[("roof", r("R")), ("boundary", nl(&[-0.5, -0.5, 3.0, -0.5, 3.0, 6.5, -0.5, 6.5])), ("slope", n(0.5)), ("angle", n(0.0)), ("thickness", n(0.15)), ("base", n(2.25))],
+        &[("roof", r("R")), ("boundary", nl(&[-0.5, -0.5, 3.0, -0.5, 3.0, 6.5, -0.5, 6.5])), ("slope", n(0.5)), ("angle", n(0.0)), ("thickness", n(0.15)), ("eave_elevation", n(2.25))],
     );
     b.add(
         "RPB",
         "RoofPlane",
-        &[("roof", r("R")), ("boundary", nl(&[6.5, -0.5, 6.5, 6.5, 3.0, 6.5, 3.0, -0.5])), ("slope", n(0.5)), ("angle", n(std::f64::consts::PI)), ("thickness", n(0.15)), ("base", n(2.25))],
+        &[("roof", r("R")), ("boundary", nl(&[6.5, -0.5, 6.5, 6.5, 3.0, 6.5, 3.0, -0.5])), ("slope", n(0.5)), ("angle", n(std::f64::consts::PI)), ("thickness", n(0.15)), ("eave_elevation", n(2.25))],
     );
 
     let attach = Value::List(vec![r("R")]);
@@ -1264,10 +1265,10 @@ fn mitred_roofs_stairs_railings_gltf_nodes_and_incremental_dependencies() {
     // Hip roof with fascia, soffit, and gutter.
     b.add("RH", "Roof", &[("level", r("L1")), ("fascia_depth", n(0.2)), ("soffit_width", n(0.25)), ("gutter", Value::Bool(true))]);
     let rect = nl(&[0.0, 0.0, 4.0, 0.0, 4.0, 4.0, 0.0, 4.0]);
-    b.add("HW", "RoofPlane", &[("roof", r("RH")), ("boundary", rect.clone()), ("slope", n(0.5)), ("angle", n(0.0)), ("thickness", n(0.15)), ("base", n(2.5))]);
-    b.add("HE", "RoofPlane", &[("roof", r("RH")), ("boundary", nl(&[4.0, 4.0, 0.0, 4.0, 0.0, 0.0, 4.0, 0.0])), ("slope", n(0.5)), ("angle", n(std::f64::consts::PI)), ("thickness", n(0.15)), ("base", n(2.5))]);
-    b.add("HS", "RoofPlane", &[("roof", r("RH")), ("boundary", rect), ("slope", n(0.5)), ("angle", n(std::f64::consts::FRAC_PI_2)), ("thickness", n(0.15)), ("base", n(2.5))]);
-    b.add("HN", "RoofPlane", &[("roof", r("RH")), ("boundary", nl(&[0.0, 4.0, 0.0, 0.0, 4.0, 0.0, 4.0, 4.0])), ("slope", n(0.5)), ("angle", n(-std::f64::consts::FRAC_PI_2)), ("thickness", n(0.15)), ("base", n(2.5))]);
+    b.add("HW", "RoofPlane", &[("roof", r("RH")), ("boundary", rect.clone()), ("slope", n(0.5)), ("angle", n(0.0)), ("thickness", n(0.15)), ("eave_elevation", n(2.5))]);
+    b.add("HE", "RoofPlane", &[("roof", r("RH")), ("boundary", nl(&[4.0, 4.0, 0.0, 4.0, 0.0, 0.0, 4.0, 0.0])), ("slope", n(0.5)), ("angle", n(std::f64::consts::PI)), ("thickness", n(0.15)), ("eave_elevation", n(2.5))]);
+    b.add("HS", "RoofPlane", &[("roof", r("RH")), ("boundary", rect), ("slope", n(0.5)), ("angle", n(std::f64::consts::FRAC_PI_2)), ("thickness", n(0.15)), ("eave_elevation", n(2.5))]);
+    b.add("HN", "RoofPlane", &[("roof", r("RH")), ("boundary", nl(&[0.0, 4.0, 0.0, 0.0, 4.0, 0.0, 4.0, 4.0])), ("slope", n(0.5)), ("angle", n(-std::f64::consts::FRAC_PI_2)), ("thickness", n(0.15)), ("eave_elevation", n(2.5))]);
 
     // Multi-flight stair + landing + stair railing + 3D polyline path railing.
     b.add("ST", "Stair", &[("base", r("L1")), ("top", r("L2")), ("structure", t("open_riser")), ("waist_thickness", n(0.18))]);

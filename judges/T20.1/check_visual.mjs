@@ -22,7 +22,7 @@ function runBim(args) {
   return r.stdout;
 }
 
-// Reconstruct exact live {"schema": 3, "ops": [...]} JSON from doc.oplog.
+// Reconstruct exact live {"schema": 4, "ops": [...]} JSON from doc.oplog.
 function oplogToOpsJson(oplogPath) {
   const lines = fs.readFileSync(oplogPath, "utf8").split(/\r?\n/);
   const ops = [];
@@ -53,7 +53,7 @@ function oplogToOpsJson(oplogPath) {
       ops.push({ op: "delete", id: parts[1] });
     }
   }
-  return JSON.stringify({ schema: 3, ops });
+  return JSON.stringify({ schema: 4, ops });
 }
 
 const opsJson = oplogToOpsJson(path.join(house, "doc.oplog"));

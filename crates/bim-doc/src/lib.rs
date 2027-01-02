@@ -16,7 +16,7 @@
 //! All hashing here is hand-written (FNV-1a plus a fixed finaliser), so ids and
 //! hashes are identical across runs, platforms and Rust versions.
 //!
-//! Schema version 3 (spec/schema.md, [`Document::SCHEMA_VERSION`]; replaces version 2
+//! Schema version 4 (spec/schema.md, [`Document::SCHEMA_VERSION`]; replaces version 3
 //! directly, with no migration shims) provides:
 //!
 //! * identity: [`EntityId::parse`] reads a 26-character Crockford-base32 ULID as-is
@@ -185,6 +185,25 @@ impl Value {
         self.for_each_ref(&mut |id| out.push(id));
         out
     }
+
+    /// Returns a clone with every `Value::Ref(from)` (at any nesting depth in Lists) replaced by
+    /// `Value::Ref(to)`, paired with whether at least one replacement occurred.
+    pub fn rewrite_refs(&self, from: EntityId, to: EntityId) -> (Value, bool) {
+        match self {
+            Value::Ref(id) if *id == from => (Value::Ref(to), true),
+            Value::List(items) => {
+                let mut changed = false;
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let (next, hit) = item.rewrite_refs(from, to);
+                    changed |= hit;
+                    out.push(next);
+                }
+                (Value::List(out), changed)
+            }
+            other => (other.clone(), false),
+        }
+    }
 }
 
 /// A node of the document graph.
@@ -280,7 +299,7 @@ pub struct Document {
 impl Document {
     /// The schema version this crate implements (spec/schema.md); front ends store it
     /// in each entity's reserved `_schema` prop.
-    pub const SCHEMA_VERSION: u32 = 3;
+    pub const SCHEMA_VERSION: u32 = 4;
 
     /// An empty document with an empty log.
     pub fn new() -> Document {
@@ -402,6 +421,37 @@ impl Document {
             }))
             .map(|e| e.id)
             .collect()
+    }
+
+    /// Computes the deterministic cascade deletion order for `root`: all live entities that
+    /// transitively reference `root` (dependents first, in ascending id order per wave), ending
+    /// with `root` itself. Cycles are broken deterministically via a visited set.
+    /// Returns an empty vector if `root` is not live.
+    pub fn cascade_delete_ids(&self, root: EntityId) -> Vec<EntityId> {
+        if !self.entities.contains_key(&root) {
+            return Vec::new();
+        }
+        let mut visited = BTreeSet::new();
+        let mut queue = vec![root];
+        let mut waves: Vec<Vec<EntityId>> = Vec::new();
+        visited.insert(root);
+        while !queue.is_empty() {
+            let mut next = BTreeSet::new();
+            for &cur in &queue {
+                for dep in self.dependents(cur) {
+                    if visited.insert(dep) {
+                        next.insert(dep);
+                    }
+                }
+            }
+            waves.push(queue);
+            queue = next.into_iter().collect();
+        }
+        let mut out = Vec::with_capacity(visited.len());
+        for wave in waves.into_iter().rev() {
+            out.extend(wave);
+        }
+        out
     }
 
     /// Every live entity exactly once, each after all of its live dependencies
@@ -755,6 +805,39 @@ mod tests {
         assert!(cycle.to_string().starts_with("dependency cycle: "));
         let selfie = doc(vec![create("s", "W"), set("s", "me", Value::Ref(id("s")))]);
         assert_eq!(selfie.topo_order(), Err(Cycle { path: vec![id("s")] }));
-        assert_eq!(Document::SCHEMA_VERSION, 3);
+        assert_eq!(Document::SCHEMA_VERSION, 4);
+    }
+
+    #[test]
+    fn rewrite_refs_and_cascade_delete_ids_handle_lists_and_cycles() {
+        let d = doc(vec![
+            create("l", "Level"),
+            create("w", "Wall"),
+            create("o", "Opening"),
+            create("s", "Issue"),
+            set("w", "level", Value::Ref(id("l"))),
+            set("o", "host", Value::Ref(id("w"))),
+            set("s", "entities", Value::List(vec![Value::Ref(id("w")), Value::List(vec![Value::Ref(id("l"))])])),
+            // Cycle between w and o to verify termination.
+            set("w", "top_attach", Value::List(vec![Value::Ref(id("o"))])),
+        ]);
+        let cascade = d.cascade_delete_ids(id("l"));
+        assert_eq!(cascade.len(), 4);
+        assert_eq!(*cascade.last().unwrap(), id("l"));
+        assert_eq!(d.cascade_delete_ids(id("missing")), Vec::<EntityId>::new());
+        let (rewritten, changed) = d
+            .get(id("s"))
+            .unwrap()
+            .props
+            .get("entities")
+            .unwrap()
+            .rewrite_refs(id("l"), id("l2"));
+        assert!(changed);
+        assert_eq!(
+            rewritten,
+            Value::List(vec![Value::Ref(id("w")), Value::List(vec![Value::Ref(id("l2"))])])
+        );
+        let (_, unchanged) = Value::Num(1.0).rewrite_refs(id("l"), id("l2"));
+        assert!(!unchanged);
     }
 }
