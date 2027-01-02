@@ -21,8 +21,11 @@
 #![forbid(unsafe_code)]
 
 mod core;
-mod json;
+#[doc(hidden)]
+pub mod json;
 mod package;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod signing;
 
 pub use core::{
     check_entity_invariants, check_required_props, core_spec, is_kernel_only, prop_spec, CoreKindSpec, FieldType,
@@ -35,8 +38,38 @@ use std::path::{Path, PathBuf};
 
 use bim_doc::Value;
 
-/// The ABI a trade package must declare (spec/plugins.md, Trade packages).
-pub const ABI: &str = "openbim:trade@0.1.0";
+/// The canonical trade plugin ABI semver version supported by this host.
+pub const ABI_VERSION: &str = "1.0.0";
+
+/// The canonical ABI identifier (spec/plugins.md, Trade packages).
+pub const ABI: &str = "openbim:trade@1.0.0";
+
+/// Validates a trade package `abi` declaration (`openbim:trade@<semver-req>`) against
+/// [`ABI_VERSION`] (`1.0.0`).
+pub fn check_abi(abi: &str) -> Result<(), String> {
+    let Some((pkg, req_str)) = abi.split_once('@') else {
+        return Err(format!(
+            "unsupported abi `{abi}` (expected `openbim:trade@<semver-req>` matching `{ABI_VERSION}`)"
+        ));
+    };
+    if pkg != "openbim:trade" {
+        return Err(format!(
+            "unsupported abi `{abi}` (expected package `openbim:trade`, matching `{ABI}`)"
+        ));
+    }
+    if req_str.is_empty() || req_str.trim() != req_str {
+        return Err(format!("unsupported abi `{abi}`: invalid semver requirement"));
+    }
+    let req = semver::VersionReq::parse(req_str)
+        .map_err(|e| format!("unsupported abi `{abi}`: invalid semver requirement: {e}"))?;
+    let host = semver::Version::parse(ABI_VERSION).expect("valid ABI_VERSION");
+    if !req.matches(&host) {
+        return Err(format!(
+            "unsupported abi `{abi}`: incompatible with host ABI `{ABI}`"
+        ));
+    }
+    Ok(())
+}
 
 /// Names a trade package may not take: the built-in trades and the shipped pack ids
 /// (spec/plugins.md, Trade packages).
@@ -307,10 +340,12 @@ pub struct PackageInfo {
     pub name: String,
     /// The package's own version, as declared.
     pub version: String,
-    /// The ABI, always [`ABI`].
+    /// The ABI declaration as written (validated as a semver range matching [`ABI_VERSION`]).
     pub abi: String,
+    /// Whether the package carries a verified Ed25519 manifest (and `.wasm` SHA-256) signature.
+    pub signed: bool,
     /// The component file named by `engine`, relative to the package directory; `None` if undeclared.
-    /// Whether the file exists matters only when the engine is invoked.
+    /// Whether the file exists matters only when the engine is invoked (or when signed).
     pub engine: Option<String>,
     /// The kinds the package declares, sorted.
     pub kinds: Vec<String>,
@@ -591,7 +626,7 @@ mod tests {
         }
     }
 
-    const FIRE: &str = r#"{"package": "fire", "version": "0.1.0", "abi": "openbim:trade@0.1.0",
+    const FIRE: &str = r#"{"package": "fire", "version": "1.0.0", "abi": "openbim:trade@1.0.0",
      "kinds": {
        "fire:Sprinkler": {"props": {"level": "ref", "x": "num", "y": "num", "z": "num", "coverage_radius": "num"},
                           "geometry": {"box": {"centre": ["x", "y", "z"], "size": [0.1, 0.1, 0.1]}}},
@@ -599,7 +634,7 @@ mod tests {
      },
      "engine": "fire.wasm"}"#;
 
-    const ACOUSTIC: &str = r#"{"package": "acoustic", "version": "2.1.0", "abi": "openbim:trade@0.1.0",
+    const ACOUSTIC: &str = r#"{"package": "acoustic", "version": "2.1.0", "abi": "openbim:trade@^1.0",
      "kinds": {"acoustic:Panel": {"props": {"nrc": "num"}}}}"#;
 
     fn num(x: f64) -> Value {
@@ -767,7 +802,9 @@ mod tests {
         let names: Vec<&str> = reg.packages().iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["acoustic", "fire"]);
         assert_eq!(reg.packages()[0].engine, None);
+        assert!(!reg.packages()[0].signed);
         assert_eq!(reg.packages()[1].engine.as_deref(), Some("fire.wasm"));
+        assert!(!reg.packages()[1].signed);
         assert_eq!(reg.packages()[1].kinds, ["fire:Sprinkler", "fire:Zone"]);
         assert_eq!(reg.packages()[0].version, "2.1.0");
         let def = reg.kind("fire:Sprinkler").unwrap();

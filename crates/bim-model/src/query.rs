@@ -56,6 +56,14 @@ impl Input for ExtensionGeometries {
     type Value = BTreeMap<String, Geometry>;
 }
 
+/// Input: optional custom geometry provider hook (`bim-plugin` `geometry-provider`), shared across
+/// parallel `rayon` worker threads inside one `Session`.
+pub struct ExtensionProviderInput;
+impl Input for ExtensionProviderInput {
+    type Key = ();
+    type Value = crate::extension::ProviderHandle;
+}
+
 /// Input: the Openings hosted by a wall, in name order (maintained incrementally by `Session`).
 pub struct OpeningsOfInput;
 impl Input for OpeningsOfInput {

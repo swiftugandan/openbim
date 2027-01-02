@@ -133,6 +133,8 @@ impl Project {
         })?;
         let mut project = Project::from_journal(dir, journal)?;
         project.kinds = kinds;
+        let provider = crate::engines::geometry_provider_for(dir, &project.kinds);
+        bim_model::extension::set_active_geometry_provider(provider);
         Ok(project)
     }
 

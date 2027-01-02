@@ -76,7 +76,7 @@ use wasmtime::component::{Component, Linker, ResourceTable};
 use wasmtime::{Config, Engine, ResourceLimiter, Store, StoreLimits, StoreLimitsBuilder, Trap};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
-use crate::{EngineContext, EngineError, Metric, StandardRuleSet, TradeEngine, Violation};
+use crate::{CustomMeshData, EngineContext, EngineError, GeometryProvider, Metric, StandardRuleSet, TradeEngine, Violation};
 
 mod bindings {
     wasmtime::component::bindgen!({ world: "rule-set", path: "wit" });
@@ -86,7 +86,17 @@ mod trade_bindings {
     wasmtime::component::bindgen!({ world: "trade-engine", path: "wit-trade" });
 }
 
+mod geometry_bindings {
+    wasmtime::component::bindgen!({ world: "geometry-provider", path: "wit-trade" });
+}
+
+mod generator_bindings {
+    wasmtime::component::bindgen!({ world: "generator", path: "wit-trade" });
+}
+
 use bindings::openbim::plugin::types as wit;
+use generator_bindings::openbim::trade::types as gen_wit;
+use geometry_bindings::openbim::trade::types as geom_wit;
 use trade_bindings::openbim::trade::types as trade_wit;
 
 /// The cap on a plugin's linear memory: 512 MiB for all the linear memories of one call's store
@@ -593,7 +603,7 @@ impl StandardRuleSet for WasmRuleSet {
 /// Bounded number of recent `(result_json, metrics)` pairs cached by [`WasmTradeEngine`].
 const METRICS_CACHE_LIMIT: usize = 16;
 
-/// A `trade-engine` component (`openbim:trade@0.1.0`) loaded from a file.
+/// A `trade-engine` component (`openbim:trade@1.0.0`) loaded from a file.
 pub struct WasmTradeEngine {
     engine: Engine,
     pre: trade_bindings::TradeEnginePre<Host>,
@@ -739,6 +749,344 @@ impl StandardRuleSet for WasmTradeEngine {
             .map(|v| Violation { rule: v.rule, entity: v.entity, message: v.message, measured: v.measured, limit: v.limit })
             .collect())
     }
+}
+
+/// A `geometry-provider` component (`openbim:trade@1.0.0`) supplying custom 3D multi-material
+/// meshes and typed `bim-draw` vector IR JSON symbology for a package's extension kinds.
+pub struct WasmGeometryProvider {
+    engine: Engine,
+    pre: geometry_bindings::GeometryProviderPre<Host>,
+    package: Option<String>,
+    origin: String,
+}
+
+impl WasmGeometryProvider {
+    /// Compiles the component in `path` and checks it implements `geometry-provider`.
+    pub fn load(path: &Path) -> Result<WasmGeometryProvider, EngineError> {
+        let origin = path.display().to_string();
+        let bytes = std::fs::read(path).map_err(|e| EngineError::Input(format!("{origin}: {e}")))?;
+        WasmGeometryProvider::from_bytes(&bytes, &origin)
+    }
+
+    /// Like [`load`](WasmGeometryProvider::load), tagged with the owning `package` namespace so
+    /// [`GeometryProvider::supports_kind`] matches only `<package>:*`.
+    pub fn load_for_package(path: &Path, package: impl Into<String>) -> Result<WasmGeometryProvider, EngineError> {
+        let mut p = WasmGeometryProvider::load(path)?;
+        p.package = Some(package.into());
+        Ok(p)
+    }
+
+    /// Like [`load`](WasmGeometryProvider::load), from component bytes; `origin` names it in errors.
+    pub fn from_bytes(bytes: &[u8], origin: &str) -> Result<WasmGeometryProvider, EngineError> {
+        let invalid = |e: anyhow::Error| {
+            EngineError::Input(format!("{origin}: not a valid `geometry-provider` component: {e:#}"))
+        };
+        let (engine, linker) = build_host(origin)?;
+        let component = Component::new(&engine, bytes).map_err(invalid)?;
+        let instance_pre = linker.instantiate_pre(&component).map_err(invalid)?;
+        let pre = geometry_bindings::GeometryProviderPre::new(instance_pre).map_err(invalid)?;
+        Ok(WasmGeometryProvider { engine, pre, package: None, origin: origin.to_string() })
+    }
+
+    /// Where the component came from.
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    fn call<T: Send + 'static>(
+        &self,
+        what: &str,
+        f: impl FnOnce(&mut Store<Host>, &geometry_bindings::GeometryProvider) -> wasmtime::Result<T>
+            + Send
+            + 'static,
+    ) -> Result<T, EngineError> {
+        let pre = self.pre.clone();
+        call_sandboxed(&self.engine, &self.origin, what, move |store| {
+            let guest = pre.instantiate(&mut *store)?;
+            f(store, &guest)
+        })
+    }
+
+    /// Calls `build-mesh` on the sandboxed component for one entity.
+    pub fn build_mesh(&self, id: &str, kind: &str, props_json: &str) -> Result<CustomMeshData, EngineError> {
+        let ent = geom_wit::Entity {
+            id: id.to_string(),
+            kind: kind.to_string(),
+            props_json: props_json.to_string(),
+        };
+        let res = self.call("build-mesh", move |store, guest| guest.call_build_mesh(store, &ent))?;
+        let raw = res.map_err(EngineError::Failed)?;
+        Ok(CustomMeshData {
+            positions: raw.positions,
+            normals: raw.normals,
+            indices: raw.indices,
+            material_ids: raw.material_ids,
+        })
+    }
+
+    /// Calls `draw-2d` on the sandboxed component for one entity and view kind (`"plan"`, `"section"`, `"elevation"`).
+    pub fn draw_2d(&self, id: &str, kind: &str, props_json: &str, view_kind: &str) -> Result<String, EngineError> {
+        let ent = geom_wit::Entity {
+            id: id.to_string(),
+            kind: kind.to_string(),
+            props_json: props_json.to_string(),
+        };
+        let vk = view_kind.to_string();
+        let res = self.call("draw2d", move |store, guest| guest.call_draw2d(store, &ent, &vk))?;
+        res.map_err(EngineError::Failed)
+    }
+}
+
+impl GeometryProvider for WasmGeometryProvider {
+    fn supports_kind(&self, kind: &str) -> bool {
+        match &self.package {
+            Some(pkg) => kind.split_once(':').is_some_and(|(p, _)| p == pkg),
+            None => kind.contains(':'),
+        }
+    }
+
+    fn build_mesh(&self, name: &str, entity: &bim_doc::Entity, props_json: &str) -> Option<Result<CustomMeshData, String>> {
+        if !self.supports_kind(&entity.kind) {
+            return None;
+        }
+        Some(self.build_mesh(name, &entity.kind, props_json).map_err(|e| e.to_string()))
+    }
+
+    fn draw_2d(&self, name: &str, entity: &bim_doc::Entity, props_json: &str, view_kind: &str) -> Option<Result<String, String>> {
+        if !self.supports_kind(&entity.kind) {
+            return None;
+        }
+        Some(self.draw_2d(name, &entity.kind, props_json, view_kind).map_err(|e| e.to_string()))
+    }
+}
+
+/// A `generator` component (`openbim:trade@1.0.0`) proposing atomic schema-4 JSON ops batches
+/// validated strictly against `bim-schema`.
+pub struct WasmGenerator {
+    engine: Engine,
+    pre: generator_bindings::GeneratorPre<Host>,
+    origin: String,
+}
+
+impl WasmGenerator {
+    /// Compiles the component in `path` and checks it implements `generator`.
+    pub fn load(path: &Path) -> Result<WasmGenerator, EngineError> {
+        let origin = path.display().to_string();
+        let bytes = std::fs::read(path).map_err(|e| EngineError::Input(format!("{origin}: {e}")))?;
+        WasmGenerator::from_bytes(&bytes, &origin)
+    }
+
+    /// Like [`load`](WasmGenerator::load), from component bytes; `origin` names it in errors.
+    pub fn from_bytes(bytes: &[u8], origin: &str) -> Result<WasmGenerator, EngineError> {
+        let invalid = |e: anyhow::Error| {
+            EngineError::Input(format!("{origin}: not a valid `generator` component: {e:#}"))
+        };
+        let (engine, linker) = build_host(origin)?;
+        let component = Component::new(&engine, bytes).map_err(invalid)?;
+        let instance_pre = linker.instantiate_pre(&component).map_err(invalid)?;
+        let pre = generator_bindings::GeneratorPre::new(instance_pre).map_err(invalid)?;
+        Ok(WasmGenerator { engine, pre, origin: origin.to_string() })
+    }
+
+    /// Where the component came from.
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    fn call<T: Send + 'static>(
+        &self,
+        what: &str,
+        f: impl FnOnce(&mut Store<Host>, &generator_bindings::Generator) -> wasmtime::Result<T>
+            + Send
+            + 'static,
+    ) -> Result<T, EngineError> {
+        let pre = self.pre.clone();
+        call_sandboxed(&self.engine, &self.origin, what, move |store| {
+            let guest = pre.instantiate(&mut *store)?;
+            f(store, &guest)
+        })
+    }
+
+    /// Invokes `generate` on the component and returns the raw JSON ops string.
+    pub fn generate(&self, ctx: &EngineContext<'_>, params_json: &str) -> Result<String, EngineError> {
+        let entities: Vec<gen_wit::Entity> = ctx
+            .entities()
+            .into_iter()
+            .map(|(id, e)| gen_wit::Entity {
+                id,
+                kind: e.kind.clone(),
+                props_json: ctx.props_json(e).to_string(),
+            })
+            .collect();
+        let params = params_json.to_string();
+        let res = self.call("generate", move |store, guest| guest.call_generate(store, &entities, &params))?;
+        res.map_err(EngineError::Failed)
+    }
+
+    /// Invokes `generate` and strictly validates the returned `"schema": 4` JSON ops batch against
+    /// `kinds` (`bim-schema`) and a scratch copy of `ctx.document()`, rejecting unknown kinds,
+    /// unknown/mistyped/out-of-range/enum props, reserved `_` keys, kernel-only kinds, and bad
+    /// cross-prop invariants with [`EngineError::Input`].
+    pub fn generate_ops(
+        &self,
+        ctx: &EngineContext<'_>,
+        kinds: &bim_schema::KindRegistry,
+        params_json: &str,
+    ) -> Result<(String, Vec<bim_doc::Op>), EngineError> {
+        let raw = self.generate(ctx, params_json)?;
+        let ops = validate_generator_ops(ctx.document(), kinds, &raw)
+            .map_err(|e| EngineError::Input(format!("{}: invalid generated ops: {e}", self.origin)))?;
+        Ok((raw, ops))
+    }
+}
+
+/// Strictly validates a `"schema": 4` JSON ops batch emitted by a `generator` plugin against
+/// `kinds` and a scratch clone of `base_doc`.
+pub fn validate_generator_ops(
+    base_doc: &bim_doc::Document,
+    kinds: &bim_schema::KindRegistry,
+    ops_json: &str,
+) -> Result<Vec<bim_doc::Op>, String> {
+    use bim_doc::{EntityId, Op, Value};
+    use bim_schema::json::{self, Json};
+
+    fn unique_members<'a>(v: &'a Json, what: &str) -> Result<&'a [(String, Json)], String> {
+        let Json::Object(members) = v else {
+            return Err(format!("{what} must be an object, found {}", v.type_name()));
+        };
+        let mut seen = std::collections::HashSet::new();
+        for (k, _) in members {
+            if !seen.insert(k.as_str()) {
+                return Err(format!("duplicate member `{k}` in {what}"));
+            }
+        }
+        Ok(members)
+    }
+
+    fn get_member<'a>(members: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
+        members.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+
+    fn json_to_value(v: &Json) -> Result<Value, String> {
+        match v {
+            Json::Num(x) if x.is_finite() => Ok(Value::Num(*x)),
+            Json::Num(_) => Err("number must be finite".to_string()),
+            Json::Str(s) => Ok(Value::Text(s.clone())),
+            Json::Bool(b) => Ok(Value::Bool(*b)),
+            Json::Null => Err("null is not a valid document value".to_string()),
+            Json::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(json_to_value(item)?);
+                }
+                Ok(Value::List(out))
+            }
+            Json::Object(members) => {
+                if let [(_, Json::Str(target))] = members.as_slice() {
+                    if members[0].0 == "ref" && !target.is_empty() {
+                        return Ok(Value::Ref(EntityId::parse(target)));
+                    }
+                }
+                Err("object value must be {\"ref\": \"<non-empty id>\"}".to_string())
+            }
+        }
+    }
+
+    let root = json::parse(ops_json).map_err(|e| format!("malformed JSON: {e}"))?;
+    let members = unique_members(&root, "ops document")?;
+    match get_member(members, "schema") {
+        Some(Json::Num(n)) if *n == 4.0 => {}
+        Some(other) => return Err(format!("expected `\"schema\": 4`, got {other:?}")),
+        None => return Err("missing `schema` field (expected 4)".to_string()),
+    }
+    let Some(Json::Array(ops_arr)) = get_member(members, "ops") else {
+        return Err("missing or non-array `ops` field".to_string());
+    };
+
+    let mut scratch = base_doc.clone();
+    let mut touched = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for (idx, item) in ops_arr.iter().enumerate() {
+        let loc = format!("ops[{idx}]");
+        let om = unique_members(item, &loc)?;
+        let Some(Json::Str(verb)) = get_member(om, "op") else {
+            return Err(format!("{loc}: missing string `op`"));
+        };
+        let Some(Json::Str(id_str)) = get_member(om, "id") else {
+            return Err(format!("{loc}: missing string `id`"));
+        };
+        if id_str.is_empty() {
+            return Err(format!("{loc}: `id` must not be empty"));
+        }
+        let id = EntityId::parse(id_str);
+        match verb.as_str() {
+            "create" => {
+                let Some(Json::Str(kind)) = get_member(om, "kind") else {
+                    return Err(format!("{loc}: missing string `kind`"));
+                };
+                kinds.check_author_create(kind, &[]).map_err(|e| format!("{loc}: {e}"))?;
+                let c_op = Op::Create { id, kind: kind.clone() };
+                scratch.apply(c_op.clone()).map_err(|e| format!("{loc}: {e}"))?;
+                out.push(c_op);
+                let name_op = Op::Set { id, key: "_name".to_string(), value: Value::Text(id_str.clone()) };
+                let schema_op = Op::Set { id, key: "_schema".to_string(), value: Value::Num(4.0) };
+                scratch.apply(name_op.clone()).map_err(|e| format!("{loc}: {e}"))?;
+                scratch.apply(schema_op.clone()).map_err(|e| format!("{loc}: {e}"))?;
+                out.push(name_op);
+                out.push(schema_op);
+                if let Some(pv) = get_member(om, "props") {
+                    let pm = unique_members(pv, &format!("{loc}.props"))?;
+                    for (k, jv) in pm {
+                        if k.starts_with('_') {
+                            return Err(format!("{loc}: key `{k}` is reserved"));
+                        }
+                        let val = json_to_value(jv).map_err(|e| format!("{loc}.{k}: {e}"))?;
+                        kinds.check_author_set(kind, k, &val).map_err(|e| format!("{loc}.{k}: {e}"))?;
+                        let s_op = Op::Set { id, key: k.clone(), value: val };
+                        scratch.apply(s_op.clone()).map_err(|e| format!("{loc}.{k}: {e}"))?;
+                        out.push(s_op);
+                    }
+                }
+                touched.insert(id);
+            }
+            "set" => {
+                let Some(Json::Str(key)) = get_member(om, "key") else {
+                    return Err(format!("{loc}: missing string `key`"));
+                };
+                if key.starts_with('_') {
+                    return Err(format!("{loc}: key `{key}` is reserved"));
+                }
+                let Some(jv) = get_member(om, "value") else {
+                    return Err(format!("{loc}: missing `value`"));
+                };
+                let kind = scratch
+                    .get(id)
+                    .ok_or_else(|| format!("{loc}: entity `{id_str}` not found"))?
+                    .kind
+                    .clone();
+                let val = json_to_value(jv).map_err(|e| format!("{loc}: {e}"))?;
+                kinds.check_author_set(&kind, key, &val).map_err(|e| format!("{loc}: {e}"))?;
+                let s_op = Op::Set { id, key: key.clone(), value: val };
+                scratch.apply(s_op.clone()).map_err(|e| format!("{loc}: {e}"))?;
+                out.push(s_op);
+                touched.insert(id);
+            }
+            "delete" => {
+                let d_op = Op::Delete { id };
+                scratch.apply(d_op.clone()).map_err(|e| format!("{loc}: {e}"))?;
+                out.push(d_op);
+                touched.remove(&id);
+            }
+            other => return Err(format!("{loc}: unknown op `{other}`")),
+        }
+    }
+
+    for id in touched {
+        if let Some(ent) = scratch.get(id) {
+            kinds.check_entity(&scratch, ent).map_err(|e| format!("entity invariant: {e}"))?;
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1016,5 +1364,33 @@ mod tests {
     #[test]
     fn a_missing_file_is_an_input_error() {
         assert!(matches!(WasmRuleSet::load(Path::new("/nonexistent/plugin.wasm")), Err(EngineError::Input(_))));
+        assert!(matches!(WasmGeometryProvider::load(Path::new("/nonexistent/geom.wasm")), Err(EngineError::Input(_))));
+        assert!(matches!(WasmGenerator::load(Path::new("/nonexistent/gen.wasm")), Err(EngineError::Input(_))));
+    }
+
+    #[test]
+    fn validate_generator_ops_accepts_valid_schema4_and_rejects_invalid() {
+        let doc = bim_doc::Document::new();
+        let kinds = bim_schema::KindRegistry::core();
+        let valid = r#"{"schema":4,"ops":[
+            {"op":"create","id":"L1","kind":"Level","props":{"elevation":0,"name":"Ground"}},
+            {"op":"create","id":"M1","kind":"Material","props":{"name":"Brick","density":1800}},
+            {"op":"create","id":"WT1","kind":"WallType","props":{"layer_thickness":[0.2],"layer_material":[{"ref":"M1"}],"layer_role":["core"]}},
+            {"op":"create","id":"W1","kind":"Wall","props":{"level":{"ref":"L1"},"x1":0,"y1":0,"x2":5,"y2":0,"height":3,"type":{"ref":"WT1"}}}
+        ]}"#;
+        let ops = validate_generator_ops(&doc, &kinds, valid).unwrap();
+        assert!(!ops.is_empty());
+
+        for bad in [
+            r#"{"schema":3,"ops":[]}"#,
+            r#"{"schema":4,"ops":[{"op":"create","id":"X","kind":"BogusKind"}]}"#,
+            r#"{"schema":4,"ops":[{"op":"create","id":"CD","kind":"ConflictDiagnostic"}]}"#,
+            r#"{"schema":4,"ops":[{"op":"create","id":"L1","kind":"Level","props":{"elevation":0,"bogus":1}}]}"#,
+            r#"{"schema":4,"ops":[{"op":"create","id":"L1","kind":"Level","props":{"_name":"hack","elevation":0}}]}"#,
+            r#"{"schema":4,"ops":[{"op":"create","id":"WT","kind":"WallType","props":{"layer_thickness":[0.2],"layer_material":[],"layer_role":["core"]}}]}"#,
+            r#"{"schema":4,"ops":[{"op":"create","id":"S","kind":"Site","props":{"display_units":"furlongs"}}]}"#,
+        ] {
+            assert!(validate_generator_ops(&doc, &kinds, bad).is_err(), "{bad}");
+        }
     }
 }

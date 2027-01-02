@@ -1,0 +1,13 @@
+[package]
+name = "judge-t28-1-helper"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+bim-doc = { path = "../../../crates/bim-doc" }
+bim-plugin = { path = "../../../crates/bim-plugin" }
+bim-schema = { path = "../../../crates/bim-schema" }
+bim-sdk = { path = "../../../crates/bim-sdk" }

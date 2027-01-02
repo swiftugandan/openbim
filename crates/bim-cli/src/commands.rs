@@ -371,6 +371,8 @@ pub(crate) fn plugin(args: &[OsString], out: &mut dyn Write) -> Outcome {
         json::write_str(&mut text, &package.version);
         text.push_str(",\"abi\":");
         json::write_str(&mut text, &package.abi);
+        text.push_str(",\"signed\":");
+        text.push_str(if package.signed { "true" } else { "false" });
         text.push_str(",\"kinds\":");
         write_strings(&mut text, package.kinds.iter().map(String::as_str));
         text.push_str(",\"engine\":");

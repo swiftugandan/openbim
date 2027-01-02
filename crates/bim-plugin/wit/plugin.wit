@@ -1,5 +1,5 @@
 // The `rule-set` world of spec/plugins.md ("WASM Component Model plugins"), verbatim.
-package openbim:plugin@0.1.0;
+package openbim:plugin@1.0.0;
 
 interface types {
   record entity { id: string, kind: string, props-json: string }

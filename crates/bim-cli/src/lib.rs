@@ -176,6 +176,13 @@ pub fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
 }
 
 fn dispatch(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> Result<u8, CliError> {
+    struct ProviderReset;
+    impl Drop for ProviderReset {
+        fn drop(&mut self) {
+            bim_model::extension::set_active_geometry_provider(None);
+        }
+    }
+    let _reset = ProviderReset;
     let Some((command, operands)) = args.split_first() else {
         return Err(CliError::Usage("no command given".to_string()));
     };
