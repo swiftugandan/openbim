@@ -156,6 +156,43 @@ impl Input for IntersectingWallsInput {
     type Value = Arc<Vec<EntityId>>;
 }
 
+/// Input: `true` iff any live `Constraint` or `Wall` with `grid_a`/`grid_b` exists.
+/// Allows unconstrained models to bypass Stratum 1 solver lookups with zero overhead.
+pub struct HasParametricInput;
+impl Input for HasParametricInput {
+    type Key = ();
+    type Value = bool;
+}
+
+/// Input: sorted `Wall` ids that declare `grid_a` or `grid_b` (maintained incrementally by `Session`).
+pub struct GridAnchoredWallsInput;
+impl Input for GridAnchoredWallsInput {
+    type Key = ();
+    type Value = Arc<Vec<EntityId>>;
+}
+
+/// Stratum 1 query: live `bim-solver` parametric resolution over all active `Constraint`s and
+/// `Wall.grid_a`/`grid_b` anchors. Zero cross-element booleans, strictly deterministic, `Send + Sync`.
+pub struct ResolvedParams;
+impl Query for ResolvedParams {
+    type Key = ();
+    type Value = Arc<crate::parametric::ResolvedParamsData>;
+    fn execute(db: &Db, _: &()) -> Self::Value {
+        Arc::new(crate::parametric::resolve(db))
+    }
+}
+
+/// Per-`(entity, prop)` early-cutoff projection of [`ResolvedParams`], so edits that only move
+/// one constrained element never invalidate unrelated elements' geometry queries.
+pub struct ResolvedScalar;
+impl Query for ResolvedScalar {
+    type Key = (EntityId, String);
+    type Value = Option<f64>;
+    fn execute(db: &Db, key: &(EntityId, String)) -> Option<f64> {
+        db.get::<ResolvedParams>(&()).get(key.0, &key.1)
+    }
+}
+
 /// Extracts the geometry templates of all extension kinds from `kinds`.
 pub(crate) fn extension_geometries(kinds: &KindRegistry) -> BTreeMap<String, Geometry> {
     kinds

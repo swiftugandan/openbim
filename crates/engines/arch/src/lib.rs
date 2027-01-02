@@ -253,10 +253,13 @@ fn room_json(ctx: &EngineContext<'_>, model: &Model) -> Vec<Json> {
 
     let doc = ctx.document();
     let ents = ctx.entities(); // sorted by name: every choice below is deterministic
+    let resolved_num = |e: &Entity, key: &str| -> Option<f64> {
+        model.resolved_num(e.id, key).or_else(|| get_num(e, key))
+    };
     let mut levels: Vec<Level> = ents
         .iter()
         .filter(|(_, e)| e.kind == "Level")
-        .filter_map(|(name, e)| Some(Level { id: e.id, name: name.clone(), elevation: get_num(e, "elevation")? }))
+        .filter_map(|(name, e)| Some(Level { id: e.id, name: name.clone(), elevation: resolved_num(e, "elevation")? }))
         .collect();
     levels.sort_by(|a, b| a.elevation.total_cmp(&b.elevation).then(a.name.cmp(&b.name)));
 
@@ -267,8 +270,8 @@ fn room_json(ctx: &EngineContext<'_>, model: &Model) -> Vec<Json> {
         .filter_map(|(_, e)| {
             let t = model.walls.iter().find(|w| w.id == e.id)?.thickness;
             let level = level_of(doc, e)?;
-            let a = [get_num(e, "x1")?, get_num(e, "y1")?];
-            let b = [get_num(e, "x2")?, get_num(e, "y2")?];
+            let a = [resolved_num(e, "x1")?, resolved_num(e, "y1")?];
+            let b = [resolved_num(e, "x2")?, resolved_num(e, "y2")?];
             Some((level, e.id, Segment { a, b, owner: 0 }, t / 2.0))
         })
         .filter(|(_, _, s, _)| (s.b[0] - s.a[0]).hypot(s.b[1] - s.a[1]) > JOIN_TOL)
@@ -281,7 +284,7 @@ fn room_json(ctx: &EngineContext<'_>, model: &Model) -> Vec<Json> {
                 Some(Value::Text(s)) => Some(s.clone()),
                 _ => None,
             };
-            Some((name.clone(), space_name, level_of(doc, e)?, [get_num(e, "x")?, get_num(e, "y")?]))
+            Some((name.clone(), space_name, level_of(doc, e)?, [resolved_num(e, "x")?, resolved_num(e, "y")?]))
         })
         .collect();
     let slabs: Vec<SlabIn> = ents

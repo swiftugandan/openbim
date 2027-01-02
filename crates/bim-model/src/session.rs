@@ -17,14 +17,15 @@ use crate::drawing::{self, ViewQuery};
 use crate::material::MaterialTable;
 use crate::query::{
     extension_geometries, DimensionsForInput, ElementIdsInput, ElementSolid, EntitySet,
-    ExtensionGeometries, GlobalKindInput, IntersectingSlabsInput, IntersectingWallsInput,
-    IsDefinitionShapeInput, KindOnLevelInput, OpeningsOfInput, Record, RoofOpeningsOfInput,
-    RoofPlanesOfInput, SlabOpeningsOfInput, SolidIdsInput, StairFlightsOfInput,
-    StairLandingsOfInput, WallJoinsOfInput, WallLayers, DRAWN_KINDS, ELEMENT_KINDS,
+    ExtensionGeometries, GlobalKindInput, GridAnchoredWallsInput, HasParametricInput,
+    IntersectingSlabsInput, IntersectingWallsInput, IsDefinitionShapeInput, KindOnLevelInput,
+    OpeningsOfInput, Record, ResolvedParams, RoofOpeningsOfInput, RoofPlanesOfInput,
+    SlabOpeningsOfInput, SolidIdsInput, StairFlightsOfInput, StairLandingsOfInput,
+    WallJoinsOfInput, WallLayers, DRAWN_KINDS, ELEMENT_KINDS,
 };
-use crate::{entity_name, Element, Model, WallJoins};
+use crate::{entity_name, ConflictDiagnostic, Element, Model, ResolvedParamsData, WallJoins};
 
-const GLOBAL_KINDS: [&str; 5] = ["Site", "Grid", "Scene", "Level", "SectionMarker"];
+const GLOBAL_KINDS: [&str; 6] = ["Site", "Grid", "Scene", "Level", "SectionMarker", "Constraint"];
 
 /// What one [`Session::apply`] or [`Session::set_kinds`] recomputed.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -205,13 +206,23 @@ impl JoinIndex {
         }
     }
 
-    fn sync(&mut self, doc: &Document, dirty_walls: &HashSet<EntityId>, db: &Db) {
+    fn sync(
+        &mut self,
+        doc: &Document,
+        dirty_walls: &HashSet<EntityId>,
+        db: &Db,
+        resolved: Option<&ResolvedParamsData>,
+    ) {
         if dirty_walls.is_empty() {
             return;
         }
         let mut updates: Vec<(EntityId, Option<WallPlan>)> = Vec::with_capacity(dirty_walls.len());
         for &id in dirty_walls {
-            let new_plan = if Self::is_solid_kind_wall(doc, id) { build::wall_plan_from_doc(doc, id) } else { None };
+            let new_plan = if Self::is_solid_kind_wall(doc, id) {
+                build::wall_plan_from_doc(doc, id, resolved)
+            } else {
+                None
+            };
             let old_plan = self.plans.get(&id);
             if old_plan == new_plan.as_ref() {
                 continue;
@@ -527,20 +538,27 @@ impl WallSlabIndex {
         db.set::<IntersectingWallsInput>(&sid, v);
     }
 
-    fn sync(&mut self, doc: &Document, dirty_walls: &HashSet<EntityId>, dirty_slabs: &HashSet<EntityId>, db: &Db) {
+    fn sync(
+        &mut self,
+        doc: &Document,
+        dirty_walls: &HashSet<EntityId>,
+        dirty_slabs: &HashSet<EntityId>,
+        db: &Db,
+        resolved: Option<&ResolvedParamsData>,
+    ) {
         if dirty_walls.is_empty() && dirty_slabs.is_empty() {
             return;
         }
         let mut wall_updates: Vec<(EntityId, Option<SpatialAabb>)> = Vec::new();
         for &wid in dirty_walls {
-            let new_bb = build::wall_aabb_from_doc(doc, wid);
+            let new_bb = build::wall_aabb_from_doc(doc, wid, resolved);
             if self.wall_aabbs.get(&wid) != new_bb.as_ref() {
                 wall_updates.push((wid, new_bb));
             }
         }
         let mut slab_updates: Vec<(EntityId, Option<SpatialAabb>)> = Vec::new();
         for &sid in dirty_slabs {
-            let new_bb = build::slab_aabb_from_doc(doc, sid);
+            let new_bb = build::slab_aabb_from_doc(doc, sid, resolved);
             if self.slab_aabbs.get(&sid) != new_bb.as_ref() {
                 slab_updates.push((sid, new_bb));
             }
@@ -700,6 +718,10 @@ pub struct Session {
     slab_deps: SlabDeps,
     joins: JoinIndex,
     wall_slabs: WallSlabIndex,
+    /// Stratum 1 parametric tracking: walls with `grid_a`/`grid_b`, active flag, and last resolved output.
+    grid_anchored_walls: BTreeSet<EntityId>,
+    has_parametric: bool,
+    resolved: Arc<ResolvedParamsData>,
     /// The current solid of every entity that has one (non-empty mesh), by id, with `mesh.material_ids`
     /// and `mesh.parts` mapped into `self.materials`.
     built: HashMap<EntityId, Arc<Built>>,
@@ -729,6 +751,8 @@ impl Session {
         db.set::<ExtensionGeometries>(&(), Some(Default::default()));
         db.set::<ElementIdsInput>(&(), Some(Vec::new()));
         db.set::<SolidIdsInput>(&(), Some(Vec::new()));
+        db.set::<HasParametricInput>(&(), Some(false));
+        db.set::<GridAnchoredWallsInput>(&(), Some(Arc::new(Vec::new())));
         Session {
             doc: Document::new(),
             db,
@@ -749,6 +773,9 @@ impl Session {
             slab_deps: SlabDeps::default(),
             joins: JoinIndex::default(),
             wall_slabs: WallSlabIndex::default(),
+            grid_anchored_walls: BTreeSet::new(),
+            has_parametric: false,
+            resolved: Arc::new(ResolvedParamsData::default()),
             built: HashMap::new(),
             materials: MaterialTable::new(),
             mat_counts: vec![1],
@@ -806,18 +833,32 @@ impl Session {
         self.db.take_log();
         let mut level_only_elev = !ops.is_empty();
         let mut pre_levels: HashMap<EntityId, Option<f64>> = HashMap::new();
-        for op in &ops {
-            match op {
-                Op::Set { id, key, .. } if key == "elevation" => match self.doc.get(*id) {
-                    Some(e) if e.kind == "Level" => {
-                        pre_levels.entry(*id).or_insert_with(|| match e.props.get("elevation") {
+        if level_only_elev && self.has_parametric {
+            if let Some(lvls) = self.by_kind.get("Level") {
+                for &(_, lid) in lvls {
+                    let elev = self.resolved.get(lid, "elevation").or_else(|| {
+                        match self.doc.get(lid).and_then(|e| e.props.get("elevation")) {
                             Some(Value::Num(x)) if x.is_finite() => Some(*x),
                             _ => None,
-                        });
-                    }
+                        }
+                    });
+                    pre_levels.insert(lid, elev);
+                }
+            }
+        } else {
+            for op in &ops {
+                match op {
+                    Op::Set { id, key, .. } if key == "elevation" => match self.doc.get(*id) {
+                        Some(e) if e.kind == "Level" => {
+                            pre_levels.entry(*id).or_insert_with(|| match e.props.get("elevation") {
+                                Some(Value::Num(x)) if x.is_finite() => Some(*x),
+                                _ => None,
+                            });
+                        }
+                        _ => level_only_elev = false,
+                    },
                     _ => level_only_elev = false,
-                },
-                _ => level_only_elev = false,
+                }
             }
         }
         let mut touched: BTreeSet<EntityId> = BTreeSet::new();
@@ -829,25 +870,44 @@ impl Session {
                 touched.insert(id);
             }
         }
+        for id in &touched {
+            self.db.set::<Record>(id, self.doc.get(*id).cloned());
+        }
+        let prev_resolved = if self.has_parametric {
+            Some(Arc::clone(&self.resolved))
+        } else {
+            None
+        };
+        let (added, removed) = self.update_indices(&touched, false);
         let mut level_dz: HashMap<EntityId, f64> = HashMap::new();
         if level_only_elev {
-            for (lid, old_opt) in pre_levels {
-                if let Some(old_z) = old_opt {
-                    if let Some(Value::Num(new_z)) =
-                        self.doc.get(lid).and_then(|e| e.props.get("elevation"))
-                    {
-                        let dz = *new_z - old_z;
-                        if new_z.is_finite() && dz.is_finite() && dz != 0.0 {
-                            level_dz.insert(lid, dz);
+            let non_level_changed = prev_resolved.as_ref().is_some_and(|old_r| {
+                let mut ids: HashSet<EntityId> = old_r.values.keys().copied().collect();
+                ids.extend(self.resolved.values.keys().copied());
+                ids.into_iter().any(|id| {
+                    old_r.values.get(&id) != self.resolved.values.get(&id)
+                        && self.doc.get(id).is_some_and(|e| e.kind != "Level")
+                })
+            });
+            if !non_level_changed {
+                for (lid, old_opt) in pre_levels {
+                    if let Some(old_z) = old_opt {
+                        let new_opt = self.resolved.get(lid, "elevation").or_else(|| {
+                            match self.doc.get(lid).and_then(|e| e.props.get("elevation")) {
+                                Some(Value::Num(x)) if x.is_finite() => Some(*x),
+                                _ => None,
+                            }
+                        });
+                        if let Some(new_z) = new_opt {
+                            let dz = new_z - old_z;
+                            if new_z.is_finite() && dz.is_finite() && dz != 0.0 {
+                                level_dz.insert(lid, dz);
+                            }
                         }
                     }
                 }
             }
         }
-        for id in &touched {
-            self.db.set::<Record>(id, self.doc.get(*id).cloned());
-        }
-        let (added, removed) = self.update_indices(&touched, false);
         let rigid_z_shifts = self.refresh(added, removed, &level_dz);
         self.collect_stats(rigid_z_shifts)
     }
@@ -925,11 +985,20 @@ impl Session {
         let mut dirty_slabs: HashSet<EntityId> = HashSet::new();
         let mut ids_dirty = force_ids;
         let mut membership_dirty = false;
+        let mut grid_anchors_dirty = false;
 
         for &id in touched {
             let entity = self.doc.get(id);
             self.wall_deps.update_entity(id, entity, &mut dirty_walls);
             self.slab_deps.update_entity(id, entity, &mut dirty_slabs);
+            let now_anchored = entity.is_some_and(crate::parametric::has_grid_anchor);
+            if now_anchored {
+                if self.grid_anchored_walls.insert(id) {
+                    grid_anchors_dirty = true;
+                }
+            } else if self.grid_anchored_walls.remove(&id) {
+                grid_anchors_dirty = true;
+            }
 
             let new_meta = entity.map(EntityMeta::of);
             let old_meta = self.meta.get(&id).cloned();
@@ -1133,8 +1202,63 @@ impl Session {
             self.db.set::<IsDefinitionShapeInput>(&s, if flag { Some(true) } else { None });
         }
 
-        self.joins.sync(&self.doc, &dirty_walls, &self.db);
-        self.wall_slabs.sync(&self.doc, &dirty_walls, &dirty_slabs, &self.db);
+        if grid_anchors_dirty {
+            let list: Vec<EntityId> = self.grid_anchored_walls.iter().copied().collect();
+            self.db.set::<GridAnchoredWallsInput>(&(), Some(Arc::new(list)));
+        }
+        let now_has_parametric = self.by_kind.get("Constraint").is_some_and(|s| !s.is_empty())
+            || !self.grid_anchored_walls.is_empty();
+        if now_has_parametric != self.has_parametric {
+            self.has_parametric = now_has_parametric;
+            self.db.set::<HasParametricInput>(&(), Some(now_has_parametric));
+        }
+        if self.has_parametric || !self.resolved.is_empty() {
+            let new_resolved = if self.has_parametric {
+                Arc::clone(&*self.db.get::<ResolvedParams>(&()))
+            } else {
+                Arc::new(ResolvedParamsData::default())
+            };
+            if new_resolved.values != self.resolved.values {
+                let mut changed_ids: BTreeSet<EntityId> = BTreeSet::new();
+                for (&eid, map) in &new_resolved.values {
+                    if self.resolved.values.get(&eid) != Some(map) {
+                        changed_ids.insert(eid);
+                    }
+                }
+                for &eid in self.resolved.values.keys() {
+                    if !new_resolved.values.contains_key(&eid) {
+                        changed_ids.insert(eid);
+                    }
+                }
+                for eid in changed_ids {
+                    match self.doc.get(eid).map(|e| e.kind.as_str()) {
+                        Some("Wall") => {
+                            dirty_walls.insert(eid);
+                        }
+                        Some("Slab") => {
+                            dirty_slabs.insert(eid);
+                        }
+                        Some("Level") => {
+                            if let Some(ws) = self.wall_deps.level_to_walls.get(&eid) {
+                                dirty_walls.extend(ws.iter().copied());
+                            }
+                            if let Some(ss) = self.slab_deps.level_to_slabs.get(&eid) {
+                                dirty_slabs.extend(ss.iter().copied());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            self.resolved = new_resolved;
+        }
+        let resolved_opt = if self.has_parametric {
+            Some(&*self.resolved)
+        } else {
+            None
+        };
+        self.joins.sync(&self.doc, &dirty_walls, &self.db, resolved_opt);
+        self.wall_slabs.sync(&self.doc, &dirty_walls, &dirty_slabs, &self.db, resolved_opt);
 
         if ids_dirty {
             self.rebuild_id_lists()
@@ -1577,11 +1701,24 @@ impl Session {
         &self.db
     }
 
+    /// Deterministic conflict diagnostics materialized by the Stratum 1 `bim-solver` pass.
+    pub fn conflicts(&self) -> &[ConflictDiagnostic] {
+        &self.resolved.conflicts
+    }
+
+    /// Stratum 1 resolved numeric parameter overrides produced by `bim-solver`.
+    pub fn resolved_params(&self) -> &Arc<ResolvedParamsData> {
+        &self.resolved
+    }
+
     /// The compiled building as a [`Model`]: every element with a non-empty mesh, the canonical
-    /// [`Model::materials`] palette, and the quantities, all sorted by name then id.
+    /// [`Model::materials`] palette, quantities, diagnostics, and solver conflicts, all sorted
+    /// by name then id.
     pub fn model(&self) -> Model {
         let mut model = Model {
             materials: self.materials.defs().to_vec(),
+            conflicts: self.resolved.conflicts.clone(),
+            resolved_params: Arc::clone(&self.resolved),
             ..Model::default()
         };
         for (_, id) in &self.ids {

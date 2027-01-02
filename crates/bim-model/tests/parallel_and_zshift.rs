@@ -270,6 +270,7 @@ fn rigid_level_elevation_shift_skips_booleans_and_matches_fresh_build() {
 
 #[test]
 fn deterministic_compile_hash_matches_across_runs() {
+    let _guard = BOOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut doc = Document::new();
     add(&mut doc, "M_CONC", "Material", &[("name", t("concrete")), ("conductivity", n(1.4))]);
     add(
@@ -317,6 +318,7 @@ fn deterministic_compile_hash_matches_across_runs() {
 
 #[test]
 fn concurrent_session_reads_are_safe() {
+    let _guard = BOOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let doc = zshift_fixture();
     let mut session = Session::from_document(&doc);
     session.add_view("plan:L1@1.2");

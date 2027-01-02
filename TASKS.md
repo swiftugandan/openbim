@@ -836,7 +836,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Upgrade `bim-incr::Db` from single-threaded `Rc`/`RefCell` to thread-safe concurrent memoization enabling parallel `rayon` batch compilation gated behind the native **`parallel`** Cargo feature (default-on for native crates, default-off for `wasm32` / `bim-wasm`). Preserve `#![forbid(unsafe_code)]`, release memo locks before recursive `Query::execute` calls (zero re-entrant deadlocks), and keep `Db::take_log` deterministically sorted. Add a rigid Z-shift fast path so pure `Level.elevation` edits that alter no 2D topology update transforms/AABBs directly without re-running polygon booleans. Keep `crates/bim-bench/src/lib.rs` unweakened and target `incremental_ms < 25` ms on 100k elements (gate `< 50` ms).
   - Details: `judges/T21.2.sh` verifies `cargo check --target wasm32-unknown-unknown -p bim-wasm` passes cleanly without `rayon`, deterministic hash equality between parallel and single-threaded builds, zero boolean recomputation on rigid `Level.elevation` edits, thread-safety under stress tests, and `bim bench --elements 100000 --json` beating `< 50` ms (`< 25` ms target).
 
-- [ ] T21.1: Live `bim-solver` parametric pass bound to live BIM elements (Stratum 1)
+- [x] T21.1: Live `bim-solver` parametric pass bound to live BIM elements (Stratum 1)
   - Files: crates/bim-solver/, crates/bim-model/src/parametric.rs, crates/bim-model/src/query.rs, crates/bim-model/src/session.rs, crates/bim-model/src/lib.rs, judges/T21.1.sh
   - Opens: T21.2
   - Verification: bash judges/T21.1.sh
