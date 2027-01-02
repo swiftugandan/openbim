@@ -32,7 +32,7 @@ use crate::error::SyncError;
 use crate::log::{vv_dominates, vv_max, OpLog, VersionVector};
 use crate::net::{self, AsyncSocket, Limits};
 use crate::op::StampedOp;
-use crate::proto::{self, CatalogEntry, Message, PresenceEntry, SessionMode};
+use crate::proto::{self, BranchInfo, CatalogEntry, Message, PresenceEntry, SessionMode};
 
 /// Most connections served at once.
 pub const MAX_CONNECTIONS: usize = 256;
@@ -69,6 +69,42 @@ pub trait Backend: Send + 'static {
     fn checkpoint(&mut self) -> Result<Option<Checkpoint>, String> {
         Ok(None)
     }
+    /// Branch-scoped snapshot. Defaults to [`Backend::snapshot`] for `"main"` and returns an
+    /// error for other branches so unbranched backends never leak ops across branches.
+    fn snapshot_branch(&mut self, branch: &str) -> Result<OpLog, String> {
+        if branch == "main" {
+            self.snapshot()
+        } else {
+            Err(format!("branch `{branch}` is not supported by this backend"))
+        }
+    }
+    /// Durably merges `ops` into `branch`. Defaults to [`Backend::merge`] for `"main"` and
+    /// refuses other branches so edits never leak into `"main"`.
+    fn merge_branch(&mut self, branch: &str, ops: Vec<StampedOp>) -> Result<OpLog, String> {
+        if branch == "main" {
+            self.merge(ops)
+        } else {
+            Err(format!("branch `{branch}` is not supported by this backend"))
+        }
+    }
+    /// Branch-scoped signed compaction checkpoint.
+    fn checkpoint_branch(&mut self, branch: &str) -> Result<Option<Checkpoint>, String> {
+        if branch == "main" {
+            self.checkpoint()
+        } else {
+            Ok(None)
+        }
+    }
+    /// Known branch refs sorted alphabetically by name.
+    fn branches(&mut self) -> Result<Vec<BranchInfo>, String> {
+        let log = self.snapshot()?;
+        let head_rev = format!("{:016x}", log.materialize().doc.content_hash());
+        Ok(vec![BranchInfo {
+            name: "main".to_string(),
+            head_rev,
+            op_count: log.len() as u64,
+        }])
+    }
 }
 
 /// Writes a line to stderr. Never panics, even if stderr is closed.
@@ -92,6 +128,7 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 /// In-memory hub for connected `Live` sessions: outbound broadcast queues and connection-scoped
 /// ephemeral presence (never persisted to `OpLog` or `doc.oplog`).
 struct LivePeer {
+    branch: String,
     tx: mpsc::UnboundedSender<Message>,
     presence: Option<PresenceEntry>,
 }
@@ -102,47 +139,61 @@ struct Hub {
 }
 
 impl Hub {
-    fn register(&mut self, conn_id: u64, tx: mpsc::UnboundedSender<Message>) {
-        self.peers.insert(conn_id, LivePeer { tx, presence: None });
+    fn register(&mut self, conn_id: u64, branch: String, tx: mpsc::UnboundedSender<Message>) {
+        self.peers.insert(conn_id, LivePeer { branch, tx, presence: None });
     }
 
     fn unregister(&mut self, conn_id: u64) {
         if let Some(removed) = self.peers.remove(&conn_id) {
             if removed.presence.is_some() {
-                self.broadcast_presence();
+                self.broadcast_presence(&removed.branch);
             }
         }
     }
 
     fn set_presence(&mut self, conn_id: u64, entry: Option<PresenceEntry>) {
-        if let Some(peer) = self.peers.get_mut(&conn_id) {
+        let branch = if let Some(peer) = self.peers.get_mut(&conn_id) {
             if peer.presence != entry {
                 peer.presence = entry;
-                self.broadcast_presence();
+                Some(peer.branch.clone())
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        if let Some(branch) = branch {
+            self.broadcast_presence(&branch);
         }
     }
 
-    fn presence_list(&self) -> Vec<PresenceEntry> {
-        let mut list: Vec<PresenceEntry> = self.peers.values().filter_map(|p| p.presence.clone()).collect();
+    fn presence_list(&self, branch: &str) -> Vec<PresenceEntry> {
+        let mut list: Vec<PresenceEntry> = self
+            .peers
+            .values()
+            .filter(|p| p.branch == branch)
+            .filter_map(|p| p.presence.clone())
+            .collect();
         list.sort_by(|a, b| a.peer.cmp(&b.peer).then_with(|| a.label.cmp(&b.label)));
         list
     }
 
-    fn broadcast_presence(&self) {
-        let msg = Message::PresenceUpdate { peers: self.presence_list() };
+    fn broadcast_presence(&self, branch: &str) {
+        let msg = Message::PresenceUpdate { peers: self.presence_list(branch) };
         for peer in self.peers.values() {
-            let _ = peer.tx.send(msg.clone());
+            if peer.branch == branch {
+                let _ = peer.tx.send(msg.clone());
+            }
         }
     }
 
-    fn broadcast_ops(&self, exclude_conn: Option<u64>, ops: Vec<StampedOp>) {
+    fn broadcast_ops(&self, branch: &str, exclude_conn: Option<u64>, ops: Vec<StampedOp>) {
         if ops.is_empty() {
             return;
         }
         let msg = Message::OpsBroadcast { ops };
         for (&id, peer) in &self.peers {
-            if exclude_conn != Some(id) {
+            if peer.branch == branch && exclude_conn != Some(id) {
                 let _ = peer.tx.send(msg.clone());
             }
         }
@@ -273,18 +324,20 @@ fn existing_kinds_of(log: &OpLog) -> BTreeMap<EntityId, String> {
     log.materialize().doc.entities().map(|e| (e.id, e.kind.clone())).collect()
 }
 
-/// Checks RBAC and merges `pushed` atomically under a single backend mutex acquisition.
+/// Checks RBAC and merges `pushed` into `branch` atomically under a single backend mutex acquisition.
 async fn authorized_merge<B: Backend>(
     backend: &Arc<Mutex<B>>,
+    branch: &str,
     principal: Option<Principal>,
     pushed: Vec<StampedOp>,
 ) -> Result<(OpLog, Vec<StampedOp>), SyncError> {
     let backend = Arc::clone(backend);
+    let branch = branch.to_string();
     run_blocking(move || {
         let mut guard = lock(&backend);
         if let Some(ref p) = principal {
             if !pushed.is_empty() {
-                let current = guard.snapshot().map_err(SyncError::Backend)?;
+                let current = guard.snapshot_branch(&branch).map_err(SyncError::Backend)?;
                 let existing = existing_kinds_of(&current);
                 if let Err((code, message)) = p.authorize_ops(&pushed, &existing) {
                     return Err(SyncError::Auth { code, message });
@@ -292,7 +345,7 @@ async fn authorized_merge<B: Backend>(
             }
         }
         let broadcast = pushed.clone();
-        let merged = guard.merge(pushed).map_err(SyncError::Backend)?;
+        let merged = guard.merge_branch(&branch, pushed).map_err(SyncError::Backend)?;
         Ok((merged, broadcast))
     })
     .await
@@ -326,10 +379,11 @@ async fn converse<B: Backend>(
 
     let (snapshot, checkpoint) = {
         let backend = Arc::clone(backend);
+        let branch_name = branch.clone();
         run_blocking(move || {
             let mut guard = lock(&backend);
-            let snap = guard.snapshot().map_err(SyncError::Backend)?;
-            let ckpt = guard.checkpoint().map_err(SyncError::Backend)?;
+            let snap = guard.snapshot_branch(&branch_name).map_err(SyncError::Backend)?;
+            let ckpt = guard.checkpoint_branch(&branch_name).map_err(SyncError::Backend)?;
             Ok((snap, ckpt))
         })
         .await?
@@ -372,13 +426,13 @@ async fn converse<B: Backend>(
         *held = (*held).max(op.stamp.counter);
     }
 
-    let (merged, broadcast_ops) = authorized_merge(backend, principal.clone(), pushed).await?;
+    let (merged, broadcast_ops) = authorized_merge(backend, &branch, principal.clone(), pushed).await?;
     proto::send_async(ws, &Message::Ack { ops: merged.missing_for(&known) }, limits.message).await?;
     drop(merged);
 
     if !broadcast_ops.is_empty() {
         let exclude = (mode == SessionMode::Live).then_some(conn_id);
-        lock(hub).broadcast_ops(exclude, broadcast_ops);
+        lock(hub).broadcast_ops(&branch, exclude, broadcast_ops);
     }
 
     match mode {
@@ -386,20 +440,21 @@ async fn converse<B: Backend>(
             let _ = tokio::time::timeout(limits.close, proto::recv_async(ws, limits.close)).await;
             Ok(())
         }
-        SessionMode::Live => serve_live(ws, conn_id, backend, hub, principal, limits).await,
+        SessionMode::Live => serve_live(ws, conn_id, branch, backend, hub, principal, limits).await,
     }
 }
 
 async fn serve_live<B: Backend>(
     ws: &mut AsyncSocket,
     conn_id: u64,
+    branch: String,
     backend: &Arc<Mutex<B>>,
     hub: &Arc<Mutex<Hub>>,
     principal: Option<Principal>,
     limits: Limits,
 ) -> Result<(), SyncError> {
     let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
-    lock(hub).register(conn_id, tx);
+    lock(hub).register(conn_id, branch.clone(), tx);
     let _guard = LiveGuard { hub: Arc::clone(hub), conn_id };
 
     let catalogs = {
@@ -415,7 +470,7 @@ async fn serve_live<B: Backend>(
         proto::send_async(ws, &Message::CatalogBlob { name, data }, limits.message).await?;
     }
 
-    let initial_presence = lock(hub).presence_list();
+    let initial_presence = lock(hub).presence_list(&branch);
     proto::send_async(ws, &Message::PresenceUpdate { peers: initial_presence }, limits.message).await?;
 
     loop {
@@ -435,15 +490,23 @@ async fn serve_live<B: Backend>(
                 }
                 Some(None) => return Ok(()),
                 Some(Some(Message::Push { ops })) => {
-                    let (_merged, broadcast_ops) = authorized_merge(backend, principal.clone(), ops).await?;
+                    let (_merged, broadcast_ops) =
+                        authorized_merge(backend, &branch, principal.clone(), ops).await?;
                     proto::send_async(ws, &Message::Ack { ops: Vec::new() }, limits.message).await?;
                     if !broadcast_ops.is_empty() {
-                        lock(hub).broadcast_ops(Some(conn_id), broadcast_ops);
+                        lock(hub).broadcast_ops(&branch, Some(conn_id), broadcast_ops);
                     }
                 }
                 Some(Some(Message::PresenceUpdate { peers })) => {
                     let entry = peers.into_iter().next();
                     lock(hub).set_presence(conn_id, entry);
+                }
+                Some(Some(Message::BranchList)) => {
+                    let branches = {
+                        let backend = Arc::clone(backend);
+                        run_blocking(move || lock(&backend).branches().map_err(SyncError::Backend)).await?
+                    };
+                    proto::send_async(ws, &Message::BranchRefs { branches }, limits.message).await?;
                 }
                 Some(Some(Message::Error { .. })) => return Ok(()),
                 Some(Some(_)) => {

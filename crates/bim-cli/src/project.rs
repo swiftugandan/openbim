@@ -264,7 +264,7 @@ impl Project {
     }
 }
 
-fn arch_rooms(ctx: &bim_plugin::EngineContext<'_>) -> Vec<bim_plugin::Room> {
+pub(crate) fn arch_rooms(ctx: &bim_plugin::EngineContext<'_>) -> Vec<bim_plugin::Room> {
     use bim_plugin::TradeEngine;
     let Ok(result) = bim_arch::ArchEngine::new().solve(ctx) else {
         return Vec::new();

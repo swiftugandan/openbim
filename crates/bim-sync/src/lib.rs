@@ -57,7 +57,7 @@ pub use log::{
 };
 pub use net::{parse_sync_url, parse_ws_url, Limits, WsUrl};
 pub use op::{Stamp, StampedOp, SyncOp, SyncValue, MAX_COUNTER, MAX_VALUE_DEPTH};
-pub use proto::{CatalogEntry, Message, PresenceEntry, SessionMode, PROTOCOL_VERSION};
+pub use proto::{BranchInfo, CatalogEntry, Message, PresenceEntry, SessionMode, PROTOCOL_VERSION};
 pub use server::ServerConfig;
 pub use tls::TLS_CA_ENV;
 

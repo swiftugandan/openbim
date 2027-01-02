@@ -46,7 +46,10 @@ use bim_doc::{Entity, EntityId};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 
 pub use codec::{bytes_hash, encode_value, entity_key, op_id};
-pub use revision::{diff_rows, EntityRow, RevDiff, Revision, Rows, KIND_KEY};
+pub use revision::{
+    diff_rows, is_valid_branch_name, validate_branch_name, BranchRef, EntityRow, RevDiff, Revision,
+    Rows, ACTIVE_BRANCH_KEY, DEFAULT_BRANCH, KIND_KEY,
+};
 
 /// File name of the store inside a project directory.
 pub const STORE_FILE: &str = "bim.sqlite";
@@ -84,6 +87,12 @@ pub enum StoreError {
     Io(io::Error),
     /// A well-formed revision id that no revision has.
     UnknownRevision(String),
+    /// A branch name that does not exist in the store.
+    UnknownBranch(String),
+    /// A branch name that already exists in the store.
+    BranchExists(String),
+    /// A branch name that violates branch naming rules.
+    InvalidBranch(String),
     /// The store holds something this crate cannot make sense of: a schema it does not know, a
     /// damaged mark, two different ops with one id.
     Corrupt(String),
@@ -95,6 +104,9 @@ impl fmt::Display for StoreError {
             StoreError::Sqlite(e) => write!(f, "{e}"),
             StoreError::Io(e) => write!(f, "{e}"),
             StoreError::UnknownRevision(rev) => write!(f, "unknown revision `{rev}`"),
+            StoreError::UnknownBranch(name) => write!(f, "unknown branch `{name}`"),
+            StoreError::BranchExists(name) => write!(f, "branch `{name}` already exists"),
+            StoreError::InvalidBranch(name) => write!(f, "invalid branch name `{name}`"),
             StoreError::Corrupt(what) => f.write_str(what),
         }
     }
@@ -105,7 +117,11 @@ impl std::error::Error for StoreError {
         match self {
             StoreError::Sqlite(e) => Some(e),
             StoreError::Io(e) => Some(e),
-            StoreError::UnknownRevision(_) | StoreError::Corrupt(_) => None,
+            StoreError::UnknownRevision(_)
+            | StoreError::UnknownBranch(_)
+            | StoreError::BranchExists(_)
+            | StoreError::InvalidBranch(_)
+            | StoreError::Corrupt(_) => None,
         }
     }
 }
@@ -295,6 +311,55 @@ impl Store {
         let rows = stmt.query_map([upto], |row| row.get::<_, String>(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
+
+    // ---- Branches (lazy tables; backwards-compatible with existing stores) ----------------------
+
+    /// Returns the active branch name (defaults to `"main"` when unset).
+    pub fn active_branch(&self) -> Result<String, StoreError> {
+        revision::active_branch(&self.conn)
+    }
+
+    /// Returns all recorded branches, sorted alphabetically by name.
+    pub fn branches(&self) -> Result<Vec<BranchRef>, StoreError> {
+        revision::branches(&self.conn)
+    }
+
+    /// Returns the recorded metadata for `name`, if it exists.
+    pub fn branch(&self, name: &str) -> Result<Option<BranchRef>, StoreError> {
+        revision::get_branch(&self.conn, name)
+    }
+
+    /// Creates a new named branch pointing at `from_rev` (both `head_rev` and `base_rev`).
+    pub fn create_branch(&mut self, name: &str, from_rev: &str) -> Result<BranchRef, StoreError> {
+        let txn = self.transaction()?;
+        let created = txn.create_branch(name, from_rev, from_rev, 0)?;
+        txn.commit()?;
+        Ok(created)
+    }
+
+    /// Sets the active branch name in `meta`.
+    pub fn set_active_branch(&mut self, name: &str) -> Result<(), StoreError> {
+        let txn = self.transaction()?;
+        txn.set_active_branch(name)?;
+        txn.commit()
+    }
+
+    /// Updates `head_rev` for an existing branch.
+    pub fn update_branch_head(&mut self, name: &str, head_rev: &str) -> Result<(), StoreError> {
+        let txn = self.transaction()?;
+        txn.update_branch_head(name, head_rev)?;
+        txn.commit()
+    }
+
+    /// Loads the saved `doc.oplog` bytes for `name`, if present.
+    pub fn branch_journal(&self, name: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        revision::branch_journal(&self.conn, name)
+    }
+
+    /// Loads the saved common-ancestor `doc.oplog` bytes for `rev`, if present.
+    pub fn branch_base_journal(&self, rev: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        revision::branch_base_journal(&self.conn, rev)
+    }
 }
 
 /// A write transaction on a [`Store`]; see [`Store::transaction`].
@@ -480,6 +545,91 @@ impl Txn<'_> {
             }
         }
         Ok(())
+    }
+
+    // ---- Branches inside a write transaction ----------------------------------------------------
+
+    /// Ensures the lazy branch tables exist inside this transaction.
+    pub fn ensure_branch_tables(&self) -> Result<(), StoreError> {
+        revision::ensure_branch_tables(&self.tx)
+    }
+
+    /// Returns the active branch name inside this transaction.
+    pub fn active_branch(&self) -> Result<String, StoreError> {
+        revision::active_branch(&self.tx)
+    }
+
+    /// Returns all recorded branches sorted alphabetically inside this transaction.
+    pub fn branches(&self) -> Result<Vec<BranchRef>, StoreError> {
+        revision::branches(&self.tx)
+    }
+
+    /// Returns the recorded metadata for `name` inside this transaction.
+    pub fn branch(&self, name: &str) -> Result<Option<BranchRef>, StoreError> {
+        revision::get_branch(&self.tx, name)
+    }
+
+    /// Creates a new named branch inside this transaction.
+    pub fn create_branch(
+        &self,
+        name: &str,
+        head_rev: &str,
+        base_rev: &str,
+        oplog_len: u64,
+    ) -> Result<BranchRef, StoreError> {
+        revision::create_branch(&self.tx, name, head_rev, base_rev, oplog_len)
+    }
+
+    /// Inserts or updates a branch ref (`head_rev`, `oplog_len`; preserving `base_rev` if already present).
+    pub fn upsert_branch(
+        &self,
+        name: &str,
+        head_rev: &str,
+        base_rev: &str,
+        oplog_len: u64,
+    ) -> Result<(), StoreError> {
+        revision::upsert_branch(&self.tx, name, head_rev, base_rev, oplog_len)
+    }
+
+    /// Sets the active branch name inside this transaction.
+    pub fn set_active_branch(&self, name: &str) -> Result<(), StoreError> {
+        revision::set_active_branch(&self.tx, name)
+    }
+
+    /// Updates `head_rev` for an existing branch inside this transaction.
+    pub fn update_branch_head(&self, name: &str, head_rev: &str) -> Result<(), StoreError> {
+        revision::update_branch_head(&self.tx, name, head_rev)
+    }
+
+    /// Updates `head_rev`, `oplog_len`, and saved journal bytes for an existing branch.
+    pub fn update_branch_state(
+        &self,
+        name: &str,
+        head_rev: &str,
+        oplog_len: u64,
+        journal: &[u8],
+    ) -> Result<(), StoreError> {
+        revision::update_branch_state(&self.tx, name, head_rev, oplog_len, journal)
+    }
+
+    /// Saves the `doc.oplog` bytes for `name` inside this transaction.
+    pub fn save_branch_journal(&self, name: &str, journal: &[u8], oplog_len: u64) -> Result<(), StoreError> {
+        revision::save_branch_journal(&self.tx, name, journal, oplog_len)
+    }
+
+    /// Loads the saved `doc.oplog` bytes for `name` inside this transaction.
+    pub fn branch_journal(&self, name: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        revision::branch_journal(&self.tx, name)
+    }
+
+    /// Stores a deduplicated base-journal snapshot keyed by `rev` inside this transaction.
+    pub fn save_branch_base(&self, rev: &str, journal: &[u8]) -> Result<(), StoreError> {
+        revision::save_branch_base(&self.tx, rev, journal)
+    }
+
+    /// Loads the saved base-journal snapshot for `rev` inside this transaction.
+    pub fn branch_base_journal(&self, rev: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        revision::branch_base_journal(&self.tx, rev)
     }
 
     /// Commits: everything this transaction did becomes durable at once.
