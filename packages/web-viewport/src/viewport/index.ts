@@ -34,7 +34,7 @@ export async function createViewport(
   const requested = opts?.backend ?? "auto";
 
   if (requested === "webgl2") {
-    return createWebGL2Viewport(canvas, model);
+    return createWebGL2Viewport(canvas, model, opts);
   }
 
   if (requested === "webgpu") {
@@ -42,18 +42,18 @@ export async function createViewport(
     if (!adapter) {
       throw new Error("WebGPU adapter unavailable");
     }
-    return createWebGPUViewport(canvas, model, adapter, isSoftwareAdapter(adapter));
+    return createWebGPUViewport(canvas, model, adapter, isSoftwareAdapter(adapter), opts);
   }
 
   const adapter = await tryRequestAdapter();
   if (adapter && !isSoftwareAdapter(adapter)) {
     try {
-      return await createWebGPUViewport(canvas, model, adapter, false);
+      return await createWebGPUViewport(canvas, model, adapter, false, opts);
     } catch {
       // Fall back to WebGL2 if hardware adapter cannot open a usable device/surface.
     }
   }
-  return createWebGL2Viewport(canvas, model);
+  return createWebGL2Viewport(canvas, model, opts);
 }
 
 export { mountThree } from "./three";

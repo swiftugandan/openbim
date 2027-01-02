@@ -7,8 +7,18 @@ export interface VisibilityMask {
     hideKinds?: string[] | null;
     hideLevels?: string[] | null;
 }
+export interface LodOptions {
+    /** Spatial grid chunk size in metres for progressive streaming (default 24m). */
+    chunkSize?: number;
+    /** Maximum visible instances submitted per progressive pass (default 250000). */
+    maxInstancesPerFrame?: number;
+}
 export interface ViewportOptions {
     backend?: "webgpu" | "webgl2" | "auto";
+    /** Mount interactive orientation view cube, 6-face section-box handles, and live dimension handles (default true). */
+    gizmos?: boolean;
+    /** Spatial-chunk progressive LOD streaming options for 100k+ element models. */
+    lod?: LodOptions;
 }
 export interface FrameStats {
     p50: number;
@@ -21,6 +31,8 @@ export interface Viewport {
     setSectionBox(min: Vec3, max: Vec3 | null): void;
     setQuality(mode: QualityMode): void;
     setSun(azimuthDeg: number, elevationDeg: number): void;
+    setDateTime(iso: string): void;
+    setPhase(phaseId: string | null, optionId: string | null): void;
     setStyle(style: RenderStyle): void;
     setVisibility(mask: VisibilityMask): void;
     pick(x: number, y: number): Promise<string | null>;
@@ -29,21 +41,26 @@ export interface Viewport {
     dispose(): void;
 }
 /**
- * Structural contract matching `bim-wasm`'s `Model` class (spec/web.md).
- * Typed-array getters return zero-copy views directly over WebAssembly memory.
+ * Canonical instanced structural contract matching `bim-wasm`'s `Model` class (`spec/web.md`).
+ * Typed-array getters return zero-copy views directly over WebAssembly linear memory.
+ * There are no flat world-space vertex/index buffers.
  */
 export interface BimModel {
     generation(): number;
-    positions(): Float32Array;
-    normals(): Float32Array;
-    indices(): Uint32Array;
-    triangleEntity(): Uint32Array;
-    triangleMaterial?(): Uint32Array;
-    materials?(): Float32Array;
+    familyPositions(): Float32Array;
+    familyNormals(): Float32Array;
+    familyIndices(): Uint32Array;
+    familyTriangleMaterial(): Uint32Array;
+    familyRanges(): Uint32Array;
+    instances(): Float32Array;
+    instanceMesh(): Uint32Array;
+    instanceEntity(): Uint32Array;
+    materials(): Float32Array;
+    entityFlags(): Uint32Array;
     setVisibility?(json: string): void;
+    setPhase?(phaseId: string | null, optionId: string | null): void;
+    solarPosition?(iso: string): string;
     entityName(index: number): string;
-    instances?(): Float32Array;
-    instanceMesh?(): Uint32Array;
 }
 export interface SectionBox {
     min: [number, number, number];
@@ -70,3 +87,6 @@ export interface SceneBounds {
     cz: number;
     radius: number;
 }
+export declare const ENTITY_FLAG_SITE = 1;
+export declare const ENTITY_FLAG_PHASE_DEMOLISHED = 2;
+export declare const ENTITY_FLAG_SELECTED = 4;

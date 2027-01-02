@@ -418,6 +418,7 @@ dependencies = [
  "bim-mep",
  "bim-model",
  "bim-plugin",
+ "bim-render",
  "bim-schema",
  "bim-sketch",
  "bim-struct",

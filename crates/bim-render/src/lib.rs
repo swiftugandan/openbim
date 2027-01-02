@@ -14,6 +14,7 @@
 
 mod bvh;
 mod congruence;
+#[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod solar;
 
