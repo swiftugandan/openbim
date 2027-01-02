@@ -71,6 +71,7 @@ mod fenestration;
 pub mod gltf;
 pub mod material;
 pub mod mesh;
+pub(crate) mod poly2d;
 pub mod query;
 mod roof_stair;
 pub mod segment;
@@ -81,9 +82,9 @@ mod struct_geom;
 use std::collections::HashSet;
 use bim_doc::{Document, Entity, EntityId, Value};
 
-pub use build::{Built, LayerSolid, OpeningIn, Quantities, WallIn, WallJoins};
+pub use build::{Built, LayerSolid, OpeningIn, Quantities, SlabRawFootprintData, WallIn, WallJoins, WallOuterLeafData, WallOuterLeafLayer};
 pub use material::{MaterialDef, MaterialTable, PartRange, PartRole};
-pub use mesh::{box_union, cut_prism, cut_prism_clipped, Aabb, Mesh, RoofClip, RoofPlaneClip, Slot};
+pub use mesh::{box_union, cut_prism, cut_prism_clipped, cut_prism_clipped_trimmed, Aabb, LayerTrimSpec, Mesh, RoofClip, RoofPlaneClip, SlabTrimZone, Slot};
 pub use session::{RecomputeStats, Session};
 
 /// Endpoint coincidence tolerance for wall joins (spec/schema.md).
@@ -259,6 +260,7 @@ pub fn entity_name(e: &Entity) -> String {
 /// walls with an endpoint there (L-joins) and the through wall of a T-join. (A wall's [`WallGeom`]
 /// reports only the primary join per end; at a cross junction there are more.) Walls are taken as
 /// [`Model::compile`] takes them, so a wall without a solid description is not in any pair.
+#[allow(dead_code)]
 pub(crate) fn joined_wall_pairs(doc: &Document) -> HashSet<(EntityId, EntityId)> {
     Session::from_document(doc).joined_wall_pairs()
 }

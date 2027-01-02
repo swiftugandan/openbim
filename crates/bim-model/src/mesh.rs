@@ -327,6 +327,43 @@ pub fn polygon_area_centroid(poly: &[[f64; 2]]) -> (f64, [f64; 2]) {
     (area, [cx / (3.0 * a2), cy / (3.0 * a2)])
 }
 
+/// One trimming slab volume expressed in wall-local `(s, l)` plan coordinates and world `z`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SlabTrimZone {
+    pub outer: Vec<[f64; 2]>,
+    pub holes: Vec<Vec<[f64; 2]>>,
+    pub z0: f64,
+    pub z1: f64,
+}
+
+/// Per-layer slab-trimming zones inside a wall's vertical cell complex.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayerTrimSpec {
+    /// Lateral `(lo, hi)` extent in wall-local `l` for each layer in `WallType` order.
+    pub layer_extents: Vec<(f64, f64)>,
+    /// Trimming slab zones affecting each layer (empty when layer is continuous past slabs).
+    pub trims: Vec<Vec<SlabTrimZone>>,
+}
+
+impl LayerTrimSpec {
+    pub fn is_empty(&self) -> bool {
+        self.trims.iter().all(|v| v.is_empty())
+    }
+
+    fn layer_of(&self, l: f64) -> usize {
+        self.layer_extents
+            .iter()
+            .position(|&(lo, hi)| hi > lo && l >= lo && l <= hi)
+            .unwrap_or_else(|| {
+                if l > 0.0 {
+                    self.layer_extents.iter().position(|&(lo, hi)| hi > lo).unwrap_or(0)
+                } else {
+                    self.layer_extents.iter().rposition(|&(lo, hi)| hi > lo).unwrap_or(0)
+                }
+            })
+    }
+}
+
 /// Like [`cut_prism`], additionally clipping each vertical cell at
 /// `z_top(s, l) = min(z0 + h, min_k roof_underside_k(s, l))` directly inside the convex 2D+z
 /// cell complex without general 3D CSG booleans.
@@ -338,7 +375,24 @@ pub fn cut_prism_clipped(
     roofs: &[RoofClip],
     with_mesh: bool,
 ) -> (f64, Mesh) {
-    if roofs.is_empty() || roofs.iter().all(|r| r.planes.is_empty()) {
+    cut_prism_clipped_trimmed(poly, z0, h, slots, roofs, None, with_mesh)
+}
+
+/// Like [`cut_prism_clipped`], also subtracting priority-trimmed slab volumes per wall layer
+/// inside the same exact convex 2D+z cell complex (single closed 2-manifold, zero internal faces,
+/// zero 3D CSG booleans).
+pub fn cut_prism_clipped_trimmed(
+    poly: &[[f64; 2]],
+    z0: f64,
+    h: f64,
+    slots: &[Slot],
+    roofs: &[RoofClip],
+    trim: Option<&LayerTrimSpec>,
+    with_mesh: bool,
+) -> (f64, Mesh) {
+    let has_roofs = !roofs.is_empty() && !roofs.iter().all(|r| r.planes.is_empty());
+    let has_trims = trim.is_some_and(|t| !t.is_empty());
+    if !has_roofs && !has_trims {
         return cut_prism(poly, z0, h, slots, with_mesh);
     }
     use std::collections::HashMap;
@@ -351,6 +405,9 @@ pub fn cut_prism_clipped(
     let z1 = z0 + h;
     let smin = poly.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
     let smax = poly.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
+    let lmin = poly.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+    let lmax = poly.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+    let poly_bb = [smin, lmin, smax, lmax];
 
     let slots: Vec<Slot> = slots
         .iter()
@@ -366,6 +423,17 @@ pub fn cut_prism_clipped(
         }
         if b.z1 - z0 > SNAP && z1 - b.z1 > SNAP {
             zs.push(b.z1);
+        }
+    }
+    if let Some(tr) = trim {
+        for layer_trims in &tr.trims {
+            for tz in layer_trims {
+                for &z_cut in &[tz.z0, tz.z1] {
+                    if z_cut - z0 > SNAP && z1 - z_cut > SNAP {
+                        zs.push(z_cut);
+                    }
+                }
+            }
         }
     }
     let zs = merge_levels(zs);
@@ -401,6 +469,40 @@ pub fn cut_prism_clipped(
         if sc - smin > SNAP && smax - sc > SNAP {
             let snapped = poly.iter().map(|p| p[0]).find(|&s| (s - sc).abs() <= SNAP).unwrap_or(sc);
             push_line(-snapped, 1.0, 0.0);
+        }
+    }
+    if let Some(tr) = trim {
+        if has_trims {
+            if tr.layer_extents.len() > 1 {
+                for &(lo, hi) in &tr.layer_extents {
+                    for &lc in &[lo, hi] {
+                        if lc - lmin > SNAP && lmax - lc > SNAP {
+                            push_line(-lc, 0.0, 1.0);
+                        }
+                    }
+                }
+            }
+            let mut push_ring_edges = |ring: &[[f64; 2]]| {
+                for e in 0..ring.len() {
+                    let (a, b) = (ring[e], ring[(e + 1) % ring.len()]);
+                    let seg_bb = [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])];
+                    if !crate::poly2d::bbox_overlaps(seg_bb, poly_bb, SNAP) {
+                        continue;
+                    }
+                    let (ds, dl) = (b[0] - a[0], b[1] - a[1]);
+                    let (ns, nl) = (-dl, ds);
+                    let c = -(ns * a[0] + nl * a[1]);
+                    push_line(c, ns, nl);
+                }
+            };
+            for layer_trims in &tr.trims {
+                for tz in layer_trims {
+                    push_ring_edges(&tz.outer);
+                    for h in &tz.holes {
+                        push_ring_edges(h);
+                    }
+                }
+            }
         }
     }
     for r in roofs {
@@ -539,10 +641,18 @@ pub fn cut_prism_clipped(
     for j in 0..ncells {
         let c = centroids[j];
         let z_ceil_c = roof_envelope_z(roofs, c[0], c[1]).unwrap_or(z1).clamp(z0, z1);
+        let trim_layer = trim.map(|tr| tr.layer_of(c[1]));
         for k in 0..nz {
             let zm = 0.5 * (zs[k] + zs[k + 1]);
             let in_slot = slots.iter().any(|b| b.s0 <= c[0] && c[0] <= b.s1 && b.z0 <= zm && zm <= b.z1);
-            if !in_slot && z_ceil_c - zs[k] > SNAP {
+            let in_trim = if let (Some(tr), Some(li)) = (trim, trim_layer) {
+                tr.trims.get(li).is_some_and(|list| {
+                    list.iter().any(|tz| tz.z0 <= zm && zm <= tz.z1 && crate::poly2d::region_contains_parts(&tz.outer, &tz.holes, c))
+                })
+            } else {
+                false
+            };
+            if !in_slot && !in_trim && z_ceil_c - zs[k] > SNAP {
                 solid[j][k] = true;
                 let z_top = z_ceil_c.min(zs[k + 1]);
                 volume += areas[j] * (z_top - zs[k]).max(0.0);

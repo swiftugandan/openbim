@@ -411,8 +411,12 @@ def check(out, bim, pdir, solve_path, reexport, tag=""):
     need(set(sw) == {E[n]["id"] for n in ("WA", "WB", "WC")},
          f"solve walls {sorted(sw)} != imported walls WA, WB, WC")
     need(set(ss) == {E[n]["id"] for n in ("SL0", "SL1")}, f"solve slabs {sorted(ss)} != SL0, SL1")
+    # T15.1 priority wall-slab trimming: WA (Mat0 priority 500 <= slab 600, y in [-0.1, 0.1]) overlaps
+    # SL1 (y in [0, 6], z in [2.8, 3.0]) along its inner half, removing 6.0 * 0.1 * 0.2 = 0.12 m^3.
+    wa_trimmed_vol = E["WA"]["volume"] - 6.0 * 0.1 * 0.2
     for n in ("WA", "WB", "WC"):
-        need(close(sw[E[n]["id"]]["volume"], E[n]["volume"]), f"{n}: bim volume {sw[E[n]['id']]['volume']}, ifcopenshell {E[n]['volume']}")
+        want = wa_trimmed_vol if n == "WA" else E[n]["volume"]
+        need(close(sw[E[n]["id"]]["volume"], want), f"{n}: bim volume {sw[E[n]['id']]['volume']}, expected {want}")
     for n in ("SL0", "SL1"):
         need(close(ss[E[n]["id"]]["volume"], E[n]["volume"]), f"{n}: bim volume {ss[E[n]['id']]['volume']}, ifcopenshell {E[n]['volume']}")
 
@@ -437,7 +441,8 @@ def check(out, bim, pdir, solve_path, reexport, tag=""):
             v = volume(el)
         except Exception as ex:  # noqa: BLE001
             raise Fail(f"{name}: re-exported geometry unreadable: {ex}")
-        need(close(v, e["volume"]), f"{name}: volume after import->export {v}, source {e['volume']}")
+        want = wa_trimmed_vol if name == "WA" else e["volume"]
+        need(close(v, want), f"{name}: volume after import->export {v}, expected {want}")
     if tag == "":
         run_flat_round_trip(out, bim)
     print("ok")

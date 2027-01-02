@@ -129,6 +129,9 @@ pub fn default_join_priority(name: &str, hatch_pattern: &str) -> f64 {
     if lower.contains("plaster") || lower.contains("gypsum") || lower.contains("drywall") || lower.contains("finish") || lower.contains("paint") || lower.contains("emulsion") {
         return 200.0;
     }
+    if lower.contains("block") {
+        return 500.0;
+    }
     if lower.contains("steel") || lower.contains("alum") || lower.contains("concrete") || lower.contains("slab") || hatch_pattern == "steel" || hatch_pattern == "concrete" {
         if lower.contains("slab") {
             return 600.0;
@@ -141,7 +144,7 @@ pub fn default_join_priority(name: &str, hatch_pattern: &str) -> f64 {
     if lower.contains("insul") || lower.contains("cavity") || lower.contains("wool") || lower.contains("pir") || lower.contains("eps") || hatch_pattern == "insulation" {
         return 700.0;
     }
-    if lower.contains("block") || lower.contains("masonry") || lower.contains("stone") || lower.contains("timber") || lower.contains("wood") {
+    if lower.contains("masonry") || lower.contains("stone") || lower.contains("timber") || lower.contains("wood") {
         return 500.0;
     }
     500.0
@@ -611,6 +614,26 @@ pub fn builtin(kind: &str, role: PartRole, service: Option<&str>) -> MaterialDef
         },
         _ => MaterialDef::default(),
     }
+}
+
+/// Built-in stone coping material for `Chimney` when `coping_material` is unset.
+pub fn chimney_coping_builtin() -> MaterialDef {
+    def("stone_coping", [0.68, 0.66, 0.61], 0.80, 0.0, 0.0, "concrete")
+}
+
+/// Built-in terracotta clay material for `Chimney` flue pots.
+pub fn chimney_flue_builtin() -> MaterialDef {
+    let mut m = def("clay_flue", [0.62, 0.24, 0.12], 0.78, 0.0, 0.0, "brick");
+    m.texture = TextureKind::Tile;
+    m.texture_scale = TextureKind::Tile.default_scale();
+    m
+}
+
+/// Built-in lead flashing material for `Chimney` roof step-flashing collars.
+pub fn chimney_flashing_builtin() -> MaterialDef {
+    let mut m = def("lead_flashing", [0.26, 0.28, 0.31], 0.45, 0.85, 0.0, "steel");
+    m.join_priority = 800.0;
+    m
 }
 
 // ------------------------------------------------------------------ resolution

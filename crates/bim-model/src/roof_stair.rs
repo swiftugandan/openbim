@@ -1,5 +1,6 @@
-//! Roofs, mitred `RoofPlane` assemblies, multi-flight `Stair`s (`StairFlight` + `StairLanding`),
-//! and parametric `Railing`s (spec/schema.md, "Stairs & Railings", "Roofs & RoofPlanes").
+//! Roofs, mitred `RoofPlane` assemblies, `RoofOpening` voids, `Chimney` stacks, multi-flight
+//! `Stair`s (`StairFlight` + `StairLanding`), and parametric `Railing`s
+//! (spec/schema.md, "Stairs & Railings", "Roofs, RoofPlanes & RoofOpenings", "Chimneys").
 
 use std::rc::Rc;
 
@@ -10,17 +11,19 @@ use crate::arch::Frame;
 use crate::build::{elevation, num, num_list, num_or, prop, ring, target, Built, Cx, Quantities, WallIn};
 use crate::material::{self, MaterialDef, PartRole};
 use crate::mesh::{self, box_union, Aabb, Mesh, RoofClip, RoofPlaneClip};
-use crate::query::{RoofPlanesOfInput, StairFlightsOfInput, StairLandingsOfInput};
+use crate::poly2d::{self, Region2D};
+use crate::query::{KindList, RoofOpeningsOfInput, RoofPlanesOfInput, StairFlightsOfInput, StairLandingsOfInput};
 use crate::segment::{segment_mesh, Section};
 use crate::{entity_name, RoofGeom, StairGeom};
 
 const MAX_RISERS: u64 = 1000;
 
-/// Builds a roof, stair, or railing kind (the roof/stair rows of the kind-dispatch table).
+/// Builds a roof, chimney, stair, or railing kind (the roof/stair rows of the kind-dispatch table).
 pub(crate) fn build(cx: &Cx, e: &Entity) -> Option<Built> {
     match e.kind.as_str() {
         "Roof" => build_roof(cx, e),
         "RoofPlane" => build_roof_plane(cx, e),
+        "Chimney" => build_chimney(cx, e),
         "Stair" => build_stair(cx, e),
         "StairFlight" => build_stair_flight(cx, e),
         "StairLanding" => build_stair_landing(cx, e),
@@ -441,15 +444,142 @@ fn push_part(
     combined.append(&sub);
 }
 
+/// Collects all `RoofOpening` 2D hole polygons hosted on `host_id` (`Roof` or `RoofPlane`).
+fn roof_opening_holes(cx: &Cx, host_id: EntityId) -> Vec<Vec<[f64; 2]>> {
+    cx.db
+        .input::<RoofOpeningsOfInput>(&host_id)
+        .map(|ids| {
+            ids.iter()
+                .filter_map(|id| cx.get(*id))
+                .filter(|oe| oe.kind == "RoofOpening")
+                .filter_map(|oe| ring(prop(cx, &oe, "boundary").as_ref()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Subtracts `holes` from each clipped ring in `rings` in 2D prior to vertical extrusion.
+fn subtract_roof_openings(rings: &[Vec<[f64; 2]>], holes: &[Vec<[f64; 2]>]) -> Vec<Region2D> {
+    if holes.is_empty() {
+        return rings
+            .iter()
+            .filter_map(|r| poly2d::normalize_ccw(r.clone()).map(|outer| Region2D { outer, holes: Vec::new() }))
+            .collect();
+    }
+    let mut out = Vec::new();
+    for r in rings {
+        out.extend(poly2d::subtract_polygons(r, holes));
+    }
+    out
+}
+
+/// Extrudes a 2D [`Region2D`] (CCW outer ring + CW holes) vertically between
+/// `zb(x, y) = spec.eval(x, y)` and `zb + spec.thickness` as a closed 2-manifold mesh.
+fn extrude_sloped_region(spec: &RoofPlaneSpec, region: &Region2D) -> Option<Mesh> {
+    if region.holes.is_empty() {
+        return extrude_sloped_ring(spec, &region.outer);
+    }
+    let outer = &region.outer;
+    let norm_holes: Vec<Vec<[f64; 2]>> = region
+        .holes
+        .iter()
+        .filter_map(|h| poly2d::normalize_ccw(h.clone()))
+        .collect();
+    if norm_holes.is_empty() {
+        return extrude_sloped_ring(spec, outer);
+    }
+    let poly = Polygon::with_holes(
+        outer.iter().map(|&[x, y]| Point2::new(x, y)).collect(),
+        norm_holes.iter().map(|h| h.iter().map(|&[x, y]| Point2::new(x, y)).collect()).collect(),
+    );
+    let tris2 = poly.triangulate();
+    if tris2.is_empty() {
+        return None;
+    }
+    let flat = poly.vertices();
+    let n = flat.len();
+    let mut positions = Vec::with_capacity(n * 2);
+    let mut top = Vec::with_capacity(n);
+    for p in &flat {
+        let zb = spec.eval(p.x, p.y);
+        let zt = zb + spec.thickness;
+        if !(zb.is_finite() && zt.is_finite() && zt > zb) {
+            return None;
+        }
+        positions.push(Point3::new(p.x, p.y, zb));
+        top.push(Point3::new(p.x, p.y, zt));
+    }
+    positions.extend(top);
+    let nu = n as u32;
+    let mut triangles = Vec::with_capacity(tris2.len() * 2 + n * 2);
+    for t in tris2 {
+        let [a, b, c] = t.map(|i| i as u32);
+        triangles.push([a + nu, b + nu, c + nu]);
+        triangles.push([a, c, b]);
+    }
+    let mut start = 0u32;
+    let mut loops: Vec<(u32, usize, bool)> = vec![(0, outer.len(), false)];
+    start += outer.len() as u32;
+    for h in &norm_holes {
+        loops.push((start, h.len(), true));
+        start += h.len() as u32;
+    }
+    for (s, len, reverse) in loops {
+        let mut idx: Vec<u32> = (s..s + len as u32).collect();
+        if reverse {
+            idx.reverse();
+        }
+        for i in 0..len {
+            let (a, b) = (idx[i], idx[(i + 1) % len]);
+            triangles.push([a, b, b + nu]);
+            triangles.push([a, b + nu, a + nu]);
+        }
+    }
+    let mut m = Mesh::new(positions, triangles);
+    if m.volume() < 0.0 {
+        for t in &mut m.triangles {
+            t.swap(1, 2);
+        }
+    }
+    (m.volume() > 1e-12).then_some(m)
+}
+
+/// True iff segment midpoint `mid` lies on any edge of any ring in `rings`.
+fn point_on_ring_boundary(mid: [f64; 2], rings: &[Vec<[f64; 2]>], tol: f64) -> bool {
+    for r in rings {
+        for e in 0..r.len() {
+            let (a, b) = (r[e], r[(e + 1) % r.len()]);
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let len2 = dx * dx + dy * dy;
+            if len2 <= 1e-18 {
+                continue;
+            }
+            let t = (((mid[0] - a[0]) * dx + (mid[1] - a[1]) * dy) / len2).clamp(0.0, 1.0);
+            if (mid[0] - (a[0] + t * dx)).hypot(mid[1] - (a[1] + t * dy)) <= tol {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn build_roof(cx: &Cx, e: &Entity) -> Option<Built> {
     let roof_rc = cx.get(e.id)?;
     let (_, specs, has_children) = roof_plane_specs(cx, &roof_rc)?;
+    let roof_holes = roof_opening_holes(cx, e.id);
     if !has_children {
         // Standalone v1-style Roof carrying boundary/slope/angle/thickness directly on Roof.
         let spec = specs.first()?;
-        let mesh = extrude_sloped_ring(spec, &spec.outer)?;
-        let plan_area = mesh::ring_area(&spec.outer);
-        if !(plan_area > 0.0 && plan_area.is_finite()) {
+        let regions = subtract_roof_openings(&[spec.outer.clone()], &roof_holes);
+        let mut mesh = Mesh::default();
+        let mut plan_area = 0.0;
+        for reg in &regions {
+            if let Some(m) = extrude_sloped_region(spec, reg) {
+                mesh.append(&m);
+                plan_area += poly2d::region_area(reg).max(0.0);
+            }
+        }
+        if !(plan_area > 0.0 && plan_area.is_finite()) || mesh.triangles.is_empty() {
             return None;
         }
         let geom = RoofGeom {
@@ -467,7 +597,10 @@ fn build_roof(cx: &Cx, e: &Entity) -> Option<Built> {
     let mut total_volume = 0.0;
     for i in 0..specs.len() {
         let rings = clipped_plane_rings(i, &specs);
-        let plan_area: f64 = rings.iter().map(|r| mesh::ring_area(r).max(0.0)).sum();
+        let mut holes = roof_holes.clone();
+        holes.extend(roof_opening_holes(cx, specs[i].id));
+        let regions = subtract_roof_openings(&rings, &holes);
+        let plan_area: f64 = regions.iter().map(|r| poly2d::region_area(r).max(0.0)).sum();
         total_area += plan_area * (1.0 + specs[i].slope * specs[i].slope).sqrt();
         total_volume += plan_area * specs[i].thickness;
     }
@@ -495,6 +628,14 @@ fn build_roof_plane(cx: &Cx, e: &Entity) -> Option<Built> {
     }
     let spec = &specs[idx];
 
+    // Subtract both parent Roof openings and individual RoofPlane openings in 2D prior to extrusion.
+    let mut holes = roof_opening_holes(cx, roof_ent.id);
+    holes.extend(roof_opening_holes(cx, e.id));
+    let my_regions = subtract_roof_openings(my_rings, &holes);
+    if my_regions.is_empty() {
+        return None;
+    }
+
     let fascia_depth = num_or(cx, &roof_ent, "fascia_depth", 0.20)?.max(0.0);
     let soffit_width = num_or(cx, &roof_ent, "soffit_width", 0.0)?.max(0.0);
     let has_gutter = matches!(prop(cx, &roof_ent, "gutter"), Some(Value::Bool(true)));
@@ -512,8 +653,8 @@ fn build_roof_plane(cx: &Cx, e: &Entity) -> Option<Built> {
     let mut palette: Vec<MaterialDef> = Vec::new();
 
     let mut cover_mesh = Mesh::default();
-    for r in my_rings {
-        if let Some(m) = extrude_sloped_ring(spec, r) {
+    for reg in &my_regions {
+        if let Some(m) = extrude_sloped_region(spec, reg) {
             cover_mesh.append(&m);
         }
     }
@@ -528,7 +669,8 @@ fn build_roof_plane(cx: &Cx, e: &Entity) -> Option<Built> {
         let mut soffit_mesh = Mesh::default();
         let mut gutter_mesh = Mesh::default();
 
-        for r in my_rings {
+        for reg in &my_regions {
+            let r = &reg.outer;
             for k in 0..r.len() {
                 let (p0, p1) = (r[k], r[(k + 1) % r.len()]);
                 let (dx, dy) = (p1[0] - p0[0], p1[1] - p0[1]);
@@ -538,6 +680,10 @@ fn build_roof_plane(cx: &Cx, e: &Entity) -> Option<Built> {
                 }
                 let out_n = [dy / len, -dx / len];
                 let mid = [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])];
+                // Skip edges introduced by RoofOpening cutouts and ridge/hip/valley shared edges.
+                if !holes.is_empty() && !point_on_ring_boundary(mid, my_rings, 1e-4) {
+                    continue;
+                }
                 if edge_is_shared_with_sibling(mid, idx, &all_rings) {
                     continue;
                 }
@@ -606,6 +752,251 @@ fn build_roof_plane(cx: &Cx, e: &Entity) -> Option<Built> {
         push_part(&mut combined, &mut palette, PartRole::Fascia, &fascia_mat, fascia_mesh);
         push_part(&mut combined, &mut palette, PartRole::Soffit, &soffit_mat, soffit_mesh);
         push_part(&mut combined, &mut palette, PartRole::Gutter, &gutter_mat, gutter_mesh);
+    }
+
+    Some(Built::with_materials(e, Quantities::None, combined, palette))
+}
+
+// ============================================================================
+// Chimney (masonry shaft, stone coping, clay flue pots, lead step-flashing)
+// ============================================================================
+
+/// Builds a closed outward-oriented 16-gon tapered frustum (vertical clay flue pot).
+fn tapered_pot_mesh(cx: f64, cy: f64, z0: f64, z1: f64, r_bot: f64, r_top: f64) -> Option<Mesh> {
+    if !(z1 > z0 && r_bot > 1e-5 && r_top > 1e-5) {
+        return None;
+    }
+    const SEG: usize = 16;
+    let mut positions = Vec::with_capacity(SEG * 2 + 2);
+    for k in 0..SEG {
+        let a = (k as f64 / SEG as f64) * std::f64::consts::TAU;
+        positions.push(Point3::new(cx + r_bot * a.cos(), cy + r_bot * a.sin(), z0));
+    }
+    for k in 0..SEG {
+        let a = (k as f64 / SEG as f64) * std::f64::consts::TAU;
+        positions.push(Point3::new(cx + r_top * a.cos(), cy + r_top * a.sin(), z1));
+    }
+    let c_bot = positions.len() as u32;
+    positions.push(Point3::new(cx, cy, z0));
+    let c_top = positions.len() as u32;
+    positions.push(Point3::new(cx, cy, z1));
+
+    let su = SEG as u32;
+    let mut triangles = Vec::with_capacity(SEG * 4);
+    for k in 0..su {
+        let kn = (k + 1) % su;
+        triangles.push([c_bot, kn, k]);
+        triangles.push([c_top, su + k, su + kn]);
+        triangles.push([k, kn, su + kn]);
+        triangles.push([k, su + kn, su + k]);
+    }
+    Some(Mesh::new(positions, triangles))
+}
+
+/// Builds a single closed genus-1 2-manifold sloped annular flashing collar around `[x0,y0]..[x1,y1]`
+/// expanded horizontally by `fl_w`, with bottom height `z_bot(x, y)` and vertical thickness `h`.
+/// Emitting one continuous ring avoids 4-way shared vertical edges between separate corner strips.
+fn sloped_collar_ring_mesh(
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    fl_w: f64,
+    h: f64,
+    z_bot: impl Fn(f64, f64) -> f64,
+) -> Option<Mesh> {
+    if !(fl_w > 1e-5 && h > 1e-5 && x1 > x0 && y1 > y0) {
+        return None;
+    }
+    let inner = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    let outer = [
+        [x0 - fl_w, y0 - fl_w],
+        [x1 + fl_w, y0 - fl_w],
+        [x1 + fl_w, y1 + fl_w],
+        [x0 - fl_w, y1 + fl_w],
+    ];
+    let mut positions = Vec::with_capacity(16);
+    for &[x, y] in inner.iter().chain(outer.iter()) {
+        let z = z_bot(x, y);
+        if !z.is_finite() {
+            return None;
+        }
+        positions.push(Point3::new(x, y, z));
+    }
+    for &[x, y] in inner.iter().chain(outer.iter()) {
+        positions.push(Point3::new(x, y, z_bot(x, y) + h));
+    }
+    // Indices: 0..4 I_bot, 4..8 O_bot, 8..12 I_top, 12..16 O_top.
+    let mut triangles = Vec::with_capacity(32);
+    for i in 0..4u32 {
+        let j = (i + 1) % 4;
+        let (ib, jb) = (i, j);
+        let (ob, ojb) = (4 + i, 4 + j);
+        let (it, jt) = (8 + i, 8 + j);
+        let (ot, ojt) = (12 + i, 12 + j);
+        // Bottom (-z outward)
+        triangles.push([ib, jb, ojb]);
+        triangles.push([ib, ojb, ob]);
+        // Top (+z outward)
+        triangles.push([ot, ojt, jt]);
+        triangles.push([ot, jt, it]);
+        // Outer skirt (outward)
+        triangles.push([ob, ojb, ojt]);
+        triangles.push([ob, ojt, ot]);
+        // Inner skirt (into shaft)
+        triangles.push([jb, ib, it]);
+        triangles.push([jb, it, jt]);
+    }
+    let m = Mesh::new(positions, triangles);
+    (m.volume() > 1e-12).then_some(m)
+}
+
+fn build_chimney(cx: &Cx, e: &Entity) -> Option<Built> {
+    let z0 = elevation(cx, e, "level")?;
+    let z1 = match e.props.get("top") {
+        Some(Value::Ref(_)) => elevation(cx, e, "top").or_else(|| num(cx, e, "height").map(|h| z0 + h))?,
+        _ => z0 + num(cx, e, "height")?,
+    };
+    let x = num(cx, e, "x")?;
+    let y = num(cx, e, "y")?;
+    let width = num(cx, e, "width")?;
+    let depth = num(cx, e, "depth")?;
+    if !(z1 > z0 && width > 0.0 && depth > 0.0 && x.is_finite() && y.is_finite()) {
+        return None;
+    }
+    let overhang = num_or(cx, e, "coping_overhang", 0.05)?.max(0.0);
+    let flue_count = match prop(cx, e, "flue_count") {
+        None => 2usize,
+        Some(Value::Num(n)) if n.is_finite() && n >= 0.0 => (n.round() as usize).min(16),
+        _ => return None,
+    };
+    let has_flashing = !matches!(prop(cx, e, "flashing"), Some(Value::Bool(false)));
+
+    let shaft_mat = material::resolve(cx, e, "material", &[], PartRole::Solid);
+    let coping_mat = if e.props.contains_key("coping_material") {
+        let fb = material::chimney_coping_builtin();
+        material::material_entity(cx, e.props.get("coping_material"))
+            .map(|m| MaterialDef::from_entity(&m, &fb))
+            .unwrap_or(fb)
+    } else {
+        material::chimney_coping_builtin()
+    };
+    let flue_mat = material::chimney_flue_builtin();
+    let flashing_mat = material::chimney_flashing_builtin();
+
+    let (x0, x1) = (x - width / 2.0, x + width / 2.0);
+    let (y0, y1) = (y - depth / 2.0, y + depth / 2.0);
+
+    let mut combined = Mesh::default();
+    let mut palette: Vec<MaterialDef> = Vec::new();
+
+    // 1. Vertical masonry shaft [z0, z1].
+    let (_, shaft_mesh) = box_union(&[Aabb { lo: [x0, y0, z0], hi: [x1, y1, z1] }]);
+    push_part(&mut combined, &mut palette, PartRole::Solid, &shaft_mat, shaft_mesh);
+
+    // 2. Overhanging stone coping crowning shaft [z1, z1 + coping_h].
+    let coping_h = 0.10_f64.min((z1 - z0) * 0.25).max(0.04);
+    let z_cope_top = z1 + coping_h;
+    let (_, coping_mesh) = box_union(&[Aabb {
+        lo: [x0 - overhang, y0 - overhang, z1],
+        hi: [x1 + overhang, y1 + overhang, z_cope_top],
+    }]);
+    push_part(&mut combined, &mut palette, PartRole::Solid, &coping_mat, coping_mesh);
+
+    // 3. Clay flue pots arranged evenly along the longer horizontal dimension.
+    if flue_count > 0 {
+        let pot_h = 0.30;
+        let along_x = width >= depth;
+        let (long_dim, short_dim) = if along_x { (width, depth) } else { (depth, width) };
+        let slot_span = long_dim / (flue_count as f64);
+        let r_bot = (0.35 * short_dim).min(0.38 * slot_span).clamp(0.04, 0.13);
+        let r_top = 0.85 * r_bot;
+        let mut flue_mesh = Mesh::default();
+        for k in 0..flue_count {
+            let t = (k as f64 + 0.5) / (flue_count as f64) - 0.5;
+            let (px, py) = if along_x {
+                (x + t * long_dim, y)
+            } else {
+                (x, y + t * long_dim)
+            };
+            if let Some(m) = tapered_pot_mesh(px, py, z_cope_top, z_cope_top + pot_h, r_bot, r_top) {
+                flue_mesh.append(&m);
+            }
+        }
+        push_part(&mut combined, &mut palette, PartRole::Solid, &flue_mat, flue_mesh);
+    }
+
+    // 4. Lead step-flashing collar where the shaft passes through any RoofPlane.
+    if has_flashing {
+        let shaft_bb = [x0, y0, x1, y1];
+        let fl_w = 0.06;
+        let fl_h = 0.15;
+        // Collect all RoofPlanes overlapping the shaft XY footprint.
+        let mut hit_planes: Vec<(RoofPlaneSpec, Vec<Vec<[f64; 2]>>)> = Vec::new();
+        let mut seen_roofs: std::collections::HashSet<EntityId> = std::collections::HashSet::new();
+        for (_, rpid) in cx.db.get::<KindList>(&"RoofPlane".to_string()).iter() {
+            let Some(rp_ent) = cx.get(*rpid) else { continue };
+            let Some(roof_ent) = target(cx, &rp_ent, "roof", "Roof") else { continue };
+            if !seen_roofs.insert(roof_ent.id) {
+                continue;
+            }
+            let Some((_, specs, _)) = roof_plane_specs(cx, &roof_ent) else { continue };
+            for (i, spec) in specs.iter().enumerate() {
+                let pbb = poly2d::poly_bbox(&spec.outer);
+                if !poly2d::bbox_overlaps(shaft_bb, pbb, fl_w + 1e-3) {
+                    continue;
+                }
+                let rings = clipped_plane_rings(i, &specs);
+                if !rings.is_empty() {
+                    hit_planes.push((spec.clone(), rings));
+                }
+            }
+        }
+        // Also check standalone legacy Roofs without RoofPlane children.
+        for (_, rid) in cx.db.get::<KindList>(&"Roof".to_string()).iter() {
+            if seen_roofs.contains(rid) {
+                continue;
+            }
+            let Some(roof_ent) = cx.get(*rid) else { continue };
+            let Some((_, specs, has_children)) = roof_plane_specs(cx, &roof_ent) else { continue };
+            if !has_children {
+                for spec in specs {
+                    let pbb = poly2d::poly_bbox(&spec.outer);
+                    if poly2d::bbox_overlaps(shaft_bb, pbb, fl_w + 1e-3) {
+                        let rings = vec![spec.outer.clone()];
+                        hit_planes.push((spec, rings));
+                    }
+                }
+            }
+        }
+        let chosen = hit_planes
+            .iter()
+            .find(|(_, rings)| rings.iter().any(|r| point_in_or_near_ring(r, [x, y], 1e-4)))
+            .or_else(|| {
+                hit_planes.iter().find(|(spec, _)| {
+                    let z_top = spec.eval(x, y) + spec.thickness;
+                    let z_bot = spec.eval(x, y);
+                    z_top >= z0 - 1e-3 && z_bot <= z1 + 1e-3
+                })
+            });
+        if let Some((spec, _)) = chosen {
+            let z_mid_top = spec.eval(x, y) + spec.thickness;
+            let z_mid_bot = spec.eval(x, y);
+            if z_mid_top >= z0 - 1e-3 && z_mid_bot <= z1 + 1e-3 {
+                let z_top_fn = |px: f64, py: f64| {
+                    let mut z = spec.eval(px, py) + spec.thickness;
+                    for (other, rings) in &hit_planes {
+                        if rings.iter().any(|r| point_in_or_near_ring(r, [px, py], 1e-4)) {
+                            z = z.max(other.eval(px, py) + other.thickness);
+                        }
+                    }
+                    z.clamp(z0, (z1 - 0.01).max(z0 + 1e-4))
+                };
+                if let Some(m) = sloped_collar_ring_mesh(x0, y0, x1, y1, fl_w, fl_h, z_top_fn) {
+                    push_part(&mut combined, &mut palette, PartRole::Solid, &flashing_mat, m);
+                }
+            }
+        }
     }
 
     Some(Built::with_materials(e, Quantities::None, combined, palette))

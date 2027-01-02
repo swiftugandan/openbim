@@ -140,6 +140,22 @@ impl Input for GlobalKindInput {
     type Value = Vec<(String, EntityId)>;
 }
 
+/// Input: sorted `Slab` ids whose 3D AABB strictly overlaps a `Wall`'s 3D AABB (maintained
+/// incrementally by `Session`'s `WallSlabIndex`).
+pub struct IntersectingSlabsInput;
+impl Input for IntersectingSlabsInput {
+    type Key = EntityId;
+    type Value = Rc<Vec<EntityId>>;
+}
+
+/// Input: sorted `Wall` ids whose 3D AABB strictly overlaps a `Slab`'s 3D AABB (maintained
+/// incrementally by `Session`'s `WallSlabIndex`).
+pub struct IntersectingWallsInput;
+impl Input for IntersectingWallsInput {
+    type Key = EntityId;
+    type Value = Rc<Vec<EntityId>>;
+}
+
 /// Extracts the geometry templates of all extension kinds from `kinds`.
 pub(crate) fn extension_geometries(kinds: &KindRegistry) -> BTreeMap<String, Geometry> {
     kinds
@@ -491,6 +507,29 @@ impl Query for MaxThickness {
             .iter()
             .filter_map(|(_, id)| db.get::<WallInput>(id).as_ref().as_ref().map(|w| w.t))
             .fold(0.0, f64::max)
+    }
+}
+
+/// Raw 2D footprint (`boundary` minus `SlabOpening`s), vertical span, and join priority of a `Slab`.
+/// Has ZERO dependency on walls, keeping `bim-incr` strictly acyclic.
+pub struct SlabRawFootprint;
+impl Query for SlabRawFootprint {
+    type Key = EntityId;
+    type Value = Option<Rc<build::SlabRawFootprintData>>;
+    fn execute(db: &Db, id: &EntityId) -> Self::Value {
+        build::slab_raw_footprint(&Cx { db }, *id).map(Rc::new)
+    }
+}
+
+/// Continuous outer-leaf 2D polygons (`layer_role` in `cladding`/`cavity`/`insulation`, or
+/// `join_priority > 600.0` when omitted) and vertical span of a `Wall` from `Wall` + `WallJoins`.
+/// Has ZERO dependency on slabs, keeping `bim-incr` strictly acyclic.
+pub struct WallOuterLeafFootprint;
+impl Query for WallOuterLeafFootprint {
+    type Key = EntityId;
+    type Value = Option<Rc<build::WallOuterLeafData>>;
+    fn execute(db: &Db, id: &EntityId) -> Self::Value {
+        build::wall_outer_leaf_footprint(&Cx { db }, *id).map(Rc::new)
     }
 }
 
