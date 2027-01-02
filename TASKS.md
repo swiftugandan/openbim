@@ -875,7 +875,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Consolidate native WGSL, WebGPU WGSL, and WebGL2 GLSL into a single **`crates/bim-shaders`** source crate (transpiled cleanly to GLSL via `naga` build step). Refactor `RenderScene` in `crates/bim-render/` to store **only canonical instanced family buffers** (`family_*`, `instances`, `instance_mesh`, `instance_entity`, `materials`, `entity_flags`), removing flat world-space vertex/index buffers completely. Add `fwidth` screen-space derivative anti-aliasing to all procedural triplanar textures (eliminating oblique brick/slate moiré), horizon-clip/fade the `Site` solid skirt in unclipped renders (keeping crisp cut soil edges inside `--section-box`), and implement physical solar azimuth/elevation positioning via `bim render --datetime <ISO8601>` using `Site.latitude`/`longitude`/`true_north_angle`.
   - Details: `judges/T23.1.sh` verifies single-source shader parity across WGSL/GLSL outputs, zero flat world-space buffers in `RenderScene`, low high-frequency aliasing energy on oblique brick/slate stills, zero visible `Site` skirt edge corners in unclipped horizon views vs sharp soil caps inside `--section-box`, and solar shadow direction matching textbook NREL SPA angles.
 
-- [ ] T23.2: `web-viewport` `bim-shaders` consumer, family-instanced LOD, 3D gizmos & visual invariant oracles
+- [x] T23.2: `web-viewport` `bim-shaders` consumer, family-instanced LOD, 3D gizmos & visual invariant oracles
   - Files: packages/web-viewport/, judges/T23.2.sh, judges/visual_oracles.py
   - Opens: T23.1
   - Needs: .oracles/py/bin/python, .oracles/node/node_modules/playwright-core
