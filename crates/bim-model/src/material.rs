@@ -360,6 +360,25 @@ impl MaterialDef {
             cut_color: self.cut_color.map(f32::to_bits),
         }
     }
+
+    /// Zero-allocation equality matching [`MaterialDef::key`] bit-for-bit.
+    fn eq_key(&self, o: &MaterialDef) -> bool {
+        self.id == o.id
+            && self.name == o.name
+            && self.base_color.map(f32::to_bits) == o.base_color.map(f32::to_bits)
+            && self.roughness.to_bits() == o.roughness.to_bits()
+            && self.metallic.to_bits() == o.metallic.to_bits()
+            && self.transmission.to_bits() == o.transmission.to_bits()
+            && self.conductivity.map(f64::to_bits) == o.conductivity.map(f64::to_bits)
+            && self.density.map(f64::to_bits) == o.density.map(f64::to_bits)
+            && self.fc.map(f64::to_bits) == o.fc.map(f64::to_bits)
+            && self.bearing_capacity.map(f64::to_bits) == o.bearing_capacity.map(f64::to_bits)
+            && self.join_priority.to_bits() == o.join_priority.to_bits()
+            && self.texture.id() == o.texture.id()
+            && self.texture_scale.to_bits() == o.texture_scale.to_bits()
+            && self.hatch_pattern == o.hatch_pattern
+            && self.cut_color.map(f32::to_bits) == o.cut_color.map(f32::to_bits)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -767,15 +786,18 @@ impl MaterialTable {
 
     /// Looks up the existing id of `def` without inserting it.
     pub fn lookup(&self, def: &MaterialDef) -> Option<u32> {
+        if self.defs.len() <= 64 {
+            return self.defs.iter().position(|d| d.eq_key(def)).map(|i| i as u32);
+        }
         self.index.get(&def.key()).copied()
     }
 
     /// The id of `def`, adding it when new.
     pub fn intern(&mut self, def: &MaterialDef) -> u32 {
-        let key = def.key();
-        if let Some(&i) = self.index.get(&key) {
+        if let Some(i) = self.lookup(def) {
             return i;
         }
+        let key = def.key();
         let i = self.defs.len() as u32;
         self.defs.push(def.clone());
         self.index.insert(key, i);

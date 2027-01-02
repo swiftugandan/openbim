@@ -1352,7 +1352,7 @@ void main() {
     albedo = vec3(0.88, 0.90, 0.93);
     roughness = 0.95;
     metallic = 0.0;
-  } else if (rawTexId >= 1u && rawTexId <= 7u) {
+  } else if (u_quality == 1 && rawTexId >= 1u && rawTexId <= 7u) {
     TriplanarSample s = sampleTriplanar(v_worldPos, nGeom, rawTexId, texScale, albedo, roughness, camDist, u_quality == 1);
     albedo = s.albedo;
     roughness = s.roughness;
@@ -2025,7 +2025,7 @@ fn eval_pbr_srgb(
     albedo = vec3<f32>(0.88, 0.90, 0.93);
     roughness = 0.95;
     metallic = 0.0;
-  } else if (rawTexId >= 1u && rawTexId <= 7u) {
+  } else if (applyEdges && rawTexId >= 1u && rawTexId <= 7u) {
     let s = sample_triplanar(worldPos, nGeom, rawTexId, tex.y, albedo, roughness, camDist, applyEdges);
     albedo = s.albedo;
     roughness = s.roughness;

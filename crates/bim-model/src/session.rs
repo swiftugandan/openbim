@@ -542,8 +542,10 @@ impl WallSlabIndex {
             return;
         }
 
-        let mut changed_walls: HashSet<EntityId> = HashSet::new();
-        let mut changed_slabs: HashSet<EntityId> = HashSet::new();
+        let mut moved_walls: HashSet<EntityId> = HashSet::new();
+        let mut moved_slabs: HashSet<EntityId> = HashSet::new();
+        let mut db_dirty_walls: HashSet<EntityId> = HashSet::new();
+        let mut db_dirty_slabs: HashSet<EntityId> = HashSet::new();
 
         // Update walls first: detach old edges and update wall_tree.
         for (wid, new_bb) in wall_updates {
@@ -554,19 +556,19 @@ impl WallSlabIndex {
                 for sid in old_ss {
                     if let Some(ws) = self.slab_walls.get_mut(&sid) {
                         if ws.remove(&wid) {
-                            changed_slabs.insert(sid);
+                            db_dirty_slabs.insert(sid);
                         }
                         if ws.is_empty() {
                             self.slab_walls.remove(&sid);
                         }
                     }
                 }
-                changed_walls.insert(wid);
+                db_dirty_walls.insert(wid);
             }
             if let Some(bb) = new_bb {
                 self.wall_tree.insert(bb, wid);
                 self.wall_aabbs.insert(wid, bb);
-                changed_walls.insert(wid);
+                moved_walls.insert(wid);
             }
         }
 
@@ -579,64 +581,80 @@ impl WallSlabIndex {
                 for wid in old_ws {
                     if let Some(ss) = self.wall_slabs.get_mut(&wid) {
                         if ss.remove(&sid) {
-                            changed_walls.insert(wid);
+                            db_dirty_walls.insert(wid);
                         }
                         if ss.is_empty() {
                             self.wall_slabs.remove(&wid);
                         }
                     }
                 }
-                changed_slabs.insert(sid);
+                db_dirty_slabs.insert(sid);
             }
             if let Some(bb) = new_bb {
                 self.slab_tree.insert(bb, sid);
                 self.slab_aabbs.insert(sid, bb);
-                changed_slabs.insert(sid);
+                moved_slabs.insert(sid);
             }
         }
 
-        // Re-link newly overlapping pairs involving changed walls.
-        for &wid in &changed_walls {
-            let Some(&wbb) = self.wall_aabbs.get(&wid) else { continue };
-            let mut hit_slabs = self.wall_slabs.get(&wid).cloned().unwrap_or_default();
-            for &sid in self.slab_tree.query_intersects(&wbb) {
-                if let Some(&sbb) = self.slab_aabbs.get(&sid) {
-                    if Self::strictly_overlaps(&wbb, &sbb) {
-                        hit_slabs.insert(sid);
-                        if self.slab_walls.entry(sid).or_default().insert(wid) {
-                            changed_slabs.insert(sid);
+        // Re-link newly overlapping pairs involving moved walls.
+        if !self.slab_aabbs.is_empty() {
+            for &wid in &moved_walls {
+                let Some(&wbb) = self.wall_aabbs.get(&wid) else { continue };
+                let mut hit_slabs = self.wall_slabs.get(&wid).cloned().unwrap_or_default();
+                let mut wall_changed = false;
+                for &sid in self.slab_tree.query_intersects(&wbb) {
+                    if let Some(&sbb) = self.slab_aabbs.get(&sid) {
+                        if Self::strictly_overlaps(&wbb, &sbb) {
+                            if hit_slabs.insert(sid) {
+                                wall_changed = true;
+                            }
+                            if self.slab_walls.entry(sid).or_default().insert(wid) {
+                                db_dirty_slabs.insert(sid);
+                            }
                         }
                     }
                 }
-            }
-            if !hit_slabs.is_empty() {
-                self.wall_slabs.insert(wid, hit_slabs);
+                if wall_changed {
+                    db_dirty_walls.insert(wid);
+                }
+                if !hit_slabs.is_empty() {
+                    self.wall_slabs.insert(wid, hit_slabs);
+                }
             }
         }
 
-        // Re-link newly overlapping pairs involving changed slabs.
-        for &sid in &changed_slabs {
-            let Some(&sbb) = self.slab_aabbs.get(&sid) else { continue };
-            let mut hit_walls = self.slab_walls.get(&sid).cloned().unwrap_or_default();
-            for &wid in self.wall_tree.query_intersects(&sbb) {
-                if let Some(&wbb) = self.wall_aabbs.get(&wid) {
-                    if Self::strictly_overlaps(&wbb, &sbb) {
-                        hit_walls.insert(wid);
-                        if self.wall_slabs.entry(wid).or_default().insert(sid) {
-                            changed_walls.insert(wid);
+        // Re-link newly overlapping pairs involving moved slabs.
+        if !self.wall_aabbs.is_empty() {
+            for &sid in &moved_slabs {
+                let Some(&sbb) = self.slab_aabbs.get(&sid) else { continue };
+                let mut hit_walls = self.slab_walls.get(&sid).cloned().unwrap_or_default();
+                let mut slab_changed = false;
+                for &wid in self.wall_tree.query_intersects(&sbb) {
+                    if let Some(&wbb) = self.wall_aabbs.get(&wid) {
+                        if Self::strictly_overlaps(&wbb, &sbb) {
+                            if hit_walls.insert(wid) {
+                                slab_changed = true;
+                            }
+                            if self.wall_slabs.entry(wid).or_default().insert(sid) {
+                                db_dirty_walls.insert(wid);
+                            }
                         }
                     }
                 }
-            }
-            if !hit_walls.is_empty() {
-                self.slab_walls.insert(sid, hit_walls);
+                if slab_changed {
+                    db_dirty_slabs.insert(sid);
+                }
+                if !hit_walls.is_empty() {
+                    self.slab_walls.insert(sid, hit_walls);
+                }
             }
         }
 
-        for wid in changed_walls {
+        for wid in db_dirty_walls {
             Self::write_wall(db, wid, self.wall_slabs.get(&wid));
         }
-        for sid in changed_slabs {
+        for sid in db_dirty_slabs {
             Self::write_slab(db, sid, self.slab_walls.get(&sid));
         }
     }
@@ -1116,6 +1134,20 @@ impl Session {
 
     fn remap_built(raw: &Built, table: &mut MaterialTable, mat_counts: &mut Vec<usize>) -> Rc<Built> {
         let mut cloned = raw.clone();
+        if raw.materials.len() == 1 {
+            let mid = table.lookup(&raw.materials[0]).unwrap_or_else(|| table.intern(&raw.materials[0]));
+            if mid as usize >= mat_counts.len() {
+                mat_counts.resize(mid as usize + 1, 0);
+            }
+            mat_counts[mid as usize] += 1;
+            for m in &mut cloned.mesh.material_ids {
+                *m = if *m == 0 { mid } else { 0 };
+            }
+            for p in &mut cloned.mesh.parts {
+                p.material_id = if p.material_id == 0 { mid } else { 0 };
+            }
+            return Rc::new(cloned);
+        }
         let map: Vec<u32> = raw
             .materials
             .iter()
@@ -1143,6 +1175,15 @@ impl Session {
     }
 
     fn release_built_materials(old: &Built, table: &MaterialTable, mat_counts: &mut [usize]) -> bool {
+        if old.materials.len() == 1 {
+            if let Some(mid) = table.lookup(&old.materials[0]) {
+                if let Some(c) = mat_counts.get_mut(mid as usize) {
+                    *c = c.saturating_sub(1);
+                    return mid != 0 && *c == 0;
+                }
+            }
+            return false;
+        }
         let mut uniq: Vec<u32> = old.materials.iter().filter_map(|d| table.lookup(d)).collect();
         uniq.sort_unstable();
         uniq.dedup();
@@ -1202,21 +1243,67 @@ impl Session {
                 }
             });
             for id in updated_ids {
-                if let Some(old) = self.built.remove(&id) {
-                    if Self::release_built_materials(&old, &self.materials, &mut self.mat_counts) {
-                        needs_repack = true;
-                    }
-                }
                 if !self.solid_id_set.contains(&id) {
-                    continue;
-                }
-                if let Some(raw) = self.db.get::<ElementSolid>(&id).as_ref() {
-                    if !raw.mesh.triangles.is_empty() {
-                        if raw.materials.iter().any(|d| self.materials.lookup(d).is_none()) {
+                    if let Some(old) = self.built.remove(&id) {
+                        if Self::release_built_materials(&old, &self.materials, &mut self.mat_counts) {
                             needs_repack = true;
                         }
-                        let mapped = Self::remap_built(raw, &mut self.materials, &mut self.mat_counts);
-                        self.built.insert(id, mapped);
+                    }
+                    continue;
+                }
+                let raw_opt = self.db.get::<ElementSolid>(&id).as_ref().clone();
+                match raw_opt {
+                    Some(raw) if !raw.mesh.triangles.is_empty() => {
+                        let same_mats = self
+                            .built
+                            .get(&id)
+                            .is_some_and(|old| old.materials == raw.materials);
+                        if same_mats {
+                            let mapped = if raw.materials.len() == 1 {
+                                let mid = self.materials.lookup(&raw.materials[0]).unwrap_or(0);
+                                let mut cloned = (*raw).clone();
+                                for m in &mut cloned.mesh.material_ids {
+                                    *m = if *m == 0 { mid } else { 0 };
+                                }
+                                for p in &mut cloned.mesh.parts {
+                                    p.material_id = if p.material_id == 0 { mid } else { 0 };
+                                }
+                                Rc::new(cloned)
+                            } else {
+                                let map: Vec<u32> = raw
+                                    .materials
+                                    .iter()
+                                    .map(|d| self.materials.lookup(d).unwrap_or(0))
+                                    .collect();
+                                let mut cloned = (*raw).clone();
+                                for m in &mut cloned.mesh.material_ids {
+                                    *m = map.get(*m as usize).copied().unwrap_or(0);
+                                }
+                                for p in &mut cloned.mesh.parts {
+                                    p.material_id = map.get(p.material_id as usize).copied().unwrap_or(0);
+                                }
+                                Rc::new(cloned)
+                            };
+                            self.built.insert(id, mapped);
+                        } else {
+                            if let Some(old) = self.built.remove(&id) {
+                                if Self::release_built_materials(&old, &self.materials, &mut self.mat_counts) {
+                                    needs_repack = true;
+                                }
+                            }
+                            if raw.materials.iter().any(|d| self.materials.lookup(d).is_none()) {
+                                needs_repack = true;
+                            }
+                            let mapped = Self::remap_built(&raw, &mut self.materials, &mut self.mat_counts);
+                            self.built.insert(id, mapped);
+                        }
+                    }
+                    _ => {
+                        if let Some(old) = self.built.remove(&id) {
+                            if Self::release_built_materials(&old, &self.materials, &mut self.mat_counts) {
+                                needs_repack = true;
+                            }
+                        }
                     }
                 }
             }

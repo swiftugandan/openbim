@@ -1056,7 +1056,13 @@ pub(crate) fn slab_raw_footprint(cx: &Cx, id: EntityId) -> Option<SlabRawFootpri
         .map(|v| v.iter().filter_map(|o| cx.get(*o)).collect())
         .unwrap_or_default();
     let holes: Vec<Vec<[f64; 2]>> = openings.iter().filter_map(|o| ring(o.props.get("boundary"))).collect();
-    let regions = poly2d::subtract_polygons(&outer, &holes);
+    let regions = if holes.is_empty() {
+        poly2d::normalize_ccw(outer.clone())
+            .map(|r| vec![Region2D { outer: r, holes: Vec::new() }])
+            .unwrap_or_default()
+    } else {
+        poly2d::subtract_polygons(&outer, &holes)
+    };
     let mat = material::element_material(cx, &e);
     let bbox = poly2d::poly_bbox(&outer);
     Some(SlabRawFootprintData {
@@ -1113,8 +1119,18 @@ fn wall_join_cuts(cx: &Cx, w: &WallIn) -> (Vec<Cut>, [f64; 2], [Option<Join>; 2]
 pub(crate) fn wall_outer_leaf_footprint(cx: &Cx, id: EntityId) -> Option<WallOuterLeafData> {
     let e = cx.get(id).filter(|e| e.kind == "Wall")?;
     let w = cx.db.get::<crate::query::WallInput>(&id).as_ref().clone()?;
-    let (cuts, ext, _) = wall_join_cuts(cx, &w);
     let mats = layer_materials(cx, &e, &w);
+    let has_outer_leaf = w.layers.iter().enumerate().any(|(i, &(lt, _))| {
+        lt > 0.0 && is_outer_leaf_default(w.layer_roles.get(i).and_then(|r| r.as_deref()), mats[i].0.join_priority)
+    });
+    if !has_outer_leaf {
+        return Some(WallOuterLeafData {
+            z_bottom: w.z0,
+            z_top: w.z0 + w.h,
+            layers: Vec::new(),
+        });
+    }
+    let (cuts, ext, _) = wall_join_cuts(cx, &w);
     let mut layers = Vec::new();
     let mut top = w.t / 2.0;
     for (i, &(lt, _)) in w.layers.iter().enumerate() {
@@ -1368,11 +1384,11 @@ fn beam(cx: &Cx, e: &Entity) -> Option<Mesh> {
 
 fn slab(cx: &Cx, e: &Entity) -> Option<(SlabGeom, Mesh)> {
     let raw = cx.db.get::<SlabRawFootprint>(&e.id).as_ref().clone()?;
-    let mut cutters: Vec<Vec<[f64; 2]>> = raw.holes.clone();
+    let mut wall_cutters: Vec<Vec<[f64; 2]>> = Vec::new();
     if let Some(walls) = cx.db.input::<IntersectingWallsInput>(&e.id) {
         for &wid in walls.iter() {
             let Some(wf) = cx.db.get::<WallOuterLeafFootprint>(&wid).as_ref().clone() else { continue };
-            if !(wf.z_bottom < raw.z_top - JOIN_TOL && wf.z_top > raw.z_bottom + JOIN_TOL) {
+            if wf.layers.is_empty() || !(wf.z_bottom < raw.z_top - JOIN_TOL && wf.z_top > raw.z_bottom + JOIN_TOL) {
                 continue;
             }
             for layer in &wf.layers {
@@ -1380,14 +1396,17 @@ fn slab(cx: &Cx, e: &Entity) -> Option<(SlabGeom, Mesh)> {
                     continue;
                 }
                 if poly2d::bbox_overlaps(layer.bbox, raw.bbox, 1e-6) {
-                    cutters.push(layer.poly_world.clone());
+                    wall_cutters.push(layer.poly_world.clone());
                 }
             }
         }
     }
-    let regions = if cutters.len() == raw.holes.len() {
+    let regions = if wall_cutters.is_empty() {
         raw.regions.clone()
     } else {
+        let mut cutters: Vec<Vec<[f64; 2]>> = Vec::with_capacity(raw.holes.len() + wall_cutters.len());
+        cutters.extend(raw.holes.iter().cloned());
+        cutters.extend(wall_cutters);
         poly2d::subtract_polygons(&raw.outer, &cutters)
     };
     let area: f64 = regions.iter().map(poly2d::region_area).sum();
@@ -1403,6 +1422,32 @@ fn slab(cx: &Cx, e: &Entity) -> Option<(SlabGeom, Mesh)> {
 /// Extrusion between `z0 < z1` of a counter-clockwise outer ring with clockwise (or CCW) holes
 /// lying strictly inside it and apart from each other.
 fn extrude_with_holes(outer: &[[f64; 2]], holes: &[Vec<[f64; 2]>], z0: f64, z1: f64) -> Mesh {
+    if holes.is_empty() && outer.len() == 4 {
+        let convex = (0..4).all(|i| {
+            let a = outer[i];
+            let b = outer[(i + 1) % 4];
+            let c = outer[(i + 2) % 4];
+            (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]) > 0.0
+        });
+        if convex {
+            let mut positions = Vec::with_capacity(8);
+            for &p in outer {
+                positions.push(Point3::new(p[0], p[1], z0));
+            }
+            for &p in outer {
+                positions.push(Point3::new(p[0], p[1], z1));
+            }
+            let triangles = vec![
+                [0, 2, 1], [0, 3, 2], // bottom -z
+                [4, 5, 6], [4, 6, 7], // top +z
+                [0, 1, 5], [0, 5, 4],
+                [1, 2, 6], [1, 6, 5],
+                [2, 3, 7], [2, 7, 6],
+                [3, 0, 4], [3, 4, 7],
+            ];
+            return Mesh::new(positions, triangles);
+        }
+    }
     let norm_holes: Vec<Vec<[f64; 2]>> = holes
         .iter()
         .filter_map(|h| poly2d::normalize_ccw(h.clone()))

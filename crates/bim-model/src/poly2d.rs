@@ -119,10 +119,6 @@ fn rings_meet(r: &[P2], s: &[P2]) -> bool {
     (0..r.len()).any(|i| (0..s.len()).any(|j| segments_meet(r[i], r[(i + 1) % r.len()], s[j], s[(j + 1) % s.len()])))
 }
 
-fn ring_contains(r: &[P2], p: P2) -> bool {
-    Polygon::new(r.iter().map(|&q| p2(q)).collect()).contains(p2(p))
-}
-
 /// Grid-hashed 2D point interning within `eps`.
 struct PointSet {
     pts: Vec<P2>,
@@ -172,19 +168,23 @@ fn arrange_tagged(pts: &mut PointSet, segs: Vec<(usize, usize, usize)>) -> Vec<(
     let eps = pts.eps;
     let segs: Vec<(usize, usize, usize)> = segs.into_iter().filter(|s| s.0 != s.1).collect();
 
-    let bbox = |s: &(usize, usize, usize), p: &[P2]| {
-        let (a, b) = (p[s.0], p[s.1]);
-        [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])]
-    };
+    let seg_bboxes: Vec<[f64; 4]> = segs
+        .iter()
+        .map(|s| {
+            let (a, b) = (pts.pts[s.0], pts.pts[s.1]);
+            [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])]
+        })
+        .collect();
     let mut order: Vec<usize> = (0..segs.len()).collect();
-    order.sort_by(|&i, &j| bbox(&segs[i], &pts.pts)[0].total_cmp(&bbox(&segs[j], &pts.pts)[0]));
+    order.sort_by(|&i, &j| seg_bboxes[i][0].total_cmp(&seg_bboxes[j][0]));
     let mut new_pts: Vec<P2> = Vec::new();
     for oi in 0..order.len() {
-        let si = segs[order[oi]];
-        let bi = bbox(&si, &pts.pts);
+        let i_idx = order[oi];
+        let si = segs[i_idx];
+        let bi = seg_bboxes[i_idx];
         for &j in &order[oi + 1..] {
             let sj = segs[j];
-            let bj = bbox(&sj, &pts.pts);
+            let bj = seg_bboxes[j];
             if bj[0] > bi[2] + eps {
                 break;
             }
@@ -221,7 +221,7 @@ fn arrange_tagged(pts: &mut PointSet, segs: Vec<(usize, usize, usize)>) -> Vec<(
     by_x.sort_by(|&i, &j| p[i][0].total_cmp(&p[j][0]));
     let xs: Vec<f64> = by_x.iter().map(|&i| p[i][0]).collect();
 
-    let mut net: HashMap<(usize, usize), HashMap<usize, i64>> = HashMap::new();
+    let mut net: HashMap<(usize, usize), Vec<(usize, i64)>> = HashMap::new();
     for &(ia, ib, grp) in &segs {
         let (a, b) = (p[ia], p[ib]);
         let ab = sub(b, a);
@@ -257,10 +257,13 @@ fn arrange_tagged(pts: &mut PointSet, segs: Vec<(usize, usize, usize)>) -> Vec<(
             if k != prev {
                 let (key, s) = if prev < k { ((prev, k), 1i64) } else { ((k, prev), -1i64) };
                 let entry = net.entry(key).or_default();
-                let v = entry.entry(grp).or_insert(0);
-                *v += s;
-                if *v == 0 {
-                    entry.remove(&grp);
+                if let Some(pos) = entry.iter().position(|&(g, _)| g == grp) {
+                    entry[pos].1 += s;
+                    if entry[pos].1 == 0 {
+                        entry.swap_remove(pos);
+                    }
+                } else {
+                    entry.push((grp, s));
                 }
                 prev = k;
             }
@@ -268,9 +271,8 @@ fn arrange_tagged(pts: &mut PointSet, segs: Vec<(usize, usize, usize)>) -> Vec<(
     }
     let mut edges: Vec<(usize, usize, Vec<(usize, i64)>)> = net
         .into_iter()
-        .filter(|(_, m)| !m.is_empty())
-        .map(|((a, b), m)| {
-            let mut v: Vec<(usize, i64)> = m.into_iter().collect();
+        .filter(|(_, v)| !v.is_empty())
+        .map(|((a, b), mut v)| {
             v.sort_by_key(|&(g, _)| g);
             (a, b, v)
         })
@@ -287,41 +289,93 @@ fn select_boundary_edges(
     ngroups: usize,
     pred: impl Fn(&[i64]) -> bool,
 ) -> Vec<(usize, usize)> {
+    let edge_bbs: Vec<[f64; 4]> = edges
+        .iter()
+        .map(|&(a, b, _)| {
+            let (pa, pb) = (pts[a], pts[b]);
+            [pa[0].min(pb[0]), pa[1].min(pb[1]), pa[0].max(pb[0]), pa[1].max(pb[1])]
+        })
+        .collect();
     let mut out = Vec::new();
+    let mut w_ray = vec![0i64; ngroups];
     let mut w_left = vec![0i64; ngroups];
     let mut w_right = vec![0i64; ngroups];
     for (k, &(ia, ib, ref mults)) in edges.iter().enumerate() {
         let (a, b) = (pts[ia], pts[ib]);
         let ab = sub(b, a);
-        let len = ab[0].hypot(ab[1]);
-        if !(len > 0.0) {
+        if ab[0].abs() <= 1e-15 && ab[1].abs() <= 1e-15 {
             continue;
         }
         let mid = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
-        let d = [-ab[1] / len, ab[0] / len];
-        let e = [-d[1], d[0]];
-        w_left.fill(0);
-        for (j, &(ja, jb, ref jmults)) in edges.iter().enumerate() {
-            if j == k {
-                continue;
-            }
-            let (p, q) = (sub(pts[ja], mid), sub(pts[jb], mid));
-            let (py, qy) = (dot2(p, e), dot2(q, e));
-            if (py > 0.0) == (qy > 0.0) {
-                continue;
-            }
-            let (px, qx) = (dot2(p, d), dot2(q, d));
-            let x = px + (qx - px) * (py / (py - qy));
-            if x > 0.0 {
-                let s = if qy > py { 1i64 } else { -1i64 };
-                for &(g, mj) in jmults {
-                    w_left[g] += s * mj;
+        w_ray.fill(0);
+        if ab[1].abs() >= ab[0].abs() {
+            // Shoot +x ray (at least 45 deg from edge direction).
+            for (j, &(ja, jb, ref jmults)) in edges.iter().enumerate() {
+                let bb = edge_bbs[j];
+                if j == k || bb[3] <= mid[1] || bb[1] > mid[1] || bb[2] <= mid[0] {
+                    continue;
+                }
+                let (pa, pb) = (pts[ja], pts[jb]);
+                if (pa[1] > mid[1]) == (pb[1] > mid[1]) {
+                    continue;
+                }
+                let x = pa[0] + (pb[0] - pa[0]) * ((mid[1] - pa[1]) / (pb[1] - pa[1]));
+                if x > mid[0] {
+                    let s = if pb[1] > pa[1] { 1i64 } else { -1i64 };
+                    for &(g, mj) in jmults {
+                        w_ray[g] += s * mj;
+                    }
                 }
             }
-        }
-        w_right.copy_from_slice(&w_left);
-        for &(g, m) in mults {
-            w_right[g] -= m;
+            if ab[1] < 0.0 {
+                // +x is on the left side of the edge.
+                w_left.copy_from_slice(&w_ray);
+                w_right.copy_from_slice(&w_ray);
+                for &(g, m) in mults {
+                    w_right[g] -= m;
+                }
+            } else {
+                // +x is on the right side of the edge.
+                w_right.copy_from_slice(&w_ray);
+                w_left.copy_from_slice(&w_ray);
+                for &(g, m) in mults {
+                    w_left[g] += m;
+                }
+            }
+        } else {
+            // Shoot +y ray (at least 45 deg from edge direction).
+            for (j, &(ja, jb, ref jmults)) in edges.iter().enumerate() {
+                let bb = edge_bbs[j];
+                if j == k || bb[0] >= mid[0] || bb[2] < mid[0] || bb[3] <= mid[1] {
+                    continue;
+                }
+                let (pa, pb) = (pts[ja], pts[jb]);
+                if (pa[0] < mid[0]) == (pb[0] < mid[0]) {
+                    continue;
+                }
+                let y = pa[1] + (pb[1] - pa[1]) * ((mid[0] - pa[0]) / (pb[0] - pa[0]));
+                if y > mid[1] {
+                    let s = if pb[0] < pa[0] { 1i64 } else { -1i64 };
+                    for &(g, mj) in jmults {
+                        w_ray[g] += s * mj;
+                    }
+                }
+            }
+            if ab[0] > 0.0 {
+                // +y is on the left side of the edge.
+                w_left.copy_from_slice(&w_ray);
+                w_right.copy_from_slice(&w_ray);
+                for &(g, m) in mults {
+                    w_right[g] -= m;
+                }
+            } else {
+                // +y is on the right side of the edge.
+                w_right.copy_from_slice(&w_ray);
+                w_left.copy_from_slice(&w_ray);
+                for &(g, m) in mults {
+                    w_left[g] += m;
+                }
+            }
         }
         let l_in = pred(&w_left);
         let r_in = pred(&w_right);
@@ -520,6 +574,40 @@ fn eval_arrangement(rings: &[Vec<P2>], pred: impl Fn(&[i64]) -> bool) -> Vec<Reg
     build_regions(&pts.pts, loops, eps)
 }
 
+fn is_convex_ccw(ring: &[P2]) -> bool {
+    let n = ring.len();
+    if n < 3 {
+        return false;
+    }
+    (0..n).all(|i| {
+        let a = ring[i];
+        let b = ring[(i + 1) % n];
+        let c = ring[(i + 2) % n];
+        cross2(sub(b, a), sub(c, b)) >= -1e-12
+    })
+}
+
+fn clip_poly_to_convex(subject: &[P2], clip: &[P2]) -> Vec<P2> {
+    let mut cur = subject.to_vec();
+    let n = clip.len();
+    for i in 0..n {
+        let (a, b) = (clip[i], clip[(i + 1) % n]);
+        let e = sub(b, a);
+        let le = e[0].hypot(e[1]);
+        if le <= 1e-12 {
+            continue;
+        }
+        let nx = -e[1] / le;
+        let ny = e[0] / le;
+        let c = -(nx * a[0] + ny * a[1]);
+        cur = mesh::clip_half_plane(&cur, c, nx, ny);
+        if cur.len() < 3 {
+            return Vec::new();
+        }
+    }
+    cur
+}
+
 /// Computes `outer \ (⋃ cutters)` exactly in 2D. Handles overlapping cutters, collinear/shared
 /// edges, cutters crossing or touching the boundary, and disconnected output components.
 pub fn subtract_polygons(outer: &[P2], cutters: &[Vec<P2>]) -> Vec<Region2D> {
@@ -527,21 +615,39 @@ pub fn subtract_polygons(outer: &[P2], cutters: &[Vec<P2>]) -> Vec<Region2D> {
         return Vec::new();
     };
     let outer_bb = poly_bbox(&outer);
-    let active: Vec<Vec<P2>> = cutters
-        .iter()
-        .filter_map(|c| normalize_ccw(c.clone()))
-        .filter(|c| bbox_overlaps(outer_bb, poly_bbox(c), 1e-6))
-        .collect();
+    let outer_convex = is_convex_ccw(&outer);
+    let mut active: Vec<Vec<P2>> = Vec::with_capacity(cutters.len());
+    let mut active_bbs: Vec<[f64; 4]> = Vec::with_capacity(cutters.len());
+    for c in cutters {
+        let Some(c_ccw) = normalize_ccw(c.clone()) else { continue };
+        let c_bb = poly_bbox(&c_ccw);
+        if !bbox_overlaps(outer_bb, c_bb, 1e-6) {
+            continue;
+        }
+        if outer_convex && is_convex_ccw(&c_ccw) {
+            let clipped = clip_poly_to_convex(&c_ccw, &outer);
+            if let Some(cl) = normalize_ccw(clipped) {
+                active_bbs.push(poly_bbox(&cl));
+                active.push(cl);
+            }
+        } else {
+            active_bbs.push(c_bb);
+            active.push(c_ccw);
+        }
+    }
     if active.is_empty() {
         return vec![Region2D { outer, holes: Vec::new() }];
     }
     // Fast path: all cutters strictly inside `outer` and pairwise strictly disjoint.
-    let simple = active.iter().all(|h| !rings_meet(h, &outer) && ring_contains(&outer, h[0]))
+    let simple = active.iter().all(|h| !rings_meet(h, &outer) && classify_ring(&outer, h[0], 1e-9) > 0)
         && (0..active.len()).all(|i| {
             (i + 1..active.len()).all(|j| {
+                if !bbox_overlaps(active_bbs[i], active_bbs[j], 0.0) {
+                    return true;
+                }
                 !rings_meet(&active[i], &active[j])
-                    && !ring_contains(&active[i], active[j][0])
-                    && !ring_contains(&active[j], active[i][0])
+                    && classify_ring(&active[i], active[j][0], 1e-9) <= 0
+                    && classify_ring(&active[j], active[i][0], 1e-9) <= 0
             })
         });
     if simple {

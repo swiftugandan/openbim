@@ -153,7 +153,109 @@ fn push_part(local: &mut Mesh, materials: &mut Vec<MaterialDef>, mut part: Mesh,
 
 /// Builds a closed outward-oriented mesh for a single axis-aligned box.
 fn single_box(b: Aabb) -> Mesh {
-    box_union(std::slice::from_ref(&b)).1
+    let [x0, y0, z0] = b.lo;
+    let [x1, y1, z1] = b.hi;
+    if !(x1 > x0 && y1 > y0 && z1 > z0) {
+        return Mesh::default();
+    }
+    let positions = vec![
+        Point3::new(x0, y0, z0),
+        Point3::new(x1, y0, z0),
+        Point3::new(x1, y1, z0),
+        Point3::new(x0, y1, z0),
+        Point3::new(x0, y0, z1),
+        Point3::new(x1, y0, z1),
+        Point3::new(x1, y1, z1),
+        Point3::new(x0, y1, z1),
+    ];
+    let triangles = vec![
+        [0, 3, 2], [0, 2, 1], // -z
+        [4, 5, 6], [4, 6, 7], // +z
+        [0, 1, 5], [0, 5, 4], // -y
+        [3, 7, 6], [3, 6, 2], // +y
+        [0, 4, 7], [0, 7, 3], // -x
+        [1, 2, 6], [1, 6, 5], // +x
+    ];
+    Mesh::new(positions, triangles)
+}
+
+/// Builds a closed outward-oriented genus-1 rectangular picture frame spanning
+/// `[x0, x1] × [y0, y1] × [z0, z1]` with uniform member width `t` in the `(x, z)` plane.
+fn rect_frame_mesh(x0: f64, x1: f64, y0: f64, y1: f64, z0: f64, z1: f64, t: f64) -> Mesh {
+    if !(y1 > y0 && x1 > x0 && z1 > z0) {
+        return Mesh::default();
+    }
+    if !(t > 0.0 && x1 - x0 > 2.0 * t && z1 - z0 > 2.0 * t) {
+        return single_box(Aabb { lo: [x0, y0, z0], hi: [x1, y1, z1] });
+    }
+    let outer = [(x0, z0), (x1, z0), (x1, z1), (x0, z1)];
+    let inner = [(x0 + t, z0 + t), (x1 - t, z0 + t), (x1 - t, z1 - t), (x0 + t, z1 - t)];
+    let mut positions = Vec::with_capacity(16);
+    for &(x, z) in &outer { positions.push(Point3::new(x, y0, z)); } // 0..4 front outer
+    for &(x, z) in &inner { positions.push(Point3::new(x, y0, z)); } // 4..8 front inner
+    for &(x, z) in &outer { positions.push(Point3::new(x, y1, z)); } // 8..12 back outer
+    for &(x, z) in &inner { positions.push(Point3::new(x, y1, z)); } // 12..16 back inner
+    let mut triangles = Vec::with_capacity(32);
+    for k in 0..4u32 {
+        let kn = (k + 1) % 4;
+        // Front face (-y outward)
+        triangles.push([k, kn, 4 + kn]);
+        triangles.push([k, 4 + kn, 4 + k]);
+        // Back face (+y outward)
+        triangles.push([8 + k, 12 + k, 12 + kn]);
+        triangles.push([8 + k, 12 + kn, 8 + kn]);
+        // Outer rim
+        triangles.push([k, 8 + k, 8 + kn]);
+        triangles.push([k, 8 + kn, kn]);
+        // Inner rim
+        triangles.push([4 + k, 4 + kn, 12 + kn]);
+        triangles.push([4 + k, 12 + kn, 12 + k]);
+    }
+    Mesh::new(positions, triangles)
+}
+
+/// Builds a closed outward-oriented inverted-U door frame spanning
+/// `[x0, x1] × [y0, y1] × [z0, z1]` with jamb and head width `t`.
+fn u_frame_mesh(x0: f64, x1: f64, y0: f64, y1: f64, z0: f64, z1: f64, t: f64) -> Mesh {
+    if !(y1 > y0 && x1 > x0 && z1 > z0) {
+        return Mesh::default();
+    }
+    if !(t > 0.0 && x1 - x0 > 2.0 * t && z1 - z0 > t) {
+        return single_box(Aabb { lo: [x0, y0, z0], hi: [x1, y1, z1] });
+    }
+    let pts = [
+        (x0, z0),
+        (x0 + t, z0),
+        (x0 + t, z1 - t),
+        (x1 - t, z1 - t),
+        (x1 - t, z0),
+        (x1, z0),
+        (x1, z1),
+        (x0, z1),
+    ];
+    let mut positions = Vec::with_capacity(16);
+    for &(x, z) in &pts { positions.push(Point3::new(x, y0, z)); } // 0..8 front
+    for &(x, z) in &pts { positions.push(Point3::new(x, y1, z)); } // 8..16 back
+    let mut triangles = Vec::with_capacity(28);
+    // Front face (-y outward)
+    triangles.extend_from_slice(&[
+        [0, 1, 2], [0, 2, 7],
+        [7, 2, 3], [7, 3, 6],
+        [6, 3, 4], [6, 4, 5],
+    ]);
+    // Back face (+y outward, reversed winding)
+    triangles.extend_from_slice(&[
+        [8, 10, 9], [8, 15, 10],
+        [15, 11, 10], [15, 14, 11],
+        [14, 12, 11], [14, 13, 12],
+    ]);
+    // Side rim around all 8 edges
+    for k in 0..8u32 {
+        let kn = (k + 1) % 8;
+        triangles.push([k, 8 + k, 8 + kn]);
+        triangles.push([k, 8 + kn, kn]);
+    }
+    Mesh::new(positions, triangles)
 }
 
 /// Rotates a mesh in the local `(s, l)` plane around hinge point `(hs, hl)` by `angle` (rad CCW).
@@ -311,12 +413,7 @@ fn build_door_leaf_parts(
 #[allow(clippy::too_many_arguments)]
 fn build_door(cx: &Cx, e: &Entity, w_len: f64, wall_t: f64, s0: f64, s1: f64, z0: f64, z1: f64, fw: f64, fd: f64) -> (Mesh, Vec<MaterialDef>) {
     let height = z1 - z0;
-    let frame_boxes = vec![
-        Aabb { lo: [s0, -fd / 2.0, z0], hi: [s0 + fw, fd / 2.0, z1] },
-        Aabb { lo: [s1 - fw, -fd / 2.0, z0], hi: [s1, fd / 2.0, z1] },
-        Aabb { lo: [s0 + fw, -fd / 2.0, z1 - fw], hi: [s1 - fw, fd / 2.0, z1] },
-    ];
-    let frame_mesh = box_union(&frame_boxes).1;
+    let frame_mesh = u_frame_mesh(s0, s1, -fd / 2.0, fd / 2.0, z0, z1, fw);
 
     let clear_s0 = s0 + fw;
     let clear_s1 = s1 - fw;
@@ -406,26 +503,14 @@ fn build_door(cx: &Cx, e: &Entity, w_len: f64, wall_t: f64, s0: f64, s1: f64, z0
 #[allow(clippy::too_many_arguments)]
 fn build_window(cx: &Cx, e: &Entity, w_len: f64, wall_t: f64, s0: f64, s1: f64, z0: f64, z1: f64, fw: f64, fd: f64) -> (Mesh, Vec<MaterialDef>) {
     let height = z1 - z0;
-    let outer_frame = vec![
-        Aabb { lo: [s0, -fd / 2.0, z0], hi: [s0 + fw, fd / 2.0, z1] },
-        Aabb { lo: [s1 - fw, -fd / 2.0, z0], hi: [s1, fd / 2.0, z1] },
-        Aabb { lo: [s0 + fw, -fd / 2.0, z1 - fw], hi: [s1 - fw, fd / 2.0, z1] },
-        Aabb { lo: [s0 + fw, -fd / 2.0, z0], hi: [s1 - fw, fd / 2.0, z0 + fw] },
-    ];
-    let mut frame_mesh = box_union(&outer_frame).1;
+    let mut frame_mesh = rect_frame_mesh(s0, s1, -fd / 2.0, fd / 2.0, z0, z1, fw);
 
     let (ia, ib, ic, id) = (s0 + fw, s1 - fw, z0 + fw, z1 - fw);
     let has_sash = !matches!(prop(cx, e, "casement_sash"), Some(Value::Bool(false)));
     let (ga, gb, gc, gd, md_max) = if has_sash && ib - ia > 0.12 && id - ic > 0.12 {
         let sw = (fw * 0.65).clamp(0.02, 0.045).min((ib - ia) * 0.15).min((id - ic) * 0.15);
         let sd = (fd * 0.65).min(0.065);
-        let sash_boxes = vec![
-            Aabb { lo: [ia, -sd / 2.0, ic], hi: [ia + sw, sd / 2.0, id] },
-            Aabb { lo: [ib - sw, -sd / 2.0, ic], hi: [ib, sd / 2.0, id] },
-            Aabb { lo: [ia + sw, -sd / 2.0, ic], hi: [ib - sw, sd / 2.0, ic + sw] },
-            Aabb { lo: [ia + sw, -sd / 2.0, id - sw], hi: [ib - sw, sd / 2.0, id] },
-        ];
-        frame_mesh.append(&box_union(&sash_boxes).1);
+        frame_mesh.append(&rect_frame_mesh(ia, ib, -sd / 2.0, sd / 2.0, ic, id, sw));
         (ia + sw, ib - sw, ic + sw, id - sw, (sd * 0.85).min(0.08))
     } else {
         (ia, ib, ic, id, fd.min(0.08))
