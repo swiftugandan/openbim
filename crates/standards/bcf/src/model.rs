@@ -43,6 +43,90 @@ pub struct Comment {
     pub viewpoint: Option<String>,
 }
 
+/// A clipping plane in a BCF 3.0 viewpoint (`ClippingPlanes/ClippingPlane`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClippingPlane {
+    /// A point on the clipping plane (metres, global frame).
+    pub location: [f64; 3],
+    /// Direction pointing toward the clipped (removed) half-space.
+    pub direction: [f64; 3],
+}
+
+impl ClippingPlane {
+    /// Whether all coordinates are finite and the direction vector is non-zero.
+    pub fn is_valid(&self) -> bool {
+        let finite = self.location.iter().chain(&self.direction).all(|v| v.is_finite());
+        let len2 = self.direction[0] * self.direction[0]
+            + self.direction[1] * self.direction[1]
+            + self.direction[2] * self.direction[2];
+        finite && len2 > 1e-18 && len2.is_finite()
+    }
+
+    /// Converts an axis-aligned section box `[x0, y0, z0, x1, y1, z1]` into six BCF 3.0 clipping planes.
+    pub fn from_section_box(b: [f64; 6]) -> Vec<ClippingPlane> {
+        let [x0, y0, z0, x1, y1, z1] = b;
+        let xc = 0.5 * (x0 + x1);
+        let yc = 0.5 * (y0 + y1);
+        let zc = 0.5 * (z0 + z1);
+        vec![
+            ClippingPlane { location: [x0, yc, zc], direction: [-1.0, 0.0, 0.0] },
+            ClippingPlane { location: [x1, yc, zc], direction: [1.0, 0.0, 0.0] },
+            ClippingPlane { location: [xc, y0, zc], direction: [0.0, -1.0, 0.0] },
+            ClippingPlane { location: [xc, y1, zc], direction: [0.0, 1.0, 0.0] },
+            ClippingPlane { location: [xc, yc, z0], direction: [0.0, 0.0, -1.0] },
+            ClippingPlane { location: [xc, yc, z1], direction: [0.0, 0.0, 1.0] },
+        ]
+    }
+
+    /// Recovers an axis-aligned section box `[x0, y0, z0, x1, y1, z1]` if `planes` form one.
+    pub fn section_box_from_planes(planes: &[ClippingPlane]) -> Option<[f64; 6]> {
+        if planes.is_empty() {
+            return None;
+        }
+        let mut lo = [f64::NEG_INFINITY; 3];
+        let mut hi = [f64::INFINITY; 3];
+        let mut any = false;
+        for p in planes {
+            if !p.is_valid() {
+                continue;
+            }
+            let d = normalized(p.direction);
+            for axis in 0..3 {
+                if d[axis].abs() > 1.0 - 1e-6 {
+                    any = true;
+                    if d[axis] < 0.0 {
+                        lo[axis] = lo[axis].max(p.location[axis]);
+                    } else {
+                        hi[axis] = hi[axis].min(p.location[axis]);
+                    }
+                }
+            }
+        }
+        if !any {
+            return None;
+        }
+        let fallback = 1e4;
+        let out = [
+            if lo[0].is_finite() { lo[0] } else { -fallback },
+            if lo[1].is_finite() { lo[1] } else { -fallback },
+            if lo[2].is_finite() { lo[2] } else { -fallback },
+            if hi[0].is_finite() { hi[0] } else { fallback },
+            if hi[1].is_finite() { hi[1] } else { fallback },
+            if hi[2].is_finite() { hi[2] } else { fallback },
+        ];
+        (out[0] < out[3] && out[1] < out[4] && out[2] < out[5]).then_some(out)
+    }
+}
+
+/// Component visibility rules in a BCF 3.0 viewpoint (`Components/Visibility`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Visibility {
+    /// Whether unlisted components are visible (`DefaultVisibility`).
+    pub default_visibility: bool,
+    /// `IfcGuid`s of components whose visibility differs from `default_visibility`.
+    pub exceptions: Vec<String>,
+}
+
 /// A viewpoint: a `ViewPoint` of the markup and the `VisualizationInfo` file it names.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Viewpoint {
@@ -53,6 +137,29 @@ pub struct Viewpoint {
     /// The camera, if the file has a usable one. Writing a viewpoint without one uses
     /// [`Camera::default_view`], since the schema demands a camera.
     pub camera: Option<Camera>,
+    /// Optional clipping planes (`ClippingPlanes/ClippingPlane`).
+    pub clipping_planes: Vec<ClippingPlane>,
+    /// Optional component visibility settings (`Components/Visibility`).
+    pub visibility: Option<Visibility>,
+    /// Optional PNG snapshot bytes packaged in the archive.
+    pub snapshot: Option<Vec<u8>>,
+    /// Optional snapshot filename inside the topic folder (defaults to `snapshot.png`).
+    pub snapshot_name: Option<String>,
+}
+
+impl Viewpoint {
+    /// Creates a minimal viewpoint with only selected components and camera.
+    pub fn simple(guid: String, components: Vec<String>, camera: Option<Camera>) -> Self {
+        Viewpoint {
+            guid,
+            components,
+            camera,
+            clipping_planes: Vec::new(),
+            visibility: None,
+            snapshot: None,
+            snapshot_name: None,
+        }
+    }
 }
 
 /// How a camera projects.

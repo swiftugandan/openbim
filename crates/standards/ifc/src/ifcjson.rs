@@ -598,6 +598,9 @@ pub const ENUM_ATTRIBUTES: &[&str] = &[
     "AssemblyPlace",
     "FlowDirection",
     "SystemType",
+    "SequenceType",
+    "DurationType",
+    "DataOrigin",
 ];
 
 fn is_enum_attribute(schema: Schema, entity: &str, attribute: &str) -> bool {
@@ -984,7 +987,7 @@ mod tests {
         let json = export_ifcjson(&doc).unwrap();
         assert_eq!(json["type"], "ifcJSON");
         assert_eq!(json["version"], VERSION);
-        assert_eq!(json["schemaIdentifier"], "IFC4");
+        assert_eq!(json["schemaIdentifier"], "IFC4X3_ADD2");
         let objects = data(&json);
         assert!(objects.iter().all(|o| o["type"].is_string()));
         // Every GlobalId is used once, in UUID form.
@@ -1189,8 +1192,11 @@ END-ISO-10303-21;
         // An integer is an integer, a real a real.
         let point = file.instances_of("IFCCARTESIANPOINT").next().unwrap();
         assert_eq!(point.params[0], Param::List(vec![Param::Real(0.0), Param::Real(1.5), Param::Real(-2e-5)]));
-        // The file imports (nothing to build from it, but it is a valid IFC file for the importer).
-        assert!(import_ifc(&file).unwrap().entities.is_empty());
+        // The file imports the georeferenced IfcSite (RefLatitude = [40, 30, 0] -> 40.5 deg).
+        let imported = import_ifc(&file).unwrap();
+        assert_eq!(imported.entities.len(), 1);
+        assert_eq!(imported.entities[0].kind, "Site");
+        assert!(imported.entities[0].props.iter().any(|(k, v)| k == "latitude" && *v == Value::Num(40.5)));
     }
 
     #[test]
@@ -1256,7 +1262,7 @@ END-ISO-10303-21;
         rejected("{\"type\":\"ifcJSON\",\"data\":[{}]}", "data[0] has no string \"type\"");
         rejected("{\"type\":\"ifcJSON\",\"data\":[{\"type\":\"IfcWall\",\"globalId\":\"not-a-guid\"}]}", "malformed globalId");
         rejected("{\"type\":\"ifcJSON\",\"data\":[{\"type\":\"IfcWall\",\"globalId\":5}]}", "globalId 5 is not a string");
-        rejected("{\"type\":\"ifcJSON\",\"schemaIdentifier\":\"IFC4X3\",\"data\":[]}", "unsupported FILE_SCHEMA");
+        rejected("{\"type\":\"ifcJSON\",\"schemaIdentifier\":\"IFC2X2_FINAL\",\"data\":[]}", "unsupported FILE_SCHEMA");
         rejected("{\"type\":\"ifcJSON\",\"schemaIdentifier\":4,\"data\":[]}", "schemaIdentifier");
         rejected("{\"type\":\"ifcJSON\",\"data\":[{\"type\":\"IfcProject\",\"unitsInContext\":{\"ref\":7}}]}", "not a GlobalId");
         rejected("{\"type\":\"ifcJSON\",\"data\":[{\"type\":\"IfcProject\",\"name\":{\"a\":1}}]}", "without \"type\" or \"ref\"");

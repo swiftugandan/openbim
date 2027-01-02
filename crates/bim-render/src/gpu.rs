@@ -3156,10 +3156,18 @@ fn cap_pyramid_and_slab_planes(
     ]
 }
 
-/// Convenience entry point creating a [`GpuRenderer`] and rendering one frame of `scene`.
+static HEADLESS_RENDERER: std::sync::Mutex<Option<GpuRenderer>> = std::sync::Mutex::new(None);
+
+/// Convenience entry point rendering one frame of `scene` with a cached headless [`GpuRenderer`].
+///
+/// Serializes initialization and rendering because software Vulkan/GL drivers (e.g. Mesa
+/// Lavapipe) can segfault when instances are created or torn down concurrently across threads.
 pub fn render_scene(scene: &RenderScene, opts: &RenderOptions) -> Result<RenderOutput, RenderError> {
-    let renderer = GpuRenderer::new()?;
-    renderer.render(scene, opts)
+    let mut guard = HEADLESS_RENDERER.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = Some(GpuRenderer::new()?);
+    }
+    guard.as_ref().expect("renderer initialized").render(scene, opts)
 }
 
 fn request_headless_adapter() -> Result<(wgpu::Adapter, String), RenderError> {

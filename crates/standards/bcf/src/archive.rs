@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::markup::{parse_markup, parse_visinfo, viewpoint_file, write_extensions, write_markup, write_version, write_visinfo, VERSION};
+use crate::markup::{parse_markup, parse_visinfo, snapshot_file, viewpoint_file, write_extensions, write_markup, write_version, write_visinfo, ParsedVisinfo, VERSION};
 use crate::model::{Topic, Viewpoint};
 use crate::xml;
 use crate::zip::{read_zip, write_zip};
@@ -52,8 +52,8 @@ pub fn read_bcfzip(bytes: &[u8]) -> Result<Vec<Topic>, BcfError> {
         let root = xml::parse(data).map_err(|e| BcfError::new(format!("{name}: {e}")))?;
         let parsed = parse_markup(&root).map_err(|e| BcfError::new(format!("{name}: {e}")))?;
         let mut topic = parsed.topic;
-        for (guid, file) in parsed.viewpoint_files {
-            let (components, camera) = match file {
+        for vp_ref in parsed.viewpoint_files {
+            let info = match vp_ref.file {
                 Some(file) => {
                     let path = format!("{folder}/{file}");
                     let data = files
@@ -62,9 +62,24 @@ pub fn read_bcfzip(bytes: &[u8]) -> Result<Vec<Topic>, BcfError> {
                     let root = xml::parse(data).map_err(|e| BcfError::new(format!("{path}: {e}")))?;
                     parse_visinfo(&root).map_err(|e| BcfError::new(format!("{path}: {e}")))?
                 }
-                None => (Vec::new(), None),
+                None => ParsedVisinfo::default(),
             };
-            topic.viewpoints.push(Viewpoint { guid, components, camera });
+            let (snapshot, snapshot_name) = match vp_ref.snapshot {
+                Some(snap) => {
+                    let path = format!("{folder}/{snap}");
+                    (files.get(&path).cloned(), Some(snap))
+                }
+                None => (None, None),
+            };
+            topic.viewpoints.push(Viewpoint {
+                guid: vp_ref.guid,
+                components: info.components,
+                camera: info.camera,
+                clipping_planes: info.clipping_planes,
+                visibility: info.visibility,
+                snapshot,
+                snapshot_name,
+            });
         }
         let guid = topic.guid.clone();
         if topics.insert(guid.clone(), topic).is_some() {
@@ -90,8 +105,11 @@ pub fn write_bcfzip(topics: &[Topic]) -> Result<Vec<u8>, BcfError> {
     }
     for topic in sorted {
         entries.push((format!("{}/{MARKUP}", topic.guid), write_markup(topic).into_bytes()));
-        for viewpoint in &topic.viewpoints {
+        for (idx, viewpoint) in topic.viewpoints.iter().enumerate() {
             entries.push((format!("{}/{}", topic.guid, viewpoint_file(&viewpoint.guid)), write_visinfo(viewpoint).into_bytes()));
+            if let Some(png) = &viewpoint.snapshot {
+                entries.push((format!("{}/{}", topic.guid, snapshot_file(idx, viewpoint)), png.clone()));
+            }
         }
     }
     write_zip(&entries)
@@ -139,13 +157,13 @@ mod tests {
                     },
                 ],
                 viewpoints: vec![
-                    Viewpoint { guid: V1.to_string(), components: vec!["0aaaaaaaaaaaaaaaaaaaaa".to_string(), "1bbbbbbbbbbbbbbbbbbbbb".to_string()], camera: Some(base) },
-                    Viewpoint {
-                        guid: V2.to_string(),
-                        components: vec!["2ccccccccccccccccccccc".to_string()],
-                        camera: Some(Camera { projection: Projection::Orthogonal { view_to_world_scale: 12.5 }, ..base }),
-                    },
-                    Viewpoint { guid: V3.to_string(), components: Vec::new(), camera: None },
+                    Viewpoint::simple(V1.to_string(), vec!["0aaaaaaaaaaaaaaaaaaaaa".to_string(), "1bbbbbbbbbbbbbbbbbbbbb".to_string()], Some(base)),
+                    Viewpoint::simple(
+                        V2.to_string(),
+                        vec!["2ccccccccccccccccccccc".to_string()],
+                        Some(Camera { projection: Projection::Orthogonal { view_to_world_scale: 12.5 }, ..base }),
+                    ),
+                    Viewpoint::simple(V3.to_string(), Vec::new(), None),
                 ],
             },
             Topic {

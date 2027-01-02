@@ -34,7 +34,7 @@ use std::collections::HashSet;
 use bim_doc::{Entity, EntityId, Value};
 
 use crate::guid::{guid_from_u128, is_guid};
-use crate::model::{Camera, Comment, Projection, Topic, Viewpoint};
+use crate::model::{Camera, ClippingPlane, Comment, Projection, Topic, Viewpoint, Visibility};
 use crate::xml::{is_blank, sanitize};
 use crate::{datetime::is_xs_datetime, BcfError};
 
@@ -145,6 +145,71 @@ fn camera_from_values(items: &[Value]) -> Option<Camera> {
     camera.is_valid().then_some(camera)
 }
 
+fn clipping_planes_value(planes: &[ClippingPlane]) -> Value {
+    let items: Vec<Value> = planes
+        .iter()
+        .filter(|p| p.is_valid())
+        .map(|p| {
+            Value::List(vec![
+                Value::Num(p.location[0]),
+                Value::Num(p.location[1]),
+                Value::Num(p.location[2]),
+                Value::Num(p.direction[0]),
+                Value::Num(p.direction[1]),
+                Value::Num(p.direction[2]),
+            ])
+        })
+        .collect();
+    Value::List(items)
+}
+
+fn clipping_planes_from_value(val: &Value) -> Vec<ClippingPlane> {
+    let Value::List(items) = val else { return Vec::new() };
+    items
+        .iter()
+        .filter_map(|item| {
+            let Value::List(nums) = item else { return None };
+            let vals: Vec<f64> = nums
+                .iter()
+                .map(|v| match v {
+                    Value::Num(x) => Some(*x),
+                    _ => None,
+                })
+                .collect::<Option<_>>()?;
+            let [lx, ly, lz, dx, dy, dz] = <[f64; 6]>::try_from(vals).ok()?;
+            let p = ClippingPlane { location: [lx, ly, lz], direction: [dx, dy, dz] };
+            p.is_valid().then_some(p)
+        })
+        .collect()
+}
+
+fn visibility_value(vis: Option<&Visibility>) -> Value {
+    let Some(vis) = vis else {
+        return Value::List(Vec::new());
+    };
+    let exc_refs: Vec<Value> = vis
+        .exceptions
+        .iter()
+        .filter_map(|g| resolve_component(g).map(Value::Ref))
+        .collect();
+    Value::List(vec![Value::Bool(vis.default_visibility), Value::List(exc_refs)])
+}
+
+fn visibility_from_value(val: &Value, live: &dyn Fn(EntityId) -> bool) -> Option<Visibility> {
+    let Value::List(items) = val else { return None };
+    let [Value::Bool(default_visibility), Value::List(refs)] = items.as_slice() else {
+        return None;
+    };
+    let exceptions = refs
+        .iter()
+        .filter_map(|v| match v {
+            Value::Ref(id) if live(*id) => Some(component_guid(*id)),
+            _ => None,
+        })
+        .collect();
+    Some(Visibility { default_visibility: *default_visibility, exceptions })
+}
+
 /// The props of the Issue that mirrors `topic` (see the module docs), in a fixed order.
 /// `components[i]` are the entities of `topic.viewpoints[i]`'s components (missing entries count
 /// as none); `entities` is their union.
@@ -167,7 +232,16 @@ pub fn issue_props(topic: &Topic, components: &[Vec<EntityId>]) -> Vec<(String, 
         .enumerate()
         .map(|(i, viewpoint)| {
             let refs = components.get(i).map(Vec::as_slice).unwrap_or_default();
-            Value::List(vec![text(&viewpoint.guid), Value::List(refs.iter().map(|&id| Value::Ref(id)).collect()), camera_value(viewpoint.camera)])
+            let mut fields = vec![
+                text(&viewpoint.guid),
+                Value::List(refs.iter().map(|&id| Value::Ref(id)).collect()),
+                camera_value(viewpoint.camera),
+            ];
+            if !viewpoint.clipping_planes.is_empty() || viewpoint.visibility.is_some() {
+                fields.push(clipping_planes_value(&viewpoint.clipping_planes));
+                fields.push(visibility_value(viewpoint.visibility.as_ref()));
+            }
+            Value::List(fields)
         })
         .collect();
     vec![
@@ -231,7 +305,17 @@ pub fn topic_from_issue(entity: &Entity, name: &str, live: &dyn Fn(EntityId) -> 
         Some(Value::List(items)) => {
             for (i, item) in items.iter().enumerate() {
                 let Value::List(fields) = item else { continue };
-                let [Value::Text(vp_guid), Value::List(refs), Value::List(camera)] = fields.as_slice() else { continue };
+                let (vp_guid, refs, camera, clipping_planes, visibility) = match fields.as_slice() {
+                    [Value::Text(g), Value::List(r), Value::List(c)] => (g, r, c, Vec::new(), None),
+                    [Value::Text(g), Value::List(r), Value::List(c), planes, vis] => (
+                        g,
+                        r,
+                        c,
+                        clipping_planes_from_value(planes),
+                        visibility_from_value(vis, live),
+                    ),
+                    _ => continue,
+                };
                 let mut vp_guid = vp_guid.clone();
                 let mut attempt = 0u32;
                 while !is_guid(&vp_guid) || used.contains(&vp_guid) {
@@ -240,7 +324,15 @@ pub fn topic_from_issue(entity: &Entity, name: &str, live: &dyn Fn(EntityId) -> 
                     attempt += 1;
                 }
                 used.insert(vp_guid.clone());
-                viewpoints.push(Viewpoint { guid: vp_guid, components: live_ifc_guids(refs), camera: camera_from_values(camera) });
+                viewpoints.push(Viewpoint {
+                    guid: vp_guid,
+                    components: live_ifc_guids(refs),
+                    camera: camera_from_values(camera),
+                    clipping_planes,
+                    visibility,
+                    snapshot: None,
+                    snapshot_name: None,
+                });
             }
         }
         _ => {
@@ -249,7 +341,7 @@ pub fn topic_from_issue(entity: &Entity, name: &str, live: &dyn Fn(EntityId) -> 
                 if !components.is_empty() {
                     let vp_guid = guid_from_u128(EntityId::derive(&format!("{guid}/viewpoint")).0);
                     used.insert(vp_guid.clone());
-                    viewpoints.push(Viewpoint { guid: vp_guid, components, camera: None });
+                    viewpoints.push(Viewpoint::simple(vp_guid, components, None));
                 }
             }
         }
@@ -331,8 +423,8 @@ mod tests {
                 viewpoint: Some(V2.to_string()),
             }],
             viewpoints: vec![
-                Viewpoint { guid: V1.to_string(), components: vec![component_guid(id("w1")), component_guid(id("c1"))], camera: None },
-                Viewpoint { guid: V2.to_string(), components: vec![component_guid(id("w1"))], camera: Some(Camera::default_view()) },
+                Viewpoint::simple(V1.to_string(), vec![component_guid(id("w1")), component_guid(id("c1"))], None),
+                Viewpoint::simple(V2.to_string(), vec![component_guid(id("w1"))], Some(Camera::default_view())),
             ],
         }
     }

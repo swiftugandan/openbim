@@ -928,7 +928,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
 
 ## M26 Lossless `IFC4X3_ADD2`, gbXML and full BCF 3.0 viewpoints
 
-- [ ] T26.1: Lossless parametric `IFC4X3_ADD2` round-trip, georeferencing, `gbxml` export & full BCF 3.0 viewpoints
+- [x] T26.1: Lossless parametric `IFC4X3_ADD2` round-trip, georeferencing, `gbxml` export & full BCF 3.0 viewpoints
   - Files: crates/standards/ifc/, crates/standards/bcf/, crates/bim-cli/src/bcf.rs, crates/bim-cli/src/geometry.rs, judges/T26.1.sh
   - Opens: T22.3, T25.3
   - Needs: .oracles/py/bin/python

@@ -116,7 +116,12 @@ impl fmt::Display for ImportError {
 impl std::error::Error for ImportError {}
 
 /// The `FILE_SCHEMA` identifiers the import reads.
-const READ_SCHEMAS: [(&str, Schema); 6] = [
+const READ_SCHEMAS: [(&str, Schema); 11] = [
+    ("IFC4X3_ADD2", Schema::Ifc4),
+    ("IFC4X3_ADD2_TC1", Schema::Ifc4),
+    ("IFC4X3_ADD1", Schema::Ifc4),
+    ("IFC4X3_TC1", Schema::Ifc4),
+    ("IFC4X3", Schema::Ifc4),
     ("IFC4", Schema::Ifc4),
     ("IFC4_ADD1", Schema::Ifc4),
     ("IFC4_ADD2", Schema::Ifc4),
@@ -131,14 +136,14 @@ fn read_schema(id: &str) -> Option<Schema> {
     READ_SCHEMAS.iter().find(|(s, _)| s.eq_ignore_ascii_case(id)).map(|(_, s)| *s)
 }
 
-/// Maps an IFC4 or IFC2X3 file to document entities. A file whose `FILE_SCHEMA` is neither, or
-/// whose products' placements or representations refer to undefined instances, is an error;
+/// Maps an IFC4X3, IFC4 or IFC2X3 file to document entities. A file whose `FILE_SCHEMA` is none of
+/// these, or whose products' placements or representations refer to undefined instances, is an error;
 /// everything else imports what it can (see the module docs).
 pub fn import_ifc(file: &StepFile) -> Result<Imported, ImportError> {
     let ids = file.schema_identifiers();
     if ids.is_empty() || !ids.iter().all(|s| read_schema(s) == Some(file.schema())) {
         let names: Vec<&str> = READ_SCHEMAS.iter().map(|(s, _)| *s).collect();
-        return Err(ImportError(format!("unsupported FILE_SCHEMA {ids:?}: bim imports IFC4 and IFC2X3 ({})", names.join(", "))));
+        return Err(ImportError(format!("unsupported FILE_SCHEMA {ids:?}: bim imports IFC4X3, IFC4 and IFC2X3 ({})", names.join(", "))));
     }
     check_references(file)?;
     let mut im = Importer::new(file);
@@ -903,6 +908,10 @@ struct Importer<'a> {
     roof_planes: HashMap<u64, (EntityId, f64, f64)>,
     mep_systems: HashMap<u64, EntityId>,
     mep_ports: HashMap<u64, EntityId>,
+    panelboards: HashMap<u64, EntityId>,
+    tasks: HashMap<u64, EntityId>,
+    assigned_process: HashMap<u64, u64>,
+    sequences: HashMap<u64, Vec<u64>>,
     /// IFC elements already handled parametrically (skip generic Shape fallback).
     handled: HashSet<u64>,
     /// Fillings an imported Opening stands for.
@@ -937,6 +946,7 @@ fn is_internal_openbim_pset(name: &str) -> bool {
         name,
         "openbim_Material"
             | "openbim_Site"
+            | "openbim_GradingPad"
             | "openbim_Grid"
             | "openbim_Wall"
             | "openbim_Slab"
@@ -946,6 +956,7 @@ fn is_internal_openbim_pset(name: &str) -> bool {
             | "openbim_RoofOpening"
             | "openbim_Chimney"
             | "openbim_SectionMarker"
+            | "openbim_DetailMarker"
             | "openbim_Stair"
             | "openbim_StairFlight"
             | "openbim_StairLanding"
@@ -954,7 +965,11 @@ fn is_internal_openbim_pset(name: &str) -> bool {
             | "openbim_MepSystem"
             | "openbim_Port"
             | "openbim_Segment"
+            | "openbim_Panelboard"
             | "openbim_Circuit"
+            | "openbim_AssemblyDefinition"
+            | "openbim_AssemblyInstance"
+            | "openbim_ScheduleTask"
     )
 }
 
@@ -1013,6 +1028,10 @@ impl<'a> Importer<'a> {
             roof_planes: HashMap::new(),
             mep_systems: HashMap::new(),
             mep_ports: HashMap::new(),
+            panelboards: HashMap::new(),
+            tasks: HashMap::new(),
+            assigned_process: HashMap::new(),
+            sequences: HashMap::new(),
             handled: HashSet::new(),
             represented: HashSet::new(),
             cut: HashSet::new(),
@@ -1146,6 +1165,17 @@ impl<'a> Importer<'a> {
             let Some(m) = r.get_ref("RelatingMaterial") else { continue };
             for o in r.get_refs("RelatedObjects") {
                 self.materials.entry(o).or_insert(m);
+            }
+        }
+        for r in f.entities_of("IfcRelAssignsToProcess") {
+            let Some(proc_id) = r.get_ref("RelatingProcess") else { continue };
+            for o in r.get_refs("RelatedObjects") {
+                self.assigned_process.entry(o).or_insert(proc_id);
+            }
+        }
+        for r in f.entities_of("IfcRelSequence") {
+            if let (Some(pred), Some(succ)) = (r.get_ref("RelatingProcess"), r.get_ref("RelatedProcess")) {
+                self.sequences.entry(succ).or_default().push(pred);
             }
         }
     }
@@ -1855,6 +1885,15 @@ impl<'a> Importer<'a> {
                 props.insert(0, ("name".into(), Value::Text(n.to_string())));
             }
         }
+        if let Some(&proc_ifc) = self.assigned_process.get(&e.id()) {
+            if let Some(&task_id) = self.tasks.get(&proc_ifc) {
+                if !props.iter().any(|(k, _)| k == "wbs_task")
+                    && bim_schema::core_spec(kind).and_then(|spec| bim_schema::prop_spec(spec, "wbs_task")).is_some()
+                {
+                    props.push(("wbs_task".into(), Value::Ref(task_id)));
+                }
+            }
+        }
         let mut ps = BTreeMap::new();
         for x in extra_psets {
             self.props_of(*x, &mut ps);
@@ -1889,9 +1928,12 @@ impl<'a> Importer<'a> {
             self.emit_object(&st, id, "Level", lprops, &[]);
         }
 
-        // 4. Grids and SectionMarkers.
+        // 4. Grids, GradingPads, SectionMarkers, DetailMarkers, ScheduleTasks.
         self.import_grids();
+        self.import_grading_pads();
         self.import_section_markers();
+        self.import_detail_markers();
+        self.import_schedule_tasks();
 
         // 5. Parametric multi-part Roof/RoofPlane, Chimney, Stair/StairFlight/StairLanding, Railing.
         self.import_roofs();
@@ -1899,8 +1941,11 @@ impl<'a> Importer<'a> {
         self.import_stairs();
         self.import_railings();
 
-        // 6. MEP: MepSystem, Port, Segment (routed waypoints), Circuit.
+        // 6. MEP: MepSystem, Port, Segment (routed waypoints + slope/inverts/fittings), Panelboard, Circuit.
         self.import_mep();
+
+        // 6b. Assemblies: mark IfcElementAssembly and its expanded AssemblyMember proxies handled before generic scan.
+        self.mark_assemblies_handled();
 
         // Mark parametric Foundations before generic candidate scan so Wall/Column are emitted first.
         let param_footings: Vec<Entity> = f
@@ -1957,6 +2002,8 @@ impl<'a> Importer<'a> {
         for sp in f.entities_of("IfcSpace") {
             self.space(&sp);
         }
+        // 12. AssemblyDefinition & AssemblyInstance (after member elements are emitted).
+        self.import_assemblies();
     }
 
     // ---------------------------------------------------------- v2 parametric importers
@@ -2081,6 +2128,12 @@ impl<'a> Importer<'a> {
         let Some(site) = f.entities_of("IfcSite").next() else { return };
         let ps = self.read_pset_raw(site.id(), "openbim_Site");
         let ref_elev = site.get_f64("RefElevation").map(|x| x * self.length);
+        let map_conv = f.entities_of("IfcMapConversion").next();
+        let proj_crs = map_conv
+            .as_ref()
+            .and_then(|mc| mc.get_entity("TargetCRS"))
+            .filter(|c| c.is_a("IfcProjectedCRS"))
+            .or_else(|| f.entities_of("IfcProjectedCRS").next());
         let ctx_true_north = f
             .entities_of("IfcGeometricRepresentationContext")
             .find_map(|ctx| ctx.get_entity("TrueNorth"))
@@ -2091,15 +2144,48 @@ impl<'a> Importer<'a> {
                 } else {
                     None
                 }
+            })
+            .or_else(|| {
+                let mc = map_conv.as_ref()?;
+                let xa = mc.get_f64("XAxisAbscissa")?;
+                let xo = mc.get_f64("XAxisOrdinate")?;
+                Some((-xo).atan2(xa))
             });
+        let compound_deg = |attr: &str| -> Option<f64> {
+            let Param::List(items) = site.get(attr)? else { return None };
+            let vals: Vec<f64> = items.iter().filter_map(Param::as_f64).collect();
+            if vals.len() < 3 {
+                return None;
+            }
+            let sign = if vals.iter().any(|&v| v < 0.0) { -1.0 } else { 1.0 };
+            let d = vals[0].abs();
+            let m = vals[1].abs();
+            let s = vals[2].abs();
+            let us = vals.get(3).copied().unwrap_or(0.0).abs();
+            Some(sign * (d + m / 60.0 + (s + us / 1_000_000.0) / 3600.0))
+        };
+        let ref_lat = compound_deg("RefLatitude");
+        let ref_lon = compound_deg("RefLongitude");
         let body_items = self.body_items(&site).ok().flatten().filter(|v| !v.is_empty());
         let site_mat = self.material_of(site.id());
-        // Skip bare boilerplate IfcSite wrappers carrying no site metadata, terrain, elevation, or TrueNorth.
-        if ps.is_none() && ref_elev.is_none() && ctx_true_north.is_none() && body_items.is_none() && site_mat.is_none() {
+        // Skip bare boilerplate IfcSite wrappers carrying no site metadata, georeferencing, terrain, elevation, or TrueNorth.
+        if ps.is_none()
+            && ref_elev.is_none()
+            && ctx_true_north.is_none()
+            && body_items.is_none()
+            && site_mat.is_none()
+            && map_conv.is_none()
+            && proj_crs.is_none()
+            && ref_lat.is_none()
+            && ref_lon.is_none()
+        {
             return;
         }
         let Some(id) = self.product_id(&site) else { return };
         let mut props: Vec<(String, Value)> = Vec::new();
+        if let Some(Value::Text(nm)) = ps.as_ref().and_then(|m| m.get("name")) {
+            props.push(("name".into(), Value::Text(nm.clone())));
+        }
         let ground_elev = ps
             .as_ref()
             .and_then(|m| match m.get("ground_elevation") {
@@ -2125,6 +2211,52 @@ impl<'a> Importer<'a> {
         }
         if let Some(Value::Text(du)) = ps.as_ref().and_then(|m| m.get("display_units")) {
             props.push(("display_units".into(), Value::Text(du.clone())));
+        }
+        let crs = ps
+            .as_ref()
+            .and_then(|m| match m.get("crs") {
+                Some(Value::Text(s)) => Some(s.clone()),
+                _ => None,
+            })
+            .or_else(|| proj_crs.as_ref().and_then(|c| c.get_str("Name").map(str::to_string)));
+        if let Some(c) = crs.filter(|s| !s.is_empty()) {
+            props.push(("crs".into(), Value::Text(c)));
+        }
+        let survey_point = ps
+            .as_ref()
+            .and_then(|m| m.get("survey_point").cloned())
+            .or_else(|| {
+                let mc = map_conv.as_ref()?;
+                let e = mc.get_f64("Eastings")?;
+                let n = mc.get_f64("Northings")?;
+                let h = mc.get_f64("OrthogonalHeight")?;
+                Some(Value::List(vec![Value::Num(clean(e)), Value::Num(clean(n)), Value::Num(clean(h))]))
+            });
+        if let Some(sp) = survey_point {
+            props.push(("survey_point".into(), sp));
+        }
+        if let Some(pbp) = ps.as_ref().and_then(|m| m.get("project_base_point")) {
+            props.push(("project_base_point".into(), pbp.clone()));
+        }
+        let latitude = ps
+            .as_ref()
+            .and_then(|m| match m.get("latitude") {
+                Some(Value::Num(x)) => Some(*x),
+                _ => None,
+            })
+            .or(ref_lat);
+        if let Some(lat) = latitude.filter(|x| x.is_finite() && (-90.0..=90.0).contains(x)) {
+            props.push(("latitude".into(), Value::Num(clean(lat))));
+        }
+        let longitude = ps
+            .as_ref()
+            .and_then(|m| match m.get("longitude") {
+                Some(Value::Num(x)) => Some(*x),
+                _ => None,
+            })
+            .or(ref_lon);
+        if let Some(lon) = longitude.filter(|x| x.is_finite() && (-180.0..=180.0).contains(x)) {
+            props.push(("longitude".into(), Value::Num(clean(lon))));
         }
         if let Some(mid) = site_mat {
             props.push(("material".into(), Value::Ref(mid)));
@@ -2271,7 +2403,7 @@ impl<'a> Importer<'a> {
                 self.handled.insert(pe.id());
                 let Some(pid) = self.product_id(&pe) else { continue };
                 let mut pprops = vec![("roof".into(), Value::Ref(roof_id))];
-                for key in ["boundary", "slope", "angle", "thickness", "eave_elevation"] {
+                for key in ["boundary", "slope", "angle", "thickness", "eave_elevation", "ridge_elevation", "anchor_edge", "vault_radius"] {
                     if let Some(v) = rp_ps.get(key) {
                         pprops.push((key.into(), v.clone()));
                     }
@@ -2282,6 +2414,30 @@ impl<'a> Importer<'a> {
                 self.roof_planes.insert(pe.id(), (pid, z0, z0 + thick + 2.0));
                 self.emit_object(&pe, pid, "RoofPlane", pprops, &[]);
             }
+        }
+    }
+
+    fn import_grading_pads(&mut self) {
+        let pads: Vec<Entity> = self
+            .f
+            .entities_of("IfcEarthworksFill")
+            .chain(self.f.entities_of("IfcGeographicElement"))
+            .collect();
+        for gp in pads {
+            let Some(ps) = self.read_pset_raw(gp.id(), "openbim_GradingPad") else { continue };
+            let Some(site_id) = Self::guid_ref(&ps, "site_guid") else { continue };
+            let (Some(elev), Some(boundary)) = (ps.get("elevation"), ps.get("boundary")) else { continue };
+            self.handled.insert(gp.id());
+            let Some(id) = self.product_id(&gp) else { continue };
+            let mut props = vec![
+                ("site".into(), Value::Ref(site_id)),
+                ("elevation".into(), elev.clone()),
+                ("boundary".into(), boundary.clone()),
+            ];
+            if let Some(bs) = ps.get("batter_slope") {
+                props.push(("batter_slope".into(), bs.clone()));
+            }
+            self.emit_object(&gp, id, "GradingPad", props, &[]);
         }
     }
 
@@ -2303,6 +2459,224 @@ impl<'a> Importer<'a> {
                 }
             }
             self.emit_object(&ann, id, "SectionMarker", props, &[]);
+        }
+    }
+
+    fn import_detail_markers(&mut self) {
+        let anns: Vec<Entity> = self.f.entities_of("IfcAnnotation").collect();
+        for ann in anns {
+            let Some(ps) = self.read_pset_raw(ann.id(), "openbim_DetailMarker") else { continue };
+            self.handled.insert(ann.id());
+            let Some(id) = self.product_id(&ann) else { continue };
+            let mut props = Vec::new();
+            for key in ["label", "view", "x", "y", "w", "h", "scale", "sheet_ref"] {
+                if let Some(v) = ps.get(key) {
+                    props.push((key.into(), v.clone()));
+                }
+            }
+            if !props.iter().any(|(k, _)| k == "label") {
+                if let Some(name) = ann.get_str("Name").filter(|s| !s.is_empty()) {
+                    props.push(("label".into(), Value::Text(name.to_string())));
+                }
+            }
+            self.emit_object(&ann, id, "DetailMarker", props, &[]);
+        }
+    }
+
+    fn import_schedule_tasks(&mut self) {
+        let parse_iso_days = |s: &str| -> Option<f64> {
+            let body = s.trim().strip_prefix('P')?.strip_suffix('D')?;
+            body.parse::<f64>().ok().filter(|x| x.is_finite() && *x >= 0.0)
+        };
+        let tasks: Vec<Entity> = self.f.entities_of("IfcTask").collect();
+        for t in &tasks {
+            let Some(id) = self.product_id(t) else { continue };
+            let ps = self.read_pset_raw(t.id(), "openbim_ScheduleTask");
+            let wbs = ps
+                .as_ref()
+                .and_then(|m| match m.get("wbs") {
+                    Some(Value::Text(s)) => Some(s.clone()),
+                    _ => None,
+                })
+                .or_else(|| t.get_str("Identification").map(str::to_string))
+                .unwrap_or_else(|| "1".into());
+            let name = ps
+                .as_ref()
+                .and_then(|m| match m.get("name") {
+                    Some(Value::Text(s)) => Some(s.clone()),
+                    _ => None,
+                })
+                .or_else(|| t.get_str("Name").map(str::to_string))
+                .unwrap_or_else(|| wbs.clone());
+            let start_day = ps
+                .as_ref()
+                .and_then(|m| match m.get("start_day") {
+                    Some(Value::Num(x)) => Some(*x),
+                    _ => None,
+                })
+                .unwrap_or(0.0);
+            let dur = ps
+                .as_ref()
+                .and_then(|m| match m.get("duration_days") {
+                    Some(Value::Num(x)) => Some(*x),
+                    _ => None,
+                })
+                .or_else(|| t.get_entity("TaskTime").and_then(|tt| tt.get_str("ScheduleDuration").and_then(parse_iso_days)))
+                .unwrap_or(0.0);
+            self.tasks.insert(t.id(), id);
+            let mut props = vec![
+                ("wbs".into(), Value::Text(wbs)),
+                ("name".into(), Value::Text(name)),
+                ("start_day".into(), Value::Num(start_day)),
+                ("duration_days".into(), Value::Num(dur)),
+            ];
+            let preds: Vec<Value> = if let Some(Value::List(pguids)) = ps.as_ref().and_then(|m| m.get("predecessor_guids")) {
+                pguids
+                    .iter()
+                    .filter_map(|v| match v {
+                        Value::Text(s) => guid::expand(s).map(|u| Value::Ref(EntityId(u))),
+                        _ => None,
+                    })
+                    .collect()
+            } else {
+                self.sequences
+                    .get(&t.id())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|pid| self.f.entity(*pid).and_then(|pe| pe.param(P_GLOBAL_ID).and_then(Param::as_str)).and_then(guid::expand).map(|u| Value::Ref(EntityId(u))))
+                    .collect()
+            };
+            if !preds.is_empty() {
+                props.push(("predecessors".into(), Value::List(preds)));
+            }
+            self.emit_object(t, id, "ScheduleTask", props, &[]);
+        }
+    }
+
+    fn mark_assemblies_handled(&mut self) {
+        let asms: Vec<Entity> = self.f.entities_of("IfcElementAssembly").collect();
+        for asm in asms {
+            if self.read_pset_raw(asm.id(), "openbim_AssemblyInstance").is_some() {
+                self.handled.insert(asm.id());
+                for cid in self.children.get(&asm.id()).cloned().unwrap_or_default() {
+                    if let Some(ce) = self.f.entity(cid) {
+                        if ce.get_str("ObjectType") == Some("AssemblyMember") {
+                            self.handled.insert(cid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn import_assemblies(&mut self) {
+        fn json_to_value(v: &serde_json::Value) -> Option<Value> {
+            match v {
+                serde_json::Value::Number(n) => n.as_f64().filter(|x| x.is_finite()).map(Value::Num),
+                serde_json::Value::String(s) => Some(Value::Text(s.clone())),
+                serde_json::Value::Bool(b) => Some(Value::Bool(*b)),
+                serde_json::Value::Array(items) => {
+                    let out: Vec<Value> = items.iter().filter_map(json_to_value).collect();
+                    Some(Value::List(out))
+                }
+                serde_json::Value::Object(m) if m.len() == 1 => {
+                    let gs = m.get("ref")?.as_str()?;
+                    guid::expand(gs).map(|u| Value::Ref(EntityId(u)))
+                }
+                _ => None,
+            }
+        }
+        let defs: Vec<(Entity, BTreeMap<String, Value>)> = self
+            .f
+            .entities_of("IfcElementAssemblyType")
+            .filter_map(|def| {
+                for d in def.get_entities("HasPropertySets") {
+                    if !d.is_a("IfcPropertySet") || d.get_str("Name") != Some("openbim_AssemblyDefinition") {
+                        continue;
+                    }
+                    let mut out = BTreeMap::new();
+                    for p in d.get_entities("HasProperties") {
+                        let Some(pname) = p.get_str("Name").filter(|s| !s.is_empty()) else { continue };
+                        let val = if p.is_a("IfcPropertySingleValue") {
+                            p.get("NominalValue").and_then(|v| self.prop_value(v))
+                        } else if p.is_a("IfcPropertyListValue") {
+                            p.get("ListValues").and_then(|v| self.prop_value(v))
+                        } else {
+                            None
+                        };
+                        if let Some(val) = val {
+                            out.insert(pname.to_string(), val);
+                        }
+                    }
+                    return Some((def, out));
+                }
+                None
+            })
+            .collect();
+        for (def, ps) in defs {
+            let Some(def_id) = self.product_id(&def) else { continue };
+            // First emit any template member entities carried in member_<i> JSON blobs.
+            let mut idx = 0usize;
+            while let Some(Value::Text(raw)) = ps.get(&format!("member_{idx}")) {
+                if let Ok(serde_json::Value::Object(obj)) = serde_json::from_str::<serde_json::Value>(raw) {
+                    if let (Some(gs), Some(kind), Some(serde_json::Value::Object(pm))) = (
+                        obj.get("guid").and_then(serde_json::Value::as_str),
+                        obj.get("kind").and_then(serde_json::Value::as_str),
+                        obj.get("props"),
+                    ) {
+                        if let Some(u) = guid::expand(gs) {
+                            let mid = EntityId(u);
+                            if !self.emitted.contains(&mid) {
+                                let mprops: Vec<(String, Value)> = pm
+                                    .iter()
+                                    .filter_map(|(k, v)| json_to_value(v).map(|val| (k.clone(), val)))
+                                    .collect();
+                                self.emit(mid.to_ulid_string(), mid, kind, mprops);
+                            }
+                        }
+                    }
+                }
+                idx += 1;
+            }
+            let dname = match ps.get("name") {
+                Some(Value::Text(s)) => s.clone(),
+                _ => def.get_str("Name").unwrap_or("Assembly").to_string(),
+            };
+            let members: Vec<Value> = match ps.get("member_guids") {
+                Some(Value::List(l)) => l
+                    .iter()
+                    .filter_map(|v| match v {
+                        Value::Text(s) => guid::expand(s).map(|u| Value::Ref(EntityId(u))),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            self.emit_object(
+                &def,
+                def_id,
+                "AssemblyDefinition",
+                vec![("name".into(), Value::Text(dname)), ("members".into(), Value::List(members))],
+                &[],
+            );
+        }
+        let asms: Vec<Entity> = self.f.entities_of("IfcElementAssembly").collect();
+        for asm in asms {
+            let Some(ps) = self.read_pset_raw(asm.id(), "openbim_AssemblyInstance") else { continue };
+            let Some(def_id) = Self::guid_ref(&ps, "definition_guid") else { continue };
+            let Some(Value::List(tr)) = ps.get("transform") else { continue };
+            let Some(id) = self.product_id(&asm) else { continue };
+            let mut props = vec![
+                ("definition".into(), Value::Ref(def_id)),
+                ("transform".into(), Value::List(tr.clone())),
+            ];
+            if let Some(lid) = Self::guid_ref(&ps, "level_guid") {
+                props.push(("level".into(), Value::Ref(lid)));
+            }
+            if let Some(ov) = ps.get("overrides") {
+                props.push(("overrides".into(), ov.clone()));
+            }
+            self.emit_object(&asm, id, "AssemblyInstance", props, &[]);
         }
     }
 
@@ -2660,7 +3034,7 @@ impl<'a> Importer<'a> {
                 ("shape".into(), Value::Text(shape_kind.clone())),
             ];
             if let Some(m) = ps.as_ref() {
-                for key in ["diameter", "width", "height", "roughness", "minor_k", "service"] {
+                for key in ["diameter", "width", "height", "slope", "invert_start", "invert_end", "fittings", "roughness", "minor_k", "service"] {
                     if let Some(v) = m.get(key) {
                         props.push((key.into(), v.clone()));
                     }
@@ -2693,7 +3067,35 @@ impl<'a> Importer<'a> {
             self.emit_object(&seg, id, "Segment", props, &[]);
         }
 
-        // 4. Circuit (IfcDistributionCircuit / IfcElectricalCircuit).
+        // 3b. Panelboard (IfcElectricDistributionBoard).
+        let boards: Vec<Entity> = self.f.entities_of("IfcElectricDistributionBoard").collect();
+        for pb in boards {
+            let Some(ps) = self.read_pset_raw(pb.id(), "openbim_Panelboard") else { continue };
+            let sys_id = Self::guid_ref(&ps, "system_guid").or_else(|| {
+                self.member_of
+                    .get(&pb.id())
+                    .into_iter()
+                    .flatten()
+                    .find_map(|g| self.mep_systems.get(g).copied())
+            });
+            let lvl_id = Self::guid_ref(&ps, "level_guid").or_else(|| self.level_of(pb.id()).map(|l| l.id));
+            let (Some(sys_id), Some(lvl_id)) = (sys_id, lvl_id) else { continue };
+            self.handled.insert(pb.id());
+            let Some(id) = self.product_id(&pb) else { continue };
+            let mut props = vec![
+                ("system".into(), Value::Ref(sys_id)),
+                ("level".into(), Value::Ref(lvl_id)),
+            ];
+            for key in ["x", "y", "z", "voltage", "max_amps", "demand_factor", "phases", "circuit_breaker_amps"] {
+                if let Some(v) = ps.get(key) {
+                    props.push((key.into(), v.clone()));
+                }
+            }
+            self.panelboards.insert(pb.id(), id);
+            self.emit_object(&pb, id, "Panelboard", props, &[]);
+        }
+
+        // 4. Circuit (IfcDistributionCircuit / IfcElectricalCircuit), referencing Panelboard.
         let circuits: Vec<Entity> = self
             .f
             .entities_of("IfcDistributionSystem")
@@ -2701,7 +3103,14 @@ impl<'a> Importer<'a> {
             .collect();
         for cir in circuits {
             let Some(ps) = self.read_pset_raw(cir.id(), "openbim_Circuit") else { continue };
-            let Some(panel_id) = Self::guid_ref(&ps, "panel_guid") else { continue };
+            let panel_id = Self::guid_ref(&ps, "panel_guid").or_else(|| {
+                self.groups
+                    .get(&cir.id())
+                    .into_iter()
+                    .flatten()
+                    .find_map(|m| self.panelboards.get(m).copied())
+            });
+            let Some(panel_id) = panel_id else { continue };
             let Some(id) = self.product_id(&cir) else { continue };
             let mut props = vec![("panel".into(), Value::Ref(panel_id))];
             if let Some(Value::List(lguids)) = ps.get("load_guids") {
@@ -3147,7 +3556,7 @@ impl<'a> Importer<'a> {
             _ => None,
         };
         let wt = self.wall_type(&layers, set_name, roles);
-        let props = vec![
+        let mut props = vec![
             ("level".into(), Value::Ref(level.0)),
             ("x1".into(), Value::Num(clean(p1[0]))),
             ("y1".into(), Value::Num(clean(p1[1]))),
@@ -3157,6 +3566,28 @@ impl<'a> Importer<'a> {
             ("type".into(), Value::Ref(wt)),
             ("base_offset".into(), Value::Num(clean(base_offset))),
         ];
+        for key in ["arc_bulge", "slant_angle", "top_profile", "fire_rating"] {
+            if let Some(v) = ps.get(key) {
+                props.push((key.into(), v.clone()));
+            }
+        }
+        if let Some(Value::List(tag_guids)) = ps.get("top_attach_guids") {
+            let refs: Vec<Value> = tag_guids
+                .iter()
+                .filter_map(|v| match v {
+                    Value::Text(s) => guid::expand(s).map(|u| Value::Ref(EntityId(u))),
+                    _ => None,
+                })
+                .collect();
+            if !refs.is_empty() {
+                props.push(("top_attach".into(), Value::List(refs)));
+            }
+        }
+        for (guid_key, prop_key) in [("grid_a_guid", "grid_a"), ("grid_b_guid", "grid_b")] {
+            if let Some(gid) = Self::guid_ref(&ps, guid_key) {
+                props.push((prop_key.into(), Value::Ref(gid)));
+            }
+        }
         self.walls.insert(e.id(), frame);
         let out_idx = self.out.len();
         self.emit_object(e, id, "Wall", props, &[]);
@@ -3184,6 +3615,11 @@ impl<'a> Importer<'a> {
             ("boundary".into(), Value::List(boundary.clone())),
             ("thickness".into(), Value::Num(*th)),
         ];
+        for key in ["slope", "slope_angle", "vertex_z_offsets", "fire_rating"] {
+            if let Some(v) = ps.get(key) {
+                props.push((key.into(), v.clone()));
+            }
+        }
         if let Some(mid) = self.material_of(e.id()) {
             props.push(("material".into(), Value::Ref(mid)));
         }
@@ -3661,7 +4097,7 @@ impl<'a> Importer<'a> {
                     props.push(("swing".into(), Value::Text(sw)));
                 }
                 if let Some(m) = op_ps.as_ref() {
-                    for key in ["tag", "panel_style"] {
+                    for key in ["tag", "panel_style", "fire_rating"] {
                         if let Some(v) = m.get(key) {
                             if key == "tag" {
                                 has_tag = true;
@@ -4267,15 +4703,15 @@ mod tests {
     }
 
     #[test]
-    fn only_ifc4_and_ifc2x3_are_read() {
+    fn only_ifc4x3_ifc4_and_ifc2x3_are_read() {
         let e = import_ifc(&file("CONFIG_CONTROL_DESIGN", "#1=IFCPROJECT('G1',$,'p',$,$,$,$,$,$);")).unwrap_err();
         assert!(e.0.contains("FILE_SCHEMA"), "{e}");
         assert!(import_ifc(&file("IFC2X3", "#1=IFCPROJECT('G1',$,'p',$,$,$,$,$,$);")).unwrap().entities.is_empty());
-        for ok in ["IFC4", "IFC4_ADD2_TC1", "ifc2x3_tc1"] {
+        for ok in ["IFC4X3_ADD2", "IFC4X3", "IFC4", "IFC4_ADD2_TC1", "ifc2x3_tc1"] {
             assert!(import_ifc(&file(ok, WALL)).is_ok(), "{ok}");
         }
-        // Later and earlier schemas are refused, not read as IFC4 / IFC2X3.
-        for bad in ["IFC4X3", "IFC4X3_ADD2", "IFC2X2_FINAL", "IFC4X1"] {
+        // Unsupported schemas are refused, not read as IFC4 / IFC2X3.
+        for bad in ["IFC2X2_FINAL", "IFC4X1", "IFC5"] {
             let e = import_ifc(&file(bad, WALL)).unwrap_err();
             assert!(e.0.contains("unsupported FILE_SCHEMA"), "{bad}: {e}");
         }

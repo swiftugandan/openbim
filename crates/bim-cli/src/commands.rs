@@ -902,7 +902,7 @@ mod tests {
         assert_eq!(run(&["init", &fresh]).0, 0);
         let fresh_journal = || fs::read_to_string(Path::new(&fresh).join("doc.oplog")).unwrap();
         let x3 = p("x3.ifc");
-        fs::write(&x3, text.replace("FILE_SCHEMA(('IFC4'))", "FILE_SCHEMA(('IFC4X3'))")).unwrap();
+        fs::write(&x3, text.replace("FILE_SCHEMA(('IFC4X3_ADD2'))", "FILE_SCHEMA(('IFC2X2_FINAL'))")).unwrap();
         let dangling = p("dangling.ifc");
         // Point the wall's placement (its 6th attribute) at an instance the file does not define.
         let wall = text.lines().find(|l| l.contains("=IFCWALL(")).unwrap();
