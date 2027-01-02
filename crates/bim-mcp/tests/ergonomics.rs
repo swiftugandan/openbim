@@ -366,3 +366,114 @@ fn cli_and_mcp_schema_match_and_multi_error_avoids_cascading_misses() {
     assert!(!reasons.iter().any(|r| r.contains("entity `BAD_ENT` not found")), "cascading error leaked: {reasons:?}");
     assert!(!reasons.iter().any(|r| r.contains("entity `W1` not found")), "cascading error leaked: {reasons:?}");
 }
+
+#[test]
+fn cli_dry_run_and_mcp_propose_emit_identical_warnings_without_mutating() {
+    let oplog = concat!(
+        "create L0 Level\nset L0 elevation num 0\n",
+        "create M_BRICK Material\nset M_BRICK name text brick\n",
+        "create M_BLOCK Material\nset M_BLOCK name text blockwork\n",
+        "create ROOF_0 Roof\nset ROOF_0 level ref L0\n",
+    );
+    let proj = TempProject::new(oplog);
+    let before_oplog = fs::read_to_string(proj.0.join("doc.oplog")).unwrap();
+    let ops_body = json!([
+        {
+            "op": "create", "id": "WT_OK", "kind": "WallType",
+            "props": {
+                "layer_thickness": [0.2],
+                "layer_material": [{ "ref": "M_BLOCK" }],
+                "layer_role": ["core"]
+            }
+        },
+        {
+            "op": "create", "id": "W_HOST", "kind": "Wall",
+            "props": {
+                "x1": 0, "y1": 0, "x2": 6, "y2": 0, "height": 3,
+                "level": { "ref": "L0" }, "type": { "ref": "WT_OK" }
+            }
+        },
+        {
+            "op": "create", "id": "WT_BAD", "kind": "WallType",
+            "props": {
+                "layer_thickness": [0.1, 0.1],
+                "layer_material": [{ "ref": "M_BRICK" }, { "ref": "M_BLOCK" }],
+                "layer_role": ["cladding", "core"]
+            }
+        },
+        {
+            "op": "create", "id": "RP_BAD", "kind": "RoofPlane",
+            "props": {
+                "roof": { "ref": "ROOF_0" },
+                "boundary": [0, 4, 6, 4, 6, 0, 0, 0],
+                "eave_elevation": 3.0,
+                "slope": 0.5,
+                "angle": std::f64::consts::FRAC_PI_2,
+                "thickness": 0.2
+            }
+        },
+        {
+            "op": "create", "id": "D_NARROW", "kind": "Opening",
+            "props": {
+                "host": { "ref": "W_HOST" },
+                "kind": "door",
+                "offset": 1.0,
+                "width": 0.72,
+                "sill": 0.0,
+                "height": 2.1
+            }
+        }
+    ]);
+
+    let mut server = Server::new(proj.0.clone());
+    let mcp_res = call_tool(&mut server, "propose_transaction", json!({ "ops": ops_body }));
+    assert_eq!(mcp_res["structuredContent"]["valid"], true, "{mcp_res}");
+    let mcp_warnings: Vec<(String, String)> = mcp_res["structuredContent"]["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| (w["entity"].as_str().unwrap().to_string(), w["code"].as_str().unwrap().to_string()))
+        .collect();
+
+    let ops_path = proj.0.join("preflight.json");
+    fs::write(
+        &ops_path,
+        serde_json::to_string(&json!({ "schema": 4, "ops": ops_body })).unwrap(),
+    )
+    .unwrap();
+    let (mut cli_out, mut cli_err) = (Vec::new(), Vec::new());
+    let code = bim_cli::run(
+        &[
+            "apply".into(),
+            proj.0.as_os_str().to_os_string(),
+            ops_path.as_os_str().to_os_string(),
+            "--dry-run".into(),
+            "--with-trades".into(),
+            "--json".into(),
+        ],
+        &mut cli_out,
+        &mut cli_err,
+    );
+    assert_eq!(code, 0, "stderr={} out={}", String::from_utf8_lossy(&cli_err), String::from_utf8_lossy(&cli_out));
+    let cli_json: Value = serde_json::from_slice(&cli_out).unwrap();
+    assert_eq!(cli_json["valid"], true);
+    assert_eq!(cli_json["dry_run"], true);
+    assert!(cli_json.get("trades").is_some());
+    assert!(cli_json.get("violations").is_some());
+    let cli_warnings: Vec<(String, String)> = cli_json["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| (w["entity"].as_str().unwrap().to_string(), w["code"].as_str().unwrap().to_string()))
+        .collect();
+
+    assert_eq!(cli_warnings, mcp_warnings);
+    assert!(cli_warnings.contains(&("D_NARROW".into(), "hint.opening.narrow_door".into())));
+    assert!(cli_warnings.contains(&("RP_BAD".into(), "hint.roof_plane.eave_not_lowest_edge".into())));
+    assert!(cli_warnings.contains(&("WT_BAD".into(), "hint.wall_type.cladding_first".into())));
+
+    // Disk state is completely untouched.
+    let after_oplog = fs::read_to_string(proj.0.join("doc.oplog")).unwrap();
+    assert_eq!(before_oplog, after_oplog);
+}
+

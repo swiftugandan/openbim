@@ -32,11 +32,11 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "apply",
-        summary: "Validate and atomically apply JSON or line ops (file or stdin `-`).",
-        synopsis: "bim apply <dir> <ops-file|-> [--json]",
-        flags: &["--json"],
-        exit_codes: "0 applied, 2 validation/io error (nothing mutated)",
-        example: "bim apply ./my-house ops.json --json",
+        summary: "Validate and atomically apply JSON or line ops (file or stdin `-`), or dry-run with preflight lint/clash checks.",
+        synopsis: "bim apply <dir> <ops-file|-> [--dry-run] [--with-trades] [--json]",
+        flags: &["--dry-run", "--with-trades", "--json"],
+        exit_codes: "0 applied/valid, 2 validation/io error (nothing mutated)",
+        example: "bim apply ./my-house ops.json --dry-run --json",
     },
     CommandSpec {
         name: "schema",

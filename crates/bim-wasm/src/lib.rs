@@ -508,6 +508,62 @@ impl Model {
         serde_json::to_string(&out).map_err(|e| js_err(format!("JSON serialization failed: {e}")))
     }
 
+    /// Returns JSON array of shared authoring lint warnings from `bim_model::lint::lint_document`.
+    pub fn lint(&self) -> Result<String, JsValue> {
+        let warnings: Vec<serde_json::Value> =
+            bim_model::lint::lint_document(self.session.document(), &self.names, None)
+                .into_iter()
+                .map(|w| {
+                    serde_json::json!({
+                        "entity": w.entity,
+                        "code": w.code,
+                        "message": w.message,
+                    })
+                })
+                .collect();
+        serde_json::to_string(&warnings)
+            .map_err(|e| js_err(format!("JSON serialization failed: {e}")))
+    }
+
+    /// Returns the schema v4 catalog (core kinds, typed props, and conventions) from `bim-schema`.
+    #[wasm_bindgen(js_name = describeSchema)]
+    pub fn describe_schema(&self) -> Result<String, JsValue> {
+        let kinds: Vec<serde_json::Value> = bim_schema::CORE_SPECS
+            .iter()
+            .map(|spec| {
+                let props: Vec<serde_json::Value> = spec
+                    .props
+                    .iter()
+                    .map(|p| {
+                        serde_json::json!({
+                            "name": p.name,
+                            "required": p.required,
+                            "type": p.field.prop_type().name(),
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "name": spec.name,
+                    "physical": spec.physical,
+                    "closed": spec.closed,
+                    "kernel_only": spec.kernel_only,
+                    "props": props,
+                })
+            })
+            .collect();
+        let conventions: serde_json::Map<String, serde_json::Value> = bim_schema::CONVENTIONS
+            .iter()
+            .map(|c| (c.key.to_string(), serde_json::json!(c.summary)))
+            .collect();
+        let out = serde_json::json!({
+            "schema_version": Document::SCHEMA_VERSION,
+            "core_kinds": bim_schema::CORE_KINDS.as_slice(),
+            "kinds": kinds,
+            "conventions": conventions,
+        });
+        serde_json::to_string(&out).map_err(|e| js_err(format!("JSON serialization failed: {e}")))
+    }
+
     /// Returns JSON array `[{id, title, status, entities: [id strings]}]` of all `Issue` entities.
     pub fn issues(&self) -> Result<String, JsValue> {
         let doc = self.session.document();

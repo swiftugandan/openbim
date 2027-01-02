@@ -73,6 +73,7 @@ mod fenestration;
 pub mod gltf;
 pub mod host_graph;
 pub mod links;
+pub mod lint;
 pub mod material;
 pub mod mesh;
 pub mod parametric;
