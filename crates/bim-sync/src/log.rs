@@ -50,12 +50,33 @@ pub fn vv_max(a: &VersionVector, b: &VersionVector) -> VersionVector {
     out
 }
 
+/// True when `vv` covers every `(peer, counter)` entry in `horizon` (`vv[peer] >= horizon[peer]`).
+pub fn vv_dominates(vv: &VersionVector, horizon: &VersionVector) -> bool {
+    horizon.iter().all(|(&peer, &needed)| vv.get(&peer).copied().unwrap_or(0) >= needed)
+}
+
+/// Result of compacting an [`OpLog`] at its current version vector (`VV_c`).
+#[derive(Debug, Clone)]
+pub struct CompactResult {
+    /// The compacted log with `horizon == VV_c` and preserved `content_hash`.
+    pub log: OpLog,
+    /// Compaction horizon `VV_c`.
+    pub horizon: VersionVector,
+    /// Op count before compaction.
+    pub ops_before: usize,
+    /// Op count after compaction.
+    pub ops_after: usize,
+    /// Number of dead/tombstoned entities dropped during compaction.
+    pub tombstones_removed: usize,
+}
+
 /// A set of stamped edits. Two edits never share a stamp: inserting a different edit under a
 /// stamp that is taken is a [`SyncError::Conflict`].
 #[derive(Debug, Clone, Default)]
 pub struct OpLog {
     ops: BTreeMap<(u32, u64), SyncOp>,
     vv: VersionVector,
+    horizon: VersionVector,
     clock: u64,
 }
 
@@ -90,9 +111,111 @@ impl OpLog {
         self.clock
     }
 
-    /// The version vector.
+    /// The version vector (always dominates `horizon`).
     pub fn vv(&self) -> VersionVector {
-        self.vv.clone()
+        vv_max(&self.vv, &self.horizon)
+    }
+
+    /// The compaction horizon `VV_c` (empty if this log has never been compacted/reset).
+    pub fn horizon(&self) -> &VersionVector {
+        &self.horizon
+    }
+
+    /// Records a compaction horizon `VV_c`, raising `vv` and `clock` so future stamps never fall
+    /// beneath `VV_c`.
+    pub fn set_horizon(&mut self, horizon: VersionVector) {
+        for (&peer, &counter) in &horizon {
+            if counter > 0 {
+                let slot = self.vv.entry(peer).or_insert(0);
+                *slot = (*slot).max(counter);
+                self.clock = self.clock.max(counter);
+            }
+        }
+        self.horizon = horizon;
+    }
+
+    /// All ops strictly above `horizon`: `stamp.counter > horizon[stamp.peer]`.
+    pub fn ops_after(&self, horizon: &VersionVector) -> Vec<StampedOp> {
+        self.missing_for(horizon)
+    }
+
+    /// Collapses superseded LWW ops and drops old tombstones while preserving the exact live
+    /// document `content_hash`. Raises `horizon` to the current `vv` (`VV_c`).
+    pub fn compact(&self) -> CompactResult {
+        struct LiveState {
+            created: Option<(Stamp, SyncOp)>,
+            deleted: Option<Stamp>,
+            props: BTreeMap<String, (Stamp, SyncOp)>,
+        }
+        let horizon = self.vv();
+        let ops_before = self.ops.len();
+        let mut states: BTreeMap<EntityId, LiveState> = BTreeMap::new();
+        for (stamp, op) in self.iter() {
+            let state = states.entry(op.id()).or_insert_with(|| LiveState {
+                created: None,
+                deleted: None,
+                props: BTreeMap::new(),
+            });
+            match op {
+                SyncOp::Create { .. } => {
+                    if state.created.as_ref().is_none_or(|(s, _)| stamp > *s) {
+                        state.created = Some((stamp, op.clone()));
+                    }
+                }
+                SyncOp::Delete { .. } => {
+                    if state.deleted.is_none_or(|s| stamp > s) {
+                        state.deleted = Some(stamp);
+                    }
+                }
+                SyncOp::Set { key, .. } => {
+                    let replace = state.props.get(key).is_none_or(|(s, _)| stamp > *s);
+                    if replace {
+                        state.props.insert(key.clone(), (stamp, op.clone()));
+                    }
+                }
+            }
+        }
+        let mut log = OpLog::new();
+        let mut tombstones_removed = 0usize;
+        for state in states.into_values() {
+            let Some((c_stamp, c_op)) = state.created.filter(|(c, _)| Some(*c) > state.deleted) else {
+                if state.deleted.is_some() {
+                    tombstones_removed += 1;
+                }
+                continue;
+            };
+            log.ops.insert((c_stamp.peer, c_stamp.counter), c_op);
+            for (_, (p_stamp, p_op)) in state.props {
+                if Some(p_stamp) > state.deleted {
+                    log.ops.insert((p_stamp.peer, p_stamp.counter), p_op);
+                }
+            }
+        }
+        log.vv = horizon.clone();
+        log.horizon = horizon.clone();
+        log.clock = horizon.values().copied().max().unwrap_or(self.clock);
+        let ops_after = log.ops.len();
+        CompactResult { log, horizon, ops_before, ops_after, tombstones_removed }
+    }
+
+    /// Reconstructs an [`OpLog`] from a verified checkpoint snapshot plus strictly-post-`VV_c` ops
+    /// (any op covered by `checkpoint.vv` is ignored so compacted tombstones cannot be resurrected).
+    pub fn from_checkpoint(
+        checkpoint: &crate::checkpoint::Checkpoint,
+        post_ops: impl IntoIterator<Item = StampedOp>,
+    ) -> Result<OpLog, SyncError> {
+        checkpoint.verify().map_err(SyncError::Protocol)?;
+        let mut log = OpLog::new();
+        for op in &checkpoint.ops {
+            log.insert(op.clone())?;
+        }
+        log.set_horizon(checkpoint.vv.clone());
+        let strict: Vec<StampedOp> = post_ops
+            .into_iter()
+            .filter(|op| op.stamp.counter > checkpoint.vv.get(&op.stamp.peer).copied().unwrap_or(0))
+            .collect();
+        log.insert_all(strict)?;
+        Ok(log)
     }
 
     /// The digest of `peer`'s edits with a counter up to and including `upto`: a hash of their

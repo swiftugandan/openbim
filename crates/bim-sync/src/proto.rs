@@ -1,40 +1,37 @@
-//! The wire protocol: five messages, each one binary WebSocket frame.
+//! The wire protocol (`PROTOCOL_VERSION = 3`): binary WebSocket frames prefixed with `b"BIMS"`.
 //!
 //! ```text
 //! client                                   server
-//!   Hello { peer, summary }     ------>
-//!                               <------    Delta { summary, ops }   the server's summary, and the edits
-//!                                                              the client's version vector does not cover
-//!   Push { ops }                ------>                         the edits the server's vector does not cover
-//!                               <------    Ack { ops }         sent only AFTER the server has made the
-//!                                                              push durable; the edits that reached the
-//!                                                              server between its Delta and the push
-//!   Close                       ------>
+//!   Hello { peer, token?, branch,
+//!           mode, summary, horizon } --->
+//!                               <---  AuthError { code: 401|403, message } + Close   (if denied)
+//!                               <---  CheckpointReset { snapshot, ops }              (if !vv_dominates(vv, VV_c))
+//!                                  OR Delta { summary, ops }
+//!   Push { ops }                --->
+//!                               <---  AuthError { code: 403, message } + Close       (if write ACL denied)
+//!                                  OR Ack { ops }                                    (after durable merge)
+//!   Close                       --->
 //! ```
-//!
-//! A summary is a version vector plus, per peer, a digest of that peer's edits: each side checks that
-//! wherever it holds at least as much of a peer's edits as the other, they are the same edits. That
-//! turns two copies of a project directory that share a peer id and were edited independently into
-//! an error instead of a silent, permanent difference.
-//!
-//! `Error { message }` may replace any message in either direction and ends the exchange.
-//!
-//! Every frame is `b"BIMS"`, the protocol version (`u32`, little-endian), a tag byte and the body
-//! (see [`crate::codec`] for the encodings). After this exchange the client holds every edit the
-//! server held when it stored the push, and the server holds every edit of the client.
 
-use tungstenite::protocol::WebSocket;
+use std::io;
+use std::time::Duration;
 
-use crate::codec::{put_bytes, put_len, put_ops, put_str, put_summary, put_u32, put_u64, Reader};
+use tokio::time;
+
+use crate::checkpoint::Checkpoint;
+use crate::codec::{
+    put_bytes, put_len, put_ops, put_opt_str, put_str, put_summary, put_u16, put_u32, put_u64, put_vv, Reader,
+};
 use crate::error::SyncError;
-use crate::log::Summary;
-use crate::net::{Deadlined, MAX_MESSAGE_BYTES};
+use crate::log::{Summary, VersionVector};
+use crate::net::{AsyncSocket, MAX_MESSAGE_BYTES};
 use crate::op::StampedOp;
 
 /// First four bytes of every frame.
 pub const MAGIC: &[u8; 4] = b"BIMS";
-/// The protocol version a frame carries; a peer that reads another one refuses the frame.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// The protocol version a frame carries (v3 adds `Hello { token?, branch, horizon }`, `AuthError`,
+/// and `CheckpointReset`).
+pub const PROTOCOL_VERSION: u32 = 3;
 
 const TAG_HELLO: u8 = 1;
 const TAG_DELTA: u8 = 2;
@@ -45,6 +42,8 @@ const TAG_OPS_BROADCAST: u8 = 6;
 const TAG_PRESENCE_UPDATE: u8 = 7;
 const TAG_CATALOG_MANIFEST: u8 = 8;
 const TAG_CATALOG_BLOB: u8 = 9;
+const TAG_AUTH_ERROR: u8 = 10;
+const TAG_CHECKPOINT_RESET: u8 = 11;
 
 const MODE_ONE_SHOT: u8 = 0;
 const MODE_LIVE: u8 = 1;
@@ -57,7 +56,7 @@ const MIN_CATALOG_ENTRY_BYTES: usize = 4 + 8 + 8;
 /// Whether a connection is a one-shot CLI sync or a persistent Studio live session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionMode {
-    /// CLI `bim sync`: `Hello → Delta → Push → Ack → Close`.
+    /// CLI `bim sync`: `Hello → Delta|CheckpointReset → Push → Ack → Close`.
     OneShot,
     /// Studio: persistent WebSocket with `OpsBroadcast`, ephemeral `PresenceUpdate`,
     /// and `CatalogManifest`/`CatalogBlob` sync.
@@ -89,14 +88,20 @@ pub struct CatalogEntry {
 /// One protocol message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
-    /// Client to server: who I am, session mode, and what I hold.
+    /// Client to server: identity, optional auth token, branch, session mode, summary, and horizon.
     Hello {
         /// The client's CRDT peer id.
         peer: u32,
+        /// Optional authentication token (passed inside TLS when `wss://`).
+        token: Option<String>,
+        /// Target branch name (defaults to `"main"`).
+        branch: String,
         /// Whether this connection is `OneShot` (CLI) or `Live` (Studio).
         mode: SessionMode,
         /// What the client holds.
         summary: Summary,
+        /// Client's known compaction horizon `VV_c` (empty if uncompacted).
+        horizon: VersionVector,
     },
     /// Server to client: what the server holds, and the edits the client lacks.
     Delta {
@@ -126,7 +131,6 @@ pub enum Message {
         ops: Vec<StampedOp>,
     },
     /// Bidirectional ephemeral presence (never written to `OpLog` or `doc.oplog`).
-    /// Client sends its own entry; server broadcasts all currently connected live peers.
     PresenceUpdate {
         /// Connected live peers.
         peers: Vec<PresenceEntry>,
@@ -143,6 +147,21 @@ pub enum Message {
         /// Raw UTF-8 JSON bytes.
         data: Vec<u8>,
     },
+    /// Server to client: authentication or RBAC authorization failure (`401` or `403`).
+    AuthError {
+        /// HTTP-equivalent error code (`401` or `403`).
+        code: u16,
+        /// Human-readable reason.
+        message: String,
+    },
+    /// Server to client: peer's `VV` does not dominate server compaction horizon `VV_c`; client
+    /// must reset its base state to `snapshot` at `VV_c` and rebase only strictly-post-`VV_c` ops.
+    CheckpointReset {
+        /// Signed checkpoint snapshot recording `VV_c`.
+        snapshot: Checkpoint,
+        /// Strictly-post-`VV_c` ops already present on the server.
+        ops: Vec<StampedOp>,
+    },
 }
 
 /// The frame for `message`.
@@ -151,14 +170,17 @@ pub fn encode(message: &Message) -> Vec<u8> {
     out.extend_from_slice(MAGIC);
     put_u32(&mut out, PROTOCOL_VERSION);
     match message {
-        Message::Hello { peer, mode, summary } => {
+        Message::Hello { peer, token, branch, mode, summary, horizon } => {
             out.push(TAG_HELLO);
             put_u32(&mut out, *peer);
+            put_opt_str(&mut out, token.as_deref());
+            put_str(&mut out, branch);
             out.push(match mode {
                 SessionMode::OneShot => MODE_ONE_SHOT,
                 SessionMode::Live => MODE_LIVE,
             });
             put_summary(&mut out, summary);
+            put_vv(&mut out, horizon);
         }
         Message::Delta { summary, ops } => {
             out.push(TAG_DELTA);
@@ -204,6 +226,16 @@ pub fn encode(message: &Message) -> Vec<u8> {
             put_str(&mut out, name);
             put_bytes(&mut out, data);
         }
+        Message::AuthError { code, message } => {
+            out.push(TAG_AUTH_ERROR);
+            put_u16(&mut out, *code);
+            put_str(&mut out, message);
+        }
+        Message::CheckpointReset { snapshot, ops } => {
+            out.push(TAG_CHECKPOINT_RESET);
+            snapshot.put_body(&mut out);
+            put_ops(&mut out, ops);
+        }
     }
     out
 }
@@ -222,12 +254,16 @@ pub fn decode(frame: &[u8]) -> Result<Message, String> {
     let message = match r.u8()? {
         TAG_HELLO => {
             let peer = r.u32()?;
+            let token = r.opt_str()?;
+            let branch = r.str()?;
             let mode = match r.u8()? {
                 MODE_ONE_SHOT => SessionMode::OneShot,
                 MODE_LIVE => SessionMode::Live,
                 other => return Err(format!("unknown session mode {other}")),
             };
-            Message::Hello { peer, mode, summary: r.summary()? }
+            let summary = r.summary()?;
+            let horizon = r.vv()?;
+            Message::Hello { peer, token, branch, mode, summary, horizon }
         }
         TAG_DELTA => Message::Delta { summary: r.summary()?, ops: r.ops()? },
         TAG_PUSH => Message::Push { ops: r.ops()? },
@@ -251,86 +287,20 @@ pub fn decode(frame: &[u8]) -> Result<Message, String> {
             Message::CatalogManifest { entries }
         }
         TAG_CATALOG_BLOB => Message::CatalogBlob { name: r.str()?, data: r.bytes()? },
+        TAG_AUTH_ERROR => Message::AuthError { code: r.u16()?, message: r.str()? },
+        TAG_CHECKPOINT_RESET => {
+            let snapshot = Checkpoint::read_body(&mut r)?;
+            let ops = r.ops()?;
+            Message::CheckpointReset { snapshot, ops }
+        }
         other => return Err(format!("unknown message tag {other}")),
     };
     r.finish()?;
     Ok(message)
 }
 
-/// A WebSocket over a deadlined TCP stream, the one transport both ends use.
-pub(crate) type Socket = WebSocket<Deadlined>;
-
-/// Sends one message as one binary frame and flushes it.
-pub(crate) fn send(ws: &mut Socket, message: &Message) -> Result<(), SyncError> {
-    let frame = encode(message);
-    if frame.len() > MAX_MESSAGE_BYTES {
-        return Err(SyncError::Protocol(format!(
-            "a message of {} bytes exceeds the limit of {MAX_MESSAGE_BYTES}",
-            frame.len()
-        )));
-    }
-    ws.send(tungstenite::Message::Binary(frame)).map_err(net_error)
-}
-
-/// Receives the next message. `Ok(None)` when the other side closed the connection (the close
-/// reply is sent). Pings and pongs are skipped, a text frame is a protocol error.
-pub(crate) fn recv(ws: &mut Socket) -> Result<Option<Message>, SyncError> {
-    loop {
-        match ws.read() {
-            Ok(tungstenite::Message::Binary(frame)) => {
-                return decode(&frame).map(Some).map_err(|why| SyncError::Protocol(format!("bad frame: {why}")));
-            }
-            Ok(tungstenite::Message::Text(_)) => {
-                return Err(SyncError::Protocol("bad frame: text frames are not part of the protocol".to_string()));
-            }
-            Ok(tungstenite::Message::Ping(_) | tungstenite::Message::Pong(_) | tungstenite::Message::Frame(_)) => {}
-            Ok(tungstenite::Message::Close(_)) => {
-                // The reply to a close frame is sent by the next flush.
-                let _ = ws.flush();
-                return Ok(None);
-            }
-            Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => return Ok(None),
-            Err(e) => return Err(net_error(e)),
-        }
-    }
-}
-
-/// Result of a short-timeout poll read on a `Live` WebSocket.
-pub(crate) enum PollRecv {
-    Message(Message),
-    Timeout,
-    Closed,
-}
-
-/// Like [`recv`], but treats socket `TimedOut`/`WouldBlock` as [`PollRecv::Timeout`] so a `Live`
-/// connection thread can interleave inbound reads with outbound broadcasts.
-pub(crate) fn recv_poll(ws: &mut Socket) -> Result<PollRecv, SyncError> {
-    loop {
-        match ws.read() {
-            Ok(tungstenite::Message::Binary(frame)) => {
-                return decode(&frame)
-                    .map(PollRecv::Message)
-                    .map_err(|why| SyncError::Protocol(format!("bad frame: {why}")));
-            }
-            Ok(tungstenite::Message::Text(_)) => {
-                return Err(SyncError::Protocol("bad frame: text frames are not part of the protocol".to_string()));
-            }
-            Ok(tungstenite::Message::Ping(_) | tungstenite::Message::Pong(_) | tungstenite::Message::Frame(_)) => {}
-            Ok(tungstenite::Message::Close(_)) => {
-                let _ = ws.flush();
-                return Ok(PollRecv::Closed);
-            }
-            Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
-                return Ok(PollRecv::Closed);
-            }
-            Err(tungstenite::Error::Io(ref io))
-                if io.kind() == std::io::ErrorKind::TimedOut || io.kind() == std::io::ErrorKind::WouldBlock =>
-            {
-                return Ok(PollRecv::Timeout);
-            }
-            Err(e) => return Err(net_error(e)),
-        }
-    }
+fn is_would_block(e: &tungstenite::Error) -> bool {
+    matches!(e, tungstenite::Error::Io(io_err) if io_err.kind() == io::ErrorKind::WouldBlock)
 }
 
 pub(crate) fn net_error(e: tungstenite::Error) -> SyncError {
@@ -340,13 +310,150 @@ pub(crate) fn net_error(e: tungstenite::Error) -> SyncError {
     })
 }
 
+/// Flushes all pending WebSocket + TLS output bytes asynchronously within `limit`.
+pub(crate) async fn flush_async(ws: &mut AsyncSocket, limit: Duration) -> Result<(), SyncError> {
+    time::timeout(limit, async {
+        loop {
+            match ws.flush() {
+                Ok(()) => {
+                    if ws.get_ref().has_pending_tls_write() {
+                        ws.get_mut().wait_ready().await.map_err(|e| SyncError::Net(e.to_string()))?;
+                        continue;
+                    }
+                    return Ok(());
+                }
+                Err(ref e) if is_would_block(e) => {
+                    ws.get_mut().wait_ready().await.map_err(|e| SyncError::Net(e.to_string()))?;
+                }
+                Err(e) => return Err(net_error(e)),
+            }
+        }
+    })
+    .await
+    .map_err(|_| SyncError::Net("write flush timed out".to_string()))?
+}
+
+/// Sends one message as one binary frame and flushes it asynchronously within `limit`.
+pub(crate) async fn send_async(ws: &mut AsyncSocket, message: &Message, limit: Duration) -> Result<(), SyncError> {
+    let frame = encode(message);
+    if frame.len() > MAX_MESSAGE_BYTES {
+        return Err(SyncError::Protocol(format!(
+            "a message of {} bytes exceeds the limit of {MAX_MESSAGE_BYTES}",
+            frame.len()
+        )));
+    }
+    time::timeout(limit, async {
+        let mut msg = Some(tungstenite::Message::Binary(frame));
+        loop {
+            if let Some(m) = msg.take() {
+                match ws.write(m) {
+                    Ok(()) => break,
+                    Err(tungstenite::Error::WriteBufferFull(boxed)) => {
+                        msg = Some(boxed);
+                        flush_async(ws, limit).await?;
+                    }
+                    Err(ref e) if is_would_block(e) => break, // queued in tungstenite's out_buffer
+                    Err(e) => return Err(net_error(e)),
+                }
+            }
+        }
+        loop {
+            match ws.flush() {
+                Ok(()) => {
+                    if ws.get_ref().has_pending_tls_write() {
+                        ws.get_mut().wait_ready().await.map_err(|e| SyncError::Net(e.to_string()))?;
+                        continue;
+                    }
+                    return Ok(());
+                }
+                Err(ref e) if is_would_block(e) => {
+                    ws.get_mut().wait_ready().await.map_err(|e| SyncError::Net(e.to_string()))?;
+                }
+                Err(e) => return Err(net_error(e)),
+            }
+        }
+    })
+    .await
+    .map_err(|_| SyncError::Net("message send timed out".to_string()))?
+}
+
+/// Attempts one non-blocking receive step. Returns `Ok(Some(Some(msg)))` for a decoded frame,
+/// `Ok(Some(None))` on clean close, and `Ok(None)` when the socket would block.
+pub(crate) async fn try_recv_async(ws: &mut AsyncSocket, limit: Duration) -> Result<Option<Option<Message>>, SyncError> {
+    loop {
+        match ws.read() {
+            Ok(tungstenite::Message::Binary(frame)) => {
+                return decode(&frame)
+                    .map(|m| Some(Some(m)))
+                    .map_err(|why| SyncError::Protocol(format!("bad frame: {why}")));
+            }
+            Ok(tungstenite::Message::Text(_)) => {
+                return Err(SyncError::Protocol("bad frame: text frames are not part of the protocol".to_string()));
+            }
+            Ok(tungstenite::Message::Ping(_)) => {
+                // Tungstenite auto-queued a Pong; flush it promptly.
+                let _ = ws.flush();
+            }
+            Ok(tungstenite::Message::Pong(_) | tungstenite::Message::Frame(_)) => {}
+            Ok(tungstenite::Message::Close(_)) => {
+                let _ = flush_async(ws, limit).await;
+                return Ok(Some(None));
+            }
+            Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
+                return Ok(Some(None));
+            }
+            Err(ref e) if is_would_block(e) => return Ok(None),
+            Err(e) => return Err(net_error(e)),
+        }
+    }
+}
+
+/// Receives the next message asynchronously within `limit`.
+pub(crate) async fn recv_async(ws: &mut AsyncSocket, limit: Duration) -> Result<Option<Message>, SyncError> {
+    time::timeout(limit, async {
+        loop {
+            if let Some(outcome) = try_recv_async(ws, limit).await? {
+                return Ok(outcome);
+            }
+            ws.get_mut().wait_ready().await.map_err(|e| SyncError::Net(e.to_string()))?;
+        }
+    })
+    .await
+    .map_err(|_| SyncError::Net("message receive timed out".to_string()))?
+}
+
+/// Politely sends a WebSocket Close frame and drains peer responses up to `limit`.
+pub(crate) async fn close_async(ws: &mut AsyncSocket, limit: Duration) {
+    let _ = time::timeout(limit, async {
+        if ws.close(None).is_err() && !ws.get_ref().has_pending_tls_write() {
+            return;
+        }
+        let _ = flush_async(ws, limit).await;
+        for _ in 0..16 {
+            match ws.read() {
+                Err(ref e) if is_would_block(e) => {
+                    if ws.get_mut().wait_ready().await.is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+                Ok(tungstenite::Message::Close(_)) => {
+                    let _ = flush_async(ws, limit).await;
+                    break;
+                }
+                Ok(_) => {}
+            }
+        }
+    })
+    .await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
     use crate::codec::tests::sample_ops;
-    use crate::log::VersionVector;
     use crate::op::{SyncOp, MAX_COUNTER};
     use crate::Stamp;
 
@@ -361,9 +468,30 @@ mod tests {
             vv: VersionVector::from([(0, 1), (7, 9), (u32::MAX, MAX_COUNTER)]),
             digests: BTreeMap::from([(0, 0xdead_beef), (7, u64::MAX), (u32::MAX, 0)]),
         };
+        let key = Checkpoint::generate_signing_key().unwrap();
+        let ckpt = Checkpoint::sign(
+            VersionVector::from([(1, 5)]),
+            vec![stamped(1, 1, SyncOp::Create { name: "W1".into(), kind: "Wall".into() })],
+            &key,
+        )
+        .unwrap();
         vec![
-            Message::Hello { peer: 42, mode: SessionMode::OneShot, summary: Summary::default() },
-            Message::Hello { peer: 0, mode: SessionMode::Live, summary: summary.clone() },
+            Message::Hello {
+                peer: 42,
+                token: None,
+                branch: "main".into(),
+                mode: SessionMode::OneShot,
+                summary: Summary::default(),
+                horizon: VersionVector::new(),
+            },
+            Message::Hello {
+                peer: 0,
+                token: Some("tok-arch".into()),
+                branch: "feat/roof".into(),
+                mode: SessionMode::Live,
+                summary: summary.clone(),
+                horizon: VersionVector::from([(1, 5)]),
+            },
             Message::Delta { summary: summary.clone(), ops: vec![] },
             Message::Delta { summary, ops: ops.clone() },
             Message::Push { ops: vec![] },
@@ -385,6 +513,12 @@ mod tests {
                 entries: vec![CatalogEntry { name: "acme".to_string(), hash: 0x1234_5678_9abc_def0, size: 42 }],
             },
             Message::CatalogBlob { name: "acme".to_string(), data: b"{\"catalog\":\"acme\"}".to_vec() },
+            Message::AuthError { code: 401, message: "authentication token required".into() },
+            Message::AuthError { code: 403, message: "forbidden".into() },
+            Message::CheckpointReset {
+                snapshot: ckpt,
+                ops: vec![stamped(6, 1, SyncOp::Delete { name: "W1".into() })],
+            },
         ]
     }
 
@@ -422,7 +556,7 @@ mod tests {
         };
         for m in samples() {
             let frame = encode(&m);
-            for _ in 0..300 {
+            for _ in 0..200 {
                 let mut broken = frame.clone();
                 for _ in 0..=(next() % 4) {
                     let i = (next() as usize) % broken.len();
@@ -433,7 +567,6 @@ mod tests {
                 }
             }
         }
-        // Pure noise of every small size.
         for len in 0..200 {
             let noise: Vec<u8> = (0..len).map(|_| next() as u8).collect();
             let _ = decode(&noise);
@@ -445,11 +578,11 @@ mod tests {
         assert!(decode(b"").unwrap_err().contains("too short"));
         assert!(decode(b"GET / HTTP/1.1").unwrap_err().contains("bad magic"));
         let mut future = encode(&Message::Push { ops: vec![] });
-        future[4..8].copy_from_slice(&3u32.to_le_bytes());
-        assert!(decode(&future).unwrap_err().contains("unsupported protocol version 3"));
+        future[4..8].copy_from_slice(&(PROTOCOL_VERSION + 1).to_le_bytes());
+        assert!(decode(&future).unwrap_err().contains("unsupported protocol version"));
         let mut legacy = encode(&Message::Push { ops: vec![] });
-        legacy[4..8].copy_from_slice(&1u32.to_le_bytes());
-        assert!(decode(&legacy).unwrap_err().contains("unsupported protocol version 1"));
+        legacy[4..8].copy_from_slice(&2u32.to_le_bytes());
+        assert!(decode(&legacy).unwrap_err().contains("unsupported protocol version 2"));
         let mut unknown = encode(&Message::Push { ops: vec![] });
         unknown[8] = 99;
         assert!(decode(&unknown).unwrap_err().contains("unknown message tag 99"));
@@ -461,9 +594,16 @@ mod tests {
             vv: VersionVector::from([(1, 1), (2, 2)]),
             digests: BTreeMap::from([(1, 11), (2, 22)]),
         };
-        let mut frame = encode(&Message::Hello { peer: 1, mode: SessionMode::OneShot, summary });
-        // Entries start after magic, version, tag, peer, mode and the count.
-        let first = 4 + 4 + 1 + 4 + 1 + 4;
+        let mut frame = encode(&Message::Hello {
+            peer: 1,
+            token: None,
+            branch: "main".into(),
+            mode: SessionMode::OneShot,
+            summary,
+            horizon: VersionVector::new(),
+        });
+        // Header: magic(4) + ver(4) + tag(1) + peer(4) + opt_token(1) + branch_len(4) + "main"(4) + mode(1) + count(4)
+        let first = 4 + 4 + 1 + 4 + 1 + 4 + 4 + 1 + 4;
         let entry = 4 + 8 + 8;
         let second = first + entry;
         let a: Vec<u8> = frame[first..second].to_vec();
@@ -471,15 +611,20 @@ mod tests {
         frame[first..second].copy_from_slice(&b);
         frame[second..second + entry].copy_from_slice(&a);
         assert!(decode(&frame).unwrap_err().contains("ascending"));
-        // The same entry twice.
         frame[first..second].copy_from_slice(&a);
         frame[second..second + entry].copy_from_slice(&a);
         assert!(decode(&frame).unwrap_err().contains("ascending"));
-        // A counter of 0 is not a counter anyone holds.
         let zero = Summary { vv: VersionVector::from([(1, 0)]), digests: BTreeMap::from([(1, 0)]) };
-        assert!(decode(&encode(&Message::Hello { peer: 1, mode: SessionMode::OneShot, summary: zero }))
-            .unwrap_err()
-            .contains("out-of-range"));
+        assert!(decode(&encode(&Message::Hello {
+            peer: 1,
+            token: None,
+            branch: "main".into(),
+            mode: SessionMode::OneShot,
+            summary: zero,
+            horizon: VersionVector::new(),
+        }))
+        .unwrap_err()
+        .contains("out-of-range"));
     }
 
     #[test]

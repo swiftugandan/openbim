@@ -1067,7 +1067,7 @@ fn usage_errors_exit_2() {
         vec![&"sync", &dir],
         vec![&"sync", &dir, &"ws://127.0.0.1:1", &"extra"],
         vec![&"sync", &dir, &"http://127.0.0.1:1"],
-        vec![&"sync", &dir, &"wss://127.0.0.1:1"],
+        vec![&"sync", &dir, &"wss://"],
         vec![&"sync", &"serve"],
         vec![&"sync", &"serve", &dir],
         vec![&"sync", &"serve", &dir, &"--port"],
@@ -1805,7 +1805,7 @@ fn sync_refuses_what_is_not_a_project_or_not_a_ws_url_without_creating_anything(
     bim(&[&"sync", &empty, &"ws://127.0.0.1:1"]).rejected();
     assert_eq!(files_in(&empty), Vec::<String>::new());
     let a = s.project("a", "");
-    for url in ["http://127.0.0.1:1", "wss://127.0.0.1:1", "127.0.0.1:1", "ws://", "ws://x:99999"] {
+    for url in ["http://127.0.0.1:1", "wss://", "127.0.0.1:1", "ws://", "ws://x:99999"] {
         let run = bim(&[&"sync", &a, &url]).rejected();
         assert!(run.err.contains("usage:"), "{url}: {}", run.err);
     }

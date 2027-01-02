@@ -164,7 +164,7 @@ fn a_late_client_gets_everything_and_an_early_one_only_what_it_lacks() {
     assert_eq!(late.log.len(), 50);
     // The delta is only what is missing: a raw look at the Delta for an up-to-date vv.
     let mut ws = raw_client(&server);
-    send(&mut ws, &Message::Hello { mode: SessionMode::OneShot, peer: 9, summary: a.log.summary() });
+    send(&mut ws, &Message::Hello { mode: SessionMode::OneShot, peer: 9, token: None, branch: "main".into(), summary: a.log.summary(), horizon: Default::default() });
     match recv(&mut ws) {
         Some(Message::Delta { summary, ops }) => {
             assert_eq!(summary, a.log.summary());
@@ -233,7 +233,7 @@ fn edits_that_arrive_between_the_snapshot_and_the_merge_are_acknowledged_back() 
     let mut slow = raw_client(&server);
     let mut slow_log = OpLog::new();
     slow_log.insert(stamped(1, 1, create("from-slow"))).unwrap();
-    send(&mut slow, &Message::Hello { mode: SessionMode::OneShot, peer: 1, summary: slow_log.summary() });
+    send(&mut slow, &Message::Hello { mode: SessionMode::OneShot, peer: 1, token: None, branch: "main".into(), summary: slow_log.summary(), horizon: Default::default() });
     let Some(Message::Delta { summary, ops }) = recv(&mut slow) else { panic!("expected a Delta") };
     assert!(summary.vv.is_empty() && ops.is_empty());
     // A second client gets all the way through meanwhile.
@@ -253,7 +253,7 @@ fn edits_that_arrive_between_the_snapshot_and_the_merge_are_acknowledged_back() 
     assert_eq!(server.log.lock().unwrap().len(), 2);
     // A push that was not announced in the Hello is still not echoed back.
     let mut sloppy = raw_client(&server);
-    send(&mut sloppy, &Message::Hello { mode: SessionMode::OneShot, peer: 4, summary: Default::default() });
+    send(&mut sloppy, &Message::Hello { mode: SessionMode::OneShot, peer: 4, token: None, branch: "main".into(), summary: Default::default(), horizon: Default::default() });
     let _ = recv(&mut sloppy);
     send(&mut sloppy, &Message::Push { ops: vec![stamped(1, 4, create("unannounced"))] });
     match recv(&mut sloppy) {
@@ -273,7 +273,8 @@ fn an_unreachable_server_is_a_network_error_and_nothing_else() {
     assert!(matches!(error, SyncError::Net(_)), "{error:?}");
     assert!(started.elapsed() < Duration::from_secs(10));
     assert!(matches!(exchange("http://127.0.0.1:1", 1, &OpLog::new()), Err(SyncError::Usage(_))));
-    assert!(matches!(exchange("wss://127.0.0.1:1", 1, &OpLog::new()), Err(SyncError::Usage(_))));
+    assert!(matches!(exchange("wss://", 1, &OpLog::new()), Err(SyncError::Usage(_))));
+    assert!(matches!(exchange("wss://127.0.0.1:1", 1, &OpLog::new()), Err(SyncError::Net(_))));
 }
 
 #[test]
@@ -338,7 +339,7 @@ fn a_client_that_connects_and_leaves_in_silence_is_harmless() {
     drop(raw_client(&server));
     // And one that leaves after Hello without pushing.
     let mut ws = raw_client(&server);
-    send(&mut ws, &Message::Hello { mode: SessionMode::OneShot, peer: 5, summary: Default::default() });
+    send(&mut ws, &Message::Hello { mode: SessionMode::OneShot, peer: 5, token: None, branch: "main".into(), summary: Default::default(), horizon: Default::default() });
     let _ = recv(&mut ws);
     drop(ws);
     assert_eq!(server.log.lock().unwrap().len(), 0);
@@ -370,7 +371,7 @@ fn raw_garbage_instead_of_a_websocket_does_not_hurt_the_server() {
 #[test]
 fn malformed_frames_after_the_handshake_do_not_hurt_the_server() {
     let server = start();
-    let ok_hello = encode(&Message::Hello { mode: SessionMode::OneShot, peer: 1, summary: Default::default() });
+    let ok_hello = encode(&Message::Hello { mode: SessionMode::OneShot, peer: 1, token: None, branch: "main".into(), summary: Default::default(), horizon: Default::default() });
     let mut bad_frames: Vec<Vec<u8>> = vec![
         vec![],
         b"BIMS".to_vec(),
@@ -424,9 +425,9 @@ fn malformed_frames_after_the_handshake_do_not_hurt_the_server() {
     }
     // Hello, then something that is not Push.
     let mut ws = raw_client(&server);
-    send(&mut ws, &Message::Hello { mode: SessionMode::OneShot, peer: 1, summary: Default::default() });
+    send(&mut ws, &Message::Hello { mode: SessionMode::OneShot, peer: 1, token: None, branch: "main".into(), summary: Default::default(), horizon: Default::default() });
     assert!(matches!(recv(&mut ws), Some(Message::Delta { .. })));
-    send(&mut ws, &Message::Hello { mode: SessionMode::OneShot, peer: 1, summary: Default::default() });
+    send(&mut ws, &Message::Hello { mode: SessionMode::OneShot, peer: 1, token: None, branch: "main".into(), summary: Default::default(), horizon: Default::default() });
     assert!(matches!(recv(&mut ws), Some(Message::Error { .. })));
     // Ping floods and unsolicited pongs are skipped, not fatal.
     let mut ws = raw_client(&server);
@@ -434,7 +435,7 @@ fn malformed_frames_after_the_handshake_do_not_hurt_the_server() {
         ws.send(tungstenite::Message::Ping(vec![1, 2, 3])).unwrap();
         ws.send(tungstenite::Message::Pong(vec![])).unwrap();
     }
-    send(&mut ws, &Message::Hello { mode: SessionMode::OneShot, peer: 1, summary: Default::default() });
+    send(&mut ws, &Message::Hello { mode: SessionMode::OneShot, peer: 1, token: None, branch: "main".into(), summary: Default::default(), horizon: Default::default() });
     assert!(matches!(recv(&mut ws), Some(Message::Delta { .. })));
     assert_still_serving(&server);
 }
@@ -474,7 +475,7 @@ fn a_client_that_forges_a_conflicting_edit_is_refused_and_changes_nothing() {
     assert_eq!(behind.log.to_vec(), server.log.lock().unwrap().to_vec());
     // Invalid edits (an empty kind, a NaN) cannot even be encoded into a frame the server takes.
     let mut ws = raw_client(&server);
-    send(&mut ws, &Message::Hello { mode: SessionMode::OneShot, peer: 3, summary: Default::default() });
+    send(&mut ws, &Message::Hello { mode: SessionMode::OneShot, peer: 3, token: None, branch: "main".into(), summary: Default::default(), horizon: Default::default() });
     let _ = recv(&mut ws);
     let bad = StampedOp { stamp: Stamp { counter: 9, peer: 3 }, op: SyncOp::Create { name: "k".into(), kind: String::new() } };
     send(&mut ws, &Message::Push { ops: vec![bad] });
@@ -621,7 +622,7 @@ fn live_sessions_broadcast_ops_ephemeral_presence_and_catalogs() {
         let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let (mut ws, _) = tungstenite::client::client(&url, stream).unwrap();
-        send(&mut ws, &Message::Hello { peer, mode: SessionMode::Live, summary: Default::default() });
+        send(&mut ws, &Message::Hello { peer, token: None, branch: "main".into(), mode: SessionMode::Live, summary: Default::default(), horizon: Default::default() });
         assert!(matches!(recv(&mut ws), Some(Message::Delta { .. })));
         send(&mut ws, &Message::Push { ops: vec![] });
         assert!(matches!(recv(&mut ws), Some(Message::Ack { .. })));
@@ -701,3 +702,228 @@ fn live_sessions_broadcast_ops_ephemeral_presence_and_catalogs() {
     assert_eq!(log.lock().unwrap().len(), 1);
 }
 
+#[test]
+fn auth_rejects_401_403_and_discipline_rbac_atomically() {
+    let auth = Arc::new(
+        bim_sync::AuthConfig::from_json(
+            r#"{
+              "tokens": {
+                "tok-arch": { "user": "alice", "disciplines": ["arch", "site", "annotation"], "role": "write", "branches": ["main"] },
+                "tok-read": { "user": "bob", "role": "read" }
+              }
+            }"#,
+        )
+        .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let log = Arc::new(Mutex::new(OpLog::new()));
+    let backend = MemBackend { log: Arc::clone(&log), merge_delay: Duration::ZERO };
+    let cfg = bim_sync::ServerConfig {
+        limits: Limits { message: Duration::from_secs(5), close: Duration::from_secs(1) },
+        tls: None,
+        auth: Some(auth),
+    };
+    thread::spawn(move || {
+        let _ = bim_sync::server::serve_with_config(listener, backend, cfg);
+    });
+    let url = format!("ws://127.0.0.1:{port}");
+
+    // Seed one Wall directly in backend log.
+    log.lock().unwrap().insert(stamped(1, 99, create("W0"))).unwrap();
+
+    // Missing token -> 401 before any Delta.
+    let err = bim_sync::client::exchange_with_config(
+        &url,
+        1,
+        &OpLog::new(),
+        &bim_sync::ClientConfig {
+            limits: Limits { message: Duration::from_secs(5), close: Duration::from_secs(1) },
+            token: None,
+            branch: "main".into(),
+            tls_ca: None,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, SyncError::Auth { code: 401, .. }), "{err:?}");
+
+    // Wrong token -> 401.
+    let err = bim_sync::client::exchange_with_config(
+        &url,
+        1,
+        &OpLog::new(),
+        &bim_sync::ClientConfig {
+            limits: Limits { message: Duration::from_secs(5), close: Duration::from_secs(1) },
+            token: Some("bad".into()),
+            branch: "main".into(),
+            tls_ca: None,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, SyncError::Auth { code: 401, .. }), "{err:?}");
+
+    // Unauthorized branch -> 403.
+    let err = bim_sync::client::exchange_with_config(
+        &url,
+        1,
+        &OpLog::new(),
+        &bim_sync::ClientConfig {
+            limits: Limits { message: Duration::from_secs(5), close: Duration::from_secs(1) },
+            token: Some("tok-arch".into()),
+            branch: "private".into(),
+            tls_ca: None,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, SyncError::Auth { code: 403, .. }), "{err:?}");
+
+    // Raw check: 401 receives AuthError directly and closes (never Delta).
+    let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let (mut ws, _) = tungstenite::client::client(&url, stream).unwrap();
+    send(&mut ws, &Message::Hello { peer: 1, token: Some("nope".into()), branch: "main".into(), mode: SessionMode::OneShot, summary: Default::default(), horizon: Default::default() });
+    assert!(matches!(recv(&mut ws), Some(Message::AuthError { code: 401, .. })));
+    assert!(recv(&mut ws).is_none());
+
+    // Read-only user may read Delta but Push is rejected with 403 (zero mutation).
+    let mut ro_local = OpLog::new();
+    ro_local.insert(stamped(1, 2, create("W_ro"))).unwrap();
+    let err = bim_sync::client::exchange_with_config(
+        &url,
+        2,
+        &ro_local,
+        &bim_sync::ClientConfig {
+            limits: Limits { message: Duration::from_secs(5), close: Duration::from_secs(1) },
+            token: Some("tok-read".into()),
+            branch: "main".into(),
+            tls_ca: None,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, SyncError::Auth { code: 403, .. }), "{err:?}");
+    assert_eq!(log.lock().unwrap().len(), 1);
+
+    // Arch user attempting mixed Arch + Struct batch is rejected atomically (403, zero mutation).
+    let mut mixed = OpLog::new();
+    mixed.insert(stamped(1, 3, create("W_ok"))).unwrap();
+    mixed.insert(stamped(2, 3, SyncOp::Create { name: "C_bad".into(), kind: "Column".into() })).unwrap();
+    let err = bim_sync::client::exchange_with_config(
+        &url,
+        3,
+        &mixed,
+        &bim_sync::ClientConfig {
+            limits: Limits { message: Duration::from_secs(5), close: Duration::from_secs(1) },
+            token: Some("tok-arch".into()),
+            branch: "main".into(),
+            tls_ca: None,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, SyncError::Auth { code: 403, .. }), "{err:?}");
+    assert_eq!(log.lock().unwrap().len(), 1, "mixed batch must not partially mutate server");
+
+    // Arch-only write succeeds.
+    let mut arch_only = OpLog::new();
+    arch_only.insert(stamped(1, 4, create("W_ok"))).unwrap();
+    let outcome = bim_sync::client::exchange_with_config(
+        &url,
+        4,
+        &arch_only,
+        &bim_sync::ClientConfig {
+            limits: Limits { message: Duration::from_secs(5), close: Duration::from_secs(1) },
+            token: Some("tok-arch".into()),
+            branch: "main".into(),
+            tls_ca: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(outcome.ops.len(), 1);
+    assert_eq!(log.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn compaction_checkpoint_reset_blocks_tombstone_resurrection_and_keeps_post_horizon_ops() {
+    struct CkptBackend {
+        log: Arc<Mutex<OpLog>>,
+        ckpt: Arc<Mutex<Option<bim_sync::Checkpoint>>>,
+    }
+    impl Backend for CkptBackend {
+        fn snapshot(&mut self) -> Result<OpLog, String> {
+            Ok(self.log.lock().unwrap().clone())
+        }
+        fn merge(&mut self, ops: Vec<StampedOp>) -> Result<OpLog, String> {
+            let mut log = self.log.lock().unwrap();
+            log.insert_all(ops).map_err(|e| e.to_string())?;
+            Ok(log.clone())
+        }
+        fn checkpoint(&mut self) -> Result<Option<bim_sync::Checkpoint>, String> {
+            Ok(self.ckpt.lock().unwrap().clone())
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let log = Arc::new(Mutex::new(OpLog::new()));
+    let ckpt_slot = Arc::new(Mutex::new(None));
+    let backend = CkptBackend { log: Arc::clone(&log), ckpt: Arc::clone(&ckpt_slot) };
+    let limits = Limits { message: Duration::from_secs(5), close: Duration::from_secs(1) };
+    thread::spawn(move || {
+        let _ = bim_sync::server::serve_with(listener, backend, limits);
+    });
+    let url = format!("ws://127.0.0.1:{port}");
+
+    // Initial state: W1 and W2 created by peer 1.
+    let mut offline_b = OpLog::new();
+    for op in [
+        stamped(1, 1, create("W1")),
+        stamped(2, 1, set("W1", "h", 3.0)),
+        stamped(3, 1, create("W2")),
+        stamped(4, 1, set("W2", "h", 2.5)),
+    ] {
+        log.lock().unwrap().insert(op.clone()).unwrap();
+        offline_b.insert(op).unwrap();
+    }
+    // Peer B also had one pre-compaction synced op (counter 1, peer 2).
+    let b_old = stamped(1, 2, set("W1", "h", 3.5));
+    log.lock().unwrap().insert(b_old.clone()).unwrap();
+    offline_b.insert(b_old).unwrap();
+
+    // Online peer 1 deletes W2 and overwrites W1.h multiple times, then server compacts at VV_c = {1: 7, 2: 1}.
+    for op in [
+        stamped(5, 1, set("W1", "h", 4.0)),
+        stamped(6, 1, set("W1", "h", 5.0)),
+        stamped(7, 1, SyncOp::Delete { name: "W2".into() }),
+    ] {
+        log.lock().unwrap().insert(op).unwrap();
+    }
+    let before_hash = log.lock().unwrap().materialize().doc.content_hash();
+    let compacted = log.lock().unwrap().compact();
+    assert_eq!(compacted.tombstones_removed, 1);
+    assert!(compacted.ops_after < compacted.ops_before);
+    assert_eq!(compacted.log.materialize().doc.content_hash(), before_hash);
+    let key = bim_sync::Checkpoint::generate_signing_key().unwrap();
+    let ckpt = bim_sync::Checkpoint::sign(compacted.horizon.clone(), compacted.log.to_vec(), &key).unwrap();
+    *log.lock().unwrap() = compacted.log;
+    *ckpt_slot.lock().unwrap() = Some(ckpt);
+
+    // Offline peer B creates W3 strictly post-VV_c (counter 2, peer 2 > VV_c[2] = 1).
+    let b_new = stamped(2, 2, create("W3"));
+    offline_b.insert(b_new.clone()).unwrap();
+
+    let outcome = bim_sync::client::exchange_with_config(
+        &url,
+        2,
+        &offline_b,
+        &bim_sync::ClientConfig { limits, ..Default::default() },
+    )
+    .unwrap();
+    let reset = outcome.checkpoint_reset.expect("server must emit CheckpointReset to pre-VV_c peer");
+    reset.verify().unwrap();
+    let rebased = OpLog::from_checkpoint(&reset, offline_b.ops_after(&reset.vv).into_iter().chain(outcome.ops)).unwrap();
+    let rebased_doc = rebased.materialize().doc;
+    let server_doc = log.lock().unwrap().materialize().doc;
+    assert_eq!(rebased_doc.content_hash(), server_doc.content_hash());
+    assert!(server_doc.get(bim_doc::EntityId::parse("W1")).is_some());
+    assert!(server_doc.get(bim_doc::EntityId::parse("W2")).is_none(), "compacted tombstone must NOT be resurrected");
+    assert!(server_doc.get(bim_doc::EntityId::parse("W3")).is_some(), "strictly-post-VV_c local op must survive");
+}

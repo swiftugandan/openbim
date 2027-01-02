@@ -86,8 +86,11 @@ pub const USAGE: &str = "usage:
   bim diff <dirA> <dirB>
   bim diff <dir> <revA> <revB> --json
   bim plugin list <dir> --json
-  bim sync serve <dir> --port <p>
-  bim sync <dir> <ws-url>
+  bim undo <dir> [--steps <n>]
+  bim redo <dir> [--steps <n>]
+  bim compact <dir> [--json]
+  bim sync serve <dir> --port <p> [--tls-cert <pem> --tls-key <pem>] [--auth-config <json>]
+  bim sync <dir> <ws-url> [--token <tok>] [--branch <name>] [--tls-ca <pem>]
   bim solve <dir> --trade <trade> [--method newton|hardy-cross] --json
   bim route <dir> --system <id> [--chase x,y] [--riser x,y] [--dry-run] [--json]
   bim clash <dir> [--clearance <m>] --json
@@ -183,6 +186,9 @@ fn dispatch(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> Resu
         Some("log") => commands::log(operands, out),
         Some("diff") => commands::diff(operands, out),
         Some("plugin") => commands::plugin(operands, out),
+        Some("undo") => commands::undo(operands, out),
+        Some("redo") => commands::redo(operands, out),
+        Some("compact") => commands::compact(operands, out),
         Some("sync") => commands::sync(operands, out),
         Some("solve") => engines::solve(operands, out, err),
         Some("route") => route::route_command(operands, out),
@@ -276,7 +282,7 @@ mod tests {
 
     #[test]
     fn usage_errors_exit_2_with_usage_on_stderr_only() {
-        let cases: [&[&str]; 51] = [
+        let cases: [&[&str]; 52] = [
             &[],
             &["frobnicate"],
             &["--help"],
@@ -307,12 +313,13 @@ mod tests {
             &["sync", "d"],
             &["sync", "d", "ws://127.0.0.1:1", "x"],
             &["sync", "d", "http://127.0.0.1:1"],
-            &["sync", "d", "wss://127.0.0.1:1"],
+            &["sync", "d", "wss://"],
             &["sync", "serve", "d", "--port"],
             &["sync", "serve", "d", "--port", "x"],
             &["sync", "serve", "d", "--port", "70000"],
             &["sync", "serve", "--port", "1"],
             &["sync", "serve", "d", "--port", "1", "--port", "2"],
+            &["sync", "serve", "d", "--port", "1", "--tls-cert", "cert.pem"],
             &["sync", "d", "--port", "1"],
             &["bcf"],
             &["bcf", "d"],

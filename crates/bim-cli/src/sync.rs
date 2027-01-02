@@ -37,6 +37,7 @@
 //! the document the sync log stands for and the journal's document, which is the honest reading of
 //! "the user changed the document".
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::net::TcpListener;
@@ -45,8 +46,12 @@ use std::path::{Path, PathBuf};
 use bim_doc::{Document, Entity, EntityId, Value};
 use bim_store::{bytes_hash, store_path, Store, STORE_FILE};
 use bim_sync::server::Backend;
-use bim_sync::{same_state, same_value, Materialized, OpLog, StampedOp, SyncDb, SyncError, SyncOp, SyncValue};
+use bim_sync::{
+    same_state, same_value, Checkpoint, ClientConfig, Materialized, OpLog, ServerConfig, StampedOp, SyncDb,
+    SyncError, SyncOp, SyncValue,
+};
 
+use crate::json;
 use crate::ops::{parse_text, LineOp, LineValue, NAME_PROP, SCHEMA_PROP};
 use crate::project::{io_error, replace_journal, Project, OPLOG};
 use crate::store::store_error;
@@ -142,7 +147,27 @@ fn line_value(value: &Value, name: &dyn Fn(EntityId) -> String) -> LineValue {
 ///   and `0.0` are different).
 ///
 /// `name` gives the name to write for an id; it must parse back to that id.
-fn diff_ops(from: &Document, to: &Document, name: &dyn Fn(EntityId) -> String) -> Vec<LineOp> {
+/// Journal lines that turn `from` into `to` for a specific subset of entity ids (used by
+/// compensating forward-op `bim undo` / `bim redo`).
+pub(crate) fn diff_ops_for_ids(
+    from: &Document,
+    to: &Document,
+    ids: &BTreeSet<EntityId>,
+    name: &dyn Fn(EntityId) -> String,
+) -> Vec<LineOp> {
+    let mut out = Vec::new();
+    for &id in ids {
+        match (from.get(id), to.get(id)) {
+            (None, None) => {}
+            (Some(gone), None) => out.push(LineOp::Delete { seed: name(gone.id) }),
+            (None, Some(added)) => create_ops(added, name, &mut out),
+            (Some(before), Some(after)) => update_ops(before, after, name, &mut out),
+        }
+    }
+    out
+}
+
+pub(crate) fn diff_ops(from: &Document, to: &Document, name: &dyn Fn(EntityId) -> String) -> Vec<LineOp> {
     let mut out = Vec::new();
     let (mut old, mut new) = (from.entities().peekable(), to.entities().peekable());
     loop {
@@ -365,16 +390,189 @@ impl Local {
         }
         Ok(self.log)
     }
+
+    /// Resets `sync_ops` to a verified server checkpoint at `VV_c`, rebasing strictly-post-`VV_c`
+    /// local ops and `post_ops` from the server so compacted tombstones cannot be resurrected.
+    pub(crate) fn persist_reset(self, checkpoint: Checkpoint, post_ops: Vec<StampedOp>) -> Result<OpLog, CliError> {
+        let dir = self.project.dir.clone();
+        let fail = |e: SyncError| sync_error(&dir, e);
+        let rebased = OpLog::from_checkpoint(
+            &checkpoint,
+            self.log.ops_after(&checkpoint.vv).into_iter().chain(post_ops),
+        )
+        .map_err(fail)?;
+        let merged = rebased.materialize();
+        let lines = diff_ops(&self.project.doc, &merged.doc, &name_of(&merged, &self.project));
+        let new_journal = (!lines.is_empty()).then(|| self.project.appended(&lines));
+        if let Some(text) = &new_journal {
+            let replayed = Project::from_journal(&dir, text.clone()).map_err(|e| {
+                CliError::Input(format!("the reset document cannot be written to the journal ({e}); nothing was changed"))
+            })?;
+            if !same_state(&replayed.doc, &merged.doc) {
+                return Err(CliError::Input(
+                    "the reset document cannot be written to the journal; nothing was changed".to_string(),
+                ));
+            }
+            self.project.ensure_journal_writable()?;
+        }
+        let current = Mark::of(self.project.journal.as_bytes());
+        let next = new_journal.as_deref().map_or(current, |text| Mark::of(text.as_bytes()));
+
+        Store::open_or_create(&dir).map_err(|e| store_error(&dir, e))?;
+        let mut db = SyncDb::open_or_create(&store_path(&dir)).map_err(fail)?;
+        let journal_path = dir.join(OPLOG);
+        let read_journal = || fs::read(&journal_path).map_err(|e| io_error(&journal_path, &e));
+        let changed = || CliError::Input(format!("{}: changed while this command was running; run it again", journal_path.display()));
+
+        {
+            let txn = db.transaction().map_err(fail)?;
+            if read_journal()? != self.project.journal.as_bytes() {
+                return Err(changed());
+            }
+            txn.replace_ops_and_checkpoint(&rebased.to_vec(), &checkpoint).map_err(fail)?;
+            if self.peer_is_new && txn.set_peer(self.peer).map_err(fail)? != self.peer {
+                return Err(CliError::Input("another process gave this project its peer id meanwhile; run it again".to_string()));
+            }
+            txn.set_meta(PREV, &current.encode()).map_err(fail)?;
+            txn.set_meta(CUR, &next.encode()).map_err(fail)?;
+            txn.commit().map_err(fail)?;
+        }
+
+        if let Some(text) = new_journal {
+            let txn = db.transaction().map_err(fail)?;
+            if read_journal()? != self.project.journal.as_bytes() {
+                return Err(changed());
+            }
+            replace_journal(&dir, text.as_bytes()).map_err(|e| io_error(&journal_path, &e))?;
+            txn.commit().map_err(fail)?;
+            drop(db);
+            if let Err(e) = Project::open(&dir).and_then(|project| project.sync_store()) {
+                let _ = writeln!(std::io::stderr(), "bim: warning: {e}; the store catches up at the next write");
+            }
+        }
+        Ok(rebased)
+    }
 }
 
-// ---- the two commands ------------------------------------------------------------------------------
+/// If `<dir>` already tracks a non-empty `sync_ops` log, assigns fresh Lamport stamps to any
+/// newly appended journal ops (e.g., compensating undo/redo ops) without truncating `sync_ops`.
+pub(crate) fn stamp_pending_local(dir: &Path) -> Result<(), CliError> {
+    let fail = |e: SyncError| sync_error(dir, e);
+    let Some(db) = SyncDb::open_existing(&store_path(dir)).map_err(fail)? else {
+        return Ok(());
+    };
+    let has_log = db.meta(CUR).map_err(fail)?.is_some() || !db.load_log().map_err(fail)?.is_empty();
+    drop(db);
+    if has_log {
+        let local = Local::load(dir)?;
+        local.persist(Vec::new())?;
+    }
+    Ok(())
+}
 
-/// `bim sync <dir> <ws-url>`: one full exchange with the server, then the merged state in `<dir>`.
-/// Fails, changing nothing, if the server cannot be reached or the exchange fails.
-pub(crate) fn client(dir: &Path, url: &str) -> Result<u8, CliError> {
+// ---- commands --------------------------------------------------------------------------------------
+
+/// `bim sync <dir> <ws-url> [--token <tok>] [--branch <name>] [--tls-ca <pem>]`.
+pub(crate) fn client(dir: &Path, url: &str, config: &ClientConfig) -> Result<u8, CliError> {
     let local = Local::load(dir)?;
-    let received = bim_sync::client::exchange(url, local.peer, &local.log).map_err(|e| sync_error(dir, e))?;
-    local.persist(received)?;
+    let outcome = bim_sync::client::exchange_with_config(url, local.peer, &local.log, config)
+        .map_err(|e| sync_error(dir, e))?;
+    if let Some(checkpoint) = outcome.checkpoint_reset {
+        local.persist_reset(checkpoint, outcome.ops)?;
+    } else {
+        local.persist(outcome.ops)?;
+    }
+    Ok(0)
+}
+
+/// `bim compact <dir> [--json]`: writes a signed checkpoint snapshot recording `VV_c`, compacts
+/// superseded LWW ops and old tombstones in `sync_ops` and `doc.oplog`, vacuums `bim.sqlite`, and
+/// preserves the exact live `content_hash`.
+pub(crate) fn compact(dir: &Path, as_json: bool, out: &mut dyn Write) -> Result<u8, CliError> {
+    let local = Local::load(dir)?;
+    let fail = |e: SyncError| sync_error(dir, e);
+    let before_hash = local.project.doc.content_hash();
+    let oplog_bytes_before = local.project.journal.len();
+    let compacted = local.log.compact();
+    let materialized = compacted.log.materialize();
+    if materialized.doc.content_hash() != before_hash {
+        return Err(CliError::Internal("compaction changed live content_hash".to_string()));
+    }
+    let lines = diff_ops(&Document::new(), &materialized.doc, &name_of(&materialized, &local.project));
+    let mut compacted_text = String::new();
+    for line in &lines {
+        compacted_text.push_str(&line.to_string());
+        compacted_text.push('\n');
+    }
+    let replayed = Project::from_journal(dir, compacted_text.clone())?;
+    if replayed.doc.content_hash() != before_hash {
+        return Err(CliError::Internal("compacted journal changed live content_hash".to_string()));
+    }
+    local.project.ensure_journal_writable()?;
+
+    Store::open_or_create(dir).map_err(|e| store_error(dir, e))?;
+    let mut db = SyncDb::open_or_create(&store_path(dir)).map_err(fail)?;
+    let signing_key = db.ensure_checkpoint_key().map_err(fail)?;
+    let ckpt = Checkpoint::sign(compacted.horizon.clone(), compacted.log.to_vec(), &signing_key).map_err(fail)?;
+    let journal_path = dir.join(OPLOG);
+    let new_mark = Mark::of(compacted_text.as_bytes());
+    {
+        let txn = db.transaction().map_err(fail)?;
+        if fs::read(&journal_path).map_err(|e| io_error(&journal_path, &e))? != local.project.journal.as_bytes() {
+            return Err(CliError::Input(format!(
+                "{}: changed while this command was running; run it again",
+                journal_path.display()
+            )));
+        }
+        txn.replace_ops_and_checkpoint(&compacted.log.to_vec(), &ckpt).map_err(fail)?;
+        if local.peer_is_new && txn.set_peer(local.peer).map_err(fail)? != local.peer {
+            return Err(CliError::Input("another process gave this project its peer id meanwhile; run it again".to_string()));
+        }
+        txn.set_meta(PREV, &new_mark.encode()).map_err(fail)?;
+        txn.set_meta(CUR, &new_mark.encode()).map_err(fail)?;
+        replace_journal(dir, compacted_text.as_bytes()).map_err(|e| io_error(&journal_path, &e))?;
+        if let Err(e) = txn.commit() {
+            let _ = replace_journal(dir, local.project.journal.as_bytes());
+            return Err(fail(e));
+        }
+    }
+    db.vacuum().map_err(fail)?;
+    drop(db);
+    Project::open(dir)?.sync_store()?;
+
+    let oplog_bytes_after = compacted_text.len();
+    let hash_hex = format!("{before_hash:016x}");
+    if as_json {
+        let mut text = String::from("{\"content_hash\":");
+        json::write_str(&mut text, &hash_hex);
+        text.push_str(",\"horizon\":{");
+        for (i, (&peer, &counter)) in compacted.horizon.iter().enumerate() {
+            if i > 0 {
+                text.push(',');
+            }
+            json::write_str(&mut text, &peer.to_string());
+            text.push(':');
+            text.push_str(&counter.to_string());
+        }
+        text.push_str("},\"sha256\":");
+        json::write_str(&mut text, &ckpt.sha256_hex());
+        text.push_str(",\"public_key\":");
+        json::write_str(&mut text, &ckpt.public_key_hex());
+        text.push_str(",\"signature\":");
+        json::write_str(&mut text, &ckpt.signature_hex());
+        text.push_str(&format!(
+            ",\"ops_before\":{},\"ops_after\":{},\"tombstones_removed\":{},\"oplog_bytes_before\":{},\"oplog_bytes_after\":{}}}",
+            compacted.ops_before, compacted.ops_after, compacted.tombstones_removed, oplog_bytes_before, oplog_bytes_after
+        ));
+        writeln!(out, "{text}").map_err(|e| CliError::Input(format!("cannot write to standard output: {e}")))?;
+    } else {
+        writeln!(
+            out,
+            "compacted {hash_hex}: {} -> {} ops, {} -> {} bytes, {} tombstones removed",
+            compacted.ops_before, compacted.ops_after, oplog_bytes_before, oplog_bytes_after, compacted.tombstones_removed
+        )
+        .map_err(|e| CliError::Input(format!("cannot write to standard output: {e}")))?;
+    }
     Ok(0)
 }
 
@@ -391,6 +589,13 @@ impl Backend for DirBackend {
 
     fn merge(&mut self, ops: Vec<StampedOp>) -> Result<OpLog, String> {
         Local::load(&self.dir).and_then(|local| local.persist(ops)).map_err(|e| e.to_string())
+    }
+
+    fn checkpoint(&mut self) -> Result<Option<Checkpoint>, String> {
+        match SyncDb::open_existing(&store_path(&self.dir)).map_err(|e| e.to_string())? {
+            None => Ok(None),
+            Some(db) => db.load_checkpoint().map_err(|e| e.to_string()),
+        }
     }
 
     fn catalogs(&mut self) -> Result<Vec<(String, Vec<u8>)>, String> {
@@ -424,9 +629,8 @@ impl Backend for DirBackend {
     }
 }
 
-/// `bim sync serve <dir> --port <p>`: serves the project until killed. Prints `listening <port>`
-/// (the real port, also for `--port 0`) once it accepts connections.
-pub(crate) fn serve(dir: &Path, port: u16, out: &mut dyn Write) -> Result<u8, CliError> {
+/// `bim sync serve <dir> --port <p> [--tls-cert <pem> --tls-key <pem>] [--auth-config <json>]`.
+pub(crate) fn serve(dir: &Path, port: u16, config: ServerConfig, out: &mut dyn Write) -> Result<u8, CliError> {
     let mut backend = DirBackend { dir: dir.to_path_buf() };
     // Fail now, before announcing anything, if `dir` is not a usable project; and catch up any
     // edits made to it while no server ran.
@@ -437,7 +641,7 @@ pub(crate) fn serve(dir: &Path, port: u16, out: &mut dyn Write) -> Result<u8, Cl
     writeln!(out, "listening {port}")
         .and_then(|()| out.flush())
         .map_err(|e| CliError::Input(format!("cannot write to standard output: {e}")))?;
-    let error = bim_sync::server::serve(listener, backend);
+    let error = bim_sync::server::serve_with_config(listener, backend, config);
     Err(CliError::Input(format!("the sync server stopped: {error}")))
 }
 

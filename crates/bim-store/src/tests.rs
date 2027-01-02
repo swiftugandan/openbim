@@ -499,3 +499,29 @@ fn tx_id_groups_ops_and_migrates_v1_stores() {
     assert_eq!(integrity(&migrated), ["ok"]);
 }
 
+#[test]
+fn tx_deltas_and_stack_track_compensating_undo_redo() {
+    let dir = TempDir::new();
+    let mut store = Store::open_or_create(dir.path()).unwrap();
+    let txn = store.transaction().unwrap();
+    let t1 = txn.append_tx_ops(["create w Wall", "set w height num 3.0"], "apply", None).unwrap().unwrap();
+    txn.set_tx_delta(t1, "delete w\n", "create w Wall\nset w height num 3.0\n").unwrap();
+    let t2 = txn.append_tx_ops(["set w height num 5.0"], "apply", None).unwrap().unwrap();
+    txn.set_tx_delta(t2, "set w height num 3.0\n", "set w height num 5.0\n").unwrap();
+    assert_eq!(txn.tx_stack().unwrap(), (vec![t1, t2], vec![]));
+    assert_eq!(txn.tx_bounds(t2).unwrap(), Some((2, 3)));
+    assert_eq!(txn.oplog_lines_up_to(2).unwrap(), vec!["create w Wall", "set w height num 3.0"]);
+    let u1 = txn.append_tx_ops(["set w height num 3.0"], "undo", Some(t2)).unwrap().unwrap();
+    assert_eq!(txn.tx_stack().unwrap(), (vec![t1], vec![t2]));
+    let r1 = txn.append_tx_ops(["set w height num 5.0"], "redo", Some(t2)).unwrap().unwrap();
+    assert_eq!(txn.tx_stack().unwrap(), (vec![t1, t2], vec![]));
+    assert!(u1 > t2 && r1 > u1);
+    let _u2 = txn.append_tx_ops(["set w height num 3.0"], "undo", Some(t2)).unwrap().unwrap();
+    assert_eq!(txn.tx_stack().unwrap(), (vec![t1], vec![t2]));
+    let t3 = txn.append_tx_ops(["set w height num 4.0"], "apply", None).unwrap().unwrap();
+    assert_eq!(txn.tx_stack().unwrap(), (vec![t1, t3], vec![]));
+    assert_eq!(txn.tx_delta(t2).unwrap(), Some(("set w height num 3.0\n".into(), "set w height num 5.0\n".into())));
+    txn.commit().unwrap();
+    assert_eq!(store.tx_end_seq(t1).unwrap(), Some(2));
+    assert_eq!(integrity(&store), ["ok"]);
+}

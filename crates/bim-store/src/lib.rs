@@ -269,6 +269,32 @@ impl Store {
         }
         Ok(out)
     }
+
+    /// Returns stored compensating `(undo_ops, redo_ops)` text for `tx_id`, if recorded.
+    pub fn tx_delta(&self, tx_id: TxId) -> Result<Option<(String, String)>, StoreError> {
+        read_tx_delta(&self.conn, tx_id)
+    }
+
+    /// Derives the active `(undo_stack, redo_stack)` from `tx_groups` in ascending `tx_id` order.
+    /// The top (last element) of `undo_stack` is the next transaction to undo; the top (last
+    /// element) of `redo_stack` is the next transaction to redo.
+    pub fn tx_stack(&self) -> Result<(Vec<TxId>, Vec<TxId>), StoreError> {
+        compute_tx_stack(&self.conn)
+    }
+
+    /// Returns the highest `oplog.seq` recorded under `tx_id`, if any.
+    pub fn tx_end_seq(&self, tx_id: TxId) -> Result<Option<i64>, StoreError> {
+        Ok(self.conn.query_row("SELECT MAX(seq) FROM oplog WHERE tx_id = ?1", [tx_id], |row| row.get(0))?)
+    }
+
+    /// Returns all canonical op lines in `oplog` with `seq <= upto`, in apply order.
+    pub fn oplog_lines_up_to(&self, upto: i64) -> Result<Vec<String>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT o.line FROM oplog l JOIN ops o ON o.id = l.op_id WHERE l.seq <= ?1 ORDER BY l.seq",
+        )?;
+        let rows = stmt.query_map([upto], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
 }
 
 /// A write transaction on a [`Store`]; see [`Store::transaction`].
@@ -323,6 +349,47 @@ impl Txn<'_> {
         let tx_id = self.tx.last_insert_rowid();
         self.append_ops_inner(lines, Some(tx_id))?;
         Ok(Some(tx_id))
+    }
+
+    /// Records the compensating forward-op scripts (`undo_ops`, `redo_ops`) for `tx_id`.
+    pub fn set_tx_delta(&self, tx_id: TxId, undo_ops: &str, redo_ops: &str) -> Result<(), StoreError> {
+        self.tx.execute(
+            "INSERT INTO tx_deltas(tx_id, undo_ops, redo_ops) VALUES(?1, ?2, ?3) \
+             ON CONFLICT(tx_id) DO UPDATE SET undo_ops = excluded.undo_ops, redo_ops = excluded.redo_ops",
+            params![tx_id, undo_ops, redo_ops],
+        )?;
+        Ok(())
+    }
+
+    /// Reads stored compensating `(undo_ops, redo_ops)` text for `tx_id` inside this transaction.
+    pub fn tx_delta(&self, tx_id: TxId) -> Result<Option<(String, String)>, StoreError> {
+        read_tx_delta(&self.tx, tx_id)
+    }
+
+    /// Derives the active `(undo_stack, redo_stack)` inside this transaction.
+    pub fn tx_stack(&self) -> Result<(Vec<TxId>, Vec<TxId>), StoreError> {
+        compute_tx_stack(&self.tx)
+    }
+
+    /// Reads `tx_groups.created_seq` for `tx_id` inside this transaction.
+    pub fn tx_bounds(&self, tx_id: TxId) -> Result<Option<(i64, i64)>, StoreError> {
+        let created_seq: Option<i64> = self
+            .tx
+            .query_row("SELECT created_seq FROM tx_groups WHERE tx_id = ?1", [tx_id], |row| row.get(0))
+            .optional()?;
+        let Some(created_seq) = created_seq else { return Ok(None) };
+        let end_seq: Option<i64> =
+            self.tx.query_row("SELECT MAX(seq) FROM oplog WHERE tx_id = ?1", [tx_id], |row| row.get(0))?;
+        Ok(end_seq.map(|end| (created_seq, end)))
+    }
+
+    /// Returns all canonical op lines in `oplog` with `seq <= upto`, in apply order.
+    pub fn oplog_lines_up_to(&self, upto: i64) -> Result<Vec<String>, StoreError> {
+        let mut stmt = self.tx.prepare(
+            "SELECT o.line FROM oplog l JOIN ops o ON o.id = l.op_id WHERE l.seq <= ?1 ORDER BY l.seq",
+        )?;
+        let rows = stmt.query_map([upto], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     fn append_ops_inner<'s>(
@@ -440,6 +507,54 @@ fn read_mark(conn: &Connection) -> Result<JournalMark, StoreError> {
             .map_err(|_| StoreError::Corrupt(format!("the store's `journal_hash` entry is not a hash: `{hash}`")))?,
         ops: number("journal_ops")?,
     })
+}
+
+fn read_tx_delta(conn: &Connection, tx_id: TxId) -> Result<Option<(String, String)>, StoreError> {
+    Ok(conn
+        .query_row("SELECT undo_ops, redo_ops FROM tx_deltas WHERE tx_id = ?1", [tx_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .optional()?)
+}
+
+fn compute_tx_stack(conn: &Connection) -> Result<(Vec<TxId>, Vec<TxId>), StoreError> {
+    let mut stmt = conn.prepare("SELECT tx_id, kind, target_tx_id FROM tx_groups ORDER BY tx_id")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, TxId>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<TxId>>(2)?))
+    })?;
+    let mut undo_stack: Vec<TxId> = Vec::new();
+    let mut redo_stack: Vec<TxId> = Vec::new();
+    for row in rows {
+        let (tx_id, kind, target_tx_id) = row?;
+        match kind.as_str() {
+            "apply" => {
+                undo_stack.push(tx_id);
+                redo_stack.clear();
+            }
+            "undo" => {
+                if let Some(target) = target_tx_id {
+                    if let Some(pos) = undo_stack.iter().rposition(|&id| id == target) {
+                        undo_stack.remove(pos);
+                        redo_stack.push(target);
+                    }
+                } else if let Some(popped) = undo_stack.pop() {
+                    redo_stack.push(popped);
+                }
+            }
+            "redo" => {
+                if let Some(target) = target_tx_id {
+                    if let Some(pos) = redo_stack.iter().rposition(|&id| id == target) {
+                        redo_stack.remove(pos);
+                        undo_stack.push(target);
+                    }
+                } else if let Some(popped) = redo_stack.pop() {
+                    undo_stack.push(popped);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((undo_stack, redo_stack))
 }
 
 #[cfg(test)]

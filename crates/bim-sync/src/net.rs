@@ -1,23 +1,22 @@
-//! Sockets with deadlines, and the `ws://` URL.
-//!
-//! A plain socket read timeout restarts with every byte that arrives, so a peer that trickles one
-//! byte every few seconds could hold a thread for as long as it likes. [`Deadlined`] bounds a whole
-//! operation (a handshake, one message) instead: before every read and write it narrows the
-//! socket's timeout to what is left of the deadline.
+//! Async TCP/TLS/WebSocket transport with deadlines, and `ws://` / `wss://` URL parsing.
 
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
-use tungstenite::protocol::WebSocketConfig;
+use rustls::{ClientConfig, ClientConnection, ServerConfig, ServerConnection};
+use tokio::net::TcpStream;
+use tokio::time;
+use tungstenite::handshake::HandshakeError;
+use tungstenite::protocol::{WebSocket, WebSocketConfig};
 
 use crate::error::SyncError;
+use crate::tls;
 
 /// Longest a connection attempt to one address may take.
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// Longest a handshake or one message (in either direction) may take. Half of the 30 s a caller
-/// may allow a whole `bim sync`, so a server that stalls makes the client fail cleanly, with a
-/// message, well inside that bound.
+/// Longest a handshake or one message (in either direction) may take.
 pub(crate) const MESSAGE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Longest the closing handshake may take; it is a courtesy, never a requirement.
 pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -36,6 +35,7 @@ impl Default for Limits {
         Limits { message: MESSAGE_TIMEOUT, close: CLOSE_TIMEOUT }
     }
 }
+
 /// Largest message accepted from the other side, and largest one sent.
 pub(crate) const MAX_MESSAGE_BYTES: usize = 64 << 20;
 
@@ -49,93 +49,26 @@ pub(crate) fn ws_config() -> WebSocketConfig {
     }
 }
 
-/// A TCP stream whose reads and writes fail with `TimedOut` once the deadline has passed.
-#[derive(Debug)]
-pub(crate) struct Deadlined {
-    stream: TcpStream,
-    deadline: Option<Instant>,
+/// A parsed `ws://` or `wss://` URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WsUrl {
+    /// True for `wss://`, false for `ws://`.
+    pub tls: bool,
+    /// Host name or IP address (without brackets for IPv6).
+    pub host: String,
+    /// TCP port (defaults to 80 for `ws://`, 443 for `wss://`).
+    pub port: u16,
 }
 
-impl Deadlined {
-    pub(crate) fn new(stream: TcpStream) -> Deadlined {
-        Deadlined { stream, deadline: None }
-    }
-
-    /// Sends small frames at once instead of waiting to coalesce them (best effort).
-    pub(crate) fn nodelay(&self) {
-        let _ = self.stream.set_nodelay(true);
-    }
-
-    /// Everything from now on must finish within `limit`.
-    pub(crate) fn set_limit(&mut self, limit: Duration) {
-        self.deadline = Some(Instant::now() + limit);
-    }
-
-    /// The time left, never zero (a zero socket timeout means "forever" or is refused).
-    fn left(&self) -> io::Result<Duration> {
-        match self.deadline {
-            None => Ok(Duration::from_secs(3600)),
-            Some(deadline) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    Err(io::ErrorKind::TimedOut.into())
-                } else {
-                    Ok((deadline - now).max(Duration::from_millis(1)))
-                }
-            }
-        }
-    }
-}
-
-/// A socket timeout surfaces as `WouldBlock`, which a WebSocket library takes for "try again
-/// later"; here it means the deadline passed.
-fn timed_out(error: io::Error) -> io::Error {
-    if error.kind() == io::ErrorKind::WouldBlock {
-        io::ErrorKind::TimedOut.into()
+/// Parses a `ws://host[:port][/path]` or `wss://host[:port][/path]` URL.
+pub fn parse_sync_url(url: &str) -> Result<WsUrl, SyncError> {
+    let usage = |what: &str| SyncError::Usage(format!("`{url}`: {what} (expected ws:// or wss:// host[:port][/path])"));
+    let (tls, rest, default_port) = if url.get(..6).map(str::to_ascii_lowercase).as_deref() == Some("wss://") {
+        (true, &url[6..], 443u16)
+    } else if url.get(..5).map(str::to_ascii_lowercase).as_deref() == Some("ws://") {
+        (false, &url[5..], 80u16)
     } else {
-        error
-    }
-}
-
-impl Read for Deadlined {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        loop {
-            self.stream.set_read_timeout(Some(self.left()?))?;
-            match self.stream.read(buf) {
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                other => return other.map_err(timed_out),
-            }
-        }
-    }
-}
-
-impl Write for Deadlined {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        loop {
-            self.stream.set_write_timeout(Some(self.left()?))?;
-            match self.stream.write(buf) {
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                other => return other.map_err(timed_out),
-            }
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.stream.flush()
-    }
-}
-
-/// The host and port of a `ws://host[:port][/path]` URL (port 80 by default; `[::1]:port` for an
-/// IPv6 address). `wss://` is refused: the transport has no TLS.
-pub fn parse_ws_url(url: &str) -> Result<(String, u16), SyncError> {
-    let usage = |what: &str| SyncError::Usage(format!("`{url}`: {what} (expected ws://host[:port][/path])"));
-    let lower = url.get(..6).map(str::to_ascii_lowercase);
-    if lower.as_deref() == Some("wss://") {
-        return Err(usage("wss:// is not supported, there is no TLS"));
-    }
-    let rest = match url.get(..5).map(str::to_ascii_lowercase).as_deref() {
-        Some("ws://") => &url[5..],
-        _ => return Err(usage("not a ws:// URL")),
+        return Err(usage("not a ws:// or wss:// URL"));
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.contains('@') {
@@ -158,25 +91,321 @@ pub fn parse_ws_url(url: &str) -> Result<(String, u16), SyncError> {
         return Err(usage("no host"));
     }
     let port = match port {
-        None => 80,
+        None => default_port,
         Some(p) => p.parse::<u16>().map_err(|_| usage("the port is not a number from 0 to 65535"))?,
     };
-    Ok((host.to_string(), port))
+    Ok(WsUrl { tls, host: host.to_string(), port })
 }
 
-/// Connects to the first address `host:port` resolves to that accepts.
-pub(crate) fn connect(host: &str, port: u16) -> Result<TcpStream, SyncError> {
-    let addrs = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| SyncError::Net(format!("cannot resolve {host}: {e}")))?;
-    let mut last = None;
-    for addr in addrs {
-        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
-            Ok(stream) => return Ok(stream),
-            Err(e) => last = Some(format!("cannot connect to {addr}: {e}")),
+/// The host and port of a `ws://` or `wss://` URL (port 80 / 443 by default; `[::1]:port` for IPv6).
+pub fn parse_ws_url(url: &str) -> Result<(String, u16), SyncError> {
+    let parsed = parse_sync_url(url)?;
+    Ok((parsed.host, parsed.port))
+}
+
+/// Non-blocking `tokio::net::TcpStream` tracking whether the last I/O operation wanted read or
+/// write readiness so `tungstenite` and `rustls` can be driven asynchronously without polling.
+#[derive(Debug)]
+pub(crate) struct NonBlockTcp {
+    stream: TcpStream,
+    need_read: AtomicBool,
+    need_write: AtomicBool,
+}
+
+impl NonBlockTcp {
+    fn new(stream: TcpStream) -> NonBlockTcp {
+        let _ = stream.set_nodelay(true);
+        NonBlockTcp {
+            stream,
+            need_read: AtomicBool::new(false),
+            need_write: AtomicBool::new(false),
         }
     }
-    Err(SyncError::Net(last.unwrap_or_else(|| format!("{host} resolves to no address"))))
+
+    /// Awaits TCP readiness matching the most recent `WouldBlock` read/write attempt(s).
+    pub(crate) async fn wait_ready(&self) -> io::Result<()> {
+        let nr = self.need_read.load(Ordering::Relaxed);
+        let nw = self.need_write.load(Ordering::Relaxed);
+        if nr && nw {
+            std::future::poll_fn(|cx| {
+                let mut ready = false;
+                if let std::task::Poll::Ready(r) = self.stream.poll_read_ready(cx) {
+                    r?;
+                    self.need_read.store(false, Ordering::Relaxed);
+                    ready = true;
+                }
+                if let std::task::Poll::Ready(w) = self.stream.poll_write_ready(cx) {
+                    w?;
+                    self.need_write.store(false, Ordering::Relaxed);
+                    ready = true;
+                }
+                if ready {
+                    std::task::Poll::Ready(Ok(()))
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await
+        } else if nw {
+            self.stream.writable().await?;
+            self.need_write.store(false, Ordering::Relaxed);
+            Ok(())
+        } else {
+            self.stream.readable().await?;
+            self.need_read.store(false, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    /// Awaits TCP readability (or writability when TLS has a blocked write).
+    pub(crate) async fn wait_readable(&self) -> io::Result<()> {
+        if self.need_write.load(Ordering::Relaxed) {
+            std::future::poll_fn(|cx| {
+                let mut ready = false;
+                if let std::task::Poll::Ready(r) = self.stream.poll_read_ready(cx) {
+                    r?;
+                    self.need_read.store(false, Ordering::Relaxed);
+                    ready = true;
+                }
+                if let std::task::Poll::Ready(w) = self.stream.poll_write_ready(cx) {
+                    w?;
+                    self.need_write.store(false, Ordering::Relaxed);
+                    ready = true;
+                }
+                if ready {
+                    std::task::Poll::Ready(Ok(()))
+                } else {
+                    std::task::Poll::Pending
+                }
+            })
+            .await
+        } else {
+            self.stream.readable().await?;
+            self.need_read.store(false, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+}
+
+impl Read for NonBlockTcp {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match self.stream.try_read(buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    self.need_read.store(true, Ordering::Relaxed);
+                    return Err(e);
+                }
+                Ok(n) => {
+                    self.need_read.store(false, Ordering::Relaxed);
+                    return Ok(n);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl Write for NonBlockTcp {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        loop {
+            match self.stream.try_write(buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    self.need_write.store(true, Ordering::Relaxed);
+                    return Err(e);
+                }
+                Ok(n) => {
+                    self.need_write.store(false, Ordering::Relaxed);
+                    return Ok(n);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Either a plain non-blocking TCP stream or a `rustls` TLS session over one.
+pub(crate) enum Transport {
+    Plain(NonBlockTcp),
+    ServerTls { tcp: NonBlockTcp, tls: Box<ServerConnection> },
+    ClientTls { tcp: NonBlockTcp, tls: Box<ClientConnection> },
+}
+
+impl Transport {
+    pub(crate) fn plain(stream: TcpStream) -> Transport {
+        Transport::Plain(NonBlockTcp::new(stream))
+    }
+
+    pub(crate) async fn wait_ready(&self) -> io::Result<()> {
+        match self {
+            Transport::Plain(tcp)
+            | Transport::ServerTls { tcp, .. }
+            | Transport::ClientTls { tcp, .. } => tcp.wait_ready().await,
+        }
+    }
+
+    pub(crate) async fn wait_readable(&self) -> io::Result<()> {
+        match self {
+            Transport::Plain(tcp)
+            | Transport::ServerTls { tcp, .. }
+            | Transport::ClientTls { tcp, .. } => tcp.wait_readable().await,
+        }
+    }
+
+    fn wants_write(&self) -> bool {
+        match self {
+            Transport::Plain(_) => false,
+            Transport::ServerTls { tls, .. } => tls.wants_write(),
+            Transport::ClientTls { tls, .. } => tls.wants_write(),
+        }
+    }
+
+    pub(crate) fn has_pending_tls_write(&self) -> bool {
+        self.wants_write()
+    }
+}
+
+impl Read for Transport {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Transport::Plain(tcp) => tcp.read(buf),
+            Transport::ServerTls { tcp, tls } => rustls::Stream::new(tls.as_mut(), tcp).read(buf),
+            Transport::ClientTls { tcp, tls } => rustls::Stream::new(tls.as_mut(), tcp).read(buf),
+        }
+    }
+}
+
+impl Write for Transport {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Transport::Plain(tcp) => tcp.write(buf),
+            Transport::ServerTls { tcp, tls } => rustls::Stream::new(tls.as_mut(), tcp).write(buf),
+            Transport::ClientTls { tcp, tls } => rustls::Stream::new(tls.as_mut(), tcp).write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Transport::Plain(tcp) => tcp.flush(),
+            Transport::ServerTls { tcp, tls } => rustls::Stream::new(tls.as_mut(), tcp).flush(),
+            Transport::ClientTls { tcp, tls } => rustls::Stream::new(tls.as_mut(), tcp).flush(),
+        }
+    }
+}
+
+pub(crate) type AsyncSocket = WebSocket<Transport>;
+
+/// Connects asynchronously to `host:port` within [`CONNECT_TIMEOUT`].
+pub(crate) async fn connect_tcp(host: &str, port: u16) -> Result<TcpStream, SyncError> {
+    let target = (host, port);
+    let stream = time::timeout(CONNECT_TIMEOUT, TcpStream::connect(target))
+        .await
+        .map_err(|_| SyncError::Net(format!("timed out connecting to {host}:{port}")))?
+        .map_err(|e| SyncError::Net(format!("cannot connect to {host}:{port}: {e}")))?;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
+/// Completes a server-side TLS + WebSocket handshake within `limit`.
+pub(crate) async fn accept_ws(
+    stream: TcpStream,
+    tls_cfg: Option<Arc<ServerConfig>>,
+    limit: Duration,
+) -> Result<AsyncSocket, SyncError> {
+    time::timeout(limit, async {
+        let transport = match tls_cfg {
+            None => Transport::plain(stream),
+            Some(cfg) => {
+                let mut tcp = NonBlockTcp::new(stream);
+                let mut tls = ServerConnection::new(cfg)
+                    .map_err(|e| SyncError::Net(format!("TLS server init failed: {e}")))?;
+                while tls.is_handshaking() {
+                    match tls.complete_io(&mut tcp) {
+                        Ok(_) => {}
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            tcp.wait_ready().await.map_err(|e| SyncError::Net(format!("TLS I/O error: {e}")))?;
+                        }
+                        Err(e) => return Err(SyncError::Net(format!("TLS handshake failed: {e}"))),
+                    }
+                }
+                Transport::ServerTls { tcp, tls: Box::new(tls) }
+            }
+        };
+        let mut pending = tungstenite::accept_with_config(transport, Some(ws_config()));
+        loop {
+            match pending {
+                Ok(ws) => return Ok(ws),
+                Err(HandshakeError::Interrupted(mid)) => {
+                    mid.get_ref()
+                        .get_ref()
+                        .wait_ready()
+                        .await
+                        .map_err(|e| SyncError::Net(format!("WebSocket handshake I/O error: {e}")))?;
+                    pending = mid.handshake();
+                }
+                Err(HandshakeError::Failure(e)) => {
+                    return Err(SyncError::Net(format!("WebSocket handshake failed: {e}")));
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| SyncError::Net("handshake timed out".to_string()))?
+}
+
+/// Completes a client-side (optional TLS) + WebSocket handshake within `limit`.
+pub(crate) async fn connect_ws(
+    url: &str,
+    parsed: &WsUrl,
+    tls_cfg: Option<Arc<ClientConfig>>,
+    limit: Duration,
+) -> Result<AsyncSocket, SyncError> {
+    let stream = connect_tcp(&parsed.host, parsed.port).await?;
+    time::timeout(limit, async {
+        let transport = if parsed.tls {
+            let cfg = tls_cfg.ok_or_else(|| SyncError::Net("TLS client config missing".to_string()))?;
+            let server_name = tls::server_name(&parsed.host)?;
+            let mut tcp = NonBlockTcp::new(stream);
+            let mut tls = ClientConnection::new(cfg, server_name)
+                .map_err(|e| SyncError::Net(format!("TLS client init failed: {e}")))?;
+            while tls.is_handshaking() {
+                match tls.complete_io(&mut tcp) {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        tcp.wait_ready().await.map_err(|e| SyncError::Net(format!("TLS I/O error: {e}")))?;
+                    }
+                    Err(e) => return Err(SyncError::Net(format!("TLS handshake with {url} failed: {e}"))),
+                }
+            }
+            Transport::ClientTls { tcp, tls: Box::new(tls) }
+        } else {
+            Transport::plain(stream)
+        };
+        let mut pending = tungstenite::client::client_with_config(url, transport, Some(ws_config()));
+        loop {
+            match pending {
+                Ok((ws, _)) => return Ok(ws),
+                Err(HandshakeError::Interrupted(mid)) => {
+                    mid.get_ref()
+                        .get_ref()
+                        .wait_ready()
+                        .await
+                        .map_err(|e| SyncError::Net(format!("WebSocket handshake I/O error: {e}")))?;
+                    pending = mid.handshake();
+                }
+                Err(HandshakeError::Failure(e)) => {
+                    return Err(SyncError::Net(format!("WebSocket handshake with {url} failed: {e}")));
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| SyncError::Net(format!("WebSocket handshake with {url} timed out")))?
 }
 
 #[cfg(test)]
@@ -195,34 +424,24 @@ mod tests {
         assert_eq!(parse("ws://[::1]:7"), Ok(("::1".into(), 7)));
         assert_eq!(parse("ws://[::1]/x"), Ok(("::1".into(), 80)));
         assert_eq!(parse("ws://localhost:0/"), Ok(("localhost".into(), 0)));
+        assert_eq!(
+            parse_sync_url("wss://127.0.0.1:8443/sync").unwrap(),
+            WsUrl { tls: true, host: "127.0.0.1".into(), port: 8443 }
+        );
+        assert_eq!(
+            parse_sync_url("WSS://example.org").unwrap(),
+            WsUrl { tls: true, host: "example.org".into(), port: 443 }
+        );
     }
 
     #[test]
     fn bad_urls_are_usage_errors() {
         for url in [
-            "", "ws", "ws:/x", "http://x", "x:80", "wss://x", "WSS://x:1", "ws://", "ws://:80", "ws://x:", "ws://x:99999",
-            "ws://x:abc", "ws://u@x", "ws://[::1", "ws://[::1]x", "ws://[]:1",
+            "", "ws", "ws:/x", "http://x", "x:80", "ws://", "ws://:80", "ws://x:", "ws://x:99999",
+            "ws://x:abc", "ws://u@x", "ws://[::1", "ws://[::1]x", "ws://[]:1", "wss://", "wss://u@x",
         ] {
             let result = parse_ws_url(url);
             assert!(matches!(result, Err(SyncError::Usage(_))), "{url:?}: {result:?}");
         }
-        assert!(parse("wss://x").unwrap_err().contains("no TLS"));
-    }
-
-    #[test]
-    fn a_deadline_turns_into_timed_out_not_would_block() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let client = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        let (_held, _) = listener.accept().unwrap();
-        let mut stream = Deadlined::new(client);
-        stream.set_limit(Duration::from_millis(100));
-        let started = Instant::now();
-        let error = stream.read(&mut [0u8; 8]).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert!(started.elapsed() < Duration::from_secs(5));
-        // Once past the deadline nothing is attempted at all.
-        assert_eq!(stream.read(&mut [0u8; 8]).unwrap_err().kind(), io::ErrorKind::TimedOut);
-        assert_eq!(stream.write(b"x").unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 }

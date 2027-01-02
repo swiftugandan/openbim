@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 
+use crate::checkpoint::{hex_decode, hex_encode, Checkpoint};
 use crate::codec::{op_bytes, op_from_bytes};
 use crate::error::SyncError;
 use crate::log::OpLog;
@@ -30,6 +31,15 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The meta key holding this project's peer id.
 pub const PEER_KEY: &str = "peer";
+/// The meta key holding this project's Ed25519 PKCS#8 checkpoint signing key (hex-encoded).
+pub const CHECKPOINT_KEY_META: &str = "checkpoint_key";
+
+const CHECKPOINT_TABLE: &str = "
+CREATE TABLE IF NOT EXISTS sync_checkpoints(
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    data BLOB NOT NULL
+);
+";
 
 const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS sync_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
@@ -108,7 +118,7 @@ impl SyncDb {
         Ok(self.conn.query_row("SELECT value FROM sync_meta WHERE key = ?1", [key], |row| row.get(0)).optional()?)
     }
 
-    /// Every stored edit.
+    /// Every stored edit, with `horizon` populated from the stored checkpoint if present.
     pub fn load_log(&self) -> Result<OpLog, SyncError> {
         let mut log = OpLog::new();
         if !self.tables {
@@ -125,7 +135,51 @@ impl SyncDb {
             log.insert(StampedOp { stamp: Stamp { counter, peer }, op })
                 .map_err(|e| SyncError::Corrupt(format!("stored edit (counter {counter}, peer {peer}): {e}")))?;
         }
+        if let Some(ckpt) = self.load_checkpoint()? {
+            log.set_horizon(ckpt.vv);
+        }
         Ok(log)
+    }
+
+    /// Loads and verifies the persisted signed checkpoint, if any.
+    pub fn load_checkpoint(&self) -> Result<Option<Checkpoint>, SyncError> {
+        if !self.tables {
+            return Ok(None);
+        }
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_checkpoints')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Ok(None);
+        }
+        let data: Option<Vec<u8>> = self
+            .conn
+            .query_row("SELECT data FROM sync_checkpoints WHERE id = 1", [], |row| row.get(0))
+            .optional()?;
+        let Some(bytes) = data else { return Ok(None) };
+        let ckpt = Checkpoint::decode(&bytes).map_err(|e| SyncError::Corrupt(format!("stored checkpoint: {e}")))?;
+        ckpt.verify().map_err(|e| SyncError::Corrupt(format!("stored checkpoint failed verification: {e}")))?;
+        Ok(Some(ckpt))
+    }
+
+    /// Loads the project's Ed25519 PKCS#8 checkpoint signing key, generating and storing one if absent.
+    pub fn ensure_checkpoint_key(&mut self) -> Result<Vec<u8>, SyncError> {
+        if let Some(hex) = self.meta(CHECKPOINT_KEY_META)? {
+            return hex_decode(&hex).map_err(|e| SyncError::Corrupt(format!("invalid checkpoint signing key: {e}")));
+        }
+        let key = Checkpoint::generate_signing_key()?;
+        let txn = self.transaction()?;
+        txn.set_meta(CHECKPOINT_KEY_META, &hex_encode(&key))?;
+        txn.commit()?;
+        Ok(key)
+    }
+
+    /// Reclaims free pages after compaction so `bim.sqlite` shrinks on disk.
+    pub fn vacuum(&mut self) -> Result<(), SyncError> {
+        self.conn.execute_batch("VACUUM;")?;
+        Ok(())
     }
 
     /// Starts a write transaction (`BEGIN IMMEDIATE`: it waits for other writers). Dropping it
@@ -182,6 +236,22 @@ impl SyncTxn<'_> {
         )?;
         let text: String = self.tx.query_row("SELECT value FROM sync_meta WHERE key = ?1", [PEER_KEY], |row| row.get(0))?;
         text.parse::<u32>().map_err(|_| SyncError::Corrupt(format!("the stored peer id `{text}` is not a 32-bit number")))
+    }
+
+    /// Replaces all rows in `sync_ops` with `ops` and persists `checkpoint` atomically (used by
+    /// `bim compact` and client `CheckpointReset`).
+    pub fn replace_ops_and_checkpoint(&self, ops: &[StampedOp], checkpoint: &Checkpoint) -> Result<(), SyncError> {
+        checkpoint.verify().map_err(|e| SyncError::Corrupt(format!("refusing to persist invalid checkpoint: {e}")))?;
+        self.tx.execute_batch(CHECKPOINT_TABLE)?;
+        self.tx.execute("DELETE FROM sync_ops", [])?;
+        self.insert_ops(ops)?;
+        let data = checkpoint.encode();
+        self.tx.execute(
+            "INSERT INTO sync_checkpoints(id, data) VALUES(1, ?1) \
+             ON CONFLICT(id) DO UPDATE SET data = excluded.data",
+            params![data],
+        )?;
+        Ok(())
     }
 
     /// Commits: everything this transaction did becomes durable at once.
