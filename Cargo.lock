@@ -395,6 +395,7 @@ dependencies = [
  "bim-codes",
  "bim-doc",
  "bim-draw",
+ "bim-ifc",
  "bim-mep",
  "bim-model",
  "bim-plugin",

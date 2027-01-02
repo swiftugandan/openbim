@@ -85,6 +85,18 @@ export interface InferResult {
 
 export type ViewMode2D = "plan" | "sheet";
 
+export type ElevationDir = "n" | "s" | "e" | "w";
+
+export type SheetId = "A101" | "A201";
+
+export type View2DSelection =
+  | { readonly kind: "plan"; readonly levelId: string }
+  | { readonly kind: "elevation"; readonly dir: ElevationDir }
+  | { readonly kind: "section"; readonly markerId: string }
+  | { readonly kind: "sheet"; readonly sheetId: SheetId };
+
+export type ExportFormat = "svg" | "pdf" | "dxf" | "ifc" | "glb";
+
 export interface HistoryEntry {
   readonly id: number;
   readonly label: string;

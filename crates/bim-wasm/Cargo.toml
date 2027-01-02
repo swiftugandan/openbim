@@ -14,6 +14,7 @@ bim-arch = { path = "../engines/arch" }
 bim-codes = { path = "../standards/codes" }
 bim-doc = { path = "../bim-doc" }
 bim-draw = { path = "../bim-draw" }
+bim-ifc = { path = "../standards/ifc" }
 bim-mep = { path = "../engines/mep" }
 bim-model = { path = "../bim-model" }
 bim-plugin = { path = "../bim-plugin" }

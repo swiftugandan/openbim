@@ -12,11 +12,59 @@ import { ToolbarPanel } from "./panels/toolbar";
 import { ValidatePanel } from "./panels/validatePanel";
 import { VisibilityPanel } from "./panels/visibilityPanel";
 import { StudioStore } from "./state/store";
+import { type ElevationDir, type ExportFormat, type SheetId, type View2DSelection, asText } from "./state/types";
 import { formatLength } from "./state/units";
 import { SyncClient } from "./sync/client";
 import { Sheet2DController } from "./views/sheet2d";
 import { Viewport3DController } from "./views/viewport3d";
 import "./styles.css";
+
+function base64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
+  const bin = atob(b64);
+  const buf = new ArrayBuffer(bin.length);
+  const out = new Uint8Array(buf);
+  for (let i = 0; i < bin.length; i++) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+function triggerDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.style.display = "none";
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function encodeView2DValue(sel: View2DSelection): string {
+  if (sel.kind === "plan") return `plan:${sel.levelId}`;
+  if (sel.kind === "elevation") return `elevation:${sel.dir}`;
+  if (sel.kind === "section") return `section:${sel.markerId}`;
+  return `sheet:${sel.sheetId}`;
+}
+
+function decodeView2DValue(raw: string): View2DSelection | null {
+  if (raw.startsWith("plan:")) return { kind: "plan", levelId: raw.slice(5) };
+  if (raw.startsWith("elevation:")) {
+    const dir = raw.slice(10) as ElevationDir;
+    if (dir === "n" || dir === "s" || dir === "e" || dir === "w") {
+      return { kind: "elevation", dir };
+    }
+  }
+  if (raw.startsWith("section:")) return { kind: "section", markerId: raw.slice(8) };
+  if (raw.startsWith("sheet:")) {
+    const sheetId = raw.slice(6) as SheetId;
+    if (sheetId === "A101" || sheetId === "A201") {
+      return { kind: "sheet", sheetId };
+    }
+  }
+  return null;
+}
 
 function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -159,19 +207,88 @@ async function bootstrap(): Promise<void> {
   const actions2D = document.createElement("div");
   actions2D.className = "pane-actions";
 
-  const planTab = document.createElement("button");
-  planTab.type = "button";
-  planTab.className = "pane-btn is-active";
-  planTab.setAttribute("aria-pressed", "true");
-  planTab.textContent = "Plan";
-  planTab.addEventListener("click", () => store.setViewMode2D("plan"));
+  const view2DPicker = document.createElement("select");
+  view2DPicker.className = "pane-select";
+  view2DPicker.dataset.testid = "view-2d-picker";
+  view2DPicker.setAttribute("aria-label", "2D view");
+  view2DPicker.title = "Switch 2D view";
+  view2DPicker.addEventListener("change", () => {
+    const parsed = decodeView2DValue(view2DPicker.value);
+    if (parsed) {
+      store.setView2DSelection(parsed);
+    }
+  });
 
-  const sheetTab = document.createElement("button");
-  sheetTab.type = "button";
-  sheetTab.className = "pane-btn";
-  sheetTab.setAttribute("aria-pressed", "false");
-  sheetTab.textContent = "Sheet";
-  sheetTab.addEventListener("click", () => store.setViewMode2D("sheet"));
+  const exportMenu = document.createElement("select");
+  exportMenu.className = "pane-select export-select";
+  exportMenu.dataset.testid = "export-menu";
+  exportMenu.setAttribute("aria-label", "Export model or drawing");
+  exportMenu.title = "Export SVG, PDF, DXF, IFC4, or GLB";
+  const exportPlaceholder = document.createElement("option");
+  exportPlaceholder.value = "";
+  exportPlaceholder.textContent = "Export…";
+  exportMenu.appendChild(exportPlaceholder);
+  for (const [val, label] of [
+    ["svg", "SVG"],
+    ["pdf", "PDF"],
+    ["dxf", "DXF"],
+    ["ifc", "IFC4"],
+    ["glb", "GLB"],
+  ] as const) {
+    const opt = document.createElement("option");
+    opt.value = val;
+    opt.textContent = label;
+    exportMenu.appendChild(opt);
+  }
+  const runClientExport = (fmt: ExportFormat): void => {
+    const model = store.getModel();
+    const sel = store.getView2DSelection();
+    const stem =
+      sel.kind === "sheet"
+        ? sel.sheetId
+        : sel.kind === "elevation"
+          ? `elevation-${sel.dir}`
+          : sel.kind === "section"
+            ? `section-${sel.markerId}`
+            : `plan-${sel.levelId}`;
+    try {
+      if (fmt === "svg") {
+        const text =
+          sel.kind === "sheet"
+            ? model.composeSheet(store.buildSheetSpecJson(sel.sheetId), "svg")
+            : model.exportView(store.buildView2DSpecString(sel), "svg");
+        triggerDownload(new Blob([text], { type: "image/svg+xml" }), `${stem}.svg`);
+      } else if (fmt === "dxf") {
+        const text =
+          sel.kind === "sheet"
+            ? model.composeSheet(store.buildSheetSpecJson(sel.sheetId), "dxf")
+            : model.exportView(store.buildView2DSpecString(sel), "dxf");
+        triggerDownload(new Blob([text], { type: "application/dxf" }), `${stem}.dxf`);
+      } else if (fmt === "pdf") {
+        const b64 =
+          sel.kind === "sheet"
+            ? model.composeSheet(store.buildSheetSpecJson(sel.sheetId), "pdf_base64")
+            : model.exportView(store.buildView2DSpecString(sel), "pdf_base64");
+        triggerDownload(new Blob([base64ToBytes(b64)], { type: "application/pdf" }), `${stem}.pdf`);
+      } else if (fmt === "ifc") {
+        const text = model.exportModel("ifc");
+        triggerDownload(new Blob([text], { type: "application/x-step" }), "model.ifc");
+      } else if (fmt === "glb") {
+        const b64 = model.exportModel("glb_base64");
+        triggerDownload(new Blob([base64ToBytes(b64)], { type: "model/gltf-binary" }), "model.glb");
+      }
+      store.clearError();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`[openbim-export] ${fmt} failed:`, msg);
+    }
+  };
+  exportMenu.addEventListener("change", () => {
+    const val = exportMenu.value as ExportFormat | "";
+    exportMenu.value = "";
+    if (!val) return;
+    runClientExport(val);
+  });
 
   const fit2DBtn = document.createElement("button");
   fit2DBtn.type = "button";
@@ -181,7 +298,7 @@ async function bootstrap(): Promise<void> {
   fit2DBtn.title = "Fit 2D view to model";
   fit2DBtn.textContent = "Fit";
 
-  actions2D.append(planTab, sheetTab, fit2DBtn);
+  actions2D.append(view2DPicker, exportMenu, fit2DBtn);
   bar2D.append(title2DGroup, actions2D);
 
   const host2D = document.createElement("div");
@@ -273,18 +390,101 @@ async function bootstrap(): Promise<void> {
     });
   };
 
+  let lastPickerSig = "";
+  const syncView2DPicker = (): void => {
+    const levels = store.getLevels();
+    const markers = store.getSectionMarkers();
+    const sig = [
+      ...levels.map((l) => `${l.id}=${asText(l.props.name, l.id)}`),
+      "|",
+      ...markers.map((m) => `${m.id}=${asText(m.props.label, m.id)}`),
+    ].join(";");
+    if (sig !== lastPickerSig) {
+      lastPickerSig = sig;
+      const frag = document.createDocumentFragment();
+
+      const plansGroup = document.createElement("optgroup");
+      plansGroup.label = "Plans";
+      for (const lvl of levels) {
+        const opt = document.createElement("option");
+        opt.value = `plan:${lvl.id}`;
+        const label = asText(lvl.props.name, "").trim() || lvl.id;
+        opt.textContent = `Plan: ${label}`;
+        plansGroup.appendChild(opt);
+      }
+      frag.appendChild(plansGroup);
+
+      const elevGroup = document.createElement("optgroup");
+      elevGroup.label = "Elevations";
+      for (const [dir, label] of [
+        ["n", "Elevation: N"],
+        ["s", "Elevation: S"],
+        ["e", "Elevation: E"],
+        ["w", "Elevation: W"],
+      ] as const) {
+        const opt = document.createElement("option");
+        opt.value = `elevation:${dir}`;
+        opt.textContent = label;
+        elevGroup.appendChild(opt);
+      }
+      frag.appendChild(elevGroup);
+
+      if (markers.length > 0) {
+        const secGroup = document.createElement("optgroup");
+        secGroup.label = "Sections";
+        for (const marker of markers) {
+          const opt = document.createElement("option");
+          opt.value = `section:${marker.id}`;
+          const label = asText(marker.props.label, "").trim() || marker.id;
+          opt.textContent = `Section: ${label}`;
+          secGroup.appendChild(opt);
+        }
+        frag.appendChild(secGroup);
+      }
+
+      const sheetGroup = document.createElement("optgroup");
+      sheetGroup.label = "Sheets";
+      for (const sheetId of ["A101", "A201"] as const) {
+        const opt = document.createElement("option");
+        opt.value = `sheet:${sheetId}`;
+        opt.textContent = `Sheet: ${sheetId}`;
+        sheetGroup.appendChild(opt);
+      }
+      frag.appendChild(sheetGroup);
+
+      view2DPicker.replaceChildren(frag);
+    }
+
+    const sel = store.getView2DSelection();
+    const encoded = encodeView2DValue(sel);
+    if (view2DPicker.value !== encoded) {
+      view2DPicker.value = encoded;
+    }
+
+    if (sel.kind === "sheet") {
+      title2D.textContent = `Sheet ${sel.sheetId}`;
+      cutBadge.hidden = true;
+    } else if (sel.kind === "elevation") {
+      title2D.textContent = `Elevation ${sel.dir.toUpperCase()}`;
+      cutBadge.hidden = true;
+    } else if (sel.kind === "section") {
+      const m = store.getEntity(sel.markerId);
+      const label = m ? asText(m.props.label, "").trim() || m.id : sel.markerId;
+      title2D.textContent = `Section ${label}`;
+      cutBadge.hidden = true;
+    } else {
+      title2D.textContent = "2D Plan";
+      cutBadge.hidden = false;
+      cutBadge.textContent = `Cut ${formatLength(store.getCutHeight(), store.getDisplayUnits())}`;
+    }
+  };
+
   const syncAll = (): void => {
     const tool = store.getActiveTool();
     canvas2D.dataset.tool = tool;
     canvas3D.dataset.tool = tool;
 
-    const isSheet = store.getViewMode2D() === "sheet";
-    planTab.classList.toggle("is-active", !isSheet);
-    planTab.setAttribute("aria-pressed", !isSheet ? "true" : "false");
-    sheetTab.classList.toggle("is-active", isSheet);
-    sheetTab.setAttribute("aria-pressed", isSheet ? "true" : "false");
-    title2D.textContent = isSheet ? "2D Sheet" : "2D Plan";
-    cutBadge.textContent = `Cut ${formatLength(store.getCutHeight(), store.getDisplayUnits())}`;
+    syncView2DPicker();
 
     toolbar.sync();
     propsPanel.sync();

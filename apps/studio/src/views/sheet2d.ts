@@ -77,6 +77,7 @@ export class Sheet2DController {
 
   private sheetView: SheetView | null = null;
   private lastSheetSignature = "";
+  private lastViewKey = "";
   private cachedIr: VectorDrawingIR | null = null;
   private cachedIrSignature = "";
   private resizeObserver: ResizeObserver | null = null;
@@ -170,8 +171,17 @@ export class Sheet2DController {
     this.scheduleRender();
   }
 
+  private viewKey(): string {
+    const sel = this.store.getView2DSelection();
+    if (sel.kind === "plan") return `plan:${sel.levelId}`;
+    if (sel.kind === "elevation") return `elevation:${sel.dir}`;
+    if (sel.kind === "section") return `section:${sel.markerId}`;
+    return `sheet:${sel.sheetId}`;
+  }
+
   fitToModel(): void {
-    if (this.store.getViewMode2D() === "sheet") {
+    const sel = this.store.getView2DSelection();
+    if (sel.kind === "sheet") {
       this.sheetView?.fit?.();
       return;
     }
@@ -187,7 +197,7 @@ export class Sheet2DController {
       minY = ir.bounds[0][1];
       maxX = ir.bounds[1][0];
       maxY = ir.bounds[1][1];
-    } else {
+    } else if (sel.kind === "plan") {
       const b = this.store.getModelBounds();
       if (b) {
         minX = b.min[0];
@@ -213,10 +223,21 @@ export class Sheet2DController {
   }
 
   syncFromStore(): void {
-    const mode = this.store.getViewMode2D();
-    const isSheet = mode === "sheet";
+    const sel = this.store.getView2DSelection();
+    const isSheet = sel.kind === "sheet";
+    const key = this.viewKey();
+    const viewChanged = this.lastViewKey !== "" && this.lastViewKey !== key;
+    this.lastViewKey = key;
+
     this.planCanvas.hidden = isSheet;
     this.svgCanvas.hidden = !isSheet;
+    if (isSheet) {
+      delete this.planCanvas.dataset.testid;
+      this.svgCanvas.dataset.testid = "sheet-2d";
+    } else {
+      delete this.svgCanvas.dataset.testid;
+      this.planCanvas.dataset.testid = "sheet-2d";
+    }
 
     const tool = this.store.getActiveTool();
     if (tool !== "wall" && this.wallTool.start) {
@@ -234,24 +255,31 @@ export class Sheet2DController {
 
     if (isSheet) {
       this.refreshSheetView();
+      if (viewChanged) {
+        this.sheetView?.fit?.();
+      }
     } else {
       this.syncBackingSize();
-      this.render();
+      if (viewChanged) {
+        this.fitToModel();
+      } else {
+        this.render();
+      }
     }
   }
 
   private getVectorDrawing(): VectorDrawingIR | null {
     const model = this.store.getModel();
-    const levelId = this.store.getActiveLevelId();
-    const cut = this.store.getCutHeight();
+    const sel = this.store.getView2DSelection();
+    const viewStr = this.store.buildView2DSpecString(sel);
     const vis = this.store.getVisibility();
-    const sig = `${model.generation()}|${model.hash()}|${levelId}|${cut}|${JSON.stringify(vis)}`;
+    const sig = `${model.generation()}|${model.hash()}|${viewStr}|${JSON.stringify(vis)}`;
     if (sig === this.cachedIrSignature) {
       return this.cachedIr;
     }
     this.cachedIrSignature = sig;
     try {
-      const viewJson = JSON.stringify({ view: `plan:${levelId}@${cut}` });
+      const viewJson = JSON.stringify({ view: viewStr });
       const raw = model.drawing2d(viewJson);
       this.cachedIr = parseVectorDrawing(raw);
     } catch {
@@ -262,15 +290,18 @@ export class Sheet2DController {
 
   private refreshSheetView(): void {
     const model = this.store.getModel();
+    const sel = this.store.getView2DSelection();
+    const sheetId = sel.kind === "sheet" ? sel.sheetId : "A101";
     const levelId = this.store.getActiveLevelId();
     const cut = this.store.getCutHeight();
-    const sig = `${model.generation()}|${model.hash()}|${levelId}|${cut}`;
+    const sig = `${model.generation()}|${model.hash()}|${sheetId}|${levelId}|${cut}`;
     if (sig === this.lastSheetSignature && this.sheetView) return;
     this.lastSheetSignature = sig;
     try {
-      const irJson = model.drawing2d(JSON.stringify({ view: `plan:${levelId}@${cut}` }));
+      const specJson = this.store.buildSheetSpecJson(sheetId);
+      const svg = model.composeSheet(specJson, "svg");
       this.sheetView?.dispose();
-      this.sheetView = createSheetView(this.svgCanvas, irJson);
+      this.sheetView = createSheetView(this.svgCanvas, svg);
     } catch {
       this.sheetView?.dispose();
       this.sheetView = null;
@@ -723,7 +754,10 @@ export class Sheet2DController {
     const dist = Math.hypot(ev.clientX - this.downX, ev.clientY - this.downY);
     if (!this.moved && dist >= 4) {
       this.moved = true;
-      if (this.pointerDownBtn === 0 && this.store.getActiveTool() === "select") {
+      if (
+        this.pointerDownBtn === 0 &&
+        (this.store.getActiveTool() === "select" || this.store.getView2DSelection().kind !== "plan")
+      ) {
         this.panning = true;
       }
     }
@@ -748,6 +782,7 @@ export class Sheet2DController {
     this.panning = false;
 
     if (wasMoved || wasPanning || btn !== 0) return;
+    if (this.store.getView2DSelection().kind !== "plan") return;
 
     const rect = this.planCanvas.getBoundingClientRect();
     const cssX = ev.clientX - rect.left;

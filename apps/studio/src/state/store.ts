@@ -52,14 +52,17 @@ import {
   type Point2,
   type RenderStyle,
   type SectionBoxState,
+  type SheetId,
   type SyncStatus,
   type ToolId,
   type ValidationResult,
   type Value,
+  type View2DSelection,
   type ViewMode2D,
   type VisibilityMaskState,
   asNum,
   asRef,
+  asText,
   valuesEqual,
 } from "./types";
 import { type DisplayUnits, isDisplayUnits } from "./units";
@@ -87,6 +90,7 @@ export class StudioStore {
   private sectionBoxEnabled = false;
   private sectionBox: SectionBoxState = null;
   private viewMode2D: ViewMode2D = "plan";
+  private view2DSelection: View2DSelection = { kind: "plan", levelId: DEFAULT_LEVEL_ID };
   private listeners = new Set<StoreListener>();
   private onCommitHook: ((ops: readonly DocOp[]) => void) | null = null;
   private lastError: string | null = null;
@@ -357,6 +361,19 @@ export class StudioStore {
     return this.viewMode2D;
   }
 
+  getView2DSelection(): View2DSelection {
+    const sel = this.view2DSelection;
+    if (sel.kind === "plan") {
+      if (this.entities.has(sel.levelId)) return sel;
+      return { kind: "plan", levelId: this.activeLevelId };
+    }
+    if (sel.kind === "section") {
+      if (this.entities.has(sel.markerId)) return sel;
+      return { kind: "plan", levelId: this.activeLevelId };
+    }
+    return sel;
+  }
+
   getHistory(): readonly HistoryEntry[] {
     return this.history;
   }
@@ -398,6 +415,19 @@ export class StudioStore {
       if (entity.kind === "Level") out.push(entity);
     }
     out.sort((a, b) => asNum(a.props.elevation) - asNum(b.props.elevation) || a.id.localeCompare(b.id));
+    return out;
+  }
+
+  getSectionMarkers(): Entity[] {
+    const out: Entity[] = [];
+    for (const entity of this.entities.values()) {
+      if (entity.kind === "SectionMarker") out.push(entity);
+    }
+    out.sort((a, b) => {
+      const la = asText(a.props.label, a.id);
+      const lb = asText(b.props.label, b.id);
+      return la.localeCompare(lb) || a.id.localeCompare(b.id);
+    });
     return out;
   }
 
@@ -834,14 +864,165 @@ export class StudioStore {
   setActiveLevel(levelId: string): void {
     if (!this.entities.has(levelId) || this.activeLevelId === levelId) return;
     this.activeLevelId = levelId;
+    if (this.view2DSelection.kind === "plan") {
+      this.view2DSelection = { kind: "plan", levelId };
+    }
     this.persist();
     this.emit();
   }
 
   setViewMode2D(mode: ViewMode2D): void {
-    if (this.viewMode2D === mode) return;
-    this.viewMode2D = mode;
+    if (mode === "sheet") {
+      this.setView2DSelection({ kind: "sheet", sheetId: "A101" });
+    } else {
+      this.setView2DSelection({ kind: "plan", levelId: this.activeLevelId });
+    }
+  }
+
+  setView2DSelection(sel: View2DSelection): void {
+    const prev = this.view2DSelection;
+    const same =
+      prev.kind === sel.kind &&
+      ((prev.kind === "plan" && sel.kind === "plan" && prev.levelId === sel.levelId) ||
+        (prev.kind === "elevation" && sel.kind === "elevation" && prev.dir === sel.dir) ||
+        (prev.kind === "section" && sel.kind === "section" && prev.markerId === sel.markerId) ||
+        (prev.kind === "sheet" && sel.kind === "sheet" && prev.sheetId === sel.sheetId));
+    if (same) return;
+    this.view2DSelection = sel;
+    this.viewMode2D = sel.kind === "sheet" ? "sheet" : "plan";
+    if (sel.kind === "plan" && this.entities.has(sel.levelId)) {
+      this.activeLevelId = sel.levelId;
+    }
     this.emit();
+  }
+
+  /** Returns the `bim-draw` view spec string for the given 2D selection (with `auto_dims=on` per spec/cli.md). */
+  buildView2DSpecString(sel: View2DSelection = this.getView2DSelection()): string {
+    if (sel.kind === "elevation") {
+      return `elevation:${sel.dir},auto_dims=on`;
+    }
+    if (sel.kind === "section") {
+      const marker = this.entities.get(sel.markerId);
+      if (marker) {
+        const x1 = asNum(marker.props.x1, 0);
+        const y1 = asNum(marker.props.y1, 0);
+        const x2 = asNum(marker.props.x2, 10);
+        const y2 = asNum(marker.props.y2, 0);
+        return `section:${x1},${y1},${x2},${y2},auto_dims=on`;
+      }
+      return `section:0,0,10,0,auto_dims=on`;
+    }
+    if (sel.kind === "plan") {
+      const lid = this.entities.has(sel.levelId) ? sel.levelId : this.activeLevelId;
+      return `plan:${lid}@${this.cutHeight},auto_dims=on`;
+    }
+    return `plan:${this.activeLevelId}@${this.cutHeight},auto_dims=on`;
+  }
+
+  /** Returns an ISO 19650 A3 sheet specification JSON matching `spec/cli.md` for `composeSheet`. */
+  buildSheetSpecJson(sheetId: SheetId): string {
+    const levels = this.getLevels();
+    const activeLvl = this.entities.get(this.activeLevelId) ?? levels[0];
+    const levelId = activeLvl?.id ?? this.activeLevelId;
+    const levelName = activeLvl ? asText(activeLvl.props.name, levelId) : levelId;
+    const today = new Date().toISOString().slice(0, 10);
+
+    if (sheetId === "A201") {
+      const markers = this.getSectionMarkers();
+      const firstMarker = markers[0];
+      const viewports: Array<Record<string, unknown>> = [
+        { view: "elevation:s,auto_dims=on", scale: "auto", x: 15, y: 179, w: 190, h: 104, title: "South Elevation" },
+        { view: "elevation:n,auto_dims=on", scale: "auto", x: 215, y: 179, w: 190, h: 104, title: "North Elevation" },
+      ];
+      const tables: Array<Record<string, unknown>> = [];
+      if (firstMarker) {
+        const x1 = asNum(firstMarker.props.x1, 0);
+        const y1 = asNum(firstMarker.props.y1, 0);
+        const x2 = asNum(firstMarker.props.x2, 10);
+        const y2 = asNum(firstMarker.props.y2, 0);
+        const label = asText(firstMarker.props.label, firstMarker.id);
+        viewports.push({
+          view: `section:${x1},${y1},${x2},${y2},auto_dims=on`,
+          scale: "auto",
+          x: 15,
+          y: 66,
+          w: 225,
+          h: 103,
+          title: `Section ${label}`,
+        });
+        tables.push({
+          source: "boq",
+          title: "BILL OF QUANTITIES",
+          x: 250,
+          y: 66,
+          w: 155,
+          h: 103,
+        });
+      } else {
+        viewports.push(
+          { view: "elevation:e,auto_dims=on", scale: "auto", x: 15, y: 66, w: 190, h: 103, title: "East Elevation" },
+          { view: "elevation:w,auto_dims=on", scale: "auto", x: 215, y: 66, w: 190, h: 103, title: "West Elevation" },
+        );
+      }
+      return JSON.stringify({
+        size: "A3",
+        viewports,
+        tables,
+        title: {
+          project: "OpenBIM Studio",
+          drawing: firstMarker ? "Elevations & Section" : "Elevations",
+          number: "A201",
+          revision: "P01",
+          status: "S2",
+          scale: "AUTO",
+          paper: "A3",
+          date: today,
+        },
+      });
+    }
+
+    return JSON.stringify({
+      size: "A3",
+      viewports: [
+        {
+          view: `plan:${levelId}@${this.cutHeight},auto_dims=on`,
+          scale: "auto",
+          x: 15,
+          y: 72,
+          w: 235,
+          h: 208,
+          title: `${levelName} Plan`,
+        },
+      ],
+      tables: [
+        {
+          source: "rooms",
+          title: "ROOM SCHEDULE",
+          x: 260,
+          y: 179,
+          w: 145,
+          h: 101,
+        },
+        {
+          source: "openings",
+          title: "OPENING SCHEDULE",
+          x: 260,
+          y: 72,
+          w: 145,
+          h: 97,
+        },
+      ],
+      title: {
+        project: "OpenBIM Studio",
+        drawing: `${levelName} General Arrangement`,
+        number: "A101",
+        revision: "P01",
+        status: "S2",
+        scale: "AUTO",
+        paper: "A3",
+        date: today,
+      },
+    });
   }
 
   addLevel(): Entity | null {

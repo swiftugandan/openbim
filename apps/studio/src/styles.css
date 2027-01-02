@@ -389,6 +389,34 @@ canvas:focus-visible {
   border-color: var(--accent-text);
 }
 
+.pane-actions {
+  min-width: 0;
+  flex-shrink: 1;
+}
+
+.pane-select {
+  height: 22px;
+  max-width: 148px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  text-overflow: ellipsis;
+}
+
+.pane-select:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.export-select {
+  max-width: 82px;
+}
+
 .canvas-host {
   position: relative;
   width: 100%;
