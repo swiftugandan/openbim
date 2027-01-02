@@ -938,7 +938,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
 
 ## M27 Secure collaboration (`BIMS`), compaction horizon, compensating undo and branching
 
-- [ ] T27.1: Async `BIMS` TLS (`wss://`), single in-protocol `Hello` auth, RBAC, compaction horizon `VV_c` & compensating undo/redo
+- [x] T27.1: Async `BIMS` TLS (`wss://`), single in-protocol `Hello` auth, RBAC, compaction horizon `VV_c` & compensating undo/redo
   - Files: crates/bim-sync/, crates/bim-store/, crates/bim-cli/src/sync.rs, crates/bim-cli/src/commands.rs, judges/T27.1.sh
   - Opens: T21.0
   - Verification: bash judges/T27.1.sh
