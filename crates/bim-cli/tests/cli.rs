@@ -735,12 +735,12 @@ fn a_corrupt_journal_exits_2_names_its_line_and_is_never_modified() {
 // ---- kind registry and trade packages -----------------------------------------------------
 
 /// spec/schema.md's kinds table, sorted: what `bim plugin list` reports as `core_kinds`.
-const CORE_KINDS: [&str; 42] = [
-    "AreaLoad", "Beam", "Circuit", "Column", "ComponentDefinition", "ComponentInstance", "ConflictDiagnostic",
+const CORE_KINDS: [&str; 45] = [
+    "AreaLoad", "Beam", "Chimney", "Circuit", "Column", "ComponentDefinition", "ComponentInstance", "ConflictDiagnostic",
     "Constraint", "CurtainWall", "Dimension", "Foundation", "Furniture", "Grid", "Guide", "Issue", "Level", "LineLoad",
     "LoadCombination", "Material", "MepSystem", "Opening", "Point", "PointLoad", "Port", "Product", "Railing", "Ramp",
-    "Roof", "RoofPlane", "Scene", "Segment", "Shape", "Site", "Slab", "SlabOpening", "Space", "Stair", "StairFlight",
-    "StairLanding", "Support", "Wall", "WallType",
+    "Roof", "RoofOpening", "RoofPlane", "Scene", "SectionMarker", "Segment", "Shape", "Site", "Slab", "SlabOpening",
+    "Space", "Stair", "StairFlight", "StairLanding", "Support", "Wall", "WallType",
 ];
 
 const FIRE: &str = r#"{"package": "fire", "version": "0.1.0", "abi": "openbim:trade@0.1.0", "kinds": {
@@ -1716,7 +1716,7 @@ fn two_projects_sync_through_a_server_and_end_equal() {
     assert_eq!(validation(&a), validation(&b));
     let shown = show(&a, "W1");
     assert_eq!(shown, show(&b, "W1"));
-    assert!(shown.contains("\"name\":\"north\"") && shown.contains("\"extra\"") == false, "{shown}");
+    assert!(shown.contains("\"name\":\"north\"") && !shown.contains("\"extra\""), "{shown}");
     assert!(shown.contains("\"height\":4"), "{shown}");
     bim(&[&"show", &b, &"extra", &"--json"]).expect(0);
     bim(&[&"show", &a, &"L2", &"--json"]).rejected();

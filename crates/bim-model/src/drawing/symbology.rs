@@ -4,7 +4,7 @@
 //! `ANNOTATION` layers so SVG, DXF, PDF, and Vector IR JSON achieve 100% parity.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::f64::consts::{FRAC_PI_2, PI};
 use std::rc::Rc;
 
 use bim_doc::{Document, Entity, EntityId, Value};
@@ -1558,7 +1558,3 @@ pub(crate) fn dimension_items_with_units(
     }
     out
 }
-
-/// Silence unused import warning when TAU is referenced elsewhere.
-#[allow(dead_code)]
-const _TAU_REF: f64 = TAU;

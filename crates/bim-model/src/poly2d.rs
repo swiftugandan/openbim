@@ -55,9 +55,9 @@ pub fn normalize_ccw(mut ring: Vec<P2>) -> Option<Vec<P2>> {
     Some(ring)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 #[inline]
-pub fn normalize_cw(ring: Vec<P2>) -> Option<Vec<P2>> {
+fn normalize_cw(ring: Vec<P2>) -> Option<Vec<P2>> {
     let mut r = normalize_ccw(ring)?;
     r.reverse();
     Some(r)
@@ -72,12 +72,6 @@ pub fn region_contains_parts(outer: &[P2], holes: &[Vec<P2>], pt: P2) -> bool {
         holes.iter().map(|h| h.iter().map(|&q| Point2::new(q[0], q[1])).collect()).collect(),
     );
     poly.contains(p)
-}
-
-#[allow(dead_code)]
-#[inline]
-pub fn region_contains(r: &Region2D, pt: P2) -> bool {
-    region_contains_parts(&r.outer, &r.holes, pt)
 }
 
 #[inline]
