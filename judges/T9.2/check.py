@@ -47,7 +47,7 @@ def main():
         "swing": swing, "open_angle": angle, "frame_material": ref("MF"), "leaf_material": ref("ML")})
     win = lambda i, off, mx, my: create(i, "Opening", {
         "host": ref("W1"), "kind": "window", "offset": off, "sill": 0.9, "width": 1.2, "height": 1.2, "frame_width": FW, "frame_depth": 0.1,
-        "sill_projection": SILL_P, "mullions_x": mx, "mullions_y": my, "frame_material": ref("MF"), "glass_material": ref("MG")})
+        "sill_projection": SILL_P, "casement_sash": False, "mullions_x": mx, "mullions_y": my, "frame_material": ref("MF"), "glass_material": ref("MG")})
     ops += [door("D0", 0.5, 0.0, "left_in"), door("D1", 2.0, 1.0, "left_in"), door("D2", 3.5, 1.0, "left_out"),
             win("N0", 5.0, 0, 0), win("N1", 6.5, 1, 1), win("N2", 8.2, 2, 0),
             create("CW", "CurtainWall", {"level": ref("L1"), "x1": 0, "y1": 6, "x2": 3, "y2": 6, "height": 3.0, "u_spacing": 1.5, "v_spacing": 1.0,

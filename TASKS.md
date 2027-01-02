@@ -687,7 +687,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Implement priority-based Wall–Slab layer trimming per `spec/schema.md` using the corrected priority ladder (structural steel/concrete `800`, cladding/facing brick `750`, insulation/cavity `700`, floor slabs `600`, masonry/blockwork core `500`, interior finishes/gypsum `200`, earth `100`) and acyclic `bim-incr` query decomposition (`SlabRawFootprint` and `WallOuterLeafFootprint` with zero dependency cycles): layers with `layer_role` ∈ `{"cladding","cavity","insulation"}` (or `join_priority > slab.join_priority`) run continuously past slabs while the `Slab` subtracts those outer-leaf footprints in 2D; `core`/`finish_int` layers stop cleanly at `z_slab_bottom` when `slab.join_priority ≥ layer.join_priority`. Subtract `RoofOpening` 2D holes from `RoofPlane` polygons prior to extrusion, compile `Chimney` (masonry shaft, stone coping, clay flue pots, lead step-flashing collar; flush wall contact excluded from hard clashes), and support symmetric IFC4 export/import (`IfcOpeningElement` voiding `IfcSlab.ROOF`, `IfcChimney`, `Level.name`, `Opening.tag`/`panel_style`, `Material` psets, `SectionMarker`, `"electrical"` `IfcDistributionSystem`).
   - Details: `judges/T15.1.sh` verifies zero wall–slab clashes & unbroken brick outer leaves, acyclic incremental recomputation, `RoofOpening` hole volume subtraction, `Chimney` flashing/coping manifold closure, and `ifcopenshell` round-trip fidelity within `1e-4`.
 
-- [ ] T15.2: Roof detailing & attic framing, glazed `Opening` styles, supported `StairLanding` & solid-skirt `Site`
+- [x] T15.2: Roof detailing & attic framing, glazed `Opening` styles, supported `StairLanding` & solid-skirt `Site`
   - Files: crates/bim-model/src/roof_stair.rs, crates/bim-model/src/fenestration.rs, crates/bim-model/src/build.rs, crates/bim-model/src/material.rs, crates/bim-model/src/clash.rs, crates/standards/ifc/, judges/T15.2.sh
   - Opens: T15.1
   - Needs: .oracles/py/bin/python
@@ -697,7 +697,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
 
 ## M16 Multi-trade engineering correctness
 
-- [ ] T16.1: Exact per-room host-wall glazing attribution & complete multi-element BOQ
+- [x] T16.1: Exact per-room host-wall glazing attribution & complete multi-element BOQ
   - Files: crates/engines/arch/, crates/bim-model/src/arch.rs, crates/standards/codes/, judges/T4.2.sh, judges/T4.3.sh, judges/T13.1.sh, judges/T16.1.sh
   - Opens: T15.1
   - Needs: .oracles/py/bin/python
@@ -756,14 +756,14 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Pack `Material.texture` (`texture_id`) and `texture_scale` into `bim-render`'s material uniform buffer (auto-inferred from `name`/`hatch_pattern` when unset). Evaluate zero-asset deterministic world-space triplanar procedural PBR albedo, normal perturbation, and roughness variation (`brick`, `slate`, `wood`, `concrete`, `plaster`, `grass`, `tile`) in `gpu.rs`, disabled (`texture_id = 0`) in `Clay` and `Technical` styles. Add ACES Filmic tone mapping, balanced indirect sky/ground bounce lighting, subtle warm fills from `luminaire` fixtures in `presentation` tier (eliminating clipped `#FFFFFF` sunlit walls and pitch-black attics), and smooth terrain horizon fade.
   - Details: `judges/T18.1.sh` renders multi-material stills verifying distinct pixel variance across brick/slate/wood/grass in `Realistic` (flat uniform shading in `Clay`/`Technical`), bounded highlight roll-off on sunlit plaster walls, legible interior shadow detail, and preserves `T7.3`/`T10.2` picking/SSAO/glass/style assertions.
 
-- [ ] T18.2: Native `wgpu` material-faithful & lazy per-layer `WallLayer(i)` section-box caps
+- [x] T18.2: Native `wgpu` material-faithful & lazy per-layer `WallLayer(i)` section-box caps
   - Files: crates/bim-render/src/gpu.rs, judges/T18.2.sh
   - Opens: T15.1, T18.1
   - Verification: bash judges/T18.2.sh
   - Spec: Remove the forced `0.65 * (1 - sat)` terracotta blend from `cap_tint_srgb` in `gpu.rs`: use `Material.cut_color` if specified, otherwise a darkened tint of each material's own linear albedo (concrete → dark warm grey, porcelain/gypsum → cool light grey, steel → dark charcoal, brick → deep terracotta, timber → warm brown, earth → dark soil). Build and upload lazy per-layer closed `WallLayer(i)` cap meshes **only** for walls actively intersected by `--section-box` (preserving `T7.5`'s 1-instance-per-element 100k budget) so 3D cutaways expose distinct brick, insulation, blockwork, and plaster cross-sections.
   - Details: `judges/T18.2.sh` renders a `--section-box` cutting concrete slab, porcelain WC, gypsum wall, steel column, brick cavity wall, and `Site` earth skirt; asserts distinct cap RGB clusters per material (zero forced terracotta on neutral solids), intact opaque stencil masking, and zero extra per-layer GPU buffers when `--section-box` is unset.
 
-- [ ] T18.3: `bim-wasm` 12-float material buffer & `web-viewport` ACES, linear→sRGB gamma, sky dome, triplanar PBR & progressive shadows
+- [x] T18.3: `bim-wasm` 12-float material buffer & `web-viewport` ACES, linear→sRGB gamma, sky dome, triplanar PBR & progressive shadows
   - Files: crates/bim-wasm/, packages/bim-wasm/, packages/web-viewport/src/viewport/shaders.ts, packages/web-viewport/src/viewport/webgl2.ts, packages/web-viewport/src/viewport/webgpu.ts, packages/web-viewport/src/viewport/math.ts, judges/T7.1.sh, judges/T8.1.sh, judges/T10.3.sh, judges/T18.3.sh
   - Opens: T15.0, T18.1
   - Needs: .oracles/node/node_modules/playwright-core
