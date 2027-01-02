@@ -312,7 +312,36 @@ pub(crate) fn validate(args: &[OsString], out: &mut dyn Write) -> Outcome {
         }
     }
     let dangling = project.dangling();
-    let conflicts: Vec<_> = ctx.entities().into_iter().filter(|(_, e)| e.kind == "ConflictDiagnostic").collect();
+    let doc_conflicts: Vec<_> = ctx.entities().into_iter().filter(|(_, e)| e.kind == "ConflictDiagnostic").collect();
+    let mut seen_conflict_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut conflict_entries: Vec<(String, serde_json::Value)> = Vec::new();
+    for (name, e) in &doc_conflicts {
+        seen_conflict_ids.insert(name.clone());
+        let mut c = serde_json::Map::new();
+        c.insert("id".to_string(), serde_json::Value::String(name.clone()));
+        for key in ["entity", "key", "target", "reason"] {
+            let value = e.props.get(key).map_or(serde_json::Value::Null, |v| ctx.value_json(v));
+            c.insert(key.to_string(), value);
+        }
+        conflict_entries.push((name.clone(), serde_json::Value::Object(c)));
+    }
+    for d in &ctx.model().conflicts {
+        let id_str = d.id.to_string();
+        if !seen_conflict_ids.insert(id_str.clone()) {
+            continue;
+        }
+        let mut c = serde_json::Map::new();
+        c.insert("id".to_string(), serde_json::Value::String(id_str.clone()));
+        c.insert("entity".to_string(), serde_json::Value::String(project.name(d.entity)));
+        c.insert("key".to_string(), serde_json::Value::String(d.key.clone()));
+        c.insert(
+            "target".to_string(),
+            d.target.map_or(serde_json::Value::Null, |t| serde_json::Value::String(project.name(t))),
+        );
+        c.insert("reason".to_string(), serde_json::Value::String(d.reason.clone()));
+        conflict_entries.push((id_str, serde_json::Value::Object(c)));
+    }
+    conflict_entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     if p.json {
         let mut s = String::from("{\"violations\":[");
@@ -336,17 +365,11 @@ pub(crate) fn validate(args: &[OsString], out: &mut dyn Write) -> Outcome {
             s.push('}');
         }
         s.push_str("],\"conflicts\":[");
-        for (i, (name, e)) in conflicts.iter().enumerate() {
+        for (i, (_, obj)) in conflict_entries.iter().enumerate() {
             if i > 0 {
                 s.push(',');
             }
-            let mut c = serde_json::Map::new();
-            c.insert("id".to_string(), serde_json::Value::String(name.clone()));
-            for key in ["entity", "key", "target", "reason"] {
-                let value = e.props.get(key).map_or(serde_json::Value::Null, |v| ctx.value_json(v));
-                c.insert(key.to_string(), value);
-            }
-            write_json(&mut s, &serde_json::Value::Object(c));
+            write_json(&mut s, obj);
         }
         s.push_str("],\"geometry_diagnostics\":[");
         write_diagnostics(&mut s, geometry_diagnostics);
@@ -359,7 +382,7 @@ pub(crate) fn validate(args: &[OsString], out: &mut dyn Write) -> Outcome {
         for v in &violations {
             emit(out, &format!("violation {} {} {} {} {}", v.rule, v.entity, v.measured, v.limit, v.message))?;
         }
-        for (name, _) in &conflicts {
+        for (name, _) in &conflict_entries {
             emit(out, &format!("conflict {name}"))?;
         }
         for d in geometry_diagnostics {
@@ -372,7 +395,7 @@ pub(crate) fn validate(args: &[OsString], out: &mut dyn Write) -> Outcome {
     Ok(u8::from(
         !violations.is_empty()
             || !dangling.is_empty()
-            || !conflicts.is_empty()
+            || !conflict_entries.is_empty()
             || !geometry_diagnostics.is_empty(),
     ))
 }

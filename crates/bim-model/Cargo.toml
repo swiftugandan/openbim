@@ -16,6 +16,7 @@ bim-geom = { path = "../bim-geom" }
 bim-sketch = { path = "../bim-sketch" }
 bim-incr = { path = "../bim-incr", default-features = false }
 bim-schema = { path = "../bim-schema" }
+bim-solver = { path = "../bim-solver" }
 bim-spatial = { path = "../bim-spatial" }
 bim-catalog = { path = "../bim-catalog" }
 rayon = { version = "=1.12.0", optional = true }

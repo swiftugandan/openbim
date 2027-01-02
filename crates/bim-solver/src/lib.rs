@@ -64,9 +64,11 @@
 
 mod expr;
 mod linalg;
+mod parse;
 mod sketch3;
 
 pub use expr::Expr;
+pub use parse::{parse_equation, parse_expr, solve_exprs, ExprReport, ParseError, ParsedEquation};
 pub use sketch3::{
     Constraint3, DatumId, Plane, Point3Id, SolveReport3, SubReport, Subsystem, Sketch3,
 };
@@ -454,9 +456,9 @@ fn evaluate(constraints: &[Constraint], x: &[f64], f: &mut [f64], mut jac: Optio
 ///
 /// `eval(x, f, jac)` writes the `m` residuals at `x` into `f` and, when `jac`
 /// is given, the `m × n` row-major Jacobian (overwriting it).
-pub(crate) fn levenberg_marquardt<E>(eval: E, x: &mut [f64], m: usize)
+pub(crate) fn levenberg_marquardt<E>(mut eval: E, x: &mut [f64], m: usize)
 where
-    E: Fn(&[f64], &mut [f64], Option<&mut [f64]>),
+    E: FnMut(&[f64], &mut [f64], Option<&mut [f64]>),
 {
     let n = x.len();
     let mut f = vec![0.0; m];

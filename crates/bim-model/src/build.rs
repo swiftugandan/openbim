@@ -50,6 +50,15 @@ impl Cx<'_> {
         *self.db.get::<Elevation>(&id)
     }
 
+    /// The resolved numeric override for `(id, key)` from Stratum 1 `ResolvedParams`, if any.
+    /// Bypassed in O(1) when [`crate::query::HasParametricInput`] is `false`.
+    pub fn resolved_num(&self, id: EntityId, key: &str) -> Option<f64> {
+        if self.db.input::<crate::query::HasParametricInput>(&()).as_deref() != Some(&true) {
+            return None;
+        }
+        *self.db.get::<crate::query::ResolvedScalar>(&(id, key.to_string()))
+    }
+
     /// The geometry template of extension kind `kind` (a dependency on [`crate::query::KindGeometry`]).
     pub fn extension_geometry(&self, kind: &str) -> Option<bim_schema::Geometry> {
         (*self.db.get::<crate::query::KindGeometry>(&kind.to_string())).clone()
@@ -67,6 +76,9 @@ pub(crate) fn prop(cx: &Cx, e: &Entity, key: &str) -> Option<Value> {
 }
 
 pub(crate) fn num(cx: &Cx, e: &Entity, key: &str) -> Option<f64> {
+    if let Some(v) = cx.resolved_num(e.id, key) {
+        return Some(v).filter(|x| x.is_finite());
+    }
     match prop(cx, e, key) {
         Some(Value::Num(x)) if x.is_finite() => Some(x),
         _ => None,
@@ -74,6 +86,9 @@ pub(crate) fn num(cx: &Cx, e: &Entity, key: &str) -> Option<f64> {
 }
 
 pub(crate) fn num_or(cx: &Cx, e: &Entity, key: &str, default: f64) -> Option<f64> {
+    if let Some(v) = cx.resolved_num(e.id, key) {
+        return Some(v).filter(|x| x.is_finite());
+    }
     match prop(cx, e, key) {
         None => Some(default),
         Some(Value::Num(x)) if x.is_finite() => Some(x),
@@ -564,9 +579,14 @@ pub(crate) fn z_overlaps_range(az0: f64, ah: f64, bz0: f64, bh: f64) -> bool {
     az0.max(bz0) < (az0 + ah).min(bz0 + bh) - JOIN_TOL
 }
 
-/// Computes `WallPlan` directly from `doc` without recording query deps (used by `Session`'s
-/// incremental spatial join index). Matches [`wall_in`]'s exact validity rules.
-pub(crate) fn wall_plan_from_doc(doc: &bim_doc::Document, id: EntityId) -> Option<WallPlan> {
+/// Computes `WallPlan` directly from `doc` (optionally overlaid with Stratum 1 `resolved`
+/// overrides) without recording query deps (used by `Session`'s incremental spatial join index).
+/// Matches [`wall_in`]'s exact validity rules.
+pub(crate) fn wall_plan_from_doc(
+    doc: &bim_doc::Document,
+    id: EntityId,
+    resolved: Option<&crate::parametric::ResolvedParamsData>,
+) -> Option<WallPlan> {
     let e = doc.get(id).filter(|e| e.kind == "Wall")?;
     fn prop_doc<'a>(doc: &'a bim_doc::Document, ent: &'a Entity, key: &str) -> Option<&'a Value> {
         ent.props.get(key).or_else(|| match ent.props.get("product") {
@@ -575,12 +595,18 @@ pub(crate) fn wall_plan_from_doc(doc: &bim_doc::Document, id: EntityId) -> Optio
         })
     }
     let num_doc = |ent: &Entity, key: &str| -> Option<f64> {
+        if let Some(v) = resolved.and_then(|r| r.get(ent.id, key)) {
+            return Some(v).filter(|x| x.is_finite());
+        }
         match prop_doc(doc, ent, key) {
             Some(Value::Num(x)) if x.is_finite() => Some(*x),
             _ => None,
         }
     };
     let num_or_doc = |ent: &Entity, key: &str, default: f64| -> Option<f64> {
+        if let Some(v) = resolved.and_then(|r| r.get(ent.id, key)) {
+            return Some(v).filter(|x| x.is_finite());
+        }
         match prop_doc(doc, ent, key) {
             None => Some(default),
             Some(Value::Num(x)) if x.is_finite() => Some(*x),
@@ -629,10 +655,15 @@ pub(crate) fn wall_plan_from_doc(doc: &bim_doc::Document, id: EntityId) -> Optio
 }
 
 /// 3D AABB of a valid `Wall` including lateral half-thickness padding (plus small margin for
-/// mitred end projections), computed directly from `doc` for `Session`'s `WallSlabIndex`.
-pub(crate) fn wall_aabb_from_doc(doc: &bim_doc::Document, id: EntityId) -> Option<SpatialAabb> {
+/// mitred end projections), computed directly from `doc` (plus optional Stratum 1 `resolved`
+/// overrides) for `Session`'s `WallSlabIndex`.
+pub(crate) fn wall_aabb_from_doc(
+    doc: &bim_doc::Document,
+    id: EntityId,
+    resolved: Option<&crate::parametric::ResolvedParamsData>,
+) -> Option<SpatialAabb> {
     let e = doc.get(id).filter(|e| e.kind == "Wall")?;
-    let plan = wall_plan_from_doc(doc, id)?;
+    let plan = wall_plan_from_doc(doc, id, resolved)?;
     let wt_id = match e.props.get("type") {
         Some(Value::Ref(tid)) => *tid,
         _ => return None,
@@ -651,21 +682,34 @@ pub(crate) fn wall_aabb_from_doc(doc: &bim_doc::Document, id: EntityId) -> Optio
     })
 }
 
-/// 3D AABB of a valid `Slab` computed directly from `doc` for `Session`'s `WallSlabIndex`.
-pub(crate) fn slab_aabb_from_doc(doc: &bim_doc::Document, id: EntityId) -> Option<SpatialAabb> {
+/// 3D AABB of a valid `Slab` computed directly from `doc` (plus optional Stratum 1 `resolved`
+/// overrides) for `Session`'s `WallSlabIndex`.
+pub(crate) fn slab_aabb_from_doc(
+    doc: &bim_doc::Document,
+    id: EntityId,
+    resolved: Option<&crate::parametric::ResolvedParamsData>,
+) -> Option<SpatialAabb> {
     let e = doc.get(id).filter(|e| e.kind == "Slab")?;
     let level_id = match e.props.get("level") {
         Some(Value::Ref(lid)) => *lid,
         _ => return None,
     };
     let lvl = doc.get(level_id).filter(|l| l.kind == "Level")?;
-    let top = match lvl.props.get("elevation") {
-        Some(Value::Num(x)) if x.is_finite() => *x,
-        _ => return None,
+    let top = if let Some(v) = resolved.and_then(|r| r.get(lvl.id, "elevation")) {
+        if v.is_finite() { v } else { return None }
+    } else {
+        match lvl.props.get("elevation") {
+            Some(Value::Num(x)) if x.is_finite() => *x,
+            _ => return None,
+        }
     };
-    let th = match e.props.get("thickness") {
-        Some(Value::Num(x)) if x.is_finite() && *x > 0.0 => *x,
-        _ => return None,
+    let th = if let Some(v) = resolved.and_then(|r| r.get(e.id, "thickness")) {
+        if v.is_finite() && v > 0.0 { v } else { return None }
+    } else {
+        match e.props.get("thickness") {
+            Some(Value::Num(x)) if x.is_finite() && *x > 0.0 => *x,
+            _ => return None,
+        }
     };
     let outer = ring(e.props.get("boundary"))?;
     let bb = poly2d::poly_bbox(&outer);

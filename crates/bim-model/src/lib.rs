@@ -72,6 +72,7 @@ mod fenestration;
 pub mod gltf;
 pub mod material;
 pub mod mesh;
+pub mod parametric;
 pub(crate) mod poly2d;
 pub mod query;
 mod roof_stair;
@@ -92,6 +93,7 @@ pub use build::{
 pub use poly2d::poly_bool_calls;
 pub use material::{MaterialDef, MaterialTable, PartRange, PartRole};
 pub use mesh::{box_union, cut_prism, cut_prism_clipped, cut_prism_clipped_trimmed, Aabb, LayerTrimSpec, Mesh, RoofClip, RoofPlaneClip, SlabTrimZone, Slot};
+pub use parametric::{ConflictDiagnostic, ResolvedParamsData};
 pub use session::{RecomputeStats, Session};
 
 /// Endpoint coincidence tolerance for wall joins (spec/schema.md).
@@ -242,6 +244,10 @@ pub struct Model {
     pub roofs: Vec<RoofGeom>,
     /// Non-fatal compilation diagnostics (e.g. an Opening piercing an attached Roof plane).
     pub diagnostics: Vec<ModelDiagnostic>,
+    /// Deterministic solver conflict diagnostics materialized during Stratum 1 parametric resolution.
+    pub conflicts: Vec<ConflictDiagnostic>,
+    /// Stratum 1 resolved numeric parameter overrides produced by `bim-solver`.
+    pub resolved_params: std::sync::Arc<ResolvedParamsData>,
 }
 
 impl Default for Model {
@@ -255,6 +261,8 @@ impl Default for Model {
             curtain_walls: Vec::new(),
             roofs: Vec::new(),
             diagnostics: Vec::new(),
+            conflicts: Vec::new(),
+            resolved_params: std::sync::Arc::new(ResolvedParamsData::default()),
         }
     }
 }
@@ -298,6 +306,11 @@ impl Model {
     /// The element of entity `id`, if it has a solid.
     pub fn element(&self, id: EntityId) -> Option<&Element> {
         self.elements.iter().find(|e| e.id == id)
+    }
+
+    /// Returns the Stratum 1 solver override for `(id, key)`, if any.
+    pub fn resolved_num(&self, id: EntityId, key: &str) -> Option<f64> {
+        self.resolved_params.get(id, key)
     }
 }
 

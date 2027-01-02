@@ -138,6 +138,26 @@ impl Expr {
             Node::Neg(a) | Node::Sqrt(a) => a.collect_vars(out),
         }
     }
+
+    /// Rebuilds the expression replacing each `Expr::var(i)` with `Expr::var(mapping[i])`.
+    ///
+    /// # Panics
+    /// If the expression uses a variable index `≥ mapping.len()`.
+    pub fn remap_vars(&self, mapping: &[usize]) -> Expr {
+        match &*self.0 {
+            Node::Const(c) => Expr::constant(*c),
+            Node::Var(i) => match mapping.get(*i) {
+                Some(&target) => Expr::var(target),
+                None => panic!("Expr::remap_vars: variable x{i} not in mapping ({} entries)", mapping.len()),
+            },
+            Node::Add(a, b) => a.remap_vars(mapping) + b.remap_vars(mapping),
+            Node::Sub(a, b) => a.remap_vars(mapping) - b.remap_vars(mapping),
+            Node::Mul(a, b) => a.remap_vars(mapping) * b.remap_vars(mapping),
+            Node::Div(a, b) => a.remap_vars(mapping) / b.remap_vars(mapping),
+            Node::Neg(a) => -a.remap_vars(mapping),
+            Node::Sqrt(a) => a.remap_vars(mapping).sqrt(),
+        }
+    }
 }
 
 impl fmt::Debug for Expr {

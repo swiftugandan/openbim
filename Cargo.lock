@@ -295,6 +295,7 @@ dependencies = [
  "bim-incr",
  "bim-schema",
  "bim-sketch",
+ "bim-solver",
  "bim-spatial",
  "rayon",
 ]
