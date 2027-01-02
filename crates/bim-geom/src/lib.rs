@@ -27,6 +27,7 @@ pub mod predicates;
 pub(crate) mod region2d;
 pub mod section;
 pub mod solid;
+pub mod sweep2d;
 pub mod types;
 
 pub use boolean::{boolean, BoolOp, GeomError};
@@ -35,4 +36,5 @@ pub use polygon::Polygon;
 pub use predicates::{incircle, orient2d, orient3d};
 pub use section::{section, section_area, Plane3, Polygon3};
 pub use solid::{Face, HalfEdge, Solid, Vertex};
+pub use sweep2d::{arrange_and_classify, has_proper_crossing, ArrangedEdge, Seg2In};
 pub use types::{Point2, Point3, Vec3};

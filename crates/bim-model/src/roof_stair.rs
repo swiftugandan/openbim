@@ -12,7 +12,10 @@ use crate::build::{elevation, num, num_list, num_or, prop, ring, target, Built, 
 use crate::material::{self, MaterialDef, PartRole};
 use crate::mesh::{self, box_union, Aabb, Mesh, RoofClip, RoofPlaneClip};
 use crate::poly2d::{self, Region2D};
-use crate::query::{KindList, RoofOpeningsOfInput, RoofPlaneRegions2D, RoofPlanesOfInput, StairFlightsOfInput, StairLandingsOfInput};
+use crate::query::{
+    ChimneyFootprint, KindList, RoofOpeningsOfInput, RoofPlaneAutoVoids2D, RoofPlaneRawRegions2D,
+    RoofPlaneRegions2D, RoofPlanesOfInput, StairFlightsOfInput, StairLandingsOfInput,
+};
 use crate::segment::{segment_mesh, Section};
 use crate::{entity_name, RoofGeom, StairGeom};
 
@@ -117,9 +120,18 @@ fn roof_plane_specs(cx: &Cx, roof_ent: &Arc<Entity>) -> Option<(f64, Vec<RoofPla
     Some((z_level, specs, has_children))
 }
 
-/// Body of [`crate::query::RoofPlaneRegions2D`]: computes clipped 2D regions minus `RoofOpening`s
-/// with `z_level = 0.0` (zero dependency on `Elevation`).
-pub(crate) fn roof_plane_regions_2d(cx: &Cx, id: EntityId) -> Option<Vec<Region2D>> {
+/// Stratum 1 elevation-independent clipped 2D rings and authored `RoofOpening` holes of a
+/// `RoofPlane` or standalone `Roof` (zero dependency on `Elevation` or Stratum 2).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoofPlaneRaw2DData {
+    pub clipped_rings: Vec<Vec<[f64; 2]>>,
+    pub opening_holes: Vec<Vec<[f64; 2]>>,
+    pub regions: Vec<Region2D>,
+}
+
+/// Body of [`crate::query::RoofPlaneRawRegions2D`]: computes clipped 2D rings minus
+/// `RoofOpening`s at `z_level = 0.0` (Stratum 1, zero cross-element dependencies).
+pub(crate) fn roof_plane_raw_regions_2d(cx: &Cx, id: EntityId) -> Option<RoofPlaneRaw2DData> {
     let e = cx.get(id)?;
     match e.kind.as_str() {
         "Roof" => {
@@ -128,24 +140,110 @@ pub(crate) fn roof_plane_regions_2d(cx: &Cx, id: EntityId) -> Option<Vec<Region2
                 return None;
             }
             let spec = specs.first()?;
-            let roof_holes = roof_opening_holes(cx, id);
-            Some(subtract_roof_openings(&[spec.outer.clone()], &roof_holes))
+            let clipped_rings = vec![spec.outer.clone()];
+            let opening_holes = roof_opening_holes(cx, id);
+            let regions = subtract_roof_openings(&clipped_rings, &opening_holes);
+            Some(RoofPlaneRaw2DData { clipped_rings, opening_holes, regions })
         }
         "RoofPlane" => {
             let roof_ent = target(cx, &e, "roof", "Roof")?;
             let (specs, _) = roof_plane_specs_at(cx, &roof_ent, 0.0)?;
             let idx = specs.iter().position(|s| s.id == id)?;
             let all_rings: Vec<Vec<Vec<[f64; 2]>>> = (0..specs.len()).map(|i| clipped_plane_rings(i, &specs)).collect();
-            let my_rings = &all_rings[idx];
-            if my_rings.is_empty() {
-                return Some(Vec::new());
+            let clipped_rings = all_rings[idx].clone();
+            if clipped_rings.is_empty() {
+                return Some(RoofPlaneRaw2DData {
+                    clipped_rings,
+                    opening_holes: Vec::new(),
+                    regions: Vec::new(),
+                });
             }
-            let mut holes = roof_opening_holes(cx, roof_ent.id);
-            holes.extend(roof_opening_holes(cx, id));
-            Some(subtract_roof_openings(my_rings, &holes))
+            let mut opening_holes = roof_opening_holes(cx, roof_ent.id);
+            opening_holes.extend(roof_opening_holes(cx, id));
+            let regions = subtract_roof_openings(&clipped_rings, &opening_holes);
+            Some(RoofPlaneRaw2DData { clipped_rings, opening_holes, regions })
         }
         _ => None,
     }
+}
+
+/// Body of [`crate::query::RoofPlaneRawFootprint`]: Stratum 1 world-XY rings, slope coefficients,
+/// and Z bounds of a `RoofPlane` or standalone `Roof`. Zero penetrator dependencies.
+pub(crate) fn roof_plane_raw_footprint(
+    cx: &Cx,
+    id: EntityId,
+) -> Option<crate::host_graph::RoofPlaneRawFootprintData> {
+    let e = cx.get(id)?;
+    let (roof_id, is_standalone, spec, clipped_rings) = match e.kind.as_str() {
+        "Roof" => {
+            let roof_rc = cx.get(id)?;
+            let (_, specs, has_children) = roof_plane_specs(cx, &roof_rc)?;
+            if has_children {
+                return None;
+            }
+            let spec = specs.first()?.clone();
+            let raw = cx.db.get::<RoofPlaneRawRegions2D>(&id).as_ref().clone()?;
+            (id, true, spec, raw.clipped_rings.clone())
+        }
+        "RoofPlane" => {
+            let roof_ent = target(cx, &e, "roof", "Roof")?;
+            let (_, specs, _) = roof_plane_specs(cx, &roof_ent)?;
+            let spec = specs.iter().find(|s| s.id == id)?.clone();
+            let raw = cx.db.get::<RoofPlaneRawRegions2D>(&id).as_ref().clone()?;
+            (roof_ent.id, false, spec, raw.clipped_rings.clone())
+        }
+        _ => return None,
+    };
+    if clipped_rings.is_empty() {
+        return None;
+    }
+    let mut bbox = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut z_bottom = f64::INFINITY;
+    let mut z_top = f64::NEG_INFINITY;
+    for r in &clipped_rings {
+        for &[x, y] in r {
+            bbox[0] = bbox[0].min(x);
+            bbox[1] = bbox[1].min(y);
+            bbox[2] = bbox[2].max(x);
+            bbox[3] = bbox[3].max(y);
+            let z = spec.eval(x, y);
+            z_bottom = z_bottom.min(z);
+            z_top = z_top.max(z + spec.thickness);
+        }
+    }
+    Some(crate::host_graph::RoofPlaneRawFootprintData {
+        id,
+        roof_id,
+        is_standalone,
+        rings: clipped_rings,
+        bbox,
+        z_bottom,
+        z_top,
+        thickness: spec.thickness,
+        x0: spec.x0,
+        y0: spec.y0,
+        gx: spec.gx,
+        gy: spec.gy,
+        z_base: spec.z_base,
+    })
+}
+
+/// Body of [`crate::query::RoofPlaneRegions2D`]: Stratum 3 final 2D regions subtracting both
+/// authored `RoofOpening`s (Stratum 1) and `HostInterfaceGraph` auto-voids (Stratum 2).
+/// Pure `Level.elevation` shifts hit early-cutoff on `RoofPlaneAutoVoids2D` (zero booleans).
+pub(crate) fn roof_plane_regions_2d(cx: &Cx, id: EntityId) -> Option<Vec<Region2D>> {
+    let raw = cx.db.get::<RoofPlaneRawRegions2D>(&id).as_ref().clone()?;
+    if raw.clipped_rings.is_empty() {
+        return Some(Vec::new());
+    }
+    let auto_voids = cx.db.get::<RoofPlaneAutoVoids2D>(&id);
+    if auto_voids.is_empty() {
+        return Some(raw.regions.clone());
+    }
+    let mut holes = Vec::with_capacity(raw.opening_holes.len() + auto_voids.len());
+    holes.extend(raw.opening_holes.iter().cloned());
+    holes.extend(auto_voids.iter().cloned());
+    Some(subtract_roof_openings(&raw.clipped_rings, &holes))
 }
 
 fn point_in_or_near_ring(poly: &[[f64; 2]], pt: [f64; 2], tol: f64) -> bool {
@@ -1426,6 +1524,8 @@ fn build_roof(cx: &Cx, e: &Entity) -> Option<Built> {
     for i in 0..specs.len() {
         let plane_holes = roof_opening_holes(cx, specs[i].id);
         all_holes.extend(plane_holes);
+        let auto_voids = cx.db.get::<RoofPlaneAutoVoids2D>(&specs[i].id);
+        all_holes.extend(auto_voids.iter().cloned());
         let regions = cx.db.get::<RoofPlaneRegions2D>(&specs[i].id).as_ref().clone().unwrap_or_default();
         let plan_area: f64 = regions.iter().map(|r| poly2d::region_area(r).max(0.0)).sum();
         total_area += plan_area * (1.0 + specs[i].slope * specs[i].slope).sqrt();
@@ -1448,17 +1548,10 @@ fn build_roof(cx: &Cx, e: &Entity) -> Option<Built> {
     if has_ridge_cap && specs.len() >= 2 {
         let mut chimney_bbs: Vec<[f64; 4]> = Vec::new();
         for (_, cid) in cx.db.get::<KindList>(&"Chimney".to_string()).iter() {
-            let Some(ce) = cx.get(*cid) else { continue };
-            if matches!(prop(cx, &ce, "flashing"), Some(Value::Bool(false))) {
-                continue;
-            }
-            if let (Some(cx_p), Some(cy_p), Some(cw), Some(cd)) = (
-                num(cx, &ce, "x"),
-                num(cx, &ce, "y"),
-                num(cx, &ce, "width"),
-                num(cx, &ce, "depth"),
-            ) {
-                chimney_bbs.push([cx_p - cw * 0.5, cy_p - cd * 0.5, cx_p + cw * 0.5, cy_p + cd * 0.5]);
+            if let Some(fp) = cx.db.get::<ChimneyFootprint>(cid).as_ref() {
+                if fp.flashing {
+                    chimney_bbs.push(fp.bbox);
+                }
             }
         }
         let ridge_holes: Vec<(Vec<[f64; 2]>, f64)> = all_holes
@@ -1521,7 +1614,8 @@ fn build_roof_plane(cx: &Cx, e: &Entity) -> Option<Built> {
         return None;
     }
     let has_holes = cx.db.input::<RoofOpeningsOfInput>(&roof_ent.id).is_some_and(|v| !v.is_empty())
-        || cx.db.input::<RoofOpeningsOfInput>(&e.id).is_some_and(|v| !v.is_empty());
+        || cx.db.input::<RoofOpeningsOfInput>(&e.id).is_some_and(|v| !v.is_empty())
+        || !cx.db.get::<RoofPlaneAutoVoids2D>(&e.id).is_empty();
 
     let fascia_depth = num_or(cx, &roof_ent, "fascia_depth", 0.20)?.max(0.0);
     let bargeboard_depth = match prop(cx, &roof_ent, "bargeboard_depth") {
@@ -2142,6 +2236,32 @@ fn stair_flights_specs(cx: &Cx, stair_ent: &Arc<Entity>) -> Option<Vec<FlightSpe
         });
     }
     Some(out)
+}
+
+/// Stratum 1 helper: world-XY footprint polygon and Z span of one `StairFlight`.
+pub(crate) fn stair_flight_footprint(
+    cx: &Cx,
+    stair_ent: &Arc<Entity>,
+    flight_id: EntityId,
+) -> Option<crate::host_graph::StairVoidFootprintData> {
+    let flights = stair_flights_specs(cx, stair_ent)?;
+    let f = flights.iter().find(|f| f.id == flight_id)?;
+    let hw = f.width / 2.0;
+    let p0 = f.local_point(0.0, -hw, f.z0);
+    let p1 = f.local_point(f.run_end, -hw, f.z0);
+    let p2 = f.local_point(f.run_end, hw, f.z0);
+    let p3 = f.local_point(0.0, hw, f.z0);
+    let polygon = poly2d::normalize_ccw(vec![[p0[0], p0[1]], [p1[0], p1[1]], [p2[0], p2[1]], [p3[0], p3[1]]])?;
+    let bbox = poly2d::poly_bbox(&polygon);
+    let z_top = f.z0 + f.risers as f64 * f.rh;
+    Some(crate::host_graph::StairVoidFootprintData {
+        id: flight_id,
+        stair_id: stair_ent.id,
+        polygon,
+        bbox,
+        z_bottom: f.z0,
+        z_top,
+    })
 }
 
 /// Extrudes a 2D `(s, z)` polygon across `y_local ∈ [ylo, yhi]` in local flight coordinates.

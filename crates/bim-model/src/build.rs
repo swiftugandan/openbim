@@ -28,8 +28,9 @@ use crate::mesh::{self, cut_prism, cut_prism_clipped_trimmed, roof_envelope_z, L
 use crate::poly2d::{self, Region2D};
 use crate::query::{
     Elevation, IntersectingSlabsInput, IntersectingWallsInput, OpeningParams, OpeningsOfInput, Record,
-    SlabBaseMesh, SlabCutRegions, SlabOpeningsOfInput, SlabPlan2D, SlabRawFootprint, SlabWallCutters,
-    WallBaseSolid, WallJoinsOfInput, WallOuterLeaf2D, WallOuterLeafFootprint, WallPlan2D,
+    SlabAutoVoids2D, SlabBaseMesh, SlabCutRegions, SlabOpeningsOfInput, SlabPlan2D, SlabRawFootprint,
+    SlabWallCutters, WallBaseSolid, WallJoinsOfInput, WallOuterLeaf2D, WallOuterLeafFootprint,
+    WallPlan2D,
 };
 use crate::{entity_name, CurtainWallGeom, Join, LayerGeom, ModelDiagnostic, RoofGeom, SlabGeom, StairGeom, WallGeom, JOIN_TOL};
 
@@ -1746,17 +1747,20 @@ pub(crate) fn slab_wall_cutters(cx: &Cx, id: EntityId) -> Vec<Vec<[f64; 2]>> {
     wall_cutters
 }
 
-/// Body of [`crate::query::SlabCutRegions`]: subtracts [`SlabWallCutters`] from [`SlabPlan2D`]
-/// with NO dependency on `Elevation`.
+/// Body of [`crate::query::SlabCutRegions`]: subtracts [`SlabWallCutters`] and Stratum 2
+/// [`SlabAutoVoids2D`] from [`SlabPlan2D`] in 2D prior to extrusion.
 pub(crate) fn slab_cut_regions(cx: &Cx, id: EntityId) -> Option<SlabCutRegionsData> {
     let plan = cx.db.get::<SlabPlan2D>(&id).as_ref().clone()?;
     let wall_cutters = cx.db.get::<SlabWallCutters>(&id);
-    let regions = if wall_cutters.is_empty() {
+    let auto_voids = cx.db.get::<SlabAutoVoids2D>(&id);
+    let regions = if wall_cutters.is_empty() && auto_voids.is_empty() {
         plan.regions.clone()
     } else {
-        let mut cutters: Vec<Vec<[f64; 2]>> = Vec::with_capacity(plan.holes.len() + wall_cutters.len());
+        let mut cutters: Vec<Vec<[f64; 2]>> =
+            Vec::with_capacity(plan.holes.len() + wall_cutters.len() + auto_voids.len());
         cutters.extend(plan.holes.iter().cloned());
         cutters.extend(wall_cutters.iter().cloned());
+        cutters.extend(auto_voids.iter().cloned());
         poly2d::subtract_polygons(&plan.outer, &cutters)
     };
     let area: f64 = regions.iter().map(poly2d::region_area).sum();

@@ -297,7 +297,7 @@ impl HPoint {
 
 /// The double nearest to the exact quotient `x / w` (`w > 0`), ties to even; `None` when the
 /// estimate is not finite.
-fn round_div(x: &Ex, w: &Ex) -> Option<f64> {
+pub(crate) fn round_div(x: &Ex, w: &Ex) -> Option<f64> {
     if x.is_zero() {
         return Some(0.0);
     }
