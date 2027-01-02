@@ -979,7 +979,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Update `bim-wasm` and `judges/T7.1.sh` to `"schema": 4` exposing **only canonical instanced views** (`familyPositions()`, `familyNormals()`, `familyIndices()`, `familyTriangleMaterial()`, `familyRanges()`, `instances()`, `instanceMesh()`, `instanceEntity()`, `materials()`, `entityFlags()` — no flat world-space vertex/index buffers). Add `undo()`, `redo()`, `setPhase()`, `spatialQuery()`, `diagnostics()`, unified `composeSheet(specJson, format, fonts?)` returning `Uint8Array` (1-to-N sheets, compact built-in TTF + optional injected TTF/OTF `Uint8Array[]`), `solve("energy"|"carbon"|"cost_schedule")`, `routeSystem("all")`, and `exportModel("gbxml")`. Ship a typed **stateless compute Web Worker bridge** (**no `SharedArrayBuffer` / COOP-COEP requirement**) executing heavy exports, sheets, routing, solves, validations, sketch batches, and `IFC4X3_ADD2` imports off the main thread and returning transferable `ArrayBuffer` results.
   - Details: `judges/T29.1.sh` verifies zero-copy WASM views (`familyPositions()`, `instances()`, `entityFlags()`), CLI parity across new methods, and non-blocking main-thread responsiveness during heavy `composeSheet` / `routeSystem("all")` calls in Playwright without COOP/COEP headers.
 
-- [ ] T29.2: OpenBIM Studio full editors, Sheet Composer, analysis panels, phasing & in-protocol `wss://` auth
+- [x] T29.2: OpenBIM Studio full editors, Sheet Composer, analysis panels, phasing & in-protocol `wss://` auth
   - Files: apps/studio/, judges/T29.2.sh
   - Opens: T28.2, T29.1
   - Needs: .oracles/node/node_modules/playwright-core, .oracles/node/node_modules/@axe-core/playwright
