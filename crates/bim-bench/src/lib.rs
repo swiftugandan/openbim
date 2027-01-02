@@ -454,16 +454,10 @@ pub fn generate(target_elements: usize) -> Corpus {
 
 /// Builds a triangle SAH BVH over all triangles currently in `scene`.
 pub fn build_triangle_bvh(scene: &RenderScene) -> Bvh {
-    let pos = scene.positions();
-    let idx = scene.indices();
-    let mut tris: Vec<Triangle> = Vec::with_capacity(idx.len() / 3);
-    for tri in idx.chunks_exact(3) {
-        let p = |vi: u32| {
-            let b = (vi as usize) * 3;
-            [pos[b] as f64, pos[b + 1] as f64, pos[b + 2] as f64]
-        };
-        tris.push([p(tri[0]), p(tri[1]), p(tri[2])]);
-    }
+    let mut tris: Vec<Triangle> = Vec::with_capacity(scene.triangle_count());
+    scene.for_each_world_triangle(|tri| {
+        tris.push(tri);
+    });
     Bvh::build(&tris)
 }
 
@@ -529,7 +523,7 @@ mod tests {
         }
         scene.flush();
         let elems = scene.instance_mesh().len();
-        let tris = scene.indices().len() / 3;
+        let tris = scene.triangle_count();
         assert!(elems >= 200, "got {elems} elements");
         // >= 20 triangles per element guarantees >= 2,000,000 tris at N = 100,000.
         assert!(tris >= 20 * elems, "got only {tris} tris for {elems} elements");

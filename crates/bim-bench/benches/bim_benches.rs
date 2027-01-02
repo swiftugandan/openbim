@@ -26,7 +26,7 @@ fn bench_compile(c: &mut Criterion) {
         b.iter(|| {
             let session = Session::from_document(black_box(&corpus.doc));
             let scene = build_scene_from_session(&session);
-            black_box(scene.indices().len())
+            black_box(scene.triangle_count())
         });
     });
 }

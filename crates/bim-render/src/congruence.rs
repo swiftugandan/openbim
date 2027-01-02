@@ -882,8 +882,26 @@ pub(crate) struct FamilyRegistry {
 }
 
 impl FamilyRegistry {
+    pub(crate) fn len(&self) -> usize {
+        self.families.len()
+    }
+
     pub(crate) fn get_mesh(&self, fam: u32) -> &FamilyMesh {
         &self.families[fam as usize].mesh
+    }
+
+    /// Moves canonical packed arrays out of a newly-inserted family mesh so `RenderScene`
+    /// holds the sole copy (`positions_f64` stays for exact bounds/translation matching).
+    pub(crate) fn take_mesh_arrays(&mut self, fam: u32) -> (Vec<f32>, Vec<f32>, Vec<u32>, Vec<u32>) {
+        let m = &mut self.families[fam as usize].mesh;
+        let pos = std::mem::take(&mut m.positions_f32);
+        let nrm: Vec<f32> = std::mem::take(&mut m.normals_f64)
+            .into_iter()
+            .flat_map(|n| [n.x as f32, n.y as f32, n.z as f32])
+            .collect();
+        let idx = std::mem::take(&mut m.indices);
+        let mat = std::mem::take(&mut m.triangle_materials);
+        (pos, nrm, idx, mat)
     }
 
     /// Fast exact check for whether `(positions, triangles, material_ids)` equals family `fam`

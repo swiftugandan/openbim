@@ -1,0 +1,10 @@
+[package]
+name = "bim-shaders"
+description = "Single-source WGSL shaders validated and transpiled to WebGL2 GLSL ES 3.00 via naga"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[build-dependencies]
+naga = { version = "=31.0.1", default-features = false, features = ["wgsl-in", "glsl-out"] }

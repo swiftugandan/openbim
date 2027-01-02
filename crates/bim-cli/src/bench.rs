@@ -77,7 +77,7 @@ pub(crate) fn bench(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliErr
     let build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
 
     let elements = scene.instance_mesh().len();
-    let triangles = scene.indices().len() / 3;
+    let triangles = scene.triangle_count();
 
     // 2. Upload scene to native wgpu renderer before timing incremental updates & frames.
     let renderer = GpuRenderer::new().map_err(|e| CliError::Input(e.to_string()))?;

@@ -868,7 +868,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
 
 ## M23 Unified shading (`bim-shaders`), canonical instanced `RenderScene`, LOD/gizmos and visual oracles
 
-- [ ] T23.1: Unified `crates/bim-shaders`, canonical instanced `RenderScene`, `fwidth` AA triplanar PBR, horizon skirt & `--datetime` sun-path
+- [x] T23.1: Unified `crates/bim-shaders`, canonical instanced `RenderScene`, `fwidth` AA triplanar PBR, horizon skirt & `--datetime` sun-path
   - Files: Cargo.toml, crates/bim-shaders/, crates/bim-render/, crates/bim-cli/src/render.rs, judges/T23.1.sh
   - Opens: T21.0
   - Verification: bash judges/T23.1.sh

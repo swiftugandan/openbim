@@ -19,7 +19,7 @@ use crate::geometry::write_atomically;
 use crate::project::Project;
 use crate::CliError;
 
-const FORM: &str = "render <dir> --eye x,y,z --target x,y,z --size WxH [--out f.png] [--ids ids.png] [--pick px,py] [--section-box x0,y0,z0,x1,y1,z1] [--fov <deg>] [--ortho <height_m>] [--sun <az_deg>,<el_deg>] [--style realistic|clay|technical] [--quality interactive|presentation] [--discipline <list>] [--hide-kinds <list>] [--no-ssao]";
+const FORM: &str = "render <dir> --eye x,y,z --target x,y,z --size WxH [--out f.png] [--ids ids.png] [--pick px,py] [--section-box x0,y0,z0,x1,y1,z1] [--fov <deg>] [--ortho <height_m>] [--sun <az_deg>,<el_deg>] [--datetime <ISO8601>] [--style realistic|clay|technical] [--quality interactive|presentation] [--discipline <list>] [--hide-kinds <list>] [--no-ssao]";
 
 /// Executes `bim render`.
 pub(crate) fn render(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliError> {
@@ -36,6 +36,7 @@ pub(crate) fn render(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliEr
     let mut fov_arg: Option<&OsString> = None;
     let mut ortho_arg: Option<&OsString> = None;
     let mut sun_arg: Option<&OsString> = None;
+    let mut datetime_arg: Option<&OsString> = None;
     let mut style_arg: Option<&OsString> = None;
     let mut quality_arg: Option<&OsString> = None;
     let mut discipline_arg: Option<&OsString> = None;
@@ -55,6 +56,7 @@ pub(crate) fn render(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliEr
             Some("--fov") => set_once(&mut fov_arg, it.next(), "--fov", &usage)?,
             Some("--ortho") => set_once(&mut ortho_arg, it.next(), "--ortho", &usage)?,
             Some("--sun") => set_once(&mut sun_arg, it.next(), "--sun", &usage)?,
+            Some("--datetime") => set_once(&mut datetime_arg, it.next(), "--datetime", &usage)?,
             Some("--style") => set_once(&mut style_arg, it.next(), "--style", &usage)?,
             Some("--quality") => set_once(&mut quality_arg, it.next(), "--quality", &usage)?,
             Some("--discipline") => set_once(&mut discipline_arg, it.next(), "--discipline", &usage)?,
@@ -120,9 +122,23 @@ pub(crate) fn render(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliEr
         }
         None => None,
     };
-    let sun = match sun_arg {
-        Some(v) => parse_f64_tuple::<2>(v, "--sun", &usage)?,
-        None => [35.0, 45.0],
+    if sun_arg.is_some() && datetime_arg.is_some() {
+        return Err(usage("`--sun` and `--datetime` are mutually exclusive".into()));
+    }
+    let sun_override = match sun_arg {
+        Some(v) => Some(parse_f64_tuple::<2>(v, "--sun", &usage)?),
+        None => None,
+    };
+    let datetime_str = match datetime_arg {
+        Some(v) => {
+            let s = v
+                .to_str()
+                .ok_or_else(|| usage("`--datetime` value is not valid UTF-8".into()))?;
+            bim_render::solar::parse_iso8601_unix_secs(s)
+                .map_err(|e| usage(format!("invalid `--datetime`: {e}")))?;
+            Some(s)
+        }
+        None => None,
     };
     let style = match style_arg {
         Some(v) => {
@@ -198,6 +214,14 @@ pub(crate) fn render(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliEr
     }
 
     let project = Project::open(Path::new(dir))?;
+    let sun = if let Some(iso) = datetime_str {
+        let (lat, lon, tn) = site_geolocation(&project.doc);
+        let angles = bim_render::solar::solar_position_iso(iso, lat, lon, tn)
+            .map_err(|e| usage(format!("invalid `--datetime`: {e}")))?;
+        [angles.azimuth_model_deg, angles.apparent_elevation_deg]
+    } else {
+        sun_override.unwrap_or([35.0, 45.0])
+    };
     let vis_filter = VisibilityFilter {
         disciplines,
         hide_kinds,
@@ -631,6 +655,24 @@ fn element_level(doc: &Document, id: EntityId) -> Option<EntityId> {
         }
     }
     None
+}
+
+fn site_geolocation(doc: &Document) -> (f64, f64, f64) {
+    let mut sites: Vec<_> = doc.entities().filter(|e| e.kind == "Site").collect();
+    sites.sort_by_key(|e| e.id);
+    let Some(site) = sites.first() else {
+        return (0.0, 0.0, 0.0);
+    };
+    let num_or_zero = |k: &str| -> f64 {
+        match site.props.get(k) {
+            Some(Value::Num(v)) if v.is_finite() => *v,
+            _ => 0.0,
+        }
+    };
+    let lat = num_or_zero("latitude").clamp(-90.0, 90.0);
+    let lon = num_or_zero("longitude").clamp(-180.0, 180.0);
+    let tn = num_or_zero("true_north_angle");
+    (lat, lon, tn)
 }
 
 fn set_once<'a>(
