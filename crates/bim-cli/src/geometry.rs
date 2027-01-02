@@ -35,6 +35,15 @@ pub(crate) struct Parsed<'a> {
 }
 
 pub(crate) fn parse<'a>(args: &'a [OsString], valued: &[&'static str], form: &str) -> Result<Parsed<'a>, CliError> {
+    parse_with_repeatable(args, valued, &[], form)
+}
+
+pub(crate) fn parse_with_repeatable<'a>(
+    args: &'a [OsString],
+    valued: &[&'static str],
+    repeatable: &[&'static str],
+    form: &str,
+) -> Result<Parsed<'a>, CliError> {
     let usage = |what: String| CliError::Usage(format!("`bim {form}`: {what}"));
     let mut p = Parsed { positional: Vec::new(), values: Vec::new(), json: false };
     let mut it = args.iter();
@@ -46,7 +55,7 @@ pub(crate) fn parse<'a>(args: &'a [OsString], valued: &[&'static str], form: &st
             p.json = true;
         } else if let Some(flag) = valued.iter().find(|f| arg.to_str() == Some(f)) {
             let value = it.next().ok_or_else(|| usage(format!("`{flag}` needs a value")))?;
-            if p.values.iter().any(|(f, _)| f == flag) {
+            if !repeatable.contains(flag) && p.values.iter().any(|(f, _)| f == flag) {
                 return Err(usage(format!("`{flag}` given twice")));
             }
             p.values.push((flag, value));
@@ -66,13 +75,22 @@ impl Parsed<'_> {
     pub(crate) fn value(&self, flag: &str) -> Option<&OsString> {
         self.values.iter().find(|(f, _)| *f == flag).map(|(_, v)| *v)
     }
+
+    pub(crate) fn values(&self, flag: &str) -> Vec<&OsString> {
+        self.values.iter().filter(|(f, _)| *f == flag).map(|(_, v)| *v).collect()
+    }
 }
 
 /// `bim export <dir> --format gltf|ifc|ifcjson --out <file>` and
-/// `bim export <dir> --format svg|dxf|pdf --view <view> [--depth <m>] [--hidden on|off] [--auto-dims on|off] [--discipline <list>] [--scale <n>] --out <file>`.
+/// `bim export <dir> --format svg|dxf|pdf --view <view> [--depth <m>] [--hidden on|off] [--auto-dims on|off] [--discipline <list>] [--scale <n>] [--font <path.ttf>] --out <file>`.
 pub(crate) fn export(args: &[OsString], _out: &mut dyn Write, err: &mut dyn Write) -> Outcome {
-    let form = "export <dir> --format <format> [--view <view>] [--depth <m>] [--hidden on|off] [--auto-dims on|off] [--discipline <list>] [--scale <n>] --out <file>";
-    let p = parse(args, &["--format", "--out", "--view", "--depth", "--hidden", "--auto-dims", "--discipline", "--scale"], form)?;
+    let form = "export <dir> --format <format> [--view <view>] [--depth <m>] [--hidden on|off] [--auto-dims on|off] [--discipline <list>] [--scale <n>] [--font <path.ttf>] --out <file>";
+    let p = parse_with_repeatable(
+        args,
+        &["--format", "--out", "--view", "--depth", "--hidden", "--auto-dims", "--discipline", "--scale", "--font"],
+        &["--font"],
+        form,
+    )?;
     if p.json {
         return Err(CliError::Usage(format!("`bim {form}`: `--json` is not an option of export")));
     }
@@ -87,7 +105,7 @@ pub(crate) fn export(args: &[OsString], _out: &mut dyn Write, err: &mut dyn Writ
         return Err(CliError::Usage(format!("`bim {form}`: `--view` is required for a drawing format")));
     }
     if !drawing_format {
-        for flag in ["--view", "--depth", "--hidden", "--auto-dims", "--discipline", "--scale"] {
+        for flag in ["--view", "--depth", "--hidden", "--auto-dims", "--discipline", "--scale", "--font"] {
             if p.value(flag).is_some() {
                 return Err(CliError::Usage(format!("`bim {form}`: `{flag}` applies to drawing formats only")));
             }
@@ -177,6 +195,17 @@ pub(crate) fn export(args: &[OsString], _out: &mut dyn Write, err: &mut dyn Writ
         if let Some(sc) = scale_opt {
             view.scale_denom = Some(sc);
         }
+        let mut font_buffers: Vec<Vec<u8>> = Vec::new();
+        if format == "pdf" {
+            for fp in p.values("--font") {
+                let path = Path::new(fp);
+                let bytes = fs::read(path)
+                    .map_err(|e| CliError::Input(format!("{}: {e}", path.display())))?;
+                bim_draw::pdf::validate_font(&bytes)
+                    .map_err(|e| CliError::Input(format!("{}: {e}", path.display())))?;
+                font_buffers.push(bytes);
+            }
+        }
         let model = Model::compile_with_kinds(&project.doc, &project.kinds);
         for d in &model.diagnostics {
             let _ = writeln!(err, "bim: {}", d.message);
@@ -184,7 +213,10 @@ pub(crate) fn export(args: &[OsString], _out: &mut dyn Write, err: &mut dyn Writ
         let drawing = bim_draw::draw(&project.doc, &model, &view);
         match format {
             "dxf" => bim_draw::dxf::to_dxf(&drawing).into_bytes(),
-            "pdf" => bim_draw::pdf::to_pdf(&drawing),
+            "pdf" => {
+                let slices: Vec<&[u8]> = font_buffers.iter().map(Vec::as_slice).collect();
+                bim_draw::pdf::to_pdf_with_fonts(&drawing, &slices)
+            }
             _ => bim_draw::svg::to_svg(&drawing).into_bytes(),
         }
     } else {
@@ -326,6 +358,8 @@ mod tests {
             &["export", "d", "--format", "ifc", "--view", "plan:L1@1.2", "--out", "f"],
             &["export", "d", "--format", "gltf", "--view", "elevation:s", "--out", "f"],
             &["export", "d", "--format", "ifcjson", "--view", "elevation:s", "--out", "f"],
+            &["export", "d", "--format", "ifc", "--font", "a.ttf", "--out", "f"],
+            &["export", "d", "--format", "pdf", "--view", "plan:L1@1.2", "--font", "--out", "f"],
         ] {
             let (code, out, err) = run(args);
             assert_eq!(code, 2, "{args:?}");
