@@ -919,7 +919,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Extend `bim-struct` with a **Mindlin–Reissner 2D slab plate FEM solver** reporting `slabs[]` (`mx_max`, `my_max`, `mxy_max`, `deflection_max`, `utilization`), **slab–column punching shear checks** (`punching_shear[]`), and lateral wind/seismic shear distribution across shear walls (`shear_walls[]`).
   - Details: `judges/T25.2.sh` validates simply supported and point-loaded rectangular plate deflections/moments against Timoshenko analytical solutions within tolerance, verifies punching shear perimeter stresses, and confirms lateral load equilibrium across shear walls.
 
-- [ ] T25.3: `energy`, `carbon` & `cost_schedule` engines, `Registry` wiring & spatial/performance code checks
+- [x] T25.3: `energy`, `carbon` & `cost_schedule` engines, `Registry` wiring & spatial/performance code checks
   - Files: Cargo.toml, crates/engines/energy/, crates/engines/carbon/, crates/engines/cost_schedule/, crates/standards/codes/, crates/bim-plugin/src/lib.rs, crates/bim-cli/src/engines.rs, judges/T25.3.sh
   - Opens: T22.2, T25.1, T25.2
   - Verification: bash judges/T25.3.sh
