@@ -34,15 +34,19 @@ pub const DASHED: &str = "DASHED";
 /// The linetype of GRID.
 pub const DASHDOT: &str = "DASHDOT";
 
-/// Group-code/value writer with a sequential handle allocator.
+/// Group-code/value writer with a sequential handle allocator and target space/block owner.
 pub(crate) struct Out {
     pub(crate) s: String,
     pub(crate) next: u32,
+    /// Active owner `BLOCK_RECORD` handle (`0` means default `*Model_Space` from `Fixed`).
+    pub(crate) owner: u32,
+    /// Whether newly emitted entities belong to Paper Space (`67 = 1`).
+    pub(crate) in_paper: bool,
 }
 
 impl Out {
     pub(crate) fn new(next: u32) -> Out {
-        Out { s: String::new(), next }
+        Out { s: String::new(), next, owner: 0, in_paper: false }
     }
     pub(crate) fn handle(&mut self) -> u32 {
         let h = self.next;
@@ -76,6 +80,49 @@ impl Out {
     }
 }
 
+/// Paper Space layout descriptor for [`build_dxf_multi`].
+#[derive(Debug, Clone)]
+pub(crate) struct DxfLayoutSpec {
+    pub(crate) name: String,
+    pub(crate) width: f64,
+    pub(crate) height: f64,
+    pub(crate) paper_name: &'static str,
+}
+
+/// Allocated `BLOCK_RECORD` handle for a custom reusable `BLOCK` definition.
+#[derive(Debug, Clone)]
+pub(crate) struct DxfBlockHandle {
+    pub(crate) name: String,
+    pub(crate) br_handle: u32,
+}
+
+/// Sanitizes a DXF layout tab or block name (ASCII-safe, no AutoCAD-forbidden punctuation).
+pub(crate) fn sanitize_dxf_name(raw: &str, fallback: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.trim().chars() {
+        if matches!(ch, '<' | '>' | '/' | '\\' | '?' | '"' | ':' | ';' | '*' | '|' | '=' | ',' | '`') || ch.is_control() {
+            out.push('_');
+        } else if ch.is_whitespace() {
+            if !out.ends_with('_') && !out.is_empty() {
+                out.push('_');
+            }
+        } else if ch.is_ascii() {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+        if out.len() >= 31 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('_').to_string();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("model") {
+        fallback.to_string()
+    } else {
+        trimmed
+    }
+}
+
 /// Handles of the fixed structure.
 pub(crate) struct Fixed {
     t_vport: u32,
@@ -87,13 +134,11 @@ pub(crate) struct Fixed {
     t_appid: u32,
     t_dimstyle: u32,
     t_block_record: u32,
-    br_model: u32,
-    br_paper: u32,
+    pub(crate) br_model: u32,
     d_root: u32,
     d_group: u32,
     d_layout: u32,
     l_model: u32,
-    l_paper: u32,
 }
 
 pub(crate) fn allocate_fixed(o: &mut Out) -> Fixed {
@@ -108,28 +153,77 @@ pub(crate) fn allocate_fixed(o: &mut Out) -> Fixed {
         t_dimstyle: o.handle(),
         t_block_record: o.handle(),
         br_model: o.handle(),
-        br_paper: o.handle(),
         d_root: o.handle(),
         d_group: o.handle(),
         d_layout: o.handle(),
         l_model: o.handle(),
-        l_paper: o.handle(),
     }
 }
 
-/// Writes a complete AC1027 document using `emit_entities` to populate model space.
-pub(crate) fn build_dxf(width: f64, height: f64, paper_name: &str, emit_entities: impl FnOnce(&mut Out, &Fixed)) -> String {
+/// Writes a complete AC1027 document with custom reusable `BLOCK` definitions and one or more
+/// Paper Space `LAYOUT` tabs (`*Paper_Space`, `*Paper_Space0`, ...).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_dxf_multi(
+    model_width: f64,
+    model_height: f64,
+    layouts: &[DxfLayoutSpec],
+    block_names: &[String],
+    emit_block: impl Fn(&mut Out, &Fixed, usize, u32),
+    emit_model: impl FnOnce(&mut Out, &Fixed, &[DxfBlockHandle]),
+    emit_paper: impl Fn(&mut Out, &Fixed, usize, u32, &[DxfBlockHandle]),
+) -> String {
+    let default_layout;
+    let layouts: &[DxfLayoutSpec] = if layouts.is_empty() {
+        default_layout = [DxfLayoutSpec {
+            name: "Layout1".into(),
+            width: model_width,
+            height: model_height,
+            paper_name: "A3",
+        }];
+        &default_layout
+    } else {
+        layouts
+    };
+
     let mut o = Out::new(1);
     let fx = allocate_fixed(&mut o);
-    // Tables, blocks and objects go to `body` first so that `$HANDSEED` is known for the header.
+
+    let mut paper_handles: Vec<(u32, u32, String)> = Vec::with_capacity(layouts.len());
+    for i in 0..layouts.len() {
+        let br_h = o.handle();
+        let l_h = o.handle();
+        let br_name = if i == 0 {
+            "*Paper_Space".to_string()
+        } else {
+            format!("*Paper_Space{}", i - 1)
+        };
+        paper_handles.push((br_h, l_h, br_name));
+    }
+    let block_handles: Vec<DxfBlockHandle> = block_names
+        .iter()
+        .map(|name| DxfBlockHandle { name: name.clone(), br_handle: o.handle() })
+        .collect();
+
+    // Tables, blocks, entities, and objects go to `body` first so `$HANDSEED` is exact.
     let mut body = Out::new(o.next);
-    tables(&mut body, &fx, width, height);
-    blocks(&mut body, &fx);
+    tables(&mut body, &fx, model_width, model_height, &paper_handles, &block_handles);
+    blocks(&mut body, &fx, &paper_handles, &block_handles, emit_block, &emit_paper);
+
     body.g(0, "SECTION");
     body.g(2, "ENTITIES");
-    emit_entities(&mut body, &fx);
+    body.owner = fx.br_model;
+    body.in_paper = false;
+    emit_model(&mut body, &fx, &block_handles);
+    if let Some(&(br0, _, _)) = paper_handles.first() {
+        body.owner = br0;
+        body.in_paper = true;
+        emit_paper(&mut body, &fx, 0, br0, &block_handles);
+    }
+    body.owner = 0;
+    body.in_paper = false;
     body.g(0, "ENDSEC");
-    objects(&mut body, &fx, width, height, paper_name);
+
+    objects(&mut body, &fx, model_width, model_height, layouts, &paper_handles);
     body.g(0, "EOF");
 
     o.g(0, "SECTION");
@@ -143,11 +237,11 @@ pub(crate) fn build_dxf(width: f64, height: f64, paper_name: &str, emit_entities
     o.g(9, "$EXTMIN");
     o.point(10, [0.0, 0.0]);
     o.g(9, "$EXTMAX");
-    o.point(10, [width, height]);
+    o.point(10, [model_width, model_height]);
     o.g(9, "$LIMMIN");
     o.xy(10, [0.0, 0.0]);
     o.g(9, "$LIMMAX");
-    o.xy(10, [width, height]);
+    o.xy(10, [model_width, model_height]);
     o.g(9, "$LTSCALE");
     o.f(40, 1.0);
     o.g(9, "$CLAYER");
@@ -168,12 +262,51 @@ pub(crate) fn build_dxf(width: f64, height: f64, paper_name: &str, emit_entities
     o.s
 }
 
-/// The drawing as an AutoCAD 2013 DXF document.
+/// Writes a complete AC1027 document using `emit_entities` to populate model space.
+#[allow(dead_code)]
+pub(crate) fn build_dxf(width: f64, height: f64, paper_name: &'static str, emit_entities: impl FnOnce(&mut Out, &Fixed)) -> String {
+    let layouts = [DxfLayoutSpec { name: "Layout1".into(), width, height, paper_name }];
+    build_dxf_multi(
+        width,
+        height,
+        &layouts,
+        &[],
+        |_, _, _, _| {},
+        |out, fx, _| emit_entities(out, fx),
+        |_, _, _, _, _| {},
+    )
+}
+
+/// The drawing as an AutoCAD 2013 DXF document with reusable `BLOCK`/`INSERT` definitions for symbols.
 pub fn to_dxf(drawing: &Drawing) -> String {
     let frame = Frame::of(drawing);
-    build_dxf(frame.width, frame.height, "A3", |body, fx| {
-        entities(body, fx, &frame, drawing);
-    })
+    let (block_specs, sym_instances) = extract_drawing_symbol_blocks(drawing, &frame);
+    let block_names: Vec<String> = block_specs.iter().map(|b| b.name.clone()).collect();
+    let layouts = [DxfLayoutSpec {
+        name: "Layout1".into(),
+        width: frame.width,
+        height: frame.height,
+        paper_name: "A3",
+    }];
+    build_dxf_multi(
+        frame.width,
+        frame.height,
+        &layouts,
+        &block_names,
+        |out, fx, bi, br_h| {
+            let prev_owner = out.owner;
+            let prev_paper = out.in_paper;
+            out.owner = br_h;
+            out.in_paper = false;
+            emit_local_block_prims(out, fx, &block_specs[bi]);
+            out.owner = prev_owner;
+            out.in_paper = prev_paper;
+        },
+        |body, fx, block_handles| {
+            entities(body, fx, &frame, drawing, &sym_instances, block_handles);
+        },
+        |_, _, _, _, _| {},
+    )
 }
 
 fn table_head(o: &mut Out, name: &str, handle: u32, count: usize) {
@@ -197,7 +330,14 @@ fn record_head(o: &mut Out, kind: &str, subclass: &str, owner: u32, name: &str) 
     h
 }
 
-fn tables(o: &mut Out, fx: &Fixed, width: f64, height: f64) {
+fn tables(
+    o: &mut Out,
+    fx: &Fixed,
+    width: f64,
+    height: f64,
+    paper_handles: &[(u32, u32, String)],
+    block_handles: &[DxfBlockHandle],
+) {
     o.g(0, "SECTION");
     o.g(2, "TABLES");
 
@@ -319,15 +459,36 @@ fn tables(o: &mut Out, fx: &Fixed, width: f64, height: f64) {
     record_head(o, "DIMSTYLE", "AcDbDimStyleTableRecord", fx.t_dimstyle, "Standard");
     o.g(0, "ENDTAB");
 
-    table_head(o, "BLOCK_RECORD", fx.t_block_record, 2);
-    for (h, name, layout) in [(fx.br_model, "*Model_Space", fx.l_model), (fx.br_paper, "*Paper_Space", fx.l_paper)] {
+    table_head(o, "BLOCK_RECORD", fx.t_block_record, 1 + paper_handles.len() + block_handles.len());
+    o.g(0, "BLOCK_RECORD");
+    o.h(5, fx.br_model);
+    o.h(330, fx.t_block_record);
+    o.g(100, "AcDbSymbolTableRecord");
+    o.g(100, "AcDbBlockTableRecord");
+    o.g(2, "*Model_Space");
+    o.h(340, fx.l_model);
+    o.g(70, 0);
+    o.g(280, 1);
+    o.g(281, 0);
+    for &(br_h, l_h, ref br_name) in paper_handles {
         o.g(0, "BLOCK_RECORD");
-        o.h(5, h);
+        o.h(5, br_h);
         o.h(330, fx.t_block_record);
         o.g(100, "AcDbSymbolTableRecord");
         o.g(100, "AcDbBlockTableRecord");
-        o.g(2, name);
-        o.h(340, layout);
+        o.g(2, br_name);
+        o.h(340, l_h);
+        o.g(70, 0);
+        o.g(280, 1);
+        o.g(281, 0);
+    }
+    for bh in block_handles {
+        o.g(0, "BLOCK_RECORD");
+        o.h(5, bh.br_handle);
+        o.h(330, fx.t_block_record);
+        o.g(100, "AcDbSymbolTableRecord");
+        o.g(100, "AcDbBlockTableRecord");
+        o.g(2, &bh.name);
         o.g(70, 0);
         o.g(280, 1);
         o.g(281, 0);
@@ -336,34 +497,70 @@ fn tables(o: &mut Out, fx: &Fixed, width: f64, height: f64) {
     o.g(0, "ENDSEC");
 }
 
-fn blocks(o: &mut Out, fx: &Fixed) {
+fn emit_block_wrap(o: &mut Out, owner: u32, name: &str, body_fn: impl FnOnce(&mut Out)) {
+    let h = o.handle();
+    o.g(0, "BLOCK");
+    o.h(5, h);
+    o.h(330, owner);
+    o.g(100, "AcDbEntity");
+    o.g(8, "0");
+    o.g(100, "AcDbBlockBegin");
+    o.g(2, name);
+    o.g(70, 0);
+    o.point(10, [0.0, 0.0]);
+    o.g(3, name);
+    o.g(1, "");
+    body_fn(o);
+    let h = o.handle();
+    o.g(0, "ENDBLK");
+    o.h(5, h);
+    o.h(330, owner);
+    o.g(100, "AcDbEntity");
+    o.g(8, "0");
+    o.g(100, "AcDbBlockEnd");
+}
+
+fn blocks(
+    o: &mut Out,
+    fx: &Fixed,
+    paper_handles: &[(u32, u32, String)],
+    block_handles: &[DxfBlockHandle],
+    emit_block: impl Fn(&mut Out, &Fixed, usize, u32),
+    emit_paper: impl Fn(&mut Out, &Fixed, usize, u32, &[DxfBlockHandle]),
+) {
     o.g(0, "SECTION");
     o.g(2, "BLOCKS");
-    for (owner, name) in [(fx.br_model, "*Model_Space"), (fx.br_paper, "*Paper_Space")] {
-        let h = o.handle();
-        o.g(0, "BLOCK");
-        o.h(5, h);
-        o.h(330, owner);
-        o.g(100, "AcDbEntity");
-        o.g(8, "0");
-        o.g(100, "AcDbBlockBegin");
-        o.g(2, name);
-        o.g(70, 0);
-        o.point(10, [0.0, 0.0]);
-        o.g(3, name);
-        o.g(1, "");
-        let h = o.handle();
-        o.g(0, "ENDBLK");
-        o.h(5, h);
-        o.h(330, owner);
-        o.g(100, "AcDbEntity");
-        o.g(8, "0");
-        o.g(100, "AcDbBlockEnd");
+    emit_block_wrap(o, fx.br_model, "*Model_Space", |_| {});
+    for (i, &(br_h, _, ref br_name)) in paper_handles.iter().enumerate() {
+        emit_block_wrap(o, br_h, br_name, |out| {
+            // Layout 0 (*Paper_Space) entities belong in SECTION ENTITIES (67 = 1);
+            // additional paper layouts (*Paper_Space0, ...) hold their entities inside BLOCK..ENDBLK.
+            if i > 0 {
+                let prev_owner = out.owner;
+                let prev_paper = out.in_paper;
+                out.owner = br_h;
+                out.in_paper = true;
+                emit_paper(out, fx, i, br_h, block_handles);
+                out.owner = prev_owner;
+                out.in_paper = prev_paper;
+            }
+        });
+    }
+    for (bi, bh) in block_handles.iter().enumerate() {
+        emit_block_wrap(o, bh.br_handle, &bh.name, |out| {
+            let prev_owner = out.owner;
+            let prev_paper = out.in_paper;
+            out.owner = bh.br_handle;
+            out.in_paper = false;
+            emit_block(out, fx, bi, bh.br_handle);
+            out.owner = prev_owner;
+            out.in_paper = prev_paper;
+        });
     }
     o.g(0, "ENDSEC");
 }
 
-/// The common head of a model space entity, with an optional per-entity linetype override.
+/// The common head of an entity in the currently active owner space/block, with an optional linetype override.
 pub(crate) fn entity_head_lt(
     o: &mut Out,
     fx: &Fixed,
@@ -372,11 +569,15 @@ pub(crate) fn entity_head_lt(
     linetype: Option<&str>,
     subclass: &str,
 ) {
+    let owner = if o.owner != 0 { o.owner } else { fx.br_model };
     let h = o.handle();
     o.g(0, kind);
     o.h(5, h);
-    o.h(330, fx.br_model);
+    o.h(330, owner);
     o.g(100, "AcDbEntity");
+    if o.in_paper {
+        o.g(67, 1);
+    }
     o.g(8, layer.name());
     if let Some(lt) = linetype {
         o.g(6, lt);
@@ -384,9 +585,31 @@ pub(crate) fn entity_head_lt(
     o.g(100, subclass);
 }
 
-/// The common head of a model space entity.
+/// The common head of an entity in the currently active owner space/block.
 pub(crate) fn entity_head(o: &mut Out, fx: &Fixed, kind: &str, layer: Layer, subclass: &str) {
     entity_head_lt(o, fx, kind, layer, None, subclass);
+}
+
+/// Emits an `INSERT` reference to a reusable `BLOCK` definition.
+pub(crate) fn insert_block(
+    o: &mut Out,
+    fx: &Fixed,
+    layer: Layer,
+    block_name: &str,
+    entity: &str,
+    at: P2,
+    rotation_rad: f64,
+) {
+    entity_head(o, fx, "INSERT", layer, "AcDbBlockReference");
+    o.g(2, block_name);
+    o.point(10, at);
+    o.f(41, 1.0);
+    o.f(42, 1.0);
+    o.f(43, 1.0);
+    if rotation_rad.abs() > 1e-6 {
+        o.f(50, rotation_rad.to_degrees().rem_euclid(360.0));
+    }
+    xdata(o, entity);
 }
 
 /// The XDATA naming the entity shown (always the last groups of an entity).
@@ -493,7 +716,156 @@ pub(crate) fn mtext_item(
     xdata(o, entity);
 }
 
-fn entities(o: &mut Out, fx: &Fixed, frame: &Frame, drawing: &Drawing) {
+enum LocalBlockPrim {
+    Line([P2; 2]),
+    Arc { center: P2, radius: f64, start_angle: f64, end_angle: f64, dashed: bool },
+    Circle { center: P2, radius: f64 },
+    Polygon(Vec<P2>),
+}
+
+struct LocalBlockSpec {
+    name: String,
+    layer: Layer,
+    prims: Vec<LocalBlockPrim>,
+}
+
+fn to_local_pt(p: P2, origin: P2, cos_r: f64, sin_r: f64) -> P2 {
+    let dx = p[0] - origin[0];
+    let dy = p[1] - origin[1];
+    [dx * cos_r + dy * sin_r, -dx * sin_r + dy * cos_r]
+}
+
+fn round_q(x: f64) -> i64 {
+    (x * 100.0).round() as i64
+}
+
+fn local_block_signature(layer: Layer, sym_type: &str, prims: &[LocalBlockPrim]) -> String {
+    let mut sig = format!("{}:{sym_type}:", layer.name());
+    for p in prims {
+        match p {
+            LocalBlockPrim::Line([a, b]) => {
+                let _ = write!(sig, "L{},{},{},{};", round_q(a[0]), round_q(a[1]), round_q(b[0]), round_q(b[1]));
+            }
+            LocalBlockPrim::Arc { center, radius, start_angle, end_angle, dashed } => {
+                let _ = write!(
+                    sig,
+                    "A{},{},{},{},{},{};",
+                    round_q(center[0]),
+                    round_q(center[1]),
+                    round_q(*radius),
+                    round_q(*start_angle * 100.0),
+                    round_q(*end_angle * 100.0),
+                    u8::from(*dashed),
+                );
+            }
+            LocalBlockPrim::Circle { center, radius } => {
+                let _ = write!(sig, "C{},{},{};", round_q(center[0]), round_q(center[1]), round_q(*radius));
+            }
+            LocalBlockPrim::Polygon(pts) => {
+                sig.push('P');
+                for pt in pts {
+                    let _ = write!(sig, "{},{}|", round_q(pt[0]), round_q(pt[1]));
+                }
+                sig.push(';');
+            }
+        }
+    }
+    sig
+}
+
+fn emit_local_block_prims(o: &mut Out, fx: &Fixed, spec: &LocalBlockSpec) {
+    for p in &spec.prims {
+        match p {
+            LocalBlockPrim::Line([a, b]) => line_plain(o, fx, spec.layer, *a, *b),
+            LocalBlockPrim::Arc { center, radius, start_angle, end_angle, dashed } => {
+                arc(o, fx, spec.layer, "", *center, *radius, *start_angle, *end_angle, *dashed);
+            }
+            LocalBlockPrim::Circle { center, radius } => {
+                circle(o, fx, spec.layer, "", *center, *radius);
+            }
+            LocalBlockPrim::Polygon(pts) => {
+                if pts.len() >= 2 {
+                    closed_polyline(o, fx, spec.layer, "", pts);
+                }
+            }
+        }
+    }
+}
+
+fn extract_drawing_symbol_blocks(
+    drawing: &Drawing,
+    frame: &Frame,
+) -> (Vec<LocalBlockSpec>, BTreeMap<usize, usize>) {
+    let mut specs: Vec<LocalBlockSpec> = Vec::new();
+    let mut sig_to_idx: BTreeMap<String, usize> = BTreeMap::new();
+    let mut inst_map: BTreeMap<usize, usize> = BTreeMap::new();
+
+    for (idx, it) in drawing.items.iter().enumerate() {
+        let Shape::Symbol { symbol_type, origin, rotation, primitives } = &it.shape else { continue };
+        let o_mm = frame.up(*origin);
+        let (sr, cr) = rotation.sin_cos();
+        let mut local_prims = Vec::new();
+        for sp in primitives {
+            match sp {
+                SymbolPrim::Line([a, b]) => {
+                    local_prims.push(LocalBlockPrim::Line([
+                        to_local_pt(frame.up(*a), o_mm, cr, sr),
+                        to_local_pt(frame.up(*b), o_mm, cr, sr),
+                    ]));
+                }
+                SymbolPrim::Arc { center, radius, start_angle, end_angle, dashed } => {
+                    local_prims.push(LocalBlockPrim::Arc {
+                        center: to_local_pt(frame.up(*center), o_mm, cr, sr),
+                        radius: *radius * frame.scale,
+                        start_angle: start_angle - rotation,
+                        end_angle: end_angle - rotation,
+                        dashed: *dashed,
+                    });
+                }
+                SymbolPrim::Circle { center, radius, .. } => {
+                    local_prims.push(LocalBlockPrim::Circle {
+                        center: to_local_pt(frame.up(*center), o_mm, cr, sr),
+                        radius: *radius * frame.scale,
+                    });
+                }
+                SymbolPrim::Polygon { pts, .. } => {
+                    if pts.len() >= 2 {
+                        local_prims.push(LocalBlockPrim::Polygon(
+                            pts.iter().map(|&p| to_local_pt(frame.up(p), o_mm, cr, sr)).collect(),
+                        ));
+                    }
+                }
+                SymbolPrim::Text { .. } => {}
+            }
+        }
+        if local_prims.is_empty() {
+            continue;
+        }
+        let sig = local_block_signature(it.layer, symbol_type, &local_prims);
+        let bi = if let Some(&existing) = sig_to_idx.get(&sig) {
+            existing
+        } else {
+            let next_i = specs.len();
+            let base = sanitize_dxf_name(&symbol_type.to_ascii_uppercase(), "SYM");
+            let name = format!("BLK_{base}_{}", next_i + 1);
+            specs.push(LocalBlockSpec { name, layer: it.layer, prims: local_prims });
+            sig_to_idx.insert(sig, next_i);
+            next_i
+        };
+        inst_map.insert(idx, bi);
+    }
+
+    (specs, inst_map)
+}
+
+fn entities(
+    o: &mut Out,
+    fx: &Fixed,
+    frame: &Frame,
+    drawing: &Drawing,
+    sym_instances: &BTreeMap<usize, usize>,
+    block_handles: &[DxfBlockHandle],
+) {
     let up = |p: P2| frame.up(p);
     let flip = |p: P2| [p[0], frame.height - p[1]];
     // When `drawing.hatch_regions` is populated (every `draw()` call), emit one HATCH per
@@ -596,36 +968,45 @@ fn entities(o: &mut Out, fx: &Fixed, frame: &Frame, drawing: &Drawing) {
                         .unwrap_or((flip(marks.text_at), marks.text_rotation));
                     mtext_item(o, fx, layer, &it.entity, pos, text, TEXT, TextAnchor::Center, rot);
                 }
-                Shape::Symbol { primitives, .. } => {
-                    for sp in primitives {
-                        match sp {
-                            SymbolPrim::Line([a, b]) => {
-                                line(o, fx, layer, &it.entity, up(*a), up(*b));
-                            }
-                            SymbolPrim::Arc { center, radius, start_angle, end_angle, dashed } => {
-                                arc(
-                                    o,
-                                    fx,
-                                    layer,
-                                    &it.entity,
-                                    up(*center),
-                                    *radius * frame.scale,
-                                    *start_angle,
-                                    *end_angle,
-                                    *dashed,
-                                );
-                            }
-                            SymbolPrim::Circle { center, radius, .. } => {
-                                circle(o, fx, layer, &it.entity, up(*center), *radius * frame.scale);
-                            }
-                            SymbolPrim::Polygon { pts, .. } => {
-                                if pts.len() >= 2 {
-                                    let ring: Vec<P2> = pts.iter().map(|&p| up(p)).collect();
-                                    closed_polyline(o, fx, layer, &it.entity, &ring);
-                                }
-                            }
-                            SymbolPrim::Text { at, text, height_mm, anchor, rotation } => {
+                Shape::Symbol { origin, rotation, primitives, .. } => {
+                    if let Some(&bi) = sym_instances.get(&idx) {
+                        insert_block(o, fx, layer, &block_handles[bi].name, &it.entity, up(*origin), *rotation);
+                        for sp in primitives {
+                            if let SymbolPrim::Text { at, text, height_mm, anchor, rotation } = sp {
                                 mtext_item(o, fx, layer, &it.entity, up(*at), text, *height_mm, *anchor, *rotation);
+                            }
+                        }
+                    } else {
+                        for sp in primitives {
+                            match sp {
+                                SymbolPrim::Line([a, b]) => {
+                                    line(o, fx, layer, &it.entity, up(*a), up(*b));
+                                }
+                                SymbolPrim::Arc { center, radius, start_angle, end_angle, dashed } => {
+                                    arc(
+                                        o,
+                                        fx,
+                                        layer,
+                                        &it.entity,
+                                        up(*center),
+                                        *radius * frame.scale,
+                                        *start_angle,
+                                        *end_angle,
+                                        *dashed,
+                                    );
+                                }
+                                SymbolPrim::Circle { center, radius, .. } => {
+                                    circle(o, fx, layer, &it.entity, up(*center), *radius * frame.scale);
+                                }
+                                SymbolPrim::Polygon { pts, .. } => {
+                                    if pts.len() >= 2 {
+                                        let ring: Vec<P2> = pts.iter().map(|&p| up(p)).collect();
+                                        closed_polyline(o, fx, layer, &it.entity, &ring);
+                                    }
+                                }
+                                SymbolPrim::Text { at, text, height_mm, anchor, rotation } => {
+                                    mtext_item(o, fx, layer, &it.entity, up(*at), text, *height_mm, *anchor, *rotation);
+                                }
                             }
                         }
                     }
@@ -824,7 +1205,14 @@ fn hatch(o: &mut Out, fx: &Fixed, frame: &Frame, entity: &str, rings: &[Vec<P2>]
     xdata(o, entity);
 }
 
-fn objects(o: &mut Out, fx: &Fixed, width: f64, height: f64, paper_name: &str) {
+fn objects(
+    o: &mut Out,
+    fx: &Fixed,
+    model_width: f64,
+    model_height: f64,
+    layouts: &[DxfLayoutSpec],
+    paper_handles: &[(u32, u32, String)],
+) {
     o.g(0, "SECTION");
     o.g(2, "OBJECTS");
     o.g(0, "DICTIONARY");
@@ -848,9 +1236,12 @@ fn objects(o: &mut Out, fx: &Fixed, width: f64, height: f64, paper_name: &str) {
     o.g(281, 1);
     o.g(3, "Model");
     o.h(350, fx.l_model);
-    o.g(3, "Layout1");
-    o.h(350, fx.l_paper);
-    for (h, name, model, br) in [(fx.l_model, "Model", true, fx.br_model), (fx.l_paper, "Layout1", false, fx.br_paper)] {
+    for (spec, &(_, l_h, _)) in layouts.iter().zip(paper_handles.iter()) {
+        o.g(3, &spec.name);
+        o.h(350, l_h);
+    }
+
+    let emit_layout = |o: &mut Out, h: u32, name: &str, model: bool, taborder: usize, br: u32, width: f64, height: f64, paper_name: &str| {
         o.g(0, "LAYOUT");
         o.h(5, h);
         o.h(330, fx.d_layout);
@@ -876,7 +1267,7 @@ fn objects(o: &mut Out, fx: &Fixed, width: f64, height: f64, paper_name: &str) {
         o.g(100, "AcDbLayout");
         o.g(1, name);
         o.g(70, 1);
-        o.g(71, if model { 0 } else { 1 });
+        o.g(71, taborder);
         o.xy(10, [0.0, 0.0]);
         o.xy(11, [width, height]);
         o.point(12, [0.0, 0.0]);
@@ -893,6 +1284,11 @@ fn objects(o: &mut Out, fx: &Fixed, width: f64, height: f64, paper_name: &str) {
         o.point(17, [0.0, 1.0]);
         o.g(76, 1);
         o.h(330, br);
+    };
+
+    emit_layout(o, fx.l_model, "Model", true, 0, fx.br_model, model_width, model_height, "A3");
+    for (i, (spec, &(br_h, l_h, _))) in layouts.iter().zip(paper_handles.iter()).enumerate() {
+        emit_layout(o, l_h, &spec.name, false, i + 1, br_h, spec.width, spec.height, spec.paper_name);
     }
     o.g(0, "ENDSEC");
 }

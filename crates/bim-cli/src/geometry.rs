@@ -335,4 +335,40 @@ mod tests {
         let (code, _, _) = run(&["solve", "/nonexistent/bim-dir", "--trade", "arch", "--json"]);
         assert_eq!(code, 2);
     }
+
+    #[test]
+    fn detail_view_export_writes_clipped_svg_dxf_and_pdf() {
+        let tmp = TempDir::new();
+        let dir = tmp.path().join("p");
+        let d = dir.to_str().unwrap();
+        assert_eq!(run(&["init", d]).0, 0);
+        let ops = tmp.path().join("m.ops.json");
+        fs::write(
+            &ops,
+            r#"{"schema":4,"ops":[
+              {"op":"create","id":"L1","kind":"Level","props":{"elevation":0}},
+              {"op":"create","id":"MA","kind":"Material","props":{"name":"concrete"}},
+              {"op":"create","id":"T","kind":"WallType","props":{"layer_thickness":[0.2],"layer_material":[{"ref":"MA"}],"layer_role":["core"]}},
+              {"op":"create","id":"W","kind":"Wall","props":{"level":{"ref":"L1"},"type":{"ref":"T"},"x1":0,"y1":0,"x2":4,"y2":0,"height":3}}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(run(&["apply", d, ops.to_str().unwrap()]).0, 0);
+        for (fmt, marker) in [("svg", "id=\"detail-crop\""), ("dxf", "AC1027"), ("pdf", "%PDF-1.7")] {
+            let out_f = tmp.path().join(format!("det.{fmt}"));
+            let (code, _, err) = run(&[
+                "export",
+                d,
+                "--format",
+                fmt,
+                "--view",
+                "detail:plan:L1@1.2@0,-0.5,2,1;scale=20",
+                "--out",
+                out_f.to_str().unwrap(),
+            ]);
+            assert_eq!(code, 0, "{fmt}: {err}");
+            let body = String::from_utf8_lossy(&fs::read(&out_f).unwrap()).into_owned();
+            assert!(body.contains(marker), "{fmt}: missing {marker}");
+        }
+    }
 }

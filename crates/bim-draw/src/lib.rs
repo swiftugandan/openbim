@@ -17,9 +17,9 @@ use std::sync::Arc;
 
 pub use bim_model::drawing::{
     draw, format_area, format_elevation, format_length, hatch_lines, hatch_lines_for_pattern, inside,
-    normalize_hatch_pattern, parse_disciplines, parse_scale_denom, Drawing, HatchRegion, Item, Layer, LayerDef,
-    LineStyle, PathSegment, Shape, SymbolPrim, SymbolText, TextAnchor, VectorDimensionSegment, VectorDrawing,
-    VectorPrimitive, View, ViewError, ViewKind, ViewSpec, P2, SCALE,
+    normalize_hatch_pattern, parse_disciplines, parse_scale_denom, project_display_units, view_bounds, Drawing,
+    HatchRegion, Item, Layer, LayerDef, LineStyle, PathSegment, Shape, SymbolPrim, SymbolText, TextAnchor,
+    VectorDimensionSegment, VectorDrawing, VectorPrimitive, View, ViewError, ViewKind, ViewSpec, P2, SCALE,
 };
 pub(crate) use bim_model::drawing::HATCH_SPACING;
 

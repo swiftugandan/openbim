@@ -6,7 +6,9 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
-use bim_draw::sheet::{compose_sheet, parse_sheet_spec, to_dxf, to_pdf, to_svg, SheetError};
+use bim_draw::sheet::{
+    compose_sheet_set, parse_sheet_set_spec, to_dxf_set, to_pdf_set, to_svg_set, SheetError,
+};
 use bim_model::Model;
 
 use crate::geometry::write_atomically;
@@ -56,10 +58,10 @@ pub(crate) fn sheet(args: &[OsString], _out: &mut dyn Write, err: &mut dyn Write
     let project = Project::open(Path::new(positional[0]))?;
     let spec_path = Path::new(positional[1]);
     let raw = fs::read_to_string(spec_path).map_err(|e| CliError::Input(format!("{}: {e}", spec_path.display())))?;
-    let spec = parse_sheet_spec(&raw).map_err(|e| CliError::Input(format!("{}: {e}", spec_path.display())))?;
+    let spec = parse_sheet_set_spec(&raw).map_err(|e| CliError::Input(format!("{}: {e}", spec_path.display())))?;
 
     let model = Model::compile_with_kinds(&project.doc, &project.kinds);
-    let composed = match compose_sheet(&project.doc, &model, &spec) {
+    let composed = match compose_sheet_set(&project.doc, &model, &spec) {
         Ok(s) => s,
         Err(SheetError::Overlap(msg)) => {
             let _ = writeln!(err, "bim: sheet overlap: {msg}");
@@ -68,9 +70,9 @@ pub(crate) fn sheet(args: &[OsString], _out: &mut dyn Write, err: &mut dyn Write
         Err(SheetError::View(e)) => return Err(CliError::Usage(e.to_string())),
     };
     let bytes = match format {
-        "dxf" => to_dxf(&composed).into_bytes(),
-        "pdf" => to_pdf(&composed),
-        _ => to_svg(&composed).into_bytes(),
+        "dxf" => to_dxf_set(&composed).into_bytes(),
+        "pdf" => to_pdf_set(&composed),
+        _ => to_svg_set(&composed).into_bytes(),
     };
     write_atomically(Path::new(out_path), &bytes)?;
     Ok(0)
@@ -106,9 +108,9 @@ mod tests {
             assert_eq!(out, "");
             assert!(err.contains("usage:"), "{args:?}: {err}");
         }
-        assert!(parse_sheet_spec(r#"{"size":"A3","viewports":[],"title":{"a":1}}"#).is_err());
-        assert!(parse_sheet_spec(r#"{"size":[0,10],"viewports":[]}"#).is_err());
-        assert!(parse_sheet_spec(r#"{"size":"B9","viewports":[]}"#).is_err());
+        assert!(parse_sheet_set_spec(r#"{"size":"A3","viewports":[],"title":{"a":1}}"#).is_err());
+        assert!(parse_sheet_set_spec(r#"{"size":[0,10],"viewports":[]}"#).is_err());
+        assert!(parse_sheet_set_spec(r#"{"size":"B9","viewports":[]}"#).is_err());
     }
 
     #[test]
@@ -144,5 +146,48 @@ mod tests {
             assert!(content.contains(marker), "{fmt}: missing {marker}");
             assert!(content.contains("Demo") && content.contains("A-01"), "{fmt}: missing title");
         }
+    }
+
+    #[test]
+    fn sheet_set_bundle_writes_multi_sheet_svg_pdf_and_dxf() {
+        let tmp = TempDir::new();
+        let dir = tmp.path().join("p");
+        let d = dir.to_str().unwrap();
+        assert_eq!(run(&["init", d]).0, 0);
+        let ops = tmp.path().join("ops.json");
+        fs::write(
+            &ops,
+            r#"{"schema":4,"ops":[
+              {"op":"create","id":"L0","kind":"Level","props":{"elevation":0}},
+              {"op":"create","id":"MC","kind":"Material","props":{"name":"concrete"}},
+              {"op":"create","id":"WT1","kind":"WallType","props":{"layer_thickness":[0.2],"layer_material":[{"ref":"MC"}],"layer_role":["core"]}},
+              {"op":"create","id":"W1","kind":"Wall","props":{"level":{"ref":"L0"},"x1":0,"y1":0,"x2":8,"y2":0,"height":3,"type":{"ref":"WT1"}}}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(run(&["apply", d, ops.to_str().unwrap()]).0, 0);
+        let spec = tmp.path().join("set.json");
+        fs::write(
+            &spec,
+            r#"{"sheets":[
+              {"size":"A3","viewports":[{"view":"plan:L0@1.2","scale":"auto","x":15,"y":120,"w":180,"h":140}],"title":{"project":"Bundle","number":"A101","scale":"AUTO"}},
+              {"size":"A3","viewports":[{"view":"elevation:s,auto_dims=on","scale":"auto","x":15,"y":120,"w":180,"h":140}],"title":{"project":"Bundle","number":"A201","scale":"AUTO"}}
+            ]}"#,
+        )
+        .unwrap();
+        let svg = tmp.path().join("set.svg");
+        assert_eq!(run(&["sheet", d, spec.to_str().unwrap(), "--format", "svg", "--out", svg.to_str().unwrap()]).0, 0);
+        let svg_txt = fs::read_to_string(&svg).unwrap();
+        assert!(svg_txt.contains("data-sheet-count=\"2\"") && svg_txt.contains("A101") && svg_txt.contains("A201"));
+
+        let dxf = tmp.path().join("set.dxf");
+        assert_eq!(run(&["sheet", d, spec.to_str().unwrap(), "--format", "dxf", "--out", dxf.to_str().unwrap()]).0, 0);
+        let dxf_txt = fs::read_to_string(&dxf).unwrap();
+        assert!(dxf_txt.contains("*Paper_Space0") && dxf_txt.contains("\nINSERT\n") && dxf_txt.contains("A201"));
+
+        let pdf = tmp.path().join("set.pdf");
+        assert_eq!(run(&["sheet", d, spec.to_str().unwrap(), "--format", "pdf", "--out", pdf.to_str().unwrap()]).0, 0);
+        let pdf_txt = String::from_utf8_lossy(&fs::read(&pdf).unwrap()).into_owned();
+        assert!(pdf_txt.starts_with("%PDF-1.7\n") && pdf_txt.contains("/Count 2"));
     }
 }

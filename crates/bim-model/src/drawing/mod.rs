@@ -272,6 +272,8 @@ pub struct Drawing {
     pub display_units: String,
     /// Optional layout-solver overrides `(model_pos, rotation_rad)` for `Layer::Dimension` items keyed by `items` index.
     pub dim_label_overrides: BTreeMap<usize, (P2, f64)>,
+    /// Optional model-space crop rectangle `[x, y, w, h]` for `detail:` views.
+    pub crop: Option<[f64; 4]>,
 }
 
 impl Default for Drawing {
@@ -284,6 +286,7 @@ impl Default for Drawing {
             scale: SCALE,
             display_units: "mm".into(),
             dim_label_overrides: BTreeMap::new(),
+            crop: None,
         }
     }
 }
@@ -319,6 +322,8 @@ pub struct ViewSpec {
     pub auto_dims: bool,
     /// Optional drawing scale denominator (default 100.0 for 1:100).
     pub scale_denom: Option<f64>,
+    /// Optional model-space crop rectangle `[x, y, w, h]` for enlarged `detail:<view>@x,y,w,h` views.
+    pub crop: Option<[f64; 4]>,
 }
 
 /// Alias for [`ViewSpec`] preserving existing callers.
@@ -380,6 +385,10 @@ impl ViewSpec {
     /// [`ViewSpec::parse`] with the level looked up by `level` (the id is the level name as written,
     /// [`EntityId::parse`]).
     pub fn parse_with(text: &str, level: impl Fn(EntityId) -> LevelLookup) -> Result<ViewSpec, ViewError> {
+        Self::parse_with_dyn(text, &level)
+    }
+
+    fn parse_with_dyn(text: &str, level: &dyn Fn(EntityId) -> LevelLookup) -> Result<ViewSpec, ViewError> {
         let err = |m: String| Err(ViewError(format!("invalid view `{text}`: {m}")));
         let (base_part, inline_opts) = split_view_options(text);
         let Some((kind_str, arg)) = base_part.split_once(':') else {
@@ -431,6 +440,42 @@ impl ViewSpec {
                 };
                 (head, vk)
             }
+            "detail" => {
+                let Some((parent_str, crop_and_opts)) = arg.rsplit_once('@') else {
+                    return err("a detail view is detail:<view>@<x>,<y>,<w>,<h>".into());
+                };
+                let (crop_head, extra) = split_comma_options(crop_and_opts);
+                let crop_parts: Vec<&str> = crop_head.split(',').collect();
+                let nums: Option<Vec<f64>> = crop_parts.iter().map(|s| finite(s)).collect();
+                let Some(n) = nums.filter(|n| n.len() == 4) else {
+                    return err("detail crop must be x,y,w,h (four finite numbers)".into());
+                };
+                if !(n[2] > 0.0 && n[3] > 0.0) {
+                    return err("detail crop width and height must be positive".into());
+                }
+                let mut parent = Self::parse_with_dyn(parent_str, level)?;
+                if parent.crop.is_some() {
+                    return err("nested detail: views are not supported".into());
+                }
+                parent.crop = Some([n[0], n[1], n[2], n[3]]);
+                parent.text = format!(
+                    "detail:{}@{},{},{},{}",
+                    parent.text,
+                    paper::num(n[0]),
+                    paper::num(n[1]),
+                    paper::num(n[2]),
+                    paper::num(n[3]),
+                );
+                let mut all_opts = extra;
+                all_opts.extend(opts);
+                for opt in all_opts {
+                    let Some((k, v)) = opt.split_once('=') else {
+                        return err(format!("expected `key=value` option, got `{opt}`"));
+                    };
+                    apply_view_option(&mut parent, k, v, text, level, &err)?;
+                }
+                return Ok(parent);
+            }
             _ => return err(format!("unknown view kind `{kind_str}`")),
         };
 
@@ -444,65 +489,14 @@ impl ViewSpec {
             overhead: false,
             auto_dims: false,
             scale_denom: None,
+            crop: None,
         };
 
         for opt in opts {
             let Some((k, v)) = opt.split_once('=') else {
                 return err(format!("expected `key=value` option, got `{opt}`"));
             };
-            match k {
-                "depth" => {
-                    let Some(d) = finite(v).filter(|d| *d > 0.0) else {
-                        return err(format!("depth `{v}` must be a positive finite number"));
-                    };
-                    spec.depth = Some(d);
-                }
-                "hidden" => {
-                    spec.hidden = Some(match v {
-                        "on" => true,
-                        "off" => false,
-                        _ => return err(format!("hidden `{v}` must be `on` or `off`")),
-                    });
-                }
-                "auto_dims" => {
-                    spec.auto_dims = match v {
-                        "on" => true,
-                        "off" => false,
-                        _ => return err(format!("auto_dims `{v}` must be `on` or `off`")),
-                    };
-                }
-                "discipline" => {
-                    let ds = parse_disciplines(v).map_err(|m| ViewError(format!("invalid view `{text}`: {m}")))?;
-                    spec.disciplines = Some(ds);
-                }
-                "underlay" => {
-                    if !matches!(spec.kind, ViewKind::Plan { .. }) {
-                        return err("`underlay` applies to plan views only".into());
-                    }
-                    let uid = EntityId::parse(v);
-                    let uelev = match level(uid) {
-                        LevelLookup::Elevation(z) => z,
-                        LevelLookup::NoElevation => return err(format!("underlay level `{v}` has no numeric elevation")),
-                        LevelLookup::Missing => return err(format!("underlay `{v}` is not a Level of the document")),
-                    };
-                    spec.underlay = Some((uid, uelev));
-                }
-                "overhead" => {
-                    if !matches!(spec.kind, ViewKind::Plan { .. }) {
-                        return err("`overhead` applies to plan views only".into());
-                    }
-                    spec.overhead = match v {
-                        "on" => true,
-                        "off" => false,
-                        _ => return err(format!("overhead `{v}` must be `on` or `off`")),
-                    };
-                }
-                "scale" => {
-                    let s = parse_scale_denom(v).map_err(|m| ViewError(format!("invalid view `{text}`: {m}")))?;
-                    spec.scale_denom = Some(s);
-                }
-                _ => return err(format!("unknown view option `{k}`")),
-            }
+            apply_view_option(&mut spec, k, v, text, level, &err)?;
         }
         Ok(spec)
     }
@@ -615,6 +609,241 @@ impl ViewSpec {
     pub fn project(&self, p: Point3) -> P2 {
         let [_, r, v] = frame(&self.ortho());
         [p.to_vec().dot(r), p.to_vec().dot(v)]
+    }
+
+    /// Parent view string (`plan:...`, `section:...`, `elevation:...`) stripped of `detail:...` wrapper.
+    pub fn parent_view_text(&self) -> &str {
+        if self.crop.is_some() {
+            if let Some(rest) = self.text.strip_prefix("detail:") {
+                if let Some((parent, _)) = rest.rsplit_once('@') {
+                    return parent;
+                }
+            }
+        }
+        &self.text
+    }
+}
+
+fn apply_view_option(
+    spec: &mut ViewSpec,
+    k: &str,
+    v: &str,
+    text: &str,
+    level: &dyn Fn(EntityId) -> LevelLookup,
+    err: &impl Fn(String) -> Result<ViewSpec, ViewError>,
+) -> Result<(), ViewError> {
+    let fail = |m: String| -> Result<(), ViewError> { Err(err(m).unwrap_err()) };
+    match k {
+        "depth" => {
+            let Some(d) = finite(v).filter(|d| *d > 0.0) else {
+                return fail(format!("depth `{v}` must be a positive finite number"));
+            };
+            spec.depth = Some(d);
+        }
+        "hidden" => {
+            spec.hidden = Some(match v {
+                "on" => true,
+                "off" => false,
+                _ => return fail(format!("hidden `{v}` must be `on` or `off`")),
+            });
+        }
+        "auto_dims" => {
+            spec.auto_dims = match v {
+                "on" => true,
+                "off" => false,
+                _ => return fail(format!("auto_dims `{v}` must be `on` or `off`")),
+            };
+        }
+        "discipline" => {
+            let ds = parse_disciplines(v).map_err(|m| ViewError(format!("invalid view `{text}`: {m}")))?;
+            spec.disciplines = Some(ds);
+        }
+        "underlay" => {
+            if !matches!(spec.kind, ViewKind::Plan { .. }) {
+                return fail("`underlay` applies to plan views only".into());
+            }
+            let uid = EntityId::parse(v);
+            let uelev = match level(uid) {
+                LevelLookup::Elevation(z) => z,
+                LevelLookup::NoElevation => return fail(format!("underlay level `{v}` has no numeric elevation")),
+                LevelLookup::Missing => return fail(format!("underlay `{v}` is not a Level of the document")),
+            };
+            spec.underlay = Some((uid, uelev));
+        }
+        "overhead" => {
+            if !matches!(spec.kind, ViewKind::Plan { .. }) {
+                return fail("`overhead` applies to plan views only".into());
+            }
+            spec.overhead = match v {
+                "on" => true,
+                "off" => false,
+                _ => return fail(format!("overhead `{v}` must be `on` or `off`")),
+            };
+        }
+        "scale" => {
+            let s = parse_scale_denom(v).map_err(|m| ViewError(format!("invalid view `{text}`: {m}")))?;
+            spec.scale_denom = Some(s);
+        }
+        _ => return fail(format!("unknown view option `{k}`")),
+    }
+    Ok(())
+}
+
+/// Resolves the active `Site.display_units` (`"mm"`, `"m"`, `"ft-in"`, default `"mm"`).
+pub fn project_display_units(doc: &Document) -> String {
+    let sites: Vec<Arc<Entity>> = doc.entities().filter(|e| e.kind == "Site").cloned().map(Arc::new).collect();
+    symbology::display_units_from(&sites)
+}
+
+/// Pass 1 pure model-space bounds `(lo, hi)` of `view` in `(u, v)` metres, computed without
+/// drafting text, hatches, tags, halos, or dimensions at a guessed scale.
+pub fn view_bounds(doc: &Document, model: &Model, view: &View) -> (P2, P2) {
+    if let Some([cx, cy, cw, ch]) = view.crop {
+        return ([cx, cy], [cx + cw.max(1e-6), cy + ch.max(1e-6)]);
+    }
+    let is_plan = matches!(view.kind, ViewKind::Plan { .. });
+    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    let mut grow = |p: P2| {
+        if p[0].is_finite() && p[1].is_finite() {
+            lo[0] = lo[0].min(p[0]);
+            lo[1] = lo[1].min(p[1]);
+            hi[0] = hi[0].max(p[0]);
+            hi[1] = hi[1].max(p[1]);
+        }
+    };
+    let get = |id: EntityId| doc.get(id).cloned().map(Arc::new);
+    let [f, r, v] = frame(&view.ortho());
+    let proj = |p: Point3| -> P2 { [p.to_vec().dot(r), p.to_vec().dot(v)] };
+    let far_depth = if matches!(view.kind, ViewKind::Elevation { .. }) && view.depth.is_some() {
+        let mut min_d = f64::INFINITY;
+        for e in &model.elements {
+            if e.kind == "Site" || !view.allows_kind(&e.kind) {
+                continue;
+            }
+            for p in &e.mesh.positions {
+                min_d = min_d.min(p.to_vec().dot(f));
+            }
+        }
+        view.far_depth(min_d.is_finite().then_some(min_d))
+    } else {
+        view.far_depth(None)
+    };
+    let cut_d = view.cut_depth();
+
+    for e in &model.elements {
+        if e.kind == "Site" || (is_plan && e.kind == "Opening") || !view.allows_kind(&e.kind) {
+            continue;
+        }
+        let Some((elo, ehi)) = e.mesh.bounds() else { continue };
+        if is_plan && !view.in_plan_range(&e.kind, elo.z, ehi.z) {
+            continue;
+        }
+        if is_plan && symbology::effective_plan_repr(&e.kind, doc.get(e.id), &get) == PlanRepr::Symbolic2D {
+            // Symbolic 2D fixtures/doors still contribute their footprint corners to bounds.
+        }
+        let corners = [
+            Point3::new(elo.x, elo.y, elo.z),
+            Point3::new(ehi.x, elo.y, elo.z),
+            Point3::new(elo.x, ehi.y, elo.z),
+            Point3::new(ehi.x, ehi.y, elo.z),
+            Point3::new(elo.x, elo.y, ehi.z),
+            Point3::new(ehi.x, elo.y, ehi.z),
+            Point3::new(elo.x, ehi.y, ehi.z),
+            Point3::new(ehi.x, ehi.y, ehi.z),
+        ];
+        if let Some(cd) = cut_d {
+            let mut min_d = f64::INFINITY;
+            let mut max_d = f64::NEG_INFINITY;
+            for c in &corners {
+                let d = c.to_vec().dot(f);
+                min_d = min_d.min(d);
+                max_d = max_d.max(d);
+            }
+            if max_d < cd - 1e-6 {
+                continue;
+            }
+            if let Some(fd) = far_depth {
+                if min_d > fd + 1e-6 {
+                    continue;
+                }
+            }
+        }
+        // For section/elevation/plan with exact mesh vertices, project element vertices within clip depth.
+        let mut any_in = false;
+        for &p in &e.mesh.positions {
+            let d = p.to_vec().dot(f);
+            if let Some(cd) = cut_d {
+                if d < cd - 1e-4 {
+                    continue;
+                }
+            }
+            if let Some(fd) = far_depth {
+                if d > fd + 1e-4 {
+                    continue;
+                }
+            }
+            grow(proj(p));
+            any_in = true;
+        }
+        if !any_in {
+            for c in &corners {
+                grow(proj(*c));
+            }
+        }
+    }
+
+    // Include authored Dimension endpoints belonging to this view.
+    let dim_view = view.parent_view_text();
+    for e in doc.entities() {
+        if e.kind == "Dimension" && matches!(e.props.get("view"), Some(Value::Text(t)) if t == dim_view) {
+            let add_ref = |id: EntityId, grow: &mut dyn FnMut(P2)| {
+                if let Some(pe) = doc.get(id) {
+                    if let (Some(Value::Num(x)), Some(Value::Num(y))) = (pe.props.get("x"), pe.props.get("y")) {
+                        let z = match pe.props.get("z") {
+                            Some(Value::Num(z)) if z.is_finite() => *z,
+                            _ => 0.0,
+                        };
+                        grow(proj(Point3::new(*x, *y, z)));
+                    }
+                }
+            };
+            if let Some(Value::Ref(a)) = e.props.get("a") {
+                add_ref(*a, &mut grow);
+            }
+            if let Some(Value::Ref(b)) = e.props.get("b") {
+                add_ref(*b, &mut grow);
+            }
+            if let Some(Value::List(chain)) = e.props.get("chain") {
+                for item in chain {
+                    if let Value::Ref(id) = item {
+                        add_ref(*id, &mut grow);
+                    }
+                }
+            }
+        }
+    }
+
+    // Include Site earth cut vertical extent when visible in elevations/sections.
+    if !is_plan && view.allows_kind("Site") && lo[0].is_finite() {
+        for s in doc.entities().filter(|e| e.kind == "Site") {
+            let earth_depth = match s.props.get("earth_depth") {
+                Some(Value::Num(x)) if x.is_finite() => (*x).max(0.0),
+                _ => 1.5,
+            };
+            let ground_z = match s.props.get("ground_elevation") {
+                Some(Value::Num(x)) if x.is_finite() => *x,
+                _ => 0.0,
+            };
+            if earth_depth > 0.0 {
+                lo[1] = lo[1].min(ground_z - earth_depth);
+            }
+        }
+    }
+
+    if !(lo[0].is_finite() && hi[0].is_finite()) {
+        ([0.0, 0.0], [1.0, 1.0])
+    } else {
+        (lo, hi)
     }
 }
 
@@ -816,9 +1045,10 @@ pub fn draw(doc: &Document, model: &Model, view: &View) -> Drawing {
         }
     }
 
+    let dim_view_key = view.parent_view_text();
     let mut dims: Vec<(String, EntityId)> = doc
         .entities()
-        .filter(|e| e.kind == "Dimension" && matches!(e.props.get("view"), Some(Value::Text(t)) if *t == view.text))
+        .filter(|e| e.kind == "Dimension" && matches!(e.props.get("view"), Some(Value::Text(t)) if *t == dim_view_key))
         .map(|e| (entity_name(e), e.id))
         .collect();
     dims.sort();
@@ -897,7 +1127,7 @@ pub fn draw(doc: &Document, model: &Model, view: &View) -> Drawing {
                 }
             }
             for e in &all_ents {
-                if e.kind == "Grid" {
+                if e.kind == "Grid" || e.kind == "DetailMarker" {
                     ents.push(Arc::clone(e));
                 }
             }
@@ -933,6 +1163,9 @@ pub fn draw(doc: &Document, model: &Model, view: &View) -> Drawing {
             drawing.hatch_regions.extend(earth_hatches);
         }
         layout::solve(&mut drawing, view, &layout::LayoutHints::default());
+    }
+    if let Some(crop) = view.crop {
+        clip::clip_drawing_to_crop(&mut drawing, crop);
     }
     drawing
 }
@@ -1262,6 +1495,7 @@ pub fn compose(view: &View, parts: &[Arc<Cut>], dims: Vec<Item>) -> Drawing {
         scale: view.paper_scale(),
         display_units: "mm".into(),
         dim_label_overrides: BTreeMap::new(),
+        crop: None,
     };
     let mut scene: Vec<(&str, &Solid)> = Vec::new();
     let mut cut_rings: Vec<&Vec<P2>> = Vec::new();
@@ -1479,7 +1713,7 @@ impl Query for ViewQuery {
                 }
             }
         }
-        let dim_ids = db.input::<DimensionsForInput>(&view.text).unwrap_or_default();
+        let dim_ids = db.input::<DimensionsForInput>(&view.parent_view_text().to_string()).unwrap_or_default();
         let site_ids = db.input::<GlobalKindInput>(&"Site".to_string()).unwrap_or_default();
         let sites: Vec<Arc<Entity>> = site_ids.iter().filter_map(|(_, id)| cx.get(*id)).collect();
         let display_units = symbology::display_units_from(&sites);
@@ -1554,7 +1788,7 @@ impl Query for ViewQuery {
                     cand_ids.insert(wid);
                 }
             }
-            for k in ["Grid", "Scene", "SectionMarker"] {
+            for k in ["Grid", "Scene", "SectionMarker", "DetailMarker"] {
                 for (_, id) in db.input::<GlobalKindInput>(&k.to_string()).unwrap_or_default().iter() {
                     cand_ids.insert(*id);
                 }
@@ -1630,9 +1864,11 @@ impl Query for ViewQuery {
                         ents.push(e);
                     }
                 }
-                for (_, gid) in db.input::<GlobalKindInput>(&"Grid".to_string()).unwrap_or_default().iter() {
-                    if let Some(e) = cx.get(*gid) {
-                        ents.push(e);
+                for k in ["Grid", "DetailMarker"] {
+                    for (_, gid) in db.input::<GlobalKindInput>(&k.to_string()).unwrap_or_default().iter() {
+                        if let Some(e) = cx.get(*gid) {
+                            ents.push(e);
+                        }
                     }
                 }
                 ents.sort_by(|a, b| entity_name(a).cmp(&entity_name(b)).then_with(|| a.id.cmp(&b.id)));
@@ -1672,6 +1908,9 @@ impl Query for ViewQuery {
                 drawing.hatch_regions.extend(earth_hatches);
             }
             layout::solve(&mut drawing, &view, &layout::LayoutHints::default());
+        }
+        if let Some(crop) = view.crop {
+            clip::clip_drawing_to_crop(&mut drawing, crop);
         }
         Some(Arc::new(drawing))
     }

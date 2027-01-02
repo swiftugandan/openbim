@@ -492,4 +492,105 @@ fn t112_vector_ir_symbology_plan_repr_slab_opening_room_area_and_chain_dims() {
     assert_eq!(format_elevation(-1.5, "mm"), "-1.50");
 }
 
+#[test]
+fn t241_ft_in_fractions_detail_crop_iso129_vertical_dedup_and_small_room() {
+    // 1. ft-in Unicode vulgar fractions (1/8" precision).
+    assert_eq!(format_length(0.0, "ft-in"), "0'-0\"");
+    assert_eq!(format_length(150.5 * 0.0254, "ft-in"), "12'-6\u{00bd}\"");
+    assert_eq!(format_length(1.125 * 0.0254, "ft-in"), "0'-1\u{215b}\"");
+    assert_eq!(format_length(1.25 * 0.0254, "ft-in"), "0'-1\u{00bc}\"");
+    assert_eq!(format_length(1.375 * 0.0254, "ft-in"), "0'-1\u{215c}\"");
+    assert_eq!(format_length(1.625 * 0.0254, "ft-in"), "0'-1\u{215d}\"");
+    assert_eq!(format_length(1.75 * 0.0254, "ft-in"), "0'-1\u{00be}\"");
+    assert_eq!(format_length(1.875 * 0.0254, "ft-in"), "0'-1\u{215e}\"");
+    assert_eq!(format_length(-27.375 * 0.0254, "ft-in"), "-2'-3\u{215c}\"");
+    assert_eq!(format_length(35.99 * 0.0254, "ft-in"), "3'-0\"");
+    assert_eq!(format_length(-0.0005, "ft-in"), "0'-0\"");
+
+    // 2. detail:<view>@x,y,w,h parsing + rejection of invalid/nested crops.
+    let mut b = B(Document::new());
+    b.add("S0", "Site", &[("name", Value::Text("S".into())), ("display_units", Value::Text("mm".into()))]);
+    b.add("L0", "Level", &[("elevation", n(0.0))]);
+    b.add("L1", "Level", &[("elevation", n(3.0))]);
+    b.add("L2", "Level", &[("elevation", n(6.0))]);
+    b.add("MC", "Material", &[("name", Value::Text("concrete".into()))]);
+    b.add("WT", "WallType", &[("layer_thickness", Value::List(vec![n(0.2)])), ("layer_material", Value::List(vec![r("MC")]))]);
+    b.add("W_S", "Wall", &[("level", r("L0")), ("x1", n(0.0)), ("y1", n(0.0)), ("x2", n(8.0)), ("y2", n(0.0)), ("height", n(3.0)), ("type", r("WT"))]);
+    b.add("W_E", "Wall", &[("level", r("L0")), ("x1", n(8.0)), ("y1", n(0.0)), ("x2", n(8.0)), ("y2", n(5.0)), ("height", n(3.0)), ("type", r("WT"))]);
+    b.add("W_N", "Wall", &[("level", r("L0")), ("x1", n(8.0)), ("y1", n(5.0)), ("x2", n(0.0)), ("y2", n(5.0)), ("height", n(3.0)), ("type", r("WT"))]);
+    b.add("W_W", "Wall", &[("level", r("L0")), ("x1", n(0.0)), ("y1", n(5.0)), ("x2", n(0.0)), ("y2", n(0.0)), ("height", n(3.0)), ("type", r("WT"))]);
+    b.add("W_WC_E", "Wall", &[("level", r("L0")), ("x1", n(1.3)), ("y1", n(0.0)), ("x2", n(1.3)), ("y2", n(1.5)), ("height", n(3.0)), ("type", r("WT"))]);
+    b.add("W_WC_N", "Wall", &[("level", r("L0")), ("x1", n(0.0)), ("y1", n(1.5)), ("x2", n(1.3)), ("y2", n(1.5)), ("height", n(3.0)), ("type", r("WT"))]);
+    b.add("W1_S", "Wall", &[("level", r("L1")), ("x1", n(0.0)), ("y1", n(0.0)), ("x2", n(8.0)), ("y2", n(0.0)), ("height", n(3.0)), ("type", r("WT"))]);
+    b.add("SP_WC", "Space", &[("level", r("L0")), ("x", n(0.65)), ("y", n(0.75)), ("name", Value::Text("WC".into()))]);
+    b.add("DM1", "DetailMarker", &[
+        ("label", Value::Text("D1".into())),
+        ("view", Value::Text("plan:L0@1.2".into())),
+        ("x", n(0.0)), ("y", n(-0.2)), ("w", n(2.0)), ("h", n(1.8)),
+        ("sheet_ref", Value::Text("A301".into())),
+    ]);
+    let model = Model::compile(&b.0);
+
+    let dv = ViewSpec::parse(&b.0, "detail:plan:L0@1.2@0,-0.2,2,1.8;scale=20").unwrap();
+    assert_eq!(dv.crop, Some([0.0, -0.2, 2.0, 1.8]));
+    assert_eq!(dv.scale_denom, Some(20.0));
+    assert_eq!(view_bounds(&b.0, &model, &dv), ([0.0, -0.2], [2.0, 1.6]));
+    assert!(ViewSpec::parse(&b.0, "detail:elevation:s@0,0,2,2").is_ok());
+    assert!(ViewSpec::parse(&b.0, "detail:section:0,0,8,0@0,0,2,2").is_ok());
+    assert!(ViewSpec::parse(&b.0, "detail:detail:plan:L0@1.2@0,0,2,2@0,0,1,1").is_err());
+    assert!(ViewSpec::parse(&b.0, "detail:plan:L0@1.2@0,0,0,2").is_err());
+
+    // 3. Detail crop drawing & SVG clipPath.
+    let dd = draw(&b.0, &model, &dv);
+    let dsvg = svg::to_svg(&dd);
+    assert!(dsvg.contains("id=\"detail-crop\""));
+    assert_eq!(dd.crop, Some([0.0, -0.2, 2.0, 1.8]));
+    let df = paper::Frame::of(&dd);
+    assert!((df.width - 120.0).abs() < 1e-6 && (df.height - 110.0).abs() < 1e-6);
+
+    // 4. Parent plan renders DetailMarker D1 / A301 and keeps small WC tag inside outer dim bounds.
+    let pv = ViewSpec::parse(&b.0, "plan:L0@1.2,auto_dims=on").unwrap();
+    let pd = draw(&b.0, &model, &pv);
+    let psvg = svg::to_svg(&pd);
+    assert!(psvg.contains(">D1<") && psvg.contains(">A301<"));
+    assert!(psvg.contains("rotate(-90 "), "expected ISO 129-1 -90 deg vertical plan dims");
+    // Check WC tag sits inside model outer dim bounds (+-3.0 m around 0..8, 0..5).
+    for it in pd.items.iter().filter(|i| i.entity == "SP_WC" && i.layer == Layer::Annotation) {
+        if let Shape::Text { at, .. } = &it.shape {
+            assert!(at[0] > -2.5 && at[0] < 10.5 && at[1] > -2.5 && at[1] < 7.5, "WC tag drifted out: {at:?}");
+        }
+    }
+
+    // 5. Flat 2-storey elevation: ISO 129-1 rotation in IR & SVG, ZERO duplicate vertical spans.
+    let ev = ViewSpec::parse(&b.0, "elevation:s,auto_dims=on").unwrap();
+    let ed = draw(&b.0, &model, &ev);
+    let ir = ed.to_vector_ir();
+    let vert_ir_dims: Vec<_> = ir
+        .primitives
+        .iter()
+        .filter_map(|p| match p {
+            VectorPrimitive::Dimension { label_rotation: Some(r), .. } if (*r - std::f64::consts::FRAC_PI_2).abs() < 1e-4 => Some(*r),
+            _ => None,
+        })
+        .collect();
+    assert!(!vert_ir_dims.is_empty(), "expected +PI/2 label_rotation in VectorDrawing IR");
+    let mut seen_spans: Vec<(f64, f64)> = Vec::new();
+    for it in ed.items.iter().filter(|i| i.layer == Layer::Dimension) {
+        if let Shape::OffsetDimension { a, b, .. } = it.shape {
+            if (a[0] - b[0]).abs() < 1e-4 {
+                let lo = a[1].min(b[1]);
+                let hi = a[1].max(b[1]);
+                assert!(
+                    !seen_spans.iter().any(|&(sa, sb)| (sa - lo).abs() < 0.02 && (sb - hi).abs() < 0.02),
+                    "duplicate vertical span ({lo}, {hi}) in {seen_spans:?}"
+                );
+                seen_spans.push((lo, hi));
+            }
+        }
+    }
+    assert!(!seen_spans.is_empty());
+    assert!(svg::to_svg(&ed).contains("rotate(-90 "));
+}
+
+
 

@@ -29,6 +29,22 @@ pub fn to_svg(drawing: &Drawing) -> String {
         h = num(height),
         v = escape(&drawing.view)
     );
+    let crop_rect = drawing.crop.map(|[cx, cy, cw, ch]| {
+        let p0 = paper([cx, cy + ch]);
+        let p1 = paper([cx + cw, cy]);
+        (p0[0], p0[1], (p1[0] - p0[0]).max(0.0), (p1[1] - p0[1]).max(0.0))
+    });
+    if let Some((rx, ry, rw, rh)) = crop_rect {
+        let _ = writeln!(
+            s,
+            "<defs><clipPath id=\"detail-crop\"><rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"/></clipPath></defs>",
+            num(rx),
+            num(ry),
+            num(rw),
+            num(rh),
+        );
+        s.push_str("<g clip-path=\"url(#detail-crop)\">\n");
+    }
     for layer in Layer::ALL {
         let stroke = match layer {
             Layer::Hatch => "#59636e",
@@ -207,6 +223,17 @@ pub fn to_svg(drawing: &Drawing) -> String {
             }
         }
         s.push_str("</g>\n");
+    }
+    if let Some((rx, ry, rw, rh)) = crop_rect {
+        s.push_str("</g>\n");
+        let _ = writeln!(
+            s,
+            "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"none\" stroke=\"#000\" stroke-width=\"0.18\" stroke-dasharray=\"2.0 1.0\"/>",
+            num(rx),
+            num(ry),
+            num(rw),
+            num(rh),
+        );
     }
     s.push_str("</svg>\n");
     s

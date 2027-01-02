@@ -8,7 +8,7 @@
 
 use std::fmt::Write;
 
-use super::paper::{num, Frame};
+use super::paper::{dim_marks, num, offset_dim_marks, offset_dim_points, Frame, MARGIN};
 use super::{Drawing, Layer, Shape, SymbolPrim, TextAnchor, P2};
 
 /// Stroke line style of a drawing layer.
@@ -136,13 +136,28 @@ pub fn format_length(metres: f64, display_units: &str) -> String {
         "m" => format!("{:.2} m", metres),
         "ft-in" => {
             let neg = metres < 0.0;
-            let total_in = (metres.abs() / 0.0254 + 0.5).floor() as i64;
+            let total_eighths = (metres.abs() / 0.0254 * 8.0 + 0.5).floor() as i64;
+            if total_eighths == 0 {
+                return "0'-0\"".into();
+            }
+            let total_in = total_eighths / 8;
+            let rem = total_eighths % 8;
             let ft = total_in / 12;
             let inch = total_in % 12;
+            let frac = match rem {
+                1 => "\u{215b}", // ⅛
+                2 => "\u{00bc}", // ¼
+                3 => "\u{215c}", // ⅜
+                4 => "\u{00bd}", // ½
+                5 => "\u{215d}", // ⅝
+                6 => "\u{00be}", // ¾
+                7 => "\u{215e}", // ⅞
+                _ => "",
+            };
             if neg {
-                format!("-{ft}'-{inch}\"")
+                format!("-{ft}'-{inch}{frac}\"")
             } else {
-                format!("{ft}'-{inch}\"")
+                format!("{ft}'-{inch}{frac}\"")
             }
         }
         _ => format!("{}", (metres * 1000.0 + 0.5).floor() as i64),
@@ -318,6 +333,13 @@ impl Drawing {
                 }
                 Shape::Dimension { a, b, text } => {
                     let ov = self.dim_label_overrides.get(&idx).copied();
+                    let marks = dim_marks(frame.down(*a), frame.down(*b));
+                    let sc = frame.scale.max(1e-6);
+                    let default_at = [
+                        (marks.text_at[0] - MARGIN) / sc + frame.lo()[0],
+                        frame.hi()[1] - (marks.text_at[1] - MARGIN) / sc,
+                    ];
+                    let (lat, lrot) = ov.unwrap_or((default_at, marks.text_rotation));
                     primitives.push(VectorPrimitive::Dimension {
                         layer: it.layer,
                         entity: it.entity.clone(),
@@ -325,13 +347,21 @@ impl Drawing {
                         b: *b,
                         offset: 0.0,
                         text: text.clone(),
-                        label_at: ov.map(|(p, _)| p),
-                        label_rotation: ov.map(|(_, r)| r),
+                        label_at: Some(lat),
+                        label_rotation: Some(lrot),
                         chain: Vec::new(),
                     });
                 }
                 Shape::OffsetDimension { a, b, offset, text } => {
                     let ov = self.dim_label_overrides.get(&idx).copied();
+                    let (ao, bo) = offset_dim_points(*a, *b, *offset);
+                    let marks = offset_dim_marks(frame.down(*a), frame.down(*b), frame.down(ao), frame.down(bo));
+                    let sc = frame.scale.max(1e-6);
+                    let default_at = [
+                        (marks.text_at[0] - MARGIN) / sc + frame.lo()[0],
+                        frame.hi()[1] - (marks.text_at[1] - MARGIN) / sc,
+                    ];
+                    let (lat, lrot) = ov.unwrap_or((default_at, marks.text_rotation));
                     primitives.push(VectorPrimitive::Dimension {
                         layer: it.layer,
                         entity: it.entity.clone(),
@@ -339,8 +369,8 @@ impl Drawing {
                         b: *b,
                         offset: *offset,
                         text: text.clone(),
-                        label_at: ov.map(|(p, _)| p),
-                        label_rotation: ov.map(|(_, r)| r),
+                        label_at: Some(lat),
+                        label_rotation: Some(lrot),
                         chain: Vec::new(),
                     });
                 }

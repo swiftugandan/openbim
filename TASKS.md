@@ -885,7 +885,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
 
 ## M24 Unified 1-to-N `bim sheet`, DXF blocks and Unicode PDF publishing
 
-- [ ] T24.1: Two-pass unified `bim sheet` scale resolution, ISO 129-1 vertical dims, collision solver, table pagination, `detail:` & `ft-in`
+- [x] T24.1: Two-pass unified `bim sheet` scale resolution, ISO 129-1 vertical dims, collision solver, table pagination, `detail:` & `ft-in`
   - Files: crates/bim-model/src/drawing/, crates/bim-draw/src/sheet.rs, crates/bim-draw/src/dxf.rs, crates/bim-cli/src/geometry.rs, crates/bim-cli/src/sheet.rs, judges/T24.1.sh
   - Opens: T22.1, T23.2
   - Needs: .oracles/py/bin/python
