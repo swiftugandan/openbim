@@ -59,6 +59,7 @@ mod commands;
 mod engines;
 mod geometry;
 pub mod json;
+mod links;
 pub mod ops;
 pub mod project;
 mod query;
@@ -80,8 +81,8 @@ pub const USAGE: &str = "usage:
   bim hash <dir>
   bim list <dir> [--json]
   bim show <dir> <id> --json
-  bim diagnostics <dir> [--json]
-  bim validate <dir> [--standard <pack>] [--json]
+  bim diagnostics <dir> [--link-root <dir>] [--json]
+  bim validate <dir> [--standard <pack>] [--phase <p>] [--option <o>] [--link-root <dir>] [--json]
   bim commit <dir> -m <msg>
   bim log <dir> --json
   bim branch <dir> [name] [--json]
@@ -97,9 +98,9 @@ pub const USAGE: &str = "usage:
   bim sync <dir> <ws-url> [--token <tok>] [--branch <name>] [--tls-ca <pem>]
   bim solve <dir> --trade <trade> [--method newton|hardy-cross] --json
   bim route <dir> (--system <id> | --all) [--chase x,y] [--riser x,y] [--dry-run] [--json]
-  bim clash <dir> [--clearance <m>] --json
+  bim clash <dir> [--clearance <m>] [--phase <p>] [--option <o>] [--link-root <dir>] --json
   bim export <dir> --format gltf|ifc|ifcjson --out <file>
-  bim export <dir> --format svg|dxf|pdf --view <view> --out <file>
+  bim export <dir> --format svg|dxf|pdf --view <view> [--phase <p>] [--option <o>] [--link-root <dir>] --out <file>
   bim sheet <dir> <sheet.json> --format svg|pdf|dxf --out <file>
   bim bcf <dir> create --title <t> --entity <id> [<id>…]
   bim bcf <dir> export <file.bcfzip>
@@ -109,7 +110,7 @@ pub const USAGE: &str = "usage:
   bim catalog use <dir> <catalog>:<sku>
   bim import <dir> <file.ifc|file.json>
   bim query <dir> <program-file> <atom> [--json] [--naive]
-  bim render <dir> --eye x,y,z --target x,y,z --size WxH --out f.png [--section-box x0,y0,z0,x1,y1,z1] [--ids ids.png] [--no-ssao] [--pick px,py]
+  bim render <dir> --eye x,y,z --target x,y,z --size WxH --out f.png [--section-box x0,y0,z0,x1,y1,z1] [--phase <p>] [--option <o>] [--link-root <dir>] [--ids ids.png] [--no-ssao] [--pick px,py]
   bim bench --elements <n> [--json]";
 
 /// Why a command did not run to completion.

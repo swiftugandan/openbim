@@ -700,6 +700,7 @@ impl WallSlabIndex {
 pub struct Session {
     doc: Document,
     db: Db,
+    kinds: KindRegistry,
     ext_kinds: BTreeSet<String>,
     views: Vec<String>,
     /// Incrementally maintained entity metadata and sorted indices.
@@ -758,6 +759,7 @@ impl Session {
         Session {
             doc: Document::new(),
             db,
+            kinds: KindRegistry::core(),
             ext_kinds: BTreeSet::new(),
             views: Vec::new(),
             meta: HashMap::new(),
@@ -799,6 +801,7 @@ impl Session {
     pub fn from_document_with_kinds(doc: &Document, kinds: &KindRegistry) -> Session {
         let mut s = Session::new();
         let ext = extension_geometries(kinds);
+        s.kinds = kinds.clone();
         s.ext_kinds = ext.keys().cloned().collect();
         s.db.set::<ExtensionGeometries>(&(), Some(ext));
         s.doc = doc.clone();
@@ -819,6 +822,7 @@ impl Session {
     pub fn set_kinds(&mut self, kinds: &KindRegistry) -> RecomputeStats {
         self.db.take_log();
         let ext = extension_geometries(kinds);
+        self.kinds = kinds.clone();
         let new_ext_kinds: BTreeSet<String> = ext.keys().cloned().collect();
         let kinds_changed = new_ext_kinds != self.ext_kinds;
         self.ext_kinds = new_ext_kinds;
@@ -1737,14 +1741,26 @@ impl Session {
     /// [`HostInterfaceGraph`], all sorted by name then id.
     pub fn model(&self) -> Model {
         let host_interface_graph = self.host_interface_graph();
+        let has_asm = self.by_kind.get("AssemblyDefinition").is_some_and(|s| !s.is_empty())
+            || self.by_kind.get("AssemblyInstance").is_some_and(|s| !s.is_empty());
+        let template_ids = if has_asm {
+            crate::assembly::template_member_ids(&self.doc)
+        } else {
+            BTreeSet::new()
+        };
+        let lifecycle = crate::phase::LifecycleData::from_document(&self.doc);
         let mut model = Model {
             materials: self.materials.defs().to_vec(),
             conflicts: self.resolved.conflicts.clone(),
             resolved_params: Arc::clone(&self.resolved),
             host_interface_graph,
+            lifecycle,
             ..Model::default()
         };
         for (_, id) in &self.ids {
+            if template_ids.contains(id) {
+                continue;
+            }
             let Some(raw) = self.db.get::<ElementSolid>(id).as_ref().clone() else {
                 if let Some(ent) = self.doc.get(*id) {
                     let cx = build::Cx { db: &self.db };
@@ -1781,10 +1797,16 @@ impl Session {
         {
             let cx = build::Cx { db: &self.db };
             for ent in self.doc.entities() {
+                if template_ids.contains(&ent.id) {
+                    continue;
+                }
                 if ent.kind == "SlabOpening" || ent.kind == "RoofOpening" || ent.kind == "GradingPad" {
                     model.diagnostics.extend(crate::diagnose::diagnose_auxiliary(&cx, ent));
                 }
             }
+        }
+        if has_asm {
+            crate::assembly::expand_assemblies(&self.doc, &self.kinds, &mut model, &template_ids);
         }
         model.diagnostics.sort();
         model.diagnostics.dedup();

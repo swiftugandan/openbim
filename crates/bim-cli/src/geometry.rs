@@ -84,10 +84,10 @@ impl Parsed<'_> {
 /// `bim export <dir> --format gltf|ifc|ifcjson --out <file>` and
 /// `bim export <dir> --format svg|dxf|pdf --view <view> [--depth <m>] [--hidden on|off] [--auto-dims on|off] [--discipline <list>] [--scale <n>] [--font <path.ttf>] --out <file>`.
 pub(crate) fn export(args: &[OsString], _out: &mut dyn Write, err: &mut dyn Write) -> Outcome {
-    let form = "export <dir> --format <format> [--view <view>] [--depth <m>] [--hidden on|off] [--auto-dims on|off] [--discipline <list>] [--scale <n>] [--font <path.ttf>] --out <file>";
+    let form = "export <dir> --format <format> [--view <view>] [--depth <m>] [--hidden on|off] [--auto-dims on|off] [--discipline <list>] [--phase <p>] [--option <o>] [--link-root <dir>] [--scale <n>] [--font <path.ttf>] --out <file>";
     let p = parse_with_repeatable(
         args,
-        &["--format", "--out", "--view", "--depth", "--hidden", "--auto-dims", "--discipline", "--scale", "--font"],
+        &["--format", "--out", "--view", "--depth", "--hidden", "--auto-dims", "--discipline", "--phase", "--option", "--link-root", "--scale", "--font"],
         &["--font"],
         form,
     )?;
@@ -105,7 +105,7 @@ pub(crate) fn export(args: &[OsString], _out: &mut dyn Write, err: &mut dyn Writ
         return Err(CliError::Usage(format!("`bim {form}`: `--view` is required for a drawing format")));
     }
     if !drawing_format {
-        for flag in ["--view", "--depth", "--hidden", "--auto-dims", "--discipline", "--scale", "--font"] {
+        for flag in ["--view", "--depth", "--hidden", "--auto-dims", "--discipline", "--phase", "--option", "--scale", "--font"] {
             if p.value(flag).is_some() {
                 return Err(CliError::Usage(format!("`bim {form}`: `{flag}` applies to drawing formats only")));
             }
@@ -206,11 +206,21 @@ pub(crate) fn export(args: &[OsString], _out: &mut dyn Write, err: &mut dyn Writ
                 font_buffers.push(bytes);
             }
         }
-        let model = Model::compile_with_kinds(&project.doc, &project.kinds);
+        let (phase_id, option_id) = crate::links::resolve_phase_option(&project.doc, p.value("--phase"), p.value("--option"))?;
+        let link_root = p.value("--link-root").map(Path::new);
+        let mut model = Model::compile_with_kinds(&project.doc, &project.kinds);
+        crate::links::mount_project_links(&project, &mut model, link_root)?;
+        let model = model.filter_phase_option(phase_id, option_id);
         for d in &model.diagnostics {
             let _ = writeln!(err, "bim: {}", d.message);
         }
-        let drawing = bim_draw::draw(&project.doc, &model, &view);
+        let filtered_doc = if phase_id.is_some() || option_id.is_some() {
+            Some(bim_model::phase::filter_document(&project.doc, phase_id, option_id))
+        } else {
+            None
+        };
+        let draw_doc = filtered_doc.as_ref().unwrap_or(&project.doc);
+        let drawing = bim_draw::draw(draw_doc, &model, &view);
         match format {
             "dxf" => bim_draw::dxf::to_dxf(&drawing).into_bytes(),
             "pdf" => {
@@ -220,7 +230,8 @@ pub(crate) fn export(args: &[OsString], _out: &mut dyn Write, err: &mut dyn Writ
             _ => bim_draw::svg::to_svg(&drawing).into_bytes(),
         }
     } else {
-        let model = Model::compile_with_kinds(&project.doc, &project.kinds);
+        let mut model = Model::compile_with_kinds(&project.doc, &project.kinds);
+        crate::links::mount_project_links(&project, &mut model, p.value("--link-root").map(Path::new))?;
         for d in &model.diagnostics {
             let _ = writeln!(err, "bim: {}", d.message);
         }

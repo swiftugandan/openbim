@@ -213,13 +213,15 @@ pub(crate) fn result_text(result: &serde_json::Value) -> String {
     s
 }
 
-/// `bim diagnostics <dir> [--json]`: prints materialized `GeometryDiagnostic` records from
-/// compilation as `{"diagnostics":[{"entity","code","prop","message"}]}` (exit 1 if non-empty).
+/// `bim diagnostics <dir> [--link-root <dir>] [--json]`: prints materialized `GeometryDiagnostic`
+/// records from compilation as `{"diagnostics":[{"entity","code","prop","message"}]}` (exit 1 if non-empty).
 pub(crate) fn diagnostics(args: &[OsString], out: &mut dyn Write) -> Outcome {
-    let form = "diagnostics <dir> [--json]";
-    let p = parse(args, &[], form)?;
+    let form = "diagnostics <dir> [--link-root <dir>] [--json]";
+    let p = parse(args, &["--link-root"], form)?;
+    let link_root = p.value("--link-root").map(Path::new);
     let project = Project::open(Path::new(p.positional[0]))?;
-    let model = bim_model::Model::compile_with_kinds(&project.doc, &project.kinds);
+    let mut model = bim_model::Model::compile_with_kinds(&project.doc, &project.kinds);
+    crate::links::mount_project_links(&project, &mut model, link_root)?;
     if p.json {
         let mut s = String::from("{\"diagnostics\":[");
         write_diagnostics(&mut s, &model.diagnostics);
@@ -256,12 +258,22 @@ fn write_diagnostics(s: &mut String, diags: &[bim_model::GeometryDiagnostic]) {
     }
 }
 
-/// `bim validate <dir> [--standard <pack>] [--json]`.
+/// `bim validate <dir> [--standard <pack>] [--phase <p>] [--option <o>] [--link-root <dir>] [--json]`.
 pub(crate) fn validate(args: &[OsString], out: &mut dyn Write) -> Outcome {
-    let form = "validate <dir> [--standard <pack>] --json";
-    let p = parse(args, &["--standard"], form)?;
+    let form = "validate <dir> [--standard <pack>] [--phase <p>] [--option <o>] [--link-root <dir>] --json";
+    let p = parse(args, &["--standard", "--phase", "--option", "--link-root"], form)?;
+    let link_root = p.value("--link-root").map(Path::new);
     let project = Project::open(Path::new(p.positional[0]))?;
-    let ctx = project.engine_context();
+    let (phase_id, option_id) = crate::links::resolve_phase_option(&project.doc, p.value("--phase"), p.value("--option"))?;
+    let filtered_doc = if phase_id.is_some() || option_id.is_some() {
+        Some(bim_model::phase::filter_document(&project.doc, phase_id, option_id))
+    } else {
+        None
+    };
+    let active_doc = filtered_doc.as_ref().unwrap_or(&project.doc);
+    let ctx = bim_plugin::EngineContext::new(active_doc)
+        .with_names(project.names_map().clone())
+        .with_kinds(&project.kinds);
     let mut violations = match p.value("--standard") {
         None => Vec::new(),
         Some(pack) => {
@@ -280,7 +292,7 @@ pub(crate) fn validate(args: &[OsString], out: &mut dyn Write) -> Outcome {
             if let Some(v) = e.props.get("layer_material") {
                 let valid = match v {
                     bim_doc::Value::List(items) => items.iter().all(|item| match item {
-                        bim_doc::Value::Ref(id) => project.doc.get(*id).map_or(true, |t| t.kind == "Material"),
+                        bim_doc::Value::Ref(id) => active_doc.get(*id).map_or(true, |t| t.kind == "Material"),
                         _ => false,
                     }),
                     _ => false,
@@ -297,7 +309,10 @@ pub(crate) fn validate(args: &[OsString], out: &mut dyn Write) -> Outcome {
             }
         }
     }
-    let geometry_diagnostics = &ctx.model().diagnostics;
+    let mut full_model = bim_model::Model::compile_with_kinds(active_doc, &project.kinds);
+    crate::links::mount_doc_links(active_doc, &project.dir, &mut full_model, link_root)?;
+    let model = full_model.filter_phase_option(phase_id, option_id);
+    let geometry_diagnostics = &model.diagnostics;
     if has_top_attach {
         for d in geometry_diagnostics {
             if d.code == "arch.opening.roof_pierce" {
@@ -325,7 +340,7 @@ pub(crate) fn validate(args: &[OsString], out: &mut dyn Write) -> Outcome {
         }
         conflict_entries.push((name.clone(), serde_json::Value::Object(c)));
     }
-    for d in &ctx.model().conflicts {
+    for d in &model.conflicts {
         let id_str = d.id.to_string();
         if !seen_conflict_ids.insert(id_str.clone()) {
             continue;
