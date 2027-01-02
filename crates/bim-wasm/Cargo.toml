@@ -11,9 +11,12 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 bim-arch = { path = "../engines/arch", default-features = false }
+bim-carbon = { path = "../engines/carbon", default-features = false }
 bim-codes = { path = "../standards/codes", default-features = false }
+bim-cost-schedule = { path = "../engines/cost_schedule", default-features = false }
 bim-doc = { path = "../bim-doc" }
 bim-draw = { path = "../bim-draw", default-features = false }
+bim-energy = { path = "../engines/energy", default-features = false }
 bim-ifc = { path = "../standards/ifc", default-features = false }
 bim-mep = { path = "../engines/mep", default-features = false }
 bim-model = { path = "../bim-model", default-features = false }
@@ -21,6 +24,7 @@ bim-plugin = { path = "../bim-plugin", default-features = false }
 bim-render = { path = "../bim-render", default-features = false }
 bim-schema = { path = "../bim-schema" }
 bim-sketch = { path = "../bim-sketch" }
+bim-spatial = { path = "../bim-spatial" }
 bim-struct = { path = "../engines/structural", features = ["engine"] }
 js-sys = "=0.3.107"
 serde = "=1.0.229"

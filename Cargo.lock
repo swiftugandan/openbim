@@ -473,9 +473,12 @@ name = "bim-wasm"
 version = "0.1.0"
 dependencies = [
  "bim-arch",
+ "bim-carbon",
  "bim-codes",
+ "bim-cost-schedule",
  "bim-doc",
  "bim-draw",
+ "bim-energy",
  "bim-ifc",
  "bim-mep",
  "bim-model",
@@ -483,6 +486,7 @@ dependencies = [
  "bim-render",
  "bim-schema",
  "bim-sketch",
+ "bim-spatial",
  "bim-struct",
  "js-sys",
  "serde",

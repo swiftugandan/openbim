@@ -113,36 +113,105 @@ function gltfSummaries(file) {
   return sums;
 }
 
-// ---------- the wasm Model ----------
+// ---------- the wasm Model (schema 4 canonical instanced views only) ----------
+const FORBIDDEN_FLAT_VIEWS = [
+  "positions",
+  "normals",
+  "indices",
+  "triangleEntity",
+  "triangleMaterial",
+];
+const CANONICAL_VIEWS = [
+  "familyPositions",
+  "familyNormals",
+  "familyIndices",
+  "familyTriangleMaterial",
+  "familyRanges",
+  "instances",
+  "instanceMesh",
+  "instanceEntity",
+  "materials",
+  "entityFlags",
+];
+
 function wasmSummaries(model, label) {
-  const P = model.positions(), N = model.normals(), X = model.indices(), E = model.triangleEntity();
-  if (!(P instanceof Float32Array) || !(N instanceof Float32Array)) fail(`${label}: positions/normals must be Float32Array`);
-  if (!(X instanceof Uint32Array) || !(E instanceof Uint32Array)) fail(`${label}: indices/triangleEntity must be Uint32Array`);
-  if (P.length % 3 || X.length % 3) fail(`${label}: positions/indices length not a multiple of 3`);
-  if (N.length !== P.length) fail(`${label}: normals length ${N.length} != positions length ${P.length}`);
-  if (E.length !== X.length / 3) fail(`${label}: triangleEntity length ${E.length} != triangle count ${X.length / 3}`);
+  const P = model.familyPositions();
+  const N = model.familyNormals();
+  const X = model.familyIndices();
+  const TM = model.familyTriangleMaterial();
+  const R = model.familyRanges();
+  const I = model.instances();
+  const IM = model.instanceMesh();
+  const IE = model.instanceEntity();
+  const M = model.materials();
+  const EF = model.entityFlags();
+
+  if (!(P instanceof Float32Array) || !(N instanceof Float32Array)) fail(`${label}: familyPositions/familyNormals must be Float32Array`);
+  if (!(X instanceof Uint32Array) || !(TM instanceof Uint32Array) || !(R instanceof Uint32Array)) {
+    fail(`${label}: familyIndices/familyTriangleMaterial/familyRanges must be Uint32Array`);
+  }
+  if (!(I instanceof Float32Array) || !(IM instanceof Uint32Array) || !(IE instanceof Uint32Array)) {
+    fail(`${label}: instances/instanceMesh/instanceEntity types`);
+  }
+  if (!(M instanceof Float32Array) || !(EF instanceof Uint32Array)) fail(`${label}: materials/entityFlags types`);
+  if (P.length % 3 || X.length % 3) fail(`${label}: familyPositions/familyIndices length not a multiple of 3`);
+  if (N.length !== P.length) fail(`${label}: familyNormals length ${N.length} != familyPositions length ${P.length}`);
+  if (TM.length !== X.length / 3) fail(`${label}: familyTriangleMaterial length ${TM.length} != triangle count ${X.length / 3}`);
+  if (R.length % 4 !== 0) fail(`${label}: familyRanges length ${R.length} not a multiple of 4`);
+  if (I.length !== 16 * IM.length) fail(`${label}: instances().length != 16 * instanceMesh().length`);
+  if (IE.length !== IM.length) fail(`${label}: instanceEntity().length != instanceMesh().length`);
+
   const nv = P.length / 3;
   for (let v = 0; v < nv; v++) {
     const l = Math.hypot(N[3 * v], N[3 * v + 1], N[3 * v + 2]);
-    if (Math.abs(l - 1) > 1e-3) fail(`${label}: normal ${v} has length ${l}`);
+    if (Math.abs(l - 1) > 1e-3) fail(`${label}: family normal ${v} has length ${l}`);
   }
-  const names = new Map(), sums = {};
-  for (let t = 0; t < E.length; t++) {
-    if (!names.has(E[t])) {
-      const nm = model.entityName(E[t]);
-      if (typeof nm !== "string" || !nm) fail(`${label}: entityName(${E[t]}) is not an id string`);
-      names.set(E[t], nm);
+  const nFamilies = R.length / 4;
+  const nMats = M.length / 12;
+  const names = new Map();
+  const sums = {};
+  for (let inst = 0; inst < IM.length; inst++) {
+    const fi = IM[inst];
+    const ei = IE[inst];
+    if (fi >= nFamilies) fail(`${label}: instance ${inst} references family ${fi} >= ${nFamilies}`);
+    if (ei >= EF.length) fail(`${label}: instance ${inst} references entity ${ei} >= ${EF.length}`);
+    if (!names.has(ei)) {
+      const nm = model.entityName(ei);
+      if (typeof nm !== "string" || !nm) fail(`${label}: entityName(${ei}) is not an id string`);
+      names.set(ei, nm);
     }
-    const v = [X[3 * t], X[3 * t + 1], X[3 * t + 2]];
-    if (v.some((i) => i >= nv)) fail(`${label}: index out of range in triangle ${t}`);
-    const p = v.map((i) => [P[3 * i], P[3 * i + 1], P[3 * i + 2]]);
-    addTri((sums[names.get(E[t])] ??= newAcc()), p[0], p[1], p[2]);
+    const vOff = R[4 * fi];
+    const vCnt = R[4 * fi + 1];
+    const iOff = R[4 * fi + 2];
+    const iCnt = R[4 * fi + 3];
+    if (iCnt % 3 !== 0) fail(`${label}: family ${fi} index count ${iCnt} not divisible by 3`);
+    if (vOff + vCnt > nv) fail(`${label}: family ${fi} vertex range out of bounds`);
+    if (iOff + iCnt > X.length) fail(`${label}: family ${fi} index range out of bounds`);
+    const mat4 = I.subarray(16 * inst, 16 * inst + 16);
+    const acc = (sums[names.get(ei)] ??= newAcc());
+    for (let k = 0; k < iCnt; k += 3) {
+      const triIdx = (iOff + k) / 3;
+      if (TM[triIdx] >= nMats) fail(`${label}: triangle ${triIdx} material ${TM[triIdx]} >= ${nMats}`);
+      const pts = [0, 1, 2].map((c) => {
+        const local = X[iOff + k + c];
+        if (local >= vCnt) fail(`${label}: family ${fi} local index ${local} >= ${vCnt}`);
+        const vi = vOff + local;
+        return xf(mat4, [P[3 * vi], P[3 * vi + 1], P[3 * vi + 2]]);
+      });
+      addTri(acc, pts[0], pts[1], pts[2]);
+    }
   }
   return sums;
 }
 function zeroCopy(model, memory, label) {
   if (!(memory instanceof WebAssembly.Memory)) fail(`${label}: exported memory is not a WebAssembly.Memory`);
-  for (const f of ["positions", "normals", "indices", "triangleEntity", "triangleMaterial", "materials", "entityFlags", "instances", "instanceMesh"]) {
+  for (const f of FORBIDDEN_FLAT_VIEWS) {
+    if (typeof model[f] === "function") {
+      fail(`${label}: forbidden flat world-space view ${f}() must NOT be exposed in schema 4`);
+    }
+  }
+  for (const f of CANONICAL_VIEWS) {
+    if (typeof model[f] !== "function") fail(`${label}: missing canonical view ${f}()`);
     const v = model[f]();
     if (!ArrayBuffer.isView(v)) fail(`${label}: ${f}() is not a typed array`);
     if (v.buffer !== memory.buffer) fail(`${label}: ${f}().buffer !== memory.buffer (copied, not a view)`);
@@ -194,7 +263,7 @@ for (const view of ["plan:L1@1.2", "section:-1,2,7,2"]) {
 }
 
 // apply: generation bumps, geometry/hash follow the CLI, views re-fetched stay zero-copy.
-const edit = { schema: 3, ops: [{ op: "set", id: "W2", key: "height", value: 3.2 }, { op: "set", id: "C1", key: "x", value: 1.5 }] };
+const edit = { schema: 4, ops: [{ op: "set", id: "W2", key: "height", value: 3.2 }, { op: "set", id: "C1", key: "x", value: 1.5 }] };
 fs.writeFileSync(path.join(tmp, "edit.json"), JSON.stringify(edit));
 try { model.apply(JSON.stringify(edit)); } catch (e) { fail(`apply(valid ops) threw: ${e}`); }
 cli(["apply", proj, path.join(tmp, "edit.json")]);
@@ -211,8 +280,9 @@ close(JSON.parse(model.solve("arch")), JSON.parse(cli(["solve", proj, "--trade",
 // invalid apply: throws, atomic (hash, generation and geometry unchanged).
 const h1 = model.hash();
 for (const bad of [
-  JSON.stringify({ schema: 3, ops: [{ op: "set", id: "W1", key: "height", value: 2.0 }, { op: "set", id: "NO_SUCH", key: "height", value: 1 }] }),
-  JSON.stringify({ schema: 3, ops: [{ op: "create", id: "W1", kind: "Wall", props: {} }] }),
+  JSON.stringify({ schema: 4, ops: [{ op: "set", id: "W1", key: "height", value: 2.0 }, { op: "set", id: "NO_SUCH", key: "height", value: 1 }] }),
+  JSON.stringify({ schema: 4, ops: [{ op: "create", id: "W1", kind: "Wall", props: {} }] }),
+  JSON.stringify({ schema: 3, ops: [] }),
   "{not json",
 ]) {
   let threw = false;
