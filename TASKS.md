@@ -679,7 +679,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Pure atomic `"schema": 3` (`_schema = 3`, zero v1/v2 migration shims or dual-reads) cutover across the entire workspace, example model, and fixtures (rejecting `"schema": 2` with exit 2). Register all v3 core kinds (`RoofOpening`, `Chimney`, `SectionMarker`) and props (`Material.join_priority/fc/bearing_capacity/texture/texture_scale`, `Level.name`, `WallType.layer_role`, `Opening.*`, `Roof.*`, `StairLanding.support`, `Grid.bubbles`, `Site.earth_depth`, `MepSystem.service = "electrical"` with optional `density`/`viscosity`) in `bim-schema`. Wire `SectionMarker` into `Session` `GLOBAL_KINDS`, add `RoofOpeningsOfInput`, and register `Chimney` in `levels`/`ELEMENT_KINDS`/`DRAWN_KINDS` while preserving `T3.1` strict cross-level view isolation.
   - Details: Updates `"schema": 2` → `3` across affected prior judges (`T1`–`T14`) so all 74 existing executable judges stay green on `"schema": 3`. `judges/T15.0.sh` verifies `"schema": 2` rejection (exit 2), `"schema": 3` acceptance across CLI/WASM/Studio/MCP, new kind acceptance, and `T3.1` isolation invariance.
 
-- [ ] T15.1: Priority wall–slab layer trimming, `RoofOpening`, `Chimney` geometry & symmetric IFC4
+- [x] T15.1: Priority wall–slab layer trimming, `RoofOpening`, `Chimney` geometry & symmetric IFC4
   - Files: crates/bim-model/, crates/standards/ifc/, judges/T5.3.sh, judges/T5.5.sh, judges/T15.1.sh
   - Opens: T15.0
   - Needs: .oracles/py/bin/python
@@ -705,7 +705,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Replace whole-wall opening attribution with exact host-wall interval projection (clipping each `Opening` span `[offset, offset + width]` onto each room's shared boundary edge along the host wall) across `bim-arch` (`rooms[].glazing_ratio`) and `bim-codes` (`daylight_ratio_min`, `egress_clear_area_min`, `egress_sill_max`). Populate `openings[].tag` (`D01`/`W01`… matching `bim-draw`). Expand `boq[]` (`{"material","category","unit","quantity"}`) to cover wall layers, slabs, roofs & coverings/eaves, foundations, columns/beams, chimneys, stairs/railings, openings (`count` + glazing `m2`), finishes (`m2`), and MEP segments (`m` by service & DN size).
   - Details: Updates `judges/T4.2.sh`, `T4.3.sh`, `T13.1.sh` for the expanded BOQ/tag schema and exact glazing ratios. `judges/T16.1.sh` cross-checks a multi-room wall sharing 3 rooms against `shapely`, confirming zero double-counting (e.g. small WC glazing ratio reflects only its own window) and full BOQ conservation across every element kind (including `Chimney` and conduit `Segment`s).
 
-- [ ] T16.2: Pure `bim-mep` auto-synthesizing router, velocity sizing, `"electrical"` service & MEP code checks
+- [x] T16.2: Pure `bim-mep` auto-synthesizing router, velocity sizing, `"electrical"` service & MEP code checks
   - Files: crates/engines/mep/src/route.rs, crates/engines/mep/, crates/bim-cli/src/route.rs, crates/standards/codes/, crates/bim-mcp/src/tools.rs, judges/T4.6.sh, judges/T4.7.sh, judges/T13.3.sh, judges/T13.4.sh, judges/T16.2.sh
   - Opens: T15.0
   - Needs: .oracles/py/bin/python
@@ -713,7 +713,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Support `"electrical"` (`medium: "electricity"`, optional `density`/`viscosity`) in `MepSystem` across `bim-mep` and `bim route`: hydraulic Darcy-Weisbach solving and `mep_continuity_max`/`mep_disconnected_port` skip `medium == "electricity"` systems (circuits are solved via voltage drop; conduit/tray `Segment`s remain in 3D geometry, clash detection, BOQ linear metres, and routing). Place the pure document-level MEP synthesizer & orthogonal router (zero `std::fs`) in `crates/engines/mep/src/route.rs`, called by `bim-cli`, `bim-mcp`, and later `bim-wasm`: when a system has `source` and `sink` `Port`s lacking connecting `Segment`s, automatically synthesize an orthogonal trunk-and-branch `Segment` tree via `--chase`/`--riser`/ceiling voids with velocity-based nominal sizing, committing synthesized `Segment`s and collision-free `waypoints` atomically (unless `--dry-run`). Add `mep_disconnected_port`, `mep_continuity_max`, `mep_velocity_max`, `mep_pressure_min`, and `circuit_voltage_drop_max` checks to `bim-codes` and wire them into `ibc`, `eurocode`, and `uk-regs` packs per `spec/plugins.md`.
   - Details: Updates `T4.6`/`T4.7`/`T13.3`/`T13.4` fixtures for v3 MEP rules. `judges/T16.2.sh` creates a multi-storey port-only project (including an `"electrical"` system without `density`/`viscosity`), runs `bim route`, verifies nonzero synthesized `Segment`s, zero hard clashes, positive sink pressures, zero continuity residual against `WNTR`, and confirms `bim validate` catches deliberately disconnected hydronic ports and excessive voltage drops while skipping electrical systems in hydraulic continuity checks.
 
-- [ ] T16.3: Structural self-weight, top-of-column snapping, masonry wall & foundation bearing checks
+- [x] T16.3: Structural self-weight, top-of-column snapping, masonry wall & foundation bearing checks
   - Files: crates/engines/structural/, crates/bim-mcp/src/tools.rs, judges/T4.5.sh, judges/T13.2.sh, judges/T16.3.sh
   - Opens: T15.0
   - Needs: .oracles/py/bin/python
@@ -749,7 +749,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
 
 ## M18 Photorealistic PBR parity (`wgpu` and WebGL2/WebGPU)
 
-- [ ] T18.1: Native `wgpu` triplanar procedural PBR textures, ACES tone mapping, bounce lighting & terrain horizon fade
+- [x] T18.1: Native `wgpu` triplanar procedural PBR textures, ACES tone mapping, bounce lighting & terrain horizon fade
   - Files: crates/bim-render/src/lib.rs, crates/bim-render/src/gpu.rs, judges/T7.3.sh, judges/T10.2.sh, judges/T18.1.sh
   - Opens: T15.0
   - Verification: bash judges/T18.1.sh
