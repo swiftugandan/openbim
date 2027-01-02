@@ -107,8 +107,8 @@ Check vocabulary (closed set):
 | `utilization_max` | `Column` / `Beam` (and opening lintels): structural envelope `utilization` from `bim-struct` | > limit |
 | `wall_bearing_max` | `Wall` (load-bearing): axial/slenderness utilization ratio from `bim-struct` `walls[]` | > limit |
 | `foundation_bearing_max` | `Foundation`: soil bearing pressure utilization (`bearing_pressure_pa / allowable_pa`) from `bim-struct` `foundations[]` | > limit |
-| `mep_disconnected_port` | `Port` (excluding electrical-only circuit load ports handled by `Circuit`): `1.0` if unconnected to any `Segment` in its `MepSystem`, else `0.0` | > limit |
-| `mep_continuity_max` | `MepSystem`: absolute solved flow continuity residual from `bim-mep` | > limit |
+| `mep_disconnected_port` | `Port` (skipping `MepSystem`s with `medium == "electricity"`, which are checked via `circuit_voltage_drop_max`): `1.0` if unconnected to any `Segment` in its `MepSystem`, else `0.0` | > limit |
+| `mep_continuity_max` | `MepSystem` (skipping `medium == "electricity"`): absolute solved flow continuity residual from `bim-mep` | > limit |
 | `mep_velocity_max` | `Segment`: solved fluid/air speed `|velocity|` (m/s) | > limit |
 | `mep_pressure_min` | `Port` (`kind: "sink"` on hydronic/air systems): solved gauge/operating pressure (Pa) | < limit |
 | `circuit_voltage_drop_max` | `Circuit`: solved `voltage_drop_pct` (%) | > limit |
