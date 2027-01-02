@@ -182,6 +182,21 @@ pub fn propose(dir: &Path, store: &mut TxStore, ops_value: &Value) -> Result<Val
         .collect();
 
     let conflicts = project::conflicts_json(&after_ctx);
+
+    let before_diags = &before_ctx.model().diagnostics;
+    let after_diags = &after_ctx.model().diagnostics;
+    let old_diag_keys: HashSet<(String, String, Option<String>, String)> = before_diags
+        .iter()
+        .map(|d| (d.entity.clone(), d.code.clone(), d.prop.clone(), d.message.clone()))
+        .collect();
+    let new_diags: Vec<_> = after_diags
+        .iter()
+        .filter(|d| {
+            !old_diag_keys.contains(&(d.entity.clone(), d.code.clone(), d.prop.clone(), d.message.clone()))
+        })
+        .cloned()
+        .collect();
+
     let tx_id = store.insert(project.doc.content_hash(), ops);
 
     Ok(json!({
@@ -199,6 +214,11 @@ pub fn propose(dir: &Path, store: &mut TxStore, ops_value: &Value) -> Result<Val
             "new": new_violations,
         },
         "conflicts": conflicts,
+        "diagnostics": {
+            "before": before_diags.len(),
+            "after": after_diags.len(),
+            "new": project::diagnostics_json(&new_diags),
+        },
     }))
 }
 
@@ -222,9 +242,26 @@ pub fn commit(dir: &Path, store: &mut TxStore, tx_id: &str) -> Result<Value, Str
     }
 
     let mut scratch = project.doc.clone();
+    let mut touched = std::collections::BTreeSet::new();
     for op in &pending.ops {
         check_kinds(&project.kinds, &scratch, op).map_err(|e| e.to_string())?;
         op.apply_to(&mut scratch).map_err(|e| op.describe_error(&e))?;
+        match op {
+            LineOp::Create { seed, .. } | LineOp::Set { seed, .. } => {
+                touched.insert(ops::resolve_id(seed));
+            }
+            LineOp::Delete { seed } => {
+                touched.remove(&ops::resolve_id(seed));
+            }
+        }
+    }
+    for id in touched {
+        if let Some(entity) = scratch.get(id) {
+            project
+                .kinds
+                .check_entity(&scratch, entity)
+                .map_err(|e| e.to_string())?;
+        }
     }
     project
         .apply_ops(&pending.ops, &scratch)

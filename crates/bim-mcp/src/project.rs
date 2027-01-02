@@ -7,18 +7,24 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use bim_arch::ArchEngine;
+use bim_carbon::CarbonEngine;
 use bim_cli::ops;
 use bim_cli::project::Project;
+use bim_cost_schedule::CostScheduleEngine;
+use bim_doc::{Document, EntityId, Op, Value as DocValue};
+use bim_energy::EnergyEngine;
 use bim_mep::MepEngine;
 use bim_model::clash::ClashReport;
-use bim_model::Model;
+use bim_model::links::fs_loader::{load_and_mount_links, LinkError};
+use bim_model::phase::{resolve_option, resolve_phase};
+use bim_model::{Model, ModelDiagnostic};
 use bim_plugin::{
     EngineContext, EngineError, Metric, Registry, Room, StandardRuleSet, TradeEngine, Violation,
     WasmTradeEngine,
 };
 use bim_schema::KindRegistry;
 use bim_struct::StructEngine;
-use serde_json::{Map, Number, Value};
+use serde_json::{json, Map, Number, Value};
 
 /// Lazy wrapper around a trade package's `openbim:trade@1.0.0` component so missing or invalid
 /// engine files fail only when the engine (or rule set) is actually invoked (spec/plugins.md).
@@ -90,6 +96,9 @@ pub fn registry() -> Registry {
     registry.register_engine(Box::new(ArchEngine::new()));
     registry.register_engine(Box::new(StructEngine::new()));
     registry.register_engine(Box::new(MepEngine::new()));
+    registry.register_engine(Box::new(EnergyEngine::new()));
+    registry.register_engine(Box::new(CarbonEngine::new()));
+    registry.register_engine(Box::new(CostScheduleEngine::new()));
     for rule_set in bim_codes::shipped() {
         registry.register_rule_set(rule_set);
     }
@@ -199,11 +208,176 @@ pub fn entities_list(project: &Project) -> Vec<Value> {
         .collect()
 }
 
+/// Encodes materialized [`ModelDiagnostic`] records in the exact shape of `bim diagnostics --json`.
+pub fn diagnostics_json(diags: &[ModelDiagnostic]) -> Vec<Value> {
+    diags
+        .iter()
+        .map(|d| {
+            json!({
+                "entity": d.entity,
+                "code": d.code,
+                "prop": d.prop,
+                "message": d.message,
+            })
+        })
+        .collect()
+}
+
+/// Loads and mounts all active `ModelLink`s present in `doc` relative to `project_dir`.
+pub fn mount_doc_links(
+    doc: &Document,
+    project_dir: &Path,
+    model: &mut Model,
+    link_root: Option<&Path>,
+) -> Result<(), String> {
+    if !doc.entities().any(|e| e.kind == "ModelLink") {
+        return Ok(());
+    }
+    load_and_mount_links(doc, model, project_dir, link_root, &load_link_target)
+        .map_err(|e| e.to_string())
+}
+
+fn load_link_target(canon_path: &Path) -> Result<(Document, KindRegistry), LinkError> {
+    if canon_path.is_dir() {
+        let sub = open(canon_path)
+            .map_err(|e| LinkError::Io(format!("cannot open linked project `{}`: {e}", canon_path.display())))?;
+        return Ok((sub.doc, sub.kinds));
+    }
+    if canon_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("ifc"))
+    {
+        let bytes = std::fs::read(canon_path)
+            .map_err(|e| LinkError::Io(format!("cannot read linked IFC `{}`: {e}", canon_path.display())))?;
+        let step = bim_ifc::StepFile::read(&bytes[..])
+            .map_err(|e| LinkError::Io(format!("cannot parse linked IFC `{}`: {e}", canon_path.display())))?;
+        let imported = bim_ifc::import::import_ifc(&step)
+            .map_err(|e| LinkError::Io(format!("cannot import linked IFC `{}`: {e}", canon_path.display())))?;
+        let mut doc = Document::new();
+        for ent in imported.entities {
+            let _ = doc.apply(Op::Create {
+                id: ent.id,
+                kind: ent.kind,
+            });
+            let _ = doc.apply(Op::Set {
+                id: ent.id,
+                key: "_name".to_string(),
+                value: DocValue::Text(ent.seed),
+            });
+            for (k, v) in ent.props {
+                let _ = doc.apply(Op::Set {
+                    id: ent.id,
+                    key: k,
+                    value: v,
+                });
+            }
+        }
+        return Ok((doc, KindRegistry::core()));
+    }
+    Err(LinkError::Io(format!(
+        "ModelLink target `{}` must be a bim project directory or an .ifc file",
+        canon_path.display()
+    )))
+}
+
+/// Compiles `project.doc` with extension kinds and mounts all active `ModelLink`s.
+pub fn compile_with_links(project: &Project) -> Result<Model, String> {
+    let mut model = Model::compile_with_kinds(&project.doc, &project.kinds);
+    mount_doc_links(&project.doc, &project.dir, &mut model, None)?;
+    Ok(model)
+}
+
+/// Resolves optional `phase` and `option` selectors against `doc`.
+pub fn resolve_phase_option(
+    doc: &Document,
+    phase: Option<&str>,
+    option: Option<&str>,
+) -> Result<(Option<EntityId>, Option<EntityId>), String> {
+    let phase_id = match phase {
+        Some(s) => {
+            let id = resolve_phase(doc, s).ok_or_else(|| format!("unknown phase `{s}`"))?;
+            Some(id)
+        }
+        None => None,
+    };
+    let option_id = match option {
+        Some(s) => {
+            let id = resolve_option(doc, s).ok_or_else(|| format!("unknown design option `{s}`"))?;
+            Some(id)
+        }
+        None => None,
+    };
+    Ok((phase_id, option_id))
+}
+
+/// Extracts site geolocation `(latitude, longitude, true_north_angle)` from `doc`, defaulting to `(0, 0, 0)`.
+pub fn site_geolocation(doc: &Document) -> (f64, f64, f64) {
+    let mut sites: Vec<_> = doc.entities().filter(|e| e.kind == "Site").collect();
+    sites.sort_by_key(|e| e.id);
+    let Some(site) = sites.first() else {
+        return (0.0, 0.0, 0.0);
+    };
+    let num_or_zero = |k: &str| -> f64 {
+        match site.props.get(k) {
+            Some(DocValue::Num(v)) if v.is_finite() => *v,
+            _ => 0.0,
+        }
+    };
+    (
+        num_or_zero("latitude").clamp(-90.0, 90.0),
+        num_or_zero("longitude").clamp(-180.0, 180.0),
+        num_or_zero("true_north_angle"),
+    )
+}
+
 /// Renders a 2D drawing view as SVG, matching `bim export --format svg --view <view>`.
 pub fn render_svg(project: &Project, view: &str) -> Result<String, String> {
-    let parsed = bim_draw::View::parse(&project.doc, view).map_err(|e| e.to_string())?;
-    let model = Model::compile(&project.doc);
-    let drawing = bim_draw::draw(&project.doc, &model, &parsed);
+    render_svg_with_opts(project, view, None, None, None, None, None, None)
+}
+
+/// Renders a 2D drawing view as SVG with optional depth, hidden-line, auto-dims, discipline,
+/// phase, and design-option overrides (matching `bim export --format svg`).
+#[allow(clippy::too_many_arguments)]
+pub fn render_svg_with_opts(
+    project: &Project,
+    view: &str,
+    depth: Option<f64>,
+    hidden: Option<bool>,
+    auto_dims: Option<bool>,
+    discipline: Option<&str>,
+    phase: Option<&str>,
+    option: Option<&str>,
+) -> Result<String, String> {
+    let mut parsed = bim_draw::View::parse(&project.doc, view).map_err(|e| e.to_string())?;
+    if let Some(d) = depth {
+        if !(d.is_finite() && d > 0.0) {
+            return Err("argument `depth` must be a positive finite number".to_string());
+        }
+        parsed.depth = Some(d);
+    }
+    if let Some(h) = hidden {
+        parsed.hidden = Some(h);
+    }
+    if let Some(ad) = auto_dims {
+        parsed.auto_dims = ad;
+    }
+    if let Some(ds_str) = discipline {
+        let ds = bim_draw::parse_disciplines(ds_str)
+            .map_err(|m| format!("invalid `discipline`: {m}"))?;
+        parsed.disciplines = Some(ds);
+    }
+    let (phase_id, option_id) = resolve_phase_option(&project.doc, phase, option)?;
+    let mut model = Model::compile_with_kinds(&project.doc, &project.kinds);
+    mount_doc_links(&project.doc, &project.dir, &mut model, None)?;
+    let model = model.filter_phase_option(phase_id, option_id);
+    let filtered_doc = if phase_id.is_some() || option_id.is_some() {
+        Some(bim_model::phase::filter_document(&project.doc, phase_id, option_id))
+    } else {
+        None
+    };
+    let draw_doc = filtered_doc.as_ref().unwrap_or(&project.doc);
+    let drawing = bim_draw::draw(draw_doc, &model, &parsed);
     Ok(bim_draw::svg::to_svg(&drawing))
 }
 

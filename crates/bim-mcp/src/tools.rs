@@ -4,12 +4,13 @@
 //! Malformed arguments, unknown ids/views, query parse/stratification errors, and engine errors
 //! return a tool result with `isError: true` rather than a JSON-RPC error.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 
-use bim_model::clash::{clash, DEFAULT_CLEARANCE};
-use bim_model::Model;
+use bim_model::clash::{clash, ClashReport, DEFAULT_CLEARANCE};
 use bim_query::{DocumentEdb, Mode, Val};
+use bim_schema::{kind_discipline, Discipline};
 use serde_json::{json, Map, Value};
 
 use crate::project;
@@ -104,12 +105,15 @@ pub fn list_tools() -> Value {
                         "hidden": { "type": "boolean" },
                         "auto_dims": { "type": "boolean" },
                         "discipline": { "type": "string" },
+                        "phase": { "type": "string" },
+                        "option": { "type": "string" },
                         "eye": { "type": "string" },
                         "target": { "type": "string" },
                         "size": { "type": "string" },
                         "fov": { "type": "number" },
                         "ortho": { "type": "number" },
                         "sun": { "type": "string" },
+                        "datetime": { "type": "string" },
                         "style": { "type": "string", "enum": ["realistic", "clay", "technical"] },
                         "quality": { "type": "string", "enum": ["interactive", "presentation"] },
                         "section_box": { "type": "string" },
@@ -121,13 +125,13 @@ pub fn list_tools() -> Value {
             },
             {
                 "name": "compose_sheet",
-                "description": "Compose a multi-viewport ISO 19650 sheet (conditional North arrow, ISO 5455 scales, resolved title block, and embedded schedule tables) matching `bim sheet`.",
+                "description": "Compose 1-to-N multi-viewport ISO 19650 sheets (single sheet or {\"sheets\": [...]}) matching `bim sheet`.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "spec": {
                             "type": "object",
-                            "description": "Sheet specification object matching `sheet.json` (size, viewports, optional title and tables)."
+                            "description": "Sheet specification object or {\"sheets\": [...]} bundle matching `sheet.json`."
                         },
                         "format": {
                             "type": "string",
@@ -141,13 +145,13 @@ pub fn list_tools() -> Value {
             },
             {
                 "name": "route_mep",
-                "description": "Synthesize a trunk-and-branch Segment tree if source/sink Ports lack Segments, and compute collision-free orthogonal 3D waypoints matching `bim route --json`.",
+                "description": "Synthesize a trunk-and-branch Segment tree if source/sink Ports lack Segments, and compute collision-free orthogonal 3D waypoints matching `bim route --json`. Pass `system: \"all\"` for coordinated multi-system routing.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "system": {
                             "type": "string",
-                            "description": "MepSystem entity id or name."
+                            "description": "MepSystem entity id/name, or \"all\" for coordinated multi-system routing."
                         },
                         "chase": {
                             "type": "string",
@@ -179,7 +183,15 @@ pub fn list_tools() -> Value {
                         },
                         "discipline": {
                             "type": "string",
-                            "description": "Optional discipline pair filter `<a>,<b>`."
+                            "description": "Optional discipline filter (`<a>` or `<a>,<b>`)."
+                        },
+                        "phase": {
+                            "type": "string",
+                            "description": "Optional Phase entity id or name."
+                        },
+                        "option": {
+                            "type": "string",
+                            "description": "Optional DesignOption entity id or name."
                         }
                     },
                     "additionalProperties": false
@@ -187,10 +199,26 @@ pub fn list_tools() -> Value {
             },
             {
                 "name": "structural_utilization",
-                "description": "Return structural member, lintel, wall bearing, and foundation bearing utilization ratios sorted descending.",
+                "description": "Return structural member, slab, punching shear, lintel, wall bearing, and foundation bearing utilization ratios sorted descending.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "validate",
+                "description": "Validate the project (dangling refs, conflicts, geometry diagnostics, and optional standards pack) matching `bim validate --json`.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "standard": {
+                            "type": "string",
+                            "description": "Optional standards pack id (e.g. ibc, eurocode, uk-regs, accessibility) or file path."
+                        },
+                        "phase": { "type": "string" },
+                        "option": { "type": "string" }
+                    },
                     "additionalProperties": false
                 }
             },
@@ -200,6 +228,123 @@ pub fn list_tools() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "solve_trade",
+                "description": "Run a built-in (arch, struct, mep, energy, carbon, cost_schedule) or plugin trade engine matching `bim solve --trade <t> --json`.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "trade": {
+                            "type": "string",
+                            "description": "Trade engine name: arch, struct, mep, energy, carbon, cost_schedule, or plugin package name."
+                        }
+                    },
+                    "required": ["trade"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "catalog_list",
+                "description": "List available product catalogs and SKUs matching `bim catalog list --json`.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "catalog_use",
+                "description": "Install or update a catalog product and its linked Material entity atomically.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "ref": {
+                            "type": "string",
+                            "description": "Product reference `<catalog>:<sku>`."
+                        }
+                    },
+                    "required": ["ref"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "sketch",
+                "description": "Execute `bim-sketch` direct-modelling commands atomically.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "commands": {
+                            "type": "array",
+                            "items": { "type": "object" },
+                            "description": "Array of sketch command objects."
+                        }
+                    },
+                    "required": ["commands"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "export_model",
+                "description": "Export the project model as IFC4X3_ADD2 STEP, ifcJSON, glTF, GLB (base64), or gbXML.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "format": {
+                            "type": "string",
+                            "enum": ["ifc", "ifcjson", "gltf", "glb", "gbxml"],
+                            "description": "Export format."
+                        }
+                    },
+                    "required": ["format"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "bcf_issue",
+                "description": "List, create, or update BCF 3.0 issues mirrored as Issue entities.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["list", "create", "update"]
+                        },
+                        "id": { "type": "string" },
+                        "title": { "type": "string" },
+                        "status": { "type": "string" },
+                        "entities": {
+                            "type": "array",
+                            "items": { "type": "string" }
+                        },
+                        "viewpoint": { "type": "object" }
+                    },
+                    "required": ["action"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "spatial_query",
+                "description": "Query the live `bim-spatial` BVH/R*-tree directly (within, nearest, raycast, or clearance).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "kind": {
+                            "type": "string",
+                            "enum": ["within", "nearest", "raycast", "clearance"]
+                        },
+                        "origin": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                        "direction": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                        "min": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                        "max": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                        "point": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                        "k": { "type": "integer", "minimum": 1 },
+                        "radius": { "type": "number", "minimum": 0 },
+                        "entity": { "type": "string" }
+                    },
+                    "required": ["kind"],
                     "additionalProperties": false
                 }
             }
@@ -222,7 +367,15 @@ pub fn call_tool(dir: &Path, tx_store: &mut TxStore, name: &str, args: &Value) -
         "route_mep" => run_guarded(|| tool_route_mep(dir, args)),
         "clash_matrix" => run_guarded(|| tool_clash_matrix(dir, args)),
         "structural_utilization" => run_guarded(|| tool_structural_utilization(dir, args)),
+        "validate" => run_guarded(|| crate::tools_ext::tool_validate(dir, args)),
         "geometry_diagnostics" => run_guarded(|| tool_geometry_diagnostics(dir, args)),
+        "solve_trade" => run_guarded(|| crate::tools_ext::tool_solve_trade(dir, args)),
+        "catalog_list" => run_guarded(|| crate::tools_ext::tool_catalog_list(dir, args)),
+        "catalog_use" => run_guarded(|| crate::tools_ext::tool_catalog_use(dir, args)),
+        "sketch" => run_guarded(|| crate::tools_ext::tool_sketch(dir, args)),
+        "export_model" => run_guarded(|| crate::tools_ext::tool_export_model(dir, args)),
+        "bcf_issue" => run_guarded(|| crate::tools_ext::tool_bcf_issue(dir, args)),
+        "spatial_query" => run_guarded(|| crate::tools_ext::tool_spatial_query(dir, args)),
         _ => return Err(RpcError::invalid_params(format!("unknown tool `{name}`"))),
     };
     Ok(match result {
@@ -262,7 +415,7 @@ pub fn tool_err(message: impl Into<String>) -> Value {
     })
 }
 
-fn expect_object<'a>(args: &'a Value, allowed: &[&str]) -> Result<&'a Map<String, Value>, String> {
+pub(crate) fn expect_object<'a>(args: &'a Value, allowed: &[&str]) -> Result<&'a Map<String, Value>, String> {
     let obj = args.as_object().ok_or_else(|| "tool arguments must be a JSON object".to_string())?;
     for key in obj.keys() {
         if !allowed.contains(&key.as_str()) {
@@ -272,7 +425,7 @@ fn expect_object<'a>(args: &'a Value, allowed: &[&str]) -> Result<&'a Map<String
     Ok(obj)
 }
 
-fn require_string<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<&'a str, String> {
+pub(crate) fn require_string<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<&'a str, String> {
     match obj.get(key) {
         Some(Value::String(s)) => Ok(s.as_str()),
         Some(_) => Err(format!("argument `{key}` must be a string")),
@@ -290,8 +443,9 @@ fn tool_query(dir: &Path, args: &Value) -> Result<Value, String> {
     let checked = bim_query::check(&parsed_program, &parsed_atom).map_err(|e| e.to_string())?;
 
     let project = project::open(dir)?;
+    let model = project::compile_with_links(&project)?;
     let ctx = project.engine_context();
-    let edb = DocumentEdb::new(&ctx);
+    let edb = DocumentEdb::with_model(&ctx, &model);
     let rows = bim_query::run(&checked, &edb, Mode::SemiNaive).map_err(|e| e.to_string())?;
 
     let json_rows: Vec<Value> = rows
@@ -342,12 +496,15 @@ fn tool_render_view(dir: &Path, args: &Value) -> Result<Value, String> {
             "hidden",
             "auto_dims",
             "discipline",
+            "phase",
+            "option",
             "eye",
             "target",
             "size",
             "fov",
             "ortho",
             "sun",
+            "datetime",
             "style",
             "quality",
             "section_box",
@@ -356,20 +513,46 @@ fn tool_render_view(dir: &Path, args: &Value) -> Result<Value, String> {
     )?;
     let view = require_string(obj, "view")?;
     let format = require_string(obj, "format")?;
+    let depth = opt_f64(obj, "depth")?;
+    let hidden = match obj.get("hidden") {
+        None => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err("argument `hidden` must be a boolean".to_string()),
+    };
     let auto_dims = match obj.get("auto_dims") {
         None => None,
         Some(Value::Bool(b)) => Some(*b),
         Some(_) => return Err("argument `auto_dims` must be a boolean".to_string()),
     };
+    let discipline = match obj.get("discipline") {
+        None => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return Err("argument `discipline` must be a string".to_string()),
+    };
+    let phase = match obj.get("phase") {
+        None => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return Err("argument `phase` must be a string".to_string()),
+    };
+    let option = match obj.get("option") {
+        None => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return Err("argument `option` must be a string".to_string()),
+    };
     let project = project::open(dir)?;
 
     match format {
         "svg" => {
-            let eff_view = match auto_dims {
-                Some(b) => format!("{view};auto_dims={}", if b { "on" } else { "off" }),
-                None => view.to_string(),
-            };
-            let svg = project::render_svg(&project, &eff_view)?;
+            let svg = project::render_svg_with_opts(
+                &project,
+                view,
+                depth,
+                hidden,
+                auto_dims,
+                discipline,
+                phase,
+                option,
+            )?;
             Ok(json!({ "svg": svg }))
         }
         "png" => {
@@ -400,10 +583,27 @@ fn tool_render_view(dir: &Path, args: &Value) -> Result<Value, String> {
                     return Err("argument `ortho` must be positive".to_string());
                 }
             }
-            let sun = match obj.get("sun") {
-                None => [35.0, 45.0],
-                Some(Value::String(s)) => parse_f64_tuple_str::<2>(s, "sun")?,
-                Some(_) => return Err("argument `sun` must be an `az,el` string".to_string()),
+            let has_sun = obj.contains_key("sun");
+            let has_datetime = obj.contains_key("datetime");
+            if has_sun && has_datetime {
+                return Err("`sun` and `datetime` are mutually exclusive".to_string());
+            }
+            let sun = if let Some(dt_val) = obj.get("datetime") {
+                let iso = dt_val
+                    .as_str()
+                    .ok_or_else(|| "argument `datetime` must be an ISO-8601 string".to_string())?;
+                bim_render::solar::parse_iso8601_unix_secs(iso)
+                    .map_err(|e| format!("invalid `datetime`: {e}"))?;
+                let (lat, lon, tn) = project::site_geolocation(&project.doc);
+                let angles = bim_render::solar::solar_position_iso(iso, lat, lon, tn)
+                    .map_err(|e| format!("invalid `datetime`: {e}"))?;
+                [angles.azimuth_model_deg, angles.apparent_elevation_deg]
+            } else {
+                match obj.get("sun") {
+                    None => [35.0, 45.0],
+                    Some(Value::String(s)) => parse_f64_tuple_str::<2>(s, "sun")?,
+                    Some(_) => return Err("argument `sun` must be an `az,el` string".to_string()),
+                }
             };
             let style = match obj.get("style") {
                 None => "realistic".to_string(),
@@ -426,23 +626,22 @@ fn tool_render_view(dir: &Path, args: &Value) -> Result<Value, String> {
                 }
                 Some(_) => return Err("argument `section_box` must be an `x0,y0,z0,x1,y1,z1` string".to_string()),
             };
-            let disciplines = match obj.get("discipline") {
+            let disciplines = match discipline {
                 None => None,
-                Some(Value::String(s)) => {
-                    let mut set = std::collections::BTreeSet::new();
+                Some(s) => {
+                    let mut set = BTreeSet::new();
                     for part in s.split(',') {
                         let item = part.trim();
-                        let Some(d) = bim_schema::Discipline::parse(item) else {
+                        let Some(d) = Discipline::parse(item) else {
                             return Err(format!("unknown discipline `{item}`"));
                         };
                         set.insert(d.name().to_string());
                     }
                     Some(set)
                 }
-                Some(_) => return Err("argument `discipline` must be a string".to_string()),
             };
             let hide_kinds = match obj.get("hide_kinds") {
-                None => std::collections::BTreeSet::new(),
+                None => BTreeSet::new(),
                 Some(Value::String(s)) => s
                     .split(',')
                     .map(|p| p.trim().to_string())
@@ -450,6 +649,7 @@ fn tool_render_view(dir: &Path, args: &Value) -> Result<Value, String> {
                     .collect(),
                 Some(_) => return Err("argument `hide_kinds` must be a string".to_string()),
             };
+            let (phase_id, option_id) = project::resolve_phase_option(&project.doc, phase, option)?;
             let params = bim_cli::render::PngRenderParams {
                 view: view.to_string(),
                 eye,
@@ -466,7 +666,8 @@ fn tool_render_view(dir: &Path, args: &Value) -> Result<Value, String> {
                 hide_kinds,
                 ssao: true,
             };
-            let (png_bytes, w, h) = bim_cli::render::render_png(&project, params)?;
+            let (png_bytes, w, h) =
+                crate::render_png::render_png_with_phase_option(&project, params, phase_id, option_id)?;
             let b64 = encode_base64(&png_bytes);
             Ok(json!({ "png_base64": b64, "width": w, "height": h }))
         }
@@ -483,15 +684,42 @@ fn tool_compose_sheet(dir: &Path, args: &Value) -> Result<Value, String> {
     if !matches!(format, "svg" | "pdf" | "dxf") {
         return Err(format!("unsupported format `{format}` (expected \"svg\", \"pdf\", or \"dxf\")"));
     }
-    let spec = bim_draw::sheet::parse_sheet_spec_value(spec_val)?;
+    let spec = bim_draw::sheet::parse_sheet_set_spec_value(spec_val)?;
     let project = project::open(dir)?;
-    let model = Model::compile_with_kinds(&project.doc, &project.kinds);
-    let composed = bim_draw::sheet::compose_sheet(&project.doc, &model, &spec).map_err(|e| e.to_string())?;
+    let model = project::compile_with_links(&project)?;
+    let composed = bim_draw::sheet::compose_sheet_set(&project.doc, &model, &spec)
+        .map_err(|e| e.to_string())?;
     match format {
-        "svg" => Ok(json!({ "svg": bim_draw::sheet::to_svg(&composed) })),
-        "dxf" => Ok(json!({ "dxf": bim_draw::sheet::to_dxf(&composed) })),
+        "svg" => Ok(json!({ "svg": bim_draw::sheet::to_svg_set(&composed) })),
+        "dxf" => Ok(json!({ "dxf": bim_draw::sheet::to_dxf_set(&composed) })),
         "pdf" => {
-            let bytes = bim_draw::sheet::to_pdf(&composed);
+            let mut font_buffers: Vec<Vec<u8>> = Vec::new();
+            if !spec.fonts.is_empty() {
+                let canon_dir = dir
+                    .canonicalize()
+                    .map_err(|e| format!("cannot resolve project dir: {e}"))?;
+                for fp in &spec.fonts {
+                    let p = Path::new(fp);
+                    if p.is_absolute()
+                        || p.components()
+                            .any(|c| matches!(c, std::path::Component::ParentDir))
+                    {
+                        return Err(format!("font path `{fp}` must be relative inside project directory"));
+                    }
+                    let resolved = dir
+                        .join(p)
+                        .canonicalize()
+                        .map_err(|e| format!("{fp}: {e}"))?;
+                    if !resolved.starts_with(&canon_dir) {
+                        return Err(format!("font path `{fp}` escapes project directory"));
+                    }
+                    let bytes = std::fs::read(&resolved).map_err(|e| format!("{fp}: {e}"))?;
+                    bim_draw::pdf::validate_font(&bytes).map_err(|e| format!("{fp}: {e}"))?;
+                    font_buffers.push(bytes);
+                }
+            }
+            let slices: Vec<&[u8]> = font_buffers.iter().map(Vec::as_slice).collect();
+            let bytes = bim_draw::sheet::to_pdf_set_with_fonts(&composed, &slices);
             Ok(json!({ "pdf_base64": encode_base64(&bytes) }))
         }
         _ => unreachable!(),
@@ -517,17 +745,20 @@ fn tool_route_mep(dir: &Path, args: &Value) -> Result<Value, String> {
         Some(_) => return Err("argument `dry_run` must be a boolean".to_string()),
     };
     let project = project::open(dir)?;
-    let model = Model::compile_with_kinds(&project.doc, &project.kinds);
-    let plan = bim_mep::route::route_document_with_model(
-        &project.doc,
-        &model,
-        system,
-        bim_mep::route::RouteOptions { chase, riser, dry_run },
-    )
-    .map_err(|e| e.to_string())?;
-    if !dry_run && !plan.ops.is_empty() {
+    let model = project::compile_with_links(&project)?;
+    let opts = bim_mep::route::RouteOptions { chase, riser, dry_run };
+    let (ops, json_out) = if system == "all" {
+        let plan = bim_mep::route::route_all_with_model(&project.doc, &model, opts)
+            .map_err(|e| e.to_string())?;
+        (plan.ops, plan.output.to_json())
+    } else {
+        let plan = bim_mep::route::route_document_with_model(&project.doc, &model, system, opts)
+            .map_err(|e| e.to_string())?;
+        (plan.ops, plan.output.to_json())
+    };
+    if !dry_run && !ops.is_empty() {
         let mut scratch = project.doc.clone();
-        for op in &plan.ops {
+        for op in &ops {
             scratch
                 .apply(op.clone())
                 .map_err(|e| format!("route op failed: {e}"))?;
@@ -538,14 +769,14 @@ fn tool_route_mep(dir: &Path, args: &Value) -> Result<Value, String> {
             }
             project.name(id)
         };
-        let line_ops = bim_cli::ops::LineOp::from_doc_ops(&plan.ops, &name_of);
+        let line_ops = bim_cli::ops::LineOp::from_doc_ops(&ops, &name_of);
         project.apply_ops(&line_ops, &scratch).map_err(|e| e.to_string())?;
     }
-    Ok(plan.output.to_json())
+    Ok(json_out)
 }
 
 fn tool_clash_matrix(dir: &Path, args: &Value) -> Result<Value, String> {
-    let obj = expect_object(args, &["clearance", "discipline"])?;
+    let obj = expect_object(args, &["clearance", "discipline", "phase", "option"])?;
     let clearance = match obj.get("clearance") {
         None => DEFAULT_CLEARANCE,
         Some(Value::Number(n)) => n
@@ -554,9 +785,71 @@ fn tool_clash_matrix(dir: &Path, args: &Value) -> Result<Value, String> {
             .ok_or_else(|| "argument `clearance` must be a non-negative finite number".to_string())?,
         Some(_) => return Err("argument `clearance` must be a non-negative finite number".to_string()),
     };
+    let phase = match obj.get("phase") {
+        None => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return Err("argument `phase` must be a string".to_string()),
+    };
+    let option = match obj.get("option") {
+        None => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return Err("argument `option` must be a string".to_string()),
+    };
+    let discipline_filter = match obj.get("discipline") {
+        None => None,
+        Some(Value::String(s)) => {
+            let mut list = Vec::new();
+            for part in s.split(',') {
+                let item = part.trim();
+                let Some(d) = Discipline::parse(item) else {
+                    return Err(format!("unknown discipline `{item}`"));
+                };
+                list.push(d);
+            }
+            if list.is_empty() || list.len() > 2 {
+                return Err("argument `discipline` expects `<a>` or `<a>,<b>`".to_string());
+            }
+            Some(list)
+        }
+        Some(_) => return Err("argument `discipline` must be a string".to_string()),
+    };
+
     let project = project::open(dir)?;
-    let model = Model::compile(&project.doc);
-    let report = clash(&project.doc, &model, clearance);
+    let (phase_id, option_id) = project::resolve_phase_option(&project.doc, phase, option)?;
+    let model = project::compile_with_links(&project)?;
+    let model = model.filter_phase_option(phase_id, option_id);
+    let mut report = clash(&project.doc, &model, clearance);
+
+    if let Some(filter) = discipline_filter {
+        let kind_by_name: BTreeMap<&str, &str> = model
+            .elements
+            .iter()
+            .map(|e| (e.name.as_str(), e.kind.as_str()))
+            .collect();
+        let pair_matches = |a: &str, b: &str| -> bool {
+            let Some(&ka) = kind_by_name.get(a) else { return false };
+            let Some(&kb) = kind_by_name.get(b) else { return false };
+            let da = kind_discipline(ka);
+            let db = kind_discipline(kb);
+            match filter.as_slice() {
+                [d] => da == *d || db == *d,
+                [d1, d2] => (da == *d1 && db == *d2) || (da == *d2 && db == *d1),
+                _ => true,
+            }
+        };
+        report.hard.retain(|c| pair_matches(&c.a, &c.b));
+        report.soft.retain(|c| pair_matches(&c.a, &c.b));
+        let mut matrix: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+        for c in &report.hard {
+            let (Some(&ka), Some(&kb)) = (kind_by_name.get(c.a.as_str()), kind_by_name.get(c.b.as_str())) else {
+                continue;
+            };
+            let (outer, inner) = if ka <= kb { (ka, kb) } else { (kb, ka) };
+            *matrix.entry(outer.to_string()).or_default().entry(inner.to_string()).or_insert(0) += 1;
+        }
+        report = ClashReport { hard: report.hard, soft: report.soft, matrix };
+    }
+
     Ok(project::clash_report_json(&report))
 }
 
@@ -615,13 +908,44 @@ fn tool_structural_utilization(dir: &Path, args: &Value) -> Result<Value, String
         out
     };
 
+    let mut punching: Vec<(String, String, f64)> = Vec::new();
+    if let Some(raw) = result.get("punching_shear").and_then(Value::as_array) {
+        for entry in raw {
+            if let (Some(column), Some(slab), Some(util)) = (
+                entry.get("column").and_then(Value::as_str),
+                entry.get("slab").and_then(Value::as_str),
+                entry.get("utilization").and_then(Value::as_f64),
+            ) {
+                punching.push((column.to_string(), slab.to_string(), util));
+            }
+        }
+    }
+    punching.sort_by(|a, b| {
+        b.2.total_cmp(&a.2)
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    let json_punching: Vec<Value> = punching
+        .into_iter()
+        .map(|(column, slab, utilization)| {
+            json!({
+                "column": column,
+                "slab": slab,
+                "utilization": project::json_num(utilization),
+            })
+        })
+        .collect();
+
     let json_members = to_json_list(members, "id");
+    let json_slabs = to_json_list(extract_optional("slabs", "id"), "id");
     let json_lintels = to_json_list(extract_optional("lintels", "opening"), "opening");
     let json_walls = to_json_list(extract_optional("walls", "id"), "id");
     let json_foundations = to_json_list(extract_optional("foundations", "id"), "id");
 
     Ok(json!({
         "members": json_members,
+        "slabs": json_slabs,
+        "punching_shear": json_punching,
         "lintels": json_lintels,
         "walls": json_walls,
         "foundations": json_foundations,
@@ -631,23 +955,12 @@ fn tool_structural_utilization(dir: &Path, args: &Value) -> Result<Value, String
 fn tool_geometry_diagnostics(dir: &Path, args: &Value) -> Result<Value, String> {
     expect_object(args, &[])?;
     let project = project::open(dir)?;
-    let model = Model::compile_with_kinds(&project.doc, &project.kinds);
-    let diagnostics: Vec<Value> = model
-        .diagnostics
-        .iter()
-        .map(|d| {
-            json!({
-                "entity": d.entity,
-                "code": d.code,
-                "prop": d.prop,
-                "message": d.message,
-            })
-        })
-        .collect();
+    let model = project::compile_with_links(&project)?;
+    let diagnostics = project::diagnostics_json(&model.diagnostics);
     Ok(json!({ "diagnostics": diagnostics }))
 }
 
-fn opt_f64(obj: &Map<String, Value>, key: &str) -> Result<Option<f64>, String> {
+pub(crate) fn opt_f64(obj: &Map<String, Value>, key: &str) -> Result<Option<f64>, String> {
     match obj.get(key) {
         None => Ok(None),
         Some(Value::Number(n)) => n
@@ -688,7 +1001,7 @@ fn parse_f64_tuple_str<const N: usize>(s: &str, name: &str) -> Result<[f64; N], 
     Ok(vals)
 }
 
-fn encode_base64(input: &[u8]) -> String {
+pub(crate) fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
