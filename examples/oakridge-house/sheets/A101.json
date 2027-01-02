@@ -37,10 +37,10 @@
       "h": 40,
       "columns": ["Key", "Specification"],
       "rows": [
-        ["KN1", "355 mm cavity wall: facing brick, mineral wool, block, plaster"],
-        ["KN2", "Brick & insulation run past SLAB_FIRST; core stops at soffit"],
-        ["KN3", "Welsh slate pitched roof on attic Fink trusses, ridge cap & downpipes"],
-        ["KN4", "Flush masonry chimney through RoofOpening with stone coping & flashing"]
+        ["KN1", "355 mm cavity wall: brick, mineral wool, block, plaster"],
+        ["KN2", "Auto-voids via HostInterfaceGraph (zero manual openings)"],
+        ["KN3", "Welsh slate pitched roof + zinc barrel-vault extension"],
+        ["KN4", "Curved arc wall, sloped slab & GradingPad cut/fill"]
       ]
     },
     {
@@ -59,12 +59,12 @@
     }
   ],
   "title": {
-    "project": "Oakridge House",
+    "project": "Oakridge House — Café Terrace",
     "project_no": "OBM-2027-001",
     "client": "Oakridge Residential Trust",
     "drawing": "Ground & First Floor Plans",
     "number": "A101",
-    "revision": "P01",
+    "revision": "P02",
     "status": "S2",
     "date": "2027-01-02",
     "drawn_by": "OpenBIM",

@@ -677,9 +677,9 @@ pub fn window_lintel_builtin() -> MaterialDef {
 
 /// Built-in earth soil material for `Site` solid-skirt side walls and base cap.
 pub fn site_earth_builtin() -> MaterialDef {
-    let mut m = def("earth_soil", [0.22, 0.14, 0.08], 0.96, 0.0, 0.0, "ansi31");
+    let mut m = def("earth_soil", [0.16, 0.10, 0.06], 0.96, 0.0, 0.0, "ansi31");
     m.join_priority = 100.0;
-    m.cut_color = [0.22, 0.14, 0.08, 1.0];
+    m.cut_color = [0.16, 0.10, 0.06, 1.0];
     m.texture = TextureKind::None;
     m
 }

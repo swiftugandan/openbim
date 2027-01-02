@@ -1,0 +1,45 @@
+{
+  "size": "A3",
+  "viewports": [
+    {
+      "view": "detail:plan:L0_GROUND@1.2@3.6,-1.8,3.4,3.2",
+      "scale": 25,
+      "x": 16,
+      "y": 66,
+      "w": 180,
+      "h": 190,
+      "title": "Detail D1 — Porch & Entrance (1:25)"
+    }
+  ],
+  "tables": [
+    {
+      "source": "keynotes",
+      "title": "DETAIL SPECIFICATION (±°∅ Ω)",
+      "x": 208,
+      "y": 110,
+      "w": 194,
+      "h": 110,
+      "columns": ["Ref", "Note"],
+      "rows": [
+        ["D1-A", "Porch columns: S275 steel 200×200 on C30/37 pad"],
+        ["D1-B", "Thermal design: 20.5 °C internal · ±°∅ tolerances"],
+        ["D1-C", "Cost benchmarks: £485/m² · €565/m² · Café Résumé"],
+        ["D1-D", "Electrical ground: Ω ≤ 20 Ω · 230 V 1-phase"]
+      ]
+    }
+  ],
+  "title": {
+    "project": "Oakridge House — Café Terrace",
+    "project_no": "OBM-2027-001",
+    "client": "Oakridge Residential Trust",
+    "drawing": "Entrance Detail D1 — 1:25",
+    "number": "A301",
+    "revision": "P02",
+    "status": "S2",
+    "date": "2027-01-02",
+    "drawn_by": "OpenBIM",
+    "checked_by": "QA",
+    "scale": "1:25",
+    "paper": "A3"
+  }
+}

@@ -20,7 +20,7 @@
       "title": "North Elevation"
     },
     {
-      "view": "section:-1.5,4.3,12.5,4.3,auto_dims=on",
+      "view": "section:-1.5,4.3,17.5,4.3,auto_dims=on",
       "scale": "auto",
       "x": 14,
       "y": 78,
@@ -46,12 +46,12 @@
     }
   ],
   "title": {
-    "project": "Oakridge House",
+    "project": "Oakridge House — Café Terrace",
     "project_no": "OBM-2027-001",
     "client": "Oakridge Residential Trust",
-    "drawing": "Elevations & Section A-A (161 m² GIA)",
+    "drawing": "Elevations & Section A-A (182 m² GIA)",
     "number": "A201",
-    "revision": "P01",
+    "revision": "P02",
     "status": "S2",
     "date": "2027-01-02",
     "drawn_by": "OpenBIM",

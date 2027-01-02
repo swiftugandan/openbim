@@ -155,11 +155,19 @@ impl Input for KindOnLevelInput {
     type Value = Vec<(String, EntityId)>;
 }
 
-/// Input: `(name, id)` of entities of a global kind (`Site`, `Grid`, `Scene`, `Level`, `SectionMarker`), sorted by name then id.
+/// Input: `(name, id)` of entities of a kind, maintained incrementally by `Session`.
 pub struct GlobalKindInput;
 impl Input for GlobalKindInput {
     type Key = String;
     type Value = Vec<(String, EntityId)>;
+}
+
+/// Input: `true` when `Session` keeps `GlobalKindInput` populated for every entity kind so
+/// `KindList` avoids scanning `Catalog`.
+pub struct HasIndexedKindsInput;
+impl Input for HasIndexedKindsInput {
+    type Key = ();
+    type Value = bool;
 }
 
 /// Input: sorted `Slab` ids whose 3D AABB strictly overlaps a `Wall`'s 3D AABB (maintained
@@ -360,6 +368,9 @@ impl Query for KindList {
     type Key = String;
     type Value = Vec<(String, EntityId)>;
     fn execute(db: &Db, kind: &String) -> Self::Value {
+        if db.input::<HasIndexedKindsInput>(&()).as_deref() == Some(&true) {
+            return db.input::<GlobalKindInput>(kind).map(|v| (*v).clone()).unwrap_or_default();
+        }
         db.get::<Catalog>(&()).by_kind.get(kind).cloned().unwrap_or_default()
     }
 }

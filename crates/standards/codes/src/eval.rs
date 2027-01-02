@@ -338,23 +338,67 @@ impl<'a> Run<'_, 'a> {
         }
     }
 
-    /// Net room floor area after subtracting any `SlabOpening` polygons on the room's own level
-    /// whose centroid lies inside the room.
+    /// True if `pt` falls inside any manual `SlabOpening` hosted by `slab_id` OR any
+    /// `HostInterfaceGraph` auto-void polygon carved out of `slab_id`.
+    fn slab_void_contains(&self, slab_id: EntityId, pt: [f64; 2]) -> bool {
+        let in_manual = self.ents.iter().any(|&(_, op)| {
+            op.kind == "SlabOpening"
+                && self.target(op, "host", "Slab").is_some_and(|h| h.id == slab_id)
+                && self.polygon(op, "boundary").is_some_and(|b| contains(&b, pt))
+        });
+        if in_manual {
+            return true;
+        }
+        self.ctx
+            .model()
+            .host_interface_graph
+            .auto_voids_for(slab_id)
+            .iter()
+            .any(|v| contains(&v.polygon, pt))
+    }
+
+    /// Returns all manual `SlabOpening` boundaries hosted by `slab_id` plus any
+    /// `HostInterfaceGraph` auto-void polygons whose centroid is not already covered
+    /// by a manual `SlabOpening` (preventing double-subtraction).
+    fn slab_void_polygons(&self, slab_id: EntityId) -> Vec<Vec<[f64; 2]>> {
+        let mut polys: Vec<Vec<[f64; 2]>> = Vec::new();
+        for &(_, op) in &self.ents {
+            if op.kind == "SlabOpening"
+                && self.target(op, "host", "Slab").is_some_and(|h| h.id == slab_id)
+            {
+                if let Some(poly) = self.polygon(op, "boundary") {
+                    polys.push(poly);
+                }
+            }
+        }
+        let manual_count = polys.len();
+        for v in self.ctx.model().host_interface_graph.auto_voids_for(slab_id) {
+            let c = poly_centroid(&v.polygon);
+            let covered_by_manual = polys[..manual_count].iter().any(|mp| contains(mp, c));
+            if !covered_by_manual {
+                polys.push(v.polygon.clone());
+            }
+        }
+        polys
+    }
+
+    /// Net room floor area after subtracting manual `SlabOpening` and `HostInterfaceGraph`
+    /// auto-void polygons on the room's own level whose centroid lies inside the room.
     fn room_net_area(&self, room: &Room) -> f64 {
         let mut void_area = 0.0;
-        for &(_, e) in &self.ents {
-            if e.kind != "SlabOpening" {
+        for &(_, slab) in &self.ents {
+            if slab.kind != "Slab" {
                 continue;
             }
-            let Some(host_slab) = self.target(e, "host", "Slab") else { continue };
-            let Some(slab_level) = self.target(host_slab, "level", "Level") else { continue };
+            let Some(slab_level) = self.target(slab, "level", "Level") else { continue };
             if slab_level.id != room.level {
                 continue;
             }
-            let Some(poly) = self.polygon(e, "boundary") else { continue };
-            let a = poly_area(&poly).abs();
-            if a > 0.0 && a.is_finite() && contains(&room.boundary, poly_centroid(&poly)) {
-                void_area += a;
+            for poly in self.slab_void_polygons(slab.id) {
+                let a = poly_area(&poly).abs();
+                if a > 0.0 && a.is_finite() && contains(&room.boundary, poly_centroid(&poly)) {
+                    void_area += a;
+                }
             }
         }
         (room.area - void_area).max(0.0)
@@ -502,8 +546,10 @@ impl<'a> Run<'_, 'a> {
             }
         };
 
+        let total_s = riser_count as f64 * tread;
+        let eps_s = (1e-3_f64).min(total_s * 0.5);
         for step in 0..=riser_count {
-            let s = step as f64 * tread;
+            let s = (step as f64 * tread).clamp(eps_s, (total_s - eps_s).max(eps_s));
             let z_pitch = z0 + step as f64 * riser;
             for &lat in lat_offsets {
                 let pt = [x0 + s * ca + lat * px_dir, y0 + s * sa + lat * py_dir];
@@ -542,12 +588,7 @@ impl<'a> Run<'_, 'a> {
             if !contains(&boundary, pt) {
                 continue;
             }
-            let in_opening = self.ents.iter().any(|&(_, op)| {
-                op.kind == "SlabOpening"
-                    && self.target(op, "host", "Slab").is_some_and(|h| h.id == slab.id)
-                    && self.polygon(op, "boundary").is_some_and(|b| contains(&b, pt))
-            });
-            if !in_opening {
+            if !self.slab_void_contains(slab.id, pt) {
                 consider(z_top - thickness);
             }
         }
@@ -1282,13 +1323,12 @@ impl<'a> Run<'_, 'a> {
                         obstacles.push(poly);
                     }
                 }
-                "SlabOpening" => {
-                    let Some(host_slab) = self.target(e, "host", "Slab") else { continue };
-                    let Some(slab_lvl) = self.target(host_slab, "level", "Level") else { continue };
+                "Slab" => {
+                    let Some(slab_lvl) = self.target(e, "level", "Level") else { continue };
                     if slab_lvl.id != room.level {
                         continue;
                     }
-                    if let Some(poly) = self.polygon(e, "boundary") {
+                    for poly in self.slab_void_polygons(e.id) {
                         if contains(&room.boundary, poly_centroid(&poly)) {
                             obstacles.push(poly);
                         }
@@ -2076,5 +2116,47 @@ mod tests {
         assert_eq!(keys(&found), [("Z", "a"), ("Z", "b"), ("Z", "c"), ("A", "a"), ("A", "b"), ("A", "c")]);
         // and a rule of another kind finds nothing
         assert!(check(&doc, pack(vec![rule("S", "Stair", "tread_min", json!(1.0))])).is_empty());
+    }
+
+    #[test]
+    fn headroom_net_area_and_turning_circle_respect_auto_voids_without_manual_openings() {
+        let mut doc = base_doc();
+        create(&mut doc, "L1", "Level", vec![("elevation", num(3.0))]);
+        create(&mut doc, "MC", "Material", vec![("name", text("Concrete"))]);
+        // Upper enclosed room on L1 (inner 3.8 x 3.8 = 14.44 m^2) with slab covering it.
+        rect_room(&mut doc, "u", "L1", 0.0, 0.0, 4.0, 4.0);
+        create(&mut doc, "S1", "Slab", vec![
+            ("level", reference("L1")),
+            ("boundary", nums(&[0.0, 0.0, 4.0, 0.0, 4.0, 4.0, 0.0, 4.0])),
+            ("thickness", num(0.25)),
+            ("material", reference("MC")),
+        ]);
+        create(&mut doc, "SP1", "Space", vec![
+            ("level", reference("L1")), ("x", num(3.2)), ("y", num(2.0)), ("name", text("Landing")),
+        ]);
+        // Stair rising from L0 to L1 inside [1.0..2.0] x [0.2..3.6] with ZERO manual SlabOpening.
+        create(&mut doc, "ST", "Stair", vec![("base", reference("L0")), ("top", reference("L1"))]);
+        create(&mut doc, "SF", "StairFlight", vec![
+            ("stair", reference("ST")),
+            ("x", num(1.5)), ("y", num(0.3)), ("z", num(0.0)),
+            ("angle", num(std::f64::consts::FRAC_PI_2)),
+            ("width", num(1.0)),
+            ("riser_count", num(15.0)),
+            ("tread", num(0.22)),
+        ]);
+
+        // 1. headroom_min must NOT report -0.25 (auto-void carves S1 around ST).
+        assert!(
+            check(&doc, pack(vec![rule("HR", "Stair", "headroom_min", json!(2.0))])).is_empty(),
+            "headroom_min must ignore Slab underside inside HostInterfaceGraph auto-void"
+        );
+        // 2. room_net_area subtracts the auto-void (~3.3 m^2): 14.44 - ~3.3 = ~11.14 m^2 < 13.0 m^2.
+        let area_viols = check(&doc, pack(vec![rule("MA", "Space", "min_area", json!(13.0))]));
+        assert_eq!(keys(&area_viols), [("MA", "SP1")]);
+        assert!(area_viols[0].measured < 12.0, "expected auto-void subtracted from area, got {}", area_viols[0].measured);
+        // 3. turning_circle excludes the auto-void obstacle (~1.9 m clear east of stair, < 3.0 m).
+        let tc_viols = check(&doc, pack(vec![rule("TC", "Space", "turning_circle_min", json!(3.0))]));
+        assert_eq!(keys(&tc_viols), [("TC", "SP1")]);
+        assert!(tc_viols[0].measured < 2.2, "expected auto-void to shrink turning circle, got {}", tc_viols[0].measured);
     }
 }

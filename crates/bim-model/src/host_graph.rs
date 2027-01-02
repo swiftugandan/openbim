@@ -49,6 +49,8 @@ pub enum InterfaceKind {
     WallJoin,
     /// `(Wall, Slab)` — priority-trimmed wall–slab interface.
     WallSlabTrim,
+    /// `(Column, Slab)` — column whose top or base terminates on/supports a slab.
+    ColumnSlabJoin,
     /// `(Substructure, Site)` — embedded `Foundation` or below-grade `Wall` inside `Site` earth.
     SiteEarthContact,
     /// `(Segment, Segment)` — two MEP `Segment`s sharing a `from`/`to` `Port`.
@@ -913,8 +915,9 @@ pub(crate) fn build_host_interface_graph(cx: &Cx) -> HostInterfaceGraph {
     }
     let wall_tree = RStarTree::bulk_load(wall_boxes);
 
-    // 2. Slabs: WallSlabTrim + auto-voids from PenetratorIndex.
+    // 2. Slabs: WallSlabTrim + auto-voids from PenetratorIndex + cached outers for ColumnSlabJoin.
     let slab_ids = db.get::<KindList>(&"Slab".to_string());
+    let mut slab_records: Vec<(EntityId, f64, f64, [f64; 4], Vec<Vec<P2>>)> = Vec::new();
     for (_, sid) in slab_ids.iter() {
         if let Some(ws) = db.input::<IntersectingWallsInput>(sid) {
             for &wid in ws.iter() {
@@ -941,6 +944,110 @@ pub(crate) fn build_host_interface_graph(cx: &Cx) -> HostInterfaceGraph {
                     edges.push(HostInterfaceEdge::directed(v.penetrator, *sid, InterfaceKind::Penetration));
                 }
                 auto_voids.insert(*sid, voids);
+            }
+            slab_records.push((*sid, sr.z_bottom, sr.z_top, sr.bbox, outers));
+        }
+    }
+
+    // 2b. Column–Slab intentional joins via 3D RStarTree (O(|C| log |S|)): emit ColumnSlabJoin
+    // when column z_top or z_base terminates within [slab.z_bottom - JOIN_TOL, slab.z_top + JOIN_TOL]
+    // and its 2D footprint overlaps the slab's outers.
+    let col_ids = db.get::<KindList>(&"Column".to_string());
+    if !col_ids.is_empty() && !slab_records.is_empty() {
+        let slab_boxes: Vec<(SpatialAabb, usize)> = slab_records
+            .iter()
+            .enumerate()
+            .map(|(idx, &(_, s_bot, s_top, s_bbox, _))| {
+                (
+                    SpatialAabb::new(
+                        [s_bbox[0] - JOIN_TOL, s_bbox[1] - JOIN_TOL, s_bot - JOIN_TOL],
+                        [s_bbox[2] + JOIN_TOL, s_bbox[3] + JOIN_TOL, s_top + JOIN_TOL],
+                    ),
+                    idx,
+                )
+            })
+            .collect();
+        let slab_tree = RStarTree::bulk_load(slab_boxes);
+        for (_, col_id) in col_ids.iter() {
+            let Some(col) = cx.get(*col_id) else { continue };
+            let (Some(x), Some(y)) = (num(cx, &col, "x"), num(cx, &col, "y")) else { continue };
+            let (Some(sb), Some(sh)) = (num(cx, &col, "section_b"), num(cx, &col, "section_h")) else { continue };
+            if sb <= 0.0 || sh <= 0.0 {
+                continue;
+            }
+            let (Some(zb), Some(zt)) = (elevation(cx, &col, "base"), elevation(cx, &col, "top")) else { continue };
+            let (z_lo, z_hi) = (zb.min(zt), zb.max(zt));
+            let (hb, hh) = (sb * 0.5, sh * 0.5);
+            let cbox = [x - hb, y - hh, x + hb, y + hh];
+            let q_lo = SpatialAabb::new([cbox[0], cbox[1], z_lo - JOIN_TOL], [cbox[2], cbox[3], z_lo + JOIN_TOL]);
+            let q_hi = SpatialAabb::new([cbox[0], cbox[1], z_hi - JOIN_TOL], [cbox[2], cbox[3], z_hi + JOIN_TOL]);
+            let mut hits = slab_tree.query_intersects(&q_lo);
+            hits.extend(slab_tree.query_intersects(&q_hi));
+            if hits.is_empty() {
+                continue;
+            }
+            hits.sort_unstable();
+            hits.dedup();
+            let cpoly = [
+                [cbox[0], cbox[1]],
+                [cbox[2], cbox[1]],
+                [cbox[2], cbox[3]],
+                [cbox[0], cbox[3]],
+            ];
+            for &&idx in &hits {
+                let (sid, s_bot, s_top, s_bbox, ref s_outers) = slab_records[idx];
+                let z_lo_hits = z_lo >= s_bot - JOIN_TOL && z_lo <= s_top + JOIN_TOL;
+                let z_hi_hits = z_hi >= s_bot - JOIN_TOL && z_hi <= s_top + JOIN_TOL;
+                if !(z_lo_hits || z_hi_hits) {
+                    continue;
+                }
+                if !poly2d::bbox_overlaps(cbox, s_bbox, -JOIN_TOL) {
+                    continue;
+                }
+                if regions_overlap_poly(s_outers, &cpoly) {
+                    edges.push(HostInterfaceEdge::symmetric(*col_id, sid, InterfaceKind::ColumnSlabJoin));
+                }
+            }
+        }
+    }
+
+    // 2c. Stair-hosted Railing flush contacts against Slabs penetrated by that stair or its flights/landings.
+    let stair_railings: Vec<(EntityId, EntityId)> = db
+        .get::<KindList>(&"Railing".to_string())
+        .iter()
+        .filter_map(|(_, rail_id)| {
+            let rail = cx.get(*rail_id)?;
+            match rail.props.get("stair") {
+                Some(Value::Ref(stair_id)) => Some((*rail_id, *stair_id)),
+                _ => None,
+            }
+        })
+        .collect();
+    if !stair_railings.is_empty() {
+        let mut stair_slab_pens: HashMap<EntityId, BTreeSet<EntityId>> = HashMap::new();
+        let slab_id_set: BTreeSet<EntityId> = slab_records.iter().map(|r| r.0).collect();
+        for edge in &edges {
+            if edge.kind != InterfaceKind::Penetration || !slab_id_set.contains(&edge.target) {
+                continue;
+            }
+            let Some(pen) = cx.get(edge.source) else { continue };
+            match pen.kind.as_str() {
+                "Stair" => {
+                    stair_slab_pens.entry(pen.id).or_default().insert(edge.target);
+                }
+                "StairFlight" | "StairLanding" => {
+                    if let Some(Value::Ref(stair_id)) = pen.props.get("stair") {
+                        stair_slab_pens.entry(*stair_id).or_default().insert(edge.target);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (rail_id, stair_id) in stair_railings {
+            if let Some(sids) = stair_slab_pens.get(&stair_id) {
+                for &sid in sids {
+                    edges.push(HostInterfaceEdge::directed(rail_id, sid, InterfaceKind::FlushContact));
+                }
             }
         }
     }

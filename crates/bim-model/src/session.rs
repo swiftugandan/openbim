@@ -18,15 +18,13 @@ use crate::material::MaterialTable;
 use crate::query::{
     extension_geometries, DimensionsForInput, ElementIdsInput, ElementSolid, EntitySet,
     ExtensionGeometries, ExtensionProviderInput, GlobalKindInput, GradingPadsOfInput, GridAnchoredWallsInput,
-    HasParametricInput, HostInterfaceGraphQuery, IntersectingSlabsInput, IntersectingWallsInput,
-    IsDefinitionShapeInput, KindList, KindOnLevelInput, OpeningsOfInput, Record, ResolvedParams,
-    RoofOpeningsOfInput, RoofPlanesOfInput, SlabOpeningsOfInput, SolidIdsInput,
-    StairFlightsOfInput, StairLandingsOfInput, WallJoinsOfInput, WallLayers, DRAWN_KINDS,
-    ELEMENT_KINDS,
+    HasIndexedKindsInput, HasParametricInput, HostInterfaceGraphQuery, IntersectingSlabsInput,
+    IntersectingWallsInput, IsDefinitionShapeInput, KindList, KindOnLevelInput, OpeningsOfInput,
+    Record, ResolvedParams, RoofOpeningsOfInput, RoofPlanesOfInput, SlabOpeningsOfInput,
+    SolidIdsInput, StairFlightsOfInput, StairLandingsOfInput, WallJoinsOfInput, WallLayers,
+    DRAWN_KINDS, ELEMENT_KINDS,
 };
 use crate::{entity_name, ConflictDiagnostic, Element, HostInterfaceGraph, Model, ResolvedParamsData, WallJoins};
-
-const GLOBAL_KINDS: [&str; 6] = ["Site", "Grid", "Scene", "Level", "SectionMarker", "Constraint"];
 
 /// What one [`Session::apply`] or [`Session::set_kinds`] recomputed.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -755,6 +753,7 @@ impl Session {
         db.set::<ElementIdsInput>(&(), Some(Vec::new()));
         db.set::<SolidIdsInput>(&(), Some(Vec::new()));
         db.set::<HasParametricInput>(&(), Some(false));
+        db.set::<HasIndexedKindsInput>(&(), Some(true));
         db.set::<GridAnchoredWallsInput>(&(), Some(Arc::new(Vec::new())));
         Session {
             doc: Document::new(),
@@ -1047,9 +1046,7 @@ impl Session {
                 if let Some(set) = self.by_kind.get_mut(&old.kind) {
                     set.remove(&(old.name.clone(), id));
                 }
-                if GLOBAL_KINDS.contains(&old.kind.as_str()) {
-                    dirty_global_kinds.insert(old.kind.clone());
-                }
+                dirty_global_kinds.insert(old.kind.clone());
                 for lvl in &old.levels {
                     let key = (old.kind.clone(), *lvl);
                     if let Some(set) = self.by_kind_level.get_mut(&key) {
@@ -1148,9 +1145,7 @@ impl Session {
 
             if let Some(new) = new_meta {
                 self.by_kind.entry(new.kind.clone()).or_default().insert((new.name.clone(), id));
-                if GLOBAL_KINDS.contains(&new.kind.as_str()) {
-                    dirty_global_kinds.insert(new.kind.clone());
-                }
+                dirty_global_kinds.insert(new.kind.clone());
                 for lvl in &new.levels {
                     let key = (new.kind.clone(), *lvl);
                     self.by_kind_level.entry(key.clone()).or_default().insert((new.name.clone(), id));
