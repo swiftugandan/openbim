@@ -743,6 +743,12 @@ fn boq_json(ctx: &EngineContext<'_>, model: &Model) -> Vec<Json> {
                     add("finish", prod, "m2", s.area);
                 }
             }
+        } else {
+            let mat = model
+                .element(s.id)
+                .and_then(|el| el.mesh.parts.first().map(|p| mat_key_for_def(p.material_id)))
+                .unwrap_or_else(|| "default".to_string());
+            add("slab", mat, "m3", s.volume);
         }
     }
 
@@ -895,8 +901,9 @@ fn boq_json(ctx: &EngineContext<'_>, model: &Model) -> Vec<Json> {
     }
 
     // 7. Openings (count) and glazing (m2).
+    let template_ids = bim_model::assembly::template_member_ids(doc);
     for (_, e) in &ents {
-        if e.kind != "Opening" {
+        if e.kind != "Opening" || template_ids.contains(&e.id) {
             continue;
         }
         let Some(kind) = get_eff_text(doc, e, "kind") else { continue };
@@ -920,6 +927,14 @@ fn boq_json(ctx: &EngineContext<'_>, model: &Model) -> Vec<Json> {
                 .or_else(|| ref_name(e, "product"))
                 .unwrap_or_else(|| "glazing".to_string());
             add("glazing", glass_mat, "m2", glass_area);
+        }
+    }
+    // Count derived Opening elements expanded from AssemblyInstances (not in host doc).
+    for el in &model.elements {
+        if el.kind == "Opening" && !by_id.contains_key(&el.id) {
+            let has_glass = el.mesh.parts.iter().any(|p| p.role == PartRole::Glazing);
+            let label = if has_glass { "window" } else { "door" };
+            add("opening", label.to_string(), "count", 1.0);
         }
     }
 

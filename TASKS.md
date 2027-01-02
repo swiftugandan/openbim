@@ -859,7 +859,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Add `Wall.arc_bulge` (curved arc walls), `Wall.slant_angle` (tilted walls), and `Wall.top_profile` (piecewise gable/stepped tops); `Slab.slope`/`slope_angle`/`vertex_z_offsets` plus automatic **exterior-cladding clamping** (preventing slab slivers from poking past outer masonry); declarative `RoofPlane.eave_elevation` / `ridge_elevation` + `anchor_edge` (no vertex-0 `base` prop) and `vault_radius` curved roofs; **wall-aware downpipes** querying actual host wall face positions and local `Site` terrain/patio elevation; `Foundation.stepped`; and `GradingPad` cut/fill earthworks (with `batter_slope`, default `1.5`) reporting `site.cut_volume_m3` and `site.fill_volume_m3` in `bim-arch`.
   - Details: `judges/T22.2.sh` verifies closed outward 2-manifold solids, exact volumes for curved/slanted walls, sloped slabs, and barrel vaults, zero exterior slab slivers even when slab boundaries match wall centerlines/extents, wall-attached downpipes touching actual terrain/patio elevations, and accurate `GradingPad` cut/fill volumes.
 
-- [ ] T22.3: Parametric `AssemblyDefinition`/`AssemblyInstance`, confined `ModelLink` & `Phase`/`DesignOption` filtering
+- [x] T22.3: Parametric `AssemblyDefinition`/`AssemblyInstance`, confined `ModelLink` & `Phase`/`DesignOption` filtering
   - Files: crates/bim-model/src/assembly.rs, crates/bim-model/src/links.rs, crates/bim-model/src/phase.rs, crates/bim-model/src/lib.rs, crates/bim-cli/src/render.rs, judges/T22.3.sh
   - Opens: T22.2, T23.1
   - Verification: bash judges/T22.3.sh

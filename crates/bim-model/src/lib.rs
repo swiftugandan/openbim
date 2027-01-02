@@ -62,6 +62,7 @@
 #![forbid(unsafe_code)]
 
 mod arch;
+pub mod assembly;
 mod build;
 mod catalog_geom;
 pub mod clash;
@@ -71,9 +72,11 @@ pub mod extension;
 mod fenestration;
 pub mod gltf;
 pub mod host_graph;
+pub mod links;
 pub mod material;
 pub mod mesh;
 pub mod parametric;
+pub mod phase;
 pub mod poly2d;
 pub mod query;
 mod roof_stair;
@@ -83,7 +86,7 @@ pub mod shape;
 mod site;
 mod struct_geom;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use bim_doc::{Document, Entity, EntityId, Value};
 
 pub use build::{
@@ -101,6 +104,7 @@ pub use poly2d::poly_bool_calls;
 pub use material::{MaterialDef, MaterialTable, PartRange, PartRole};
 pub use mesh::{box_union, cut_prism, cut_prism_clipped, cut_prism_clipped_trimmed, Aabb, LayerTrimSpec, Mesh, RoofClip, RoofPlaneClip, SlabTrimZone, Slot};
 pub use parametric::{ConflictDiagnostic, ResolvedParamsData};
+pub use phase::{EntityLifecycle, LifecycleData};
 pub use roof_stair::RoofPlaneRaw2DData;
 pub use session::{RecomputeStats, Session};
 pub use site::SiteEarthworks;
@@ -261,6 +265,11 @@ pub struct Model {
     pub host_interface_graph: std::sync::Arc<HostInterfaceGraph>,
     /// Aggregate cut/fill earthworks volumes across all `Site` entities (cubic metres).
     pub site: SiteEarthworks,
+    /// Maps derived element ids (from `AssemblyInstance` expansion or mounted `ModelLink`s)
+    /// back to their owning host entity id for metadata/origin lookup.
+    pub element_origins: BTreeMap<EntityId, EntityId>,
+    /// Self-contained lifecycle metadata powering [`Model::filter_phase_option`].
+    pub lifecycle: LifecycleData,
 }
 
 impl Default for Model {
@@ -278,6 +287,8 @@ impl Default for Model {
             resolved_params: std::sync::Arc::new(ResolvedParamsData::default()),
             host_interface_graph: std::sync::Arc::new(HostInterfaceGraph::default()),
             site: SiteEarthworks::default(),
+            element_origins: BTreeMap::new(),
+            lifecycle: LifecycleData::default(),
         }
     }
 }

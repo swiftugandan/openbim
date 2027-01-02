@@ -136,6 +136,53 @@ impl HostInterfaceGraph {
         self.penetrations.iter().filter_map(move |&(p, h)| (h == host).then_some(p))
     }
 
+    /// Merges intentional contact/penetration edges from `other` into `self`, remapping entity ids
+    /// through `remap` (keeping only edges whose endpoints both exist in `remap`).
+    pub fn merge_edges_remapped(
+        &mut self,
+        other: &HostInterfaceGraph,
+        remap: &std::collections::BTreeMap<EntityId, EntityId>,
+    ) {
+        if other.edges.is_empty() {
+            return;
+        }
+        let mut added = false;
+        for edge in &other.edges {
+            let (Some(&ra), Some(&rb)) = (remap.get(&edge.a), remap.get(&edge.b)) else {
+                continue;
+            };
+            let (Some(&rs), Some(&rt)) = (remap.get(&edge.source), remap.get(&edge.target)) else {
+                continue;
+            };
+            let (na, nb) = (ra.min(rb), ra.max(rb));
+            if self.excluded_pairs.insert((na, nb)) {
+                added = true;
+            }
+            self.edges.push(HostInterfaceEdge {
+                a: na,
+                b: nb,
+                source: rs,
+                target: rt,
+                kind: edge.kind,
+            });
+        }
+        if added || !other.edges.is_empty() {
+            self.edges.sort();
+            self.edges.dedup();
+        }
+    }
+
+    /// Merges intentional contact/penetration edges from `other` directly into `self`.
+    pub fn merge_edges(&mut self, other: &HostInterfaceGraph) {
+        if other.edges.is_empty() {
+            return;
+        }
+        self.excluded_pairs.extend(other.excluded_pairs.iter().copied());
+        self.edges.extend(other.edges.iter().cloned());
+        self.edges.sort();
+        self.edges.dedup();
+    }
+
     /// True iff `penetrator` has a directed `Penetration` edge into `host`.
     pub fn penetrates(&self, penetrator: EntityId, host: EntityId) -> bool {
         self.penetrations.binary_search(&(penetrator, host)).is_ok()

@@ -27,10 +27,10 @@ use crate::CliError;
 
 type Outcome = Result<u8, CliError>;
 
-/// `bim clash <dir> [--clearance <m>] [--json]`.
+/// `bim clash <dir> [--clearance <m>] [--phase <p>] [--option <o>] [--link-root <dir>] [--json]`.
 pub(crate) fn clash_command(args: &[OsString], out: &mut dyn Write) -> Outcome {
-    let form = "clash <dir> [--clearance <m>] --json";
-    let p = parse(args, &["--clearance"], form)?;
+    let form = "clash <dir> [--clearance <m>] [--phase <p>] [--option <o>] [--link-root <dir>] --json";
+    let p = parse(args, &["--clearance", "--phase", "--option", "--link-root"], form)?;
     let clearance = match p.value("--clearance") {
         None => DEFAULT_CLEARANCE,
         Some(value) => value.to_str().and_then(|s| s.parse::<f64>().ok()).filter(|x| x.is_finite() && *x >= 0.0).ok_or_else(|| {
@@ -40,8 +40,12 @@ pub(crate) fn clash_command(args: &[OsString], out: &mut dyn Write) -> Outcome {
             ))
         })?,
     };
+    let link_root = p.value("--link-root").map(Path::new);
     let project = Project::open(Path::new(p.positional[0]))?;
-    let model = Model::compile_with_kinds(&project.doc, &project.kinds);
+    let (phase_id, option_id) = crate::links::resolve_phase_option(&project.doc, p.value("--phase"), p.value("--option"))?;
+    let mut model = Model::compile_with_kinds(&project.doc, &project.kinds);
+    crate::links::mount_project_links(&project, &mut model, link_root)?;
+    let model = model.filter_phase_option(phase_id, option_id);
     let report = clash(&project.doc, &model, clearance);
     if p.json {
         emit(out, &report_json(&report))?;

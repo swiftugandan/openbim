@@ -12,6 +12,7 @@ use bim_render::gpu::{
 };
 use bim_render::{
     hatch_pattern_id, EntityMeta, MaterialUniform, RenderScene, VisibilityFilter, WallLayerCap,
+    ENTITY_FLAG_PHASE_DEMOLISHED,
 };
 use bim_schema::{kind_discipline, Discipline};
 
@@ -19,7 +20,7 @@ use crate::geometry::write_atomically;
 use crate::project::Project;
 use crate::CliError;
 
-const FORM: &str = "render <dir> --eye x,y,z --target x,y,z --size WxH [--out f.png] [--ids ids.png] [--pick px,py] [--section-box x0,y0,z0,x1,y1,z1] [--fov <deg>] [--ortho <height_m>] [--sun <az_deg>,<el_deg>] [--datetime <ISO8601>] [--style realistic|clay|technical] [--quality interactive|presentation] [--discipline <list>] [--hide-kinds <list>] [--no-ssao]";
+const FORM: &str = "render <dir> --eye x,y,z --target x,y,z --size WxH [--out f.png] [--ids ids.png] [--pick px,py] [--section-box x0,y0,z0,x1,y1,z1] [--fov <deg>] [--ortho <height_m>] [--sun <az_deg>,<el_deg>] [--datetime <ISO8601>] [--style realistic|clay|technical] [--quality interactive|presentation] [--phase <p>] [--option <o>] [--link-root <dir>] [--discipline <list>] [--hide-kinds <list>] [--no-ssao]";
 
 /// Executes `bim render`.
 pub(crate) fn render(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliError> {
@@ -41,6 +42,9 @@ pub(crate) fn render(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliEr
     let mut quality_arg: Option<&OsString> = None;
     let mut discipline_arg: Option<&OsString> = None;
     let mut hide_kinds_arg: Option<&OsString> = None;
+    let mut phase_arg: Option<&OsString> = None;
+    let mut option_arg: Option<&OsString> = None;
+    let mut link_root_arg: Option<&OsString> = None;
     let mut no_ssao = false;
 
     let mut it = args.iter();
@@ -59,6 +63,9 @@ pub(crate) fn render(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliEr
             Some("--datetime") => set_once(&mut datetime_arg, it.next(), "--datetime", &usage)?,
             Some("--style") => set_once(&mut style_arg, it.next(), "--style", &usage)?,
             Some("--quality") => set_once(&mut quality_arg, it.next(), "--quality", &usage)?,
+            Some("--phase") => set_once(&mut phase_arg, it.next(), "--phase", &usage)?,
+            Some("--option") => set_once(&mut option_arg, it.next(), "--option", &usage)?,
+            Some("--link-root") => set_once(&mut link_root_arg, it.next(), "--link-root", &usage)?,
             Some("--discipline") => set_once(&mut discipline_arg, it.next(), "--discipline", &usage)?,
             Some("--hide-kinds") => set_once(&mut hide_kinds_arg, it.next(), "--hide-kinds", &usage)?,
             Some("--no-ssao") => {
@@ -214,6 +221,9 @@ pub(crate) fn render(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliEr
     }
 
     let project = Project::open(Path::new(dir))?;
+    let (phase_id, option_id) =
+        crate::links::resolve_phase_option(&project.doc, phase_arg, option_arg)?;
+    let link_root = link_root_arg.map(Path::new);
     let sun = if let Some(iso) = datetime_str {
         let (lat, lon, tn) = site_geolocation(&project.doc);
         let angles = bim_render::solar::solar_position_iso(iso, lat, lon, tn)
@@ -227,7 +237,18 @@ pub(crate) fn render(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliEr
         hide_kinds,
         hide_levels: BTreeSet::new(),
     };
-    let (scene, has_site_terrain) = build_render_scene(&project, &vis_filter, section_box);
+    let session = Session::from_document_with_kinds(&project.doc, &project.kinds);
+    let mut model = session.model();
+    crate::links::mount_project_links(&project, &mut model, link_root)?;
+    let model = model.filter_phase_option(phase_id, option_id);
+    let (scene, has_site_terrain) = build_render_scene_from_session(
+        &project,
+        &session,
+        &model,
+        &vis_filter,
+        section_box,
+        phase_id,
+    );
 
     let mut camera = Camera::new(eye, target);
     if let Some(deg) = fov {
@@ -259,7 +280,11 @@ pub(crate) fn render(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliEr
     }
     if let Some((px, py)) = pick {
         if let Some(eid) = rendered.id_at(px, py) {
-            writeln!(out, "{}", project.name(eid))
+            let label = model
+                .element(eid)
+                .map(|e| e.name.clone())
+                .unwrap_or_else(|| project.name(eid));
+            writeln!(out, "{label}")
                 .map_err(|e| CliError::Input(format!("cannot write to standard output: {e}")))?;
         }
     }
@@ -362,7 +387,7 @@ pub fn render_png(project: &Project, params: PngRenderParams) -> Result<(Vec<u8>
         hide_levels: BTreeSet::new(),
     };
     let (scene, has_site_terrain) =
-        build_render_scene_from_session(project, &session, &model, &vis_filter, params.section_box);
+        build_render_scene_from_session(project, &session, &model, &vis_filter, params.section_box, None);
 
     let mut camera = Camera::new(eye, target);
     if let Some(deg) = params.fov {
@@ -386,22 +411,13 @@ pub fn render_png(project: &Project, params: PngRenderParams) -> Result<(Vec<u8>
     Ok((png, rendered.width, rendered.height))
 }
 
-fn build_render_scene(
-    project: &Project,
-    vis_filter: &VisibilityFilter,
-    section_box: Option<[f64; 6]>,
-) -> (RenderScene, bool) {
-    let session = Session::from_document_with_kinds(&project.doc, &project.kinds);
-    let model = session.model();
-    build_render_scene_from_session(project, &session, &model, vis_filter, section_box)
-}
-
 fn build_render_scene_from_session(
     project: &Project,
     session: &Session,
     model: &bim_model::Model,
     vis_filter: &VisibilityFilter,
     section_box: Option<[f64; 6]>,
+    phase_id: Option<EntityId>,
 ) -> (RenderScene, bool) {
     let mut mats: Vec<bim_model::MaterialDef> = model.materials.clone();
     let mut scene = RenderScene::new();
@@ -425,10 +441,11 @@ fn build_render_scene_from_session(
         if el.kind == "Site" {
             has_site_terrain = true;
         }
+        let origin_id = model.element_origins.get(&el.id).copied().unwrap_or(el.id);
         let meta = EntityMeta {
             discipline: kind_discipline(&el.kind).name().to_string(),
             kind: el.kind.clone(),
-            level: element_level(&project.doc, el.id).map(|lid| project.name(lid)),
+            level: element_level(&project.doc, origin_id).map(|lid| project.name(lid)),
         };
         let visible = vis_filter.is_visible(&meta);
         scene.set_mesh_with_materials(
@@ -438,6 +455,11 @@ fn build_render_scene_from_session(
             &el.mesh.material_ids,
             meta,
         );
+        if let Some(pid) = phase_id {
+            if model.lifecycle.is_demolished_in_phase(el.id, pid) {
+                scene.set_entity_flags(el.id, ENTITY_FLAG_PHASE_DEMOLISHED);
+            }
+        }
 
         // Lazily obtain per-layer WallLayer(i) solids ONLY when --section-box actively cuts a
         // visible multi-layer wall.
