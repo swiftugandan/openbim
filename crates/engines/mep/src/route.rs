@@ -14,6 +14,7 @@
 //! Zero filesystem or platform I/O is used anywhere in this module so `bim-cli`, `bim-mcp`, and
 //! `bim-wasm` can all call the exact same implementation.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fmt;
@@ -25,7 +26,12 @@ use bim_model::{Mesh, Model};
 use serde_json::{json, Value as Json};
 
 use crate::hydraulics::{self, Fluid};
-use crate::{polyline_length_and_elbow_k, Medium, Shape, DN};
+use crate::{polyline_length_and_elbow_k, Medium, Shape, DEFAULT_DRAINAGE_SLOPE, DN};
+
+/// Minimum surface-to-surface clearance (m) kept between coordinated MEP systems.
+pub const INTER_SYSTEM_CLEARANCE: f64 = 0.06;
+/// Minimum surface-to-surface clearance (m) separating electrical trays/conduits from other services.
+pub const ELECTRICAL_CLEARANCE: f64 = 0.10;
 
 /// Options controlling MEP synthesis and orthogonal routing.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -52,6 +58,32 @@ pub struct RoutedSegment {
     pub length: f64,
     pub elbows: usize,
     pub clashes: u64,
+    /// Enforced minimum gravity fall slope for `drainage` segments, else `None`.
+    pub slope: Option<f64>,
+    /// Start invert elevation (m) set on `drainage` segments, else `None`.
+    pub invert_start: Option<f64>,
+    /// End invert elevation (m) set on `drainage` segments, else `None`.
+    pub invert_end: Option<f64>,
+}
+
+impl RoutedSegment {
+    fn to_json(&self) -> Json {
+        json!({
+            "id": self.id,
+            "from": self.from,
+            "to": self.to,
+            "shape": self.shape,
+            "size": self.size,
+            "synthesized": self.synthesized,
+            "waypoints": self.waypoints,
+            "length": self.length,
+            "elbows": self.elbows,
+            "clashes": self.clashes,
+            "slope": self.slope,
+            "invert_start": self.invert_start,
+            "invert_end": self.invert_end,
+        })
+    }
 }
 
 /// Structured output matching `bim route --json` and MCP `route_mep`.
@@ -68,24 +100,7 @@ pub struct RouteOutput {
 impl RouteOutput {
     /// Serializes this result into the canonical `bim route --json` shape.
     pub fn to_json(&self) -> Json {
-        let routed: Vec<Json> = self
-            .routed
-            .iter()
-            .map(|r| {
-                json!({
-                    "id": r.id,
-                    "from": r.from,
-                    "to": r.to,
-                    "shape": r.shape,
-                    "size": r.size,
-                    "synthesized": r.synthesized,
-                    "waypoints": r.waypoints,
-                    "length": r.length,
-                    "elbows": r.elbows,
-                    "clashes": r.clashes,
-                })
-            })
-            .collect();
+        let routed: Vec<Json> = self.routed.iter().map(RoutedSegment::to_json).collect();
         json!({
             "system": self.system,
             "dry_run": self.dry_run,
@@ -102,6 +117,46 @@ impl RouteOutput {
 pub struct RoutePlan {
     pub output: RouteOutput,
     /// Atomic ops to apply to the document (empty when `opts.dry_run` is `true`).
+    pub ops: Vec<Op>,
+}
+
+/// Structured output matching `bim route --all --json`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MultiRouteOutput {
+    pub dry_run: bool,
+    pub chase: Option<[f64; 2]>,
+    pub systems: Vec<RouteOutput>,
+    pub synthesized_ports: Vec<String>,
+    pub synthesized_segments: Vec<String>,
+    pub routed: Vec<RoutedSegment>,
+    pub total_clashes: u64,
+    pub cross_system_clashes: u64,
+}
+
+impl MultiRouteOutput {
+    /// Serializes this coordinated multi-system result into JSON.
+    pub fn to_json(&self) -> Json {
+        let systems: Vec<Json> = self.systems.iter().map(RouteOutput::to_json).collect();
+        let routed: Vec<Json> = self.routed.iter().map(RoutedSegment::to_json).collect();
+        json!({
+            "all": true,
+            "dry_run": self.dry_run,
+            "chase": self.chase.map(|c| json!([c[0], c[1]])).unwrap_or(Json::Null),
+            "systems": systems,
+            "synthesized_ports": self.synthesized_ports,
+            "synthesized_segments": self.synthesized_segments,
+            "routed": routed,
+            "total_clashes": self.total_clashes,
+            "cross_system_clashes": self.cross_system_clashes,
+        })
+    }
+}
+
+/// Result of coordinated multi-system routing: combined summary plus atomic `bim-doc` ops.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MultiRoutePlan {
+    pub output: MultiRouteOutput,
+    /// Atomic ops across all coordinated systems (empty when `opts.dry_run` is `true`).
     pub ops: Vec<Op>,
 }
 
@@ -166,23 +221,11 @@ pub fn route_document_with_model(
             sys_ent.kind
         )));
     }
-    let sys_name = entity_name(sys_ent);
-    let service = opt_text(sys_ent, "service").map(str::to_string);
-    let medium = parse_medium(sys_ent, service.as_deref());
-    let fluid = default_fluid(sys_ent, medium);
-
-    // Collect existing Segments belonging to this system.
-    let mut existing_segs: Vec<(String, &Entity)> = doc
+    let own_seg_ids: HashSet<EntityId> = doc
         .entities()
-        .filter(|e| e.kind == "Segment")
-        .filter(|e| segment_belongs_to(doc, e, sys_id))
-        .map(|e| (entity_name(e), e))
+        .filter(|e| e.kind == "Segment" && segment_belongs_to(doc, e, sys_id))
+        .map(|e| e.id)
         .collect();
-    existing_segs.sort_by(|a, b| a.0.cmp(&b.0));
-    let own_seg_ids: HashSet<EntityId> = existing_segs.iter().map(|(_, e)| e.id).collect();
-
-    // Collect solid obstacles: closed non-Site elements, excluding this system's own segments
-    // (other systems' segments remain obstacles to avoid cross-system hard clashes).
     let obstacles: Vec<Obstacle<'_>> = model
         .elements
         .iter()
@@ -192,30 +235,239 @@ pub fn route_document_with_model(
                 && !el.mesh.triangles.is_empty()
                 && el.mesh.is_closed()
         })
-        .map(|el| {
-            let (min, max) = mesh_aabb(&el.mesh);
-            Obstacle { mesh: &el.mesh, min, max, is_segment: el.kind == "Segment" }
-        })
+        .map(|el| obstacle_from_element(el, None))
         .collect();
-
-    // Collect level elevations and slab soffit metadata.
     let levels = collect_levels(doc);
     let elevations: Vec<f64> = levels.iter().map(|l| l.elevation).collect();
     let slab_openings = collect_slab_opening_centroids(doc);
     let slab_soffits = collect_slab_soffits(doc, &levels);
 
+    let (plan, _) = route_single_system(
+        doc,
+        sys_ent,
+        &obstacles,
+        &levels,
+        &elevations,
+        &slab_soffits,
+        &slab_openings,
+        opts,
+        None,
+    );
+    Ok(plan)
+}
+
+/// Coordinates and routes all `MepSystem`s in `doc` simultaneously by compiling `Model::compile(doc)`.
+pub fn route_all(doc: &Document, opts: RouteOptions) -> Result<MultiRoutePlan, RouteError> {
+    let model = Model::compile(doc);
+    route_all_with_model(doc, &model, opts)
+}
+
+/// Coordinates and routes all `MepSystem`s in `doc` simultaneously using a pre-compiled `model`.
+///
+/// Allocates a shared vertical chase (discovered automatically avoiding structural elements and
+/// habitable rooms when `opts.chase` and `opts.riser` are omitted), gives each system a unique
+/// non-overlapping riser slot, elevation band, and lateral corridor lane with explicit
+/// inter-system spacing, and enforces minimum gravity fall on `drainage` segments.
+pub fn route_all_with_model(
+    doc: &Document,
+    model: &Model,
+    opts: RouteOptions,
+) -> Result<MultiRoutePlan, RouteError> {
+    let mut systems: Vec<&Entity> = doc.entities().filter(|e| e.kind == "MepSystem").collect();
+    systems.sort_by(|a, b| {
+        let sa = opt_text(a, "service");
+        let sb = opt_text(b, "service");
+        let ma = parse_medium(a, sa);
+        let mb = parse_medium(b, sb);
+        service_priority(sa, ma)
+            .cmp(&service_priority(sb, mb))
+            .then_with(|| entity_name(a).cmp(&entity_name(b)))
+    });
+
+    let levels = collect_levels(doc);
+    let elevations: Vec<f64> = levels.iter().map(|l| l.elevation).collect();
+    let slab_openings = collect_slab_opening_centroids(doc);
+    let slab_soffits = collect_slab_soffits(doc, &levels);
+
+    let all_sys_ids: HashSet<EntityId> = systems.iter().map(|s| s.id).collect();
+    let all_mep_seg_ids: HashSet<EntityId> = doc
+        .entities()
+        .filter(|e| e.kind == "Segment")
+        .filter(|e| {
+            all_sys_ids.iter().any(|&sid| segment_belongs_to(doc, e, sid))
+        })
+        .map(|e| e.id)
+        .collect();
+
+    // Base static obstacles exclude all coordinated systems' segments (they are re-inserted
+    // dynamically as each system is routed in priority order).
+    let static_obstacles: Vec<Obstacle<'_>> = model
+        .elements
+        .iter()
+        .filter(|el| {
+            el.kind != "Site"
+                && !(el.kind == "Segment" && all_mep_seg_ids.contains(&el.id))
+                && !el.mesh.triangles.is_empty()
+                && el.mesh.is_closed()
+        })
+        .map(|el| obstacle_from_element(el, None))
+        .collect();
+
+    // Gather sizing envelopes for chase slot allocation and corridor lane/elevation banding.
+    let specs: Vec<SystemEnvelope> = systems
+        .iter()
+        .map(|s| compute_system_envelope(doc, s))
+        .collect();
+
+    let riser_slots = compute_riser_offsets(&specs);
+    let base_chase = if systems.is_empty() {
+        None
+    } else if let Some(c) = opts.chase {
+        Some(c)
+    } else if let Some(r) = opts.riser {
+        Some(r)
+    } else {
+        Some(discover_chase(doc, &specs, &riser_slots, &static_obstacles, &levels, &slab_openings))
+    };
+
+    let lane_offsets = compute_lane_offsets(&specs);
+    let band_z_by_sys = allocate_system_bands(&specs, &levels, &slab_soffits);
+
+    let mut obstacles: Vec<Obstacle<'_>> = static_obstacles;
+    let mut routed_meshes: Vec<(EntityId, Mesh, [f64; 3], [f64; 3])> = Vec::new();
+    let mut all_ops: Vec<Op> = Vec::new();
+    let mut out_systems: Vec<RouteOutput> = Vec::with_capacity(systems.len());
+    let mut all_synth_ports: Vec<String> = Vec::new();
+    let mut all_synth_segs: Vec<String> = Vec::new();
+    let mut all_routed: Vec<RoutedSegment> = Vec::new();
+    let mut total_clashes: u64 = 0;
+
+    for (idx, sys_ent) in systems.iter().enumerate() {
+        let riser_xy = base_chase.map(|c| {
+            [round6(c[0] + riser_slots[idx][0]), round6(c[1] + riser_slots[idx][1])]
+        });
+        let sys_opts = RouteOptions {
+            chase: opts.chase.map(|c| [round6(c[0] + riser_slots[idx][0]), round6(c[1] + riser_slots[idx][1])]),
+            riser: riser_xy,
+            dry_run: opts.dry_run,
+        };
+        let coord = SystemCoordPlan {
+            riser_xy,
+            dist_z_by_storey: band_z_by_sys[idx].clone(),
+            lane_offset: lane_offsets[idx],
+            self_clearance: specs[idx].clearance,
+            use_hints_on_existing: true,
+        };
+        let (plan, seg_meshes) = route_single_system(
+            doc,
+            sys_ent,
+            &obstacles,
+            &levels,
+            &elevations,
+            &slab_soffits,
+            &slab_openings,
+            sys_opts,
+            Some(&coord),
+        );
+        // Add this system's newly routed meshes as dynamic obstacles for subsequent systems.
+        let sys_clearance = specs[idx].clearance;
+        for (mesh, leg_boxes) in seg_meshes {
+            let (min, max) = mesh_aabb(&mesh);
+            routed_meshes.push((sys_ent.id, mesh.clone(), min, max));
+            obstacles.push(Obstacle {
+                mesh: Cow::Owned(mesh),
+                min,
+                max,
+                is_segment: true,
+                is_slab: false,
+                clearance: sys_clearance,
+                leg_boxes,
+            });
+        }
+        total_clashes += plan.output.total_clashes;
+        all_synth_ports.extend(plan.output.synthesized_ports.iter().cloned());
+        all_synth_segs.extend(plan.output.synthesized_segments.iter().cloned());
+        all_routed.extend(plan.output.routed.iter().cloned());
+        out_systems.push(plan.output);
+        all_ops.extend(plan.ops);
+    }
+
+    // Measure exact cross-system hard clashes across all routed segment meshes.
+    let mut cross_system_clashes: u64 = 0;
+    for i in 0..routed_meshes.len() {
+        for j in (i + 1)..routed_meshes.len() {
+            if routed_meshes[i].0 == routed_meshes[j].0 {
+                continue;
+            }
+            if aabb_overlaps(routed_meshes[i].2, routed_meshes[i].3, routed_meshes[j].2, routed_meshes[j].3)
+                && intersection_volume(&routed_meshes[i].1, &routed_meshes[j].1) > HARD_MIN_VOLUME
+            {
+                cross_system_clashes += 1;
+            }
+        }
+    }
+
+    Ok(MultiRoutePlan {
+        output: MultiRouteOutput {
+            dry_run: opts.dry_run,
+            chase: base_chase.map(|c| [round6(c[0]), round6(c[1])]),
+            systems: out_systems,
+            synthesized_ports: all_synth_ports,
+            synthesized_segments: all_synth_segs,
+            routed: all_routed,
+            total_clashes,
+            cross_system_clashes,
+        },
+        ops: all_ops,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route_single_system(
+    doc: &Document,
+    sys_ent: &Entity,
+    obstacles: &[Obstacle<'_>],
+    levels: &[LevelInfo],
+    elevations: &[f64],
+    slab_soffits: &[f64],
+    slab_openings: &[[f64; 2]],
+    opts: RouteOptions,
+    coord: Option<&SystemCoordPlan>,
+) -> (RoutePlan, Vec<(Mesh, Vec<([f64; 3], [f64; 3])>)>) {
+    let sys_id = sys_ent.id;
+    let sys_name = entity_name(sys_ent);
+    let service = opt_text(sys_ent, "service").map(str::to_string);
+    let is_drainage = service.as_deref() == Some("drainage");
+    let medium = parse_medium(sys_ent, service.as_deref());
+    let fluid = default_fluid(sys_ent, medium);
+    let self_clearance = coord.map_or(0.0, |c| c.self_clearance);
+
+    // Collect existing Segments belonging to this system.
+    let mut existing_segs: Vec<(String, &Entity)> = doc
+        .entities()
+        .filter(|e| e.kind == "Segment")
+        .filter(|e| segment_belongs_to(doc, e, sys_id))
+        .map(|e| (entity_name(e), e))
+        .collect();
+    existing_segs.sort_by(|a, b| a.0.cmp(&b.0));
+
     let mut ops: Vec<Op> = Vec::new();
     let mut synthesized_ports: Vec<String> = Vec::new();
     let mut synthesized_segments: Vec<String> = Vec::new();
     let mut routed: Vec<RoutedSegment> = Vec::new();
+    let mut routed_meshes: Vec<(Mesh, Vec<([f64; 3], [f64; 3])>)> = Vec::new();
     let mut total_clashes: u64 = 0;
 
     let env = RouteEnv {
-        obstacles: &obstacles,
-        elevations: &elevations,
-        slab_soffits: &slab_soffits,
+        obstacles,
+        elevations,
+        slab_soffits,
         chase: opts.chase,
         riser: opts.riser,
+        preferred_z_by_storey: coord.map(|c| &c.dist_z_by_storey),
+        levels,
+        lane_offset: coord.map_or(0.0, |c| c.lane_offset),
+        self_clearance,
     };
 
     if existing_segs.is_empty() {
@@ -227,10 +479,11 @@ pub fn route_document_with_model(
             service.as_deref(),
             medium,
             fluid,
-            &levels,
-            &slab_soffits,
-            &slab_openings,
+            levels,
+            slab_soffits,
+            slab_openings,
             &env,
+            coord,
         );
 
         let mut port_xyz_map: HashMap<EntityId, [f64; 3]> = HashMap::new();
@@ -262,9 +515,18 @@ pub fn route_document_with_model(
             let a = port_xyz_map[&seg.from_id];
             let b = port_xyz_map[&seg.to_id];
             let section = seg.shape.to_section();
+            let drain_slope = if is_drainage { Some(DEFAULT_DRAINAGE_SLOPE) } else { None };
             // Synthesized riser hubs already sit on `riser`/`chase`, so individual trunk/branch
             // segments must never detour back to `riser_xy` or `chase_xy`.
-            let (pts, clashes) = env.route_pair(a, b, section, false);
+            let (pts, clashes) = env.route_pair(a, b, section, false, drain_slope);
+            let (pts, seg_slope, inv_start, inv_end) = if let Some(min_s) = drain_slope {
+                enforce_drainage_slope(pts, section, min_s)
+            } else {
+                (pts, None, None, None)
+            };
+            if let Some(mesh) = segment_polyline_mesh(&pts, section) {
+                routed_meshes.push((mesh, polyline_leg_aabbs(&pts, section)));
+            }
             let (length, _) = polyline_length_and_elbow_k(&pts);
             let interior = &pts[1..pts.len().saturating_sub(1)];
             let flat_waypoints: Vec<f64> =
@@ -284,6 +546,9 @@ pub fn route_document_with_model(
                 length,
                 elbows: interior.len(),
                 clashes,
+                slope: seg_slope,
+                invert_start: inv_start,
+                invert_end: inv_end,
             });
 
             if !opts.dry_run {
@@ -312,6 +577,15 @@ pub fn route_document_with_model(
                 if let Some(svc) = &service {
                     ops.push(Op::Set { id: seg.id, key: "service".to_string(), value: Value::Text(svc.clone()) });
                 }
+                if let Some(s) = seg_slope {
+                    ops.push(Op::Set { id: seg.id, key: "slope".to_string(), value: Value::Num(s) });
+                }
+                if let Some(zs) = inv_start {
+                    ops.push(Op::Set { id: seg.id, key: "invert_start".to_string(), value: Value::Num(zs) });
+                }
+                if let Some(ze) = inv_end {
+                    ops.push(Op::Set { id: seg.id, key: "invert_end".to_string(), value: Value::Num(ze) });
+                }
                 ops.push(Op::Set {
                     id: seg.id,
                     key: "waypoints".to_string(),
@@ -322,15 +596,33 @@ pub fn route_document_with_model(
     } else {
         // Re-route existing Segments' waypoints orthogonally and collision-free.
         let single_seg = existing_segs.len() == 1;
+        let force_hints = coord.is_some_and(|c| c.use_hints_on_existing);
         for (seg_name, seg) in &existing_segs {
             let Some((from_name, a)) = port_ref_xyz(doc, seg, "from") else { continue };
             let Some((to_name, b)) = port_ref_xyz(doc, seg, "to") else { continue };
             let Some(shape) = segment_shape(seg) else { continue };
             let section = shape.to_section();
+            let seg_is_drain = opt_text(seg, "service")
+                .map(|s| s == "drainage")
+                .unwrap_or(is_drainage);
+            let drain_slope = if seg_is_drain {
+                Some(num(seg, "slope").filter(|&s| s > 0.0).unwrap_or(DEFAULT_DRAINAGE_SLOPE))
+            } else {
+                None
+            };
             let crosses_storey = elevations
                 .iter()
                 .any(|&z| a[2].min(b[2]) + 0.05 < z && z < a[2].max(b[2]) - 0.05);
-            let (pts, clashes) = env.route_pair(a, b, section, single_seg || crosses_storey);
+            let use_hints = (single_seg || crosses_storey) && !force_hints;
+            let (pts, clashes) = env.route_pair(a, b, section, use_hints, drain_slope);
+            let (pts, seg_slope, inv_start, inv_end) = if let Some(min_s) = drain_slope {
+                enforce_drainage_slope(pts, section, min_s)
+            } else {
+                (pts, None, None, None)
+            };
+            if let Some(mesh) = segment_polyline_mesh(&pts, section) {
+                routed_meshes.push((mesh, polyline_leg_aabbs(&pts, section)));
+            }
             let (length, _) = polyline_length_and_elbow_k(&pts);
             let interior = &pts[1..pts.len().saturating_sub(1)];
             let flat_waypoints: Vec<f64> =
@@ -349,6 +641,9 @@ pub fn route_document_with_model(
                 length,
                 elbows: interior.len(),
                 clashes,
+                slope: seg_slope,
+                invert_start: inv_start,
+                invert_end: inv_end,
             });
 
             if !opts.dry_run {
@@ -357,30 +652,89 @@ pub fn route_document_with_model(
                     key: "waypoints".to_string(),
                     value: Value::List(flat_waypoints.into_iter().map(Value::Num).collect()),
                 });
+                if let Some(s) = seg_slope {
+                    ops.push(Op::Set { id: seg.id, key: "slope".to_string(), value: Value::Num(s) });
+                }
+                if let Some(zs) = inv_start {
+                    ops.push(Op::Set { id: seg.id, key: "invert_start".to_string(), value: Value::Num(zs) });
+                }
+                if let Some(ze) = inv_end {
+                    ops.push(Op::Set { id: seg.id, key: "invert_end".to_string(), value: Value::Num(ze) });
+                }
             }
         }
     }
 
-    Ok(RoutePlan {
-        output: RouteOutput {
-            system: sys_name,
-            dry_run: opts.dry_run,
-            synthesized_ports,
-            synthesized_segments,
-            routed,
-            total_clashes,
+    (
+        RoutePlan {
+            output: RouteOutput {
+                system: sys_name,
+                dry_run: opts.dry_run,
+                synthesized_ports,
+                synthesized_segments,
+                routed,
+                total_clashes,
+            },
+            ops,
         },
-        ops,
-    })
+        routed_meshes,
+    )
 }
 
 // ------------------------------------------------------------------ internal types & helpers
 
 struct Obstacle<'a> {
-    mesh: &'a Mesh,
+    mesh: Cow<'a, Mesh>,
     min: [f64; 3],
     max: [f64; 3],
     is_segment: bool,
+    is_slab: bool,
+    clearance: f64,
+    /// Per-leg tight AABBs for dynamically added multi-leg segment obstacles.
+    leg_boxes: Vec<([f64; 3], [f64; 3])>,
+}
+
+fn obstacle_from_element<'a>(el: &'a bim_model::Element, _unused: Option<()>) -> Obstacle<'a> {
+    let (min, max) = mesh_aabb(&el.mesh);
+    Obstacle {
+        mesh: Cow::Borrowed(&el.mesh),
+        min,
+        max,
+        is_segment: el.kind == "Segment",
+        is_slab: el.kind == "Slab" || el.kind == "Roof" || el.kind == "RoofPlane",
+        clearance: if el.kind == "Segment" { INTER_SYSTEM_CLEARANCE } else { 0.0 },
+        leg_boxes: Vec::new(),
+    }
+}
+
+fn polyline_leg_aabbs(pts: &[[f64; 3]], section: Section) -> Vec<([f64; 3], [f64; 3])> {
+    let mut boxes = Vec::with_capacity(pts.len().saturating_sub(1));
+    for w in pts.windows(2) {
+        if dist3(w[0], w[1]) <= 1e-6 {
+            continue;
+        }
+        if let Some(leg) = segment_mesh(w[0], w[1], section) {
+            boxes.push(mesh_aabb(&leg));
+        }
+    }
+    boxes
+}
+
+struct SystemCoordPlan {
+    riser_xy: Option<[f64; 2]>,
+    dist_z_by_storey: HashMap<usize, f64>,
+    lane_offset: f64,
+    self_clearance: f64,
+    use_hints_on_existing: bool,
+}
+
+struct SystemEnvelope {
+    id: EntityId,
+    service: Option<String>,
+    medium: Medium,
+    half_w: f64,
+    half_h: f64,
+    clearance: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -449,6 +803,10 @@ struct RouteEnv<'a> {
     slab_soffits: &'a [f64],
     chase: Option<[f64; 2]>,
     riser: Option<[f64; 2]>,
+    preferred_z_by_storey: Option<&'a HashMap<usize, f64>>,
+    levels: &'a [LevelInfo],
+    lane_offset: f64,
+    self_clearance: f64,
 }
 
 impl<'a> RouteEnv<'a> {
@@ -458,7 +816,9 @@ impl<'a> RouteEnv<'a> {
         let mut clashes = 0u64;
         for obs in self.obstacles {
             if aabb_overlaps(cand_min, cand_max, obs.min, obs.max)
-                && intersection_volume(mesh, obs.mesh) > HARD_MIN_VOLUME
+                && (obs.leg_boxes.is_empty()
+                    || obs.leg_boxes.iter().any(|&(lo, hi)| aabb_overlaps(cand_min, cand_max, lo, hi)))
+                && intersection_volume(mesh, &obs.mesh) > HARD_MIN_VOLUME
             {
                 clashes += 1;
             }
@@ -466,8 +826,63 @@ impl<'a> RouteEnv<'a> {
         clashes
     }
 
-    /// Returns whether a single axis-aligned edge `[p, q]` collides with any obstacle.
-    fn edge_clashes(&self, p: [f64; 3], q: [f64; 3], section: Section, pad: f64) -> bool {
+    /// Counts inter-system clearance violations against already-routed segment obstacles
+    /// using fast per-leg AABB envelopes (exact for orthogonal pipes/ducts).
+    fn count_clearance_violations(&self, pts: &[[f64; 3]], section: Section) -> u64 {
+        if self.self_clearance <= 0.0 {
+            return 0;
+        }
+        let r_base = match section {
+            Section::Round { diameter } => diameter * 0.5,
+            Section::Rect { width, height } => width.max(height) * 0.5,
+        };
+        let mut violated = vec![false; self.obstacles.len()];
+        let mut count = 0u64;
+        for w in pts.windows(2) {
+            if dist3(w[0], w[1]) <= 1e-6 {
+                continue;
+            }
+            let Some(leg) = segment_mesh(w[0], w[1], section) else { continue };
+            let (l_min, l_max) = mesh_aabb(&leg);
+            for (oi, obs) in self.obstacles.iter().enumerate() {
+                if !obs.is_segment || violated[oi] {
+                    continue;
+                }
+                let gap = self.self_clearance.max(obs.clearance);
+                let lo = [l_min[0] - gap, l_min[1] - gap, l_min[2] - gap];
+                let hi = [l_max[0] + gap, l_max[1] + gap, l_max[2] + gap];
+                if !aabb_overlaps(lo, hi, obs.min, obs.max) {
+                    continue;
+                }
+                let hit = if !obs.leg_boxes.is_empty() {
+                    obs.leg_boxes.iter().any(|&(bo, bi)| aabb_overlaps(lo, hi, bo, bi))
+                } else {
+                    let inflated = inflate_section(section, gap.max(r_base * 0.0));
+                    segment_mesh(w[0], w[1], inflated).is_some_and(|inf| {
+                        let (im, ix) = mesh_aabb(&inf);
+                        aabb_overlaps(im, ix, obs.min, obs.max)
+                            && intersection_volume(&inf, &obs.mesh) > HARD_MIN_VOLUME
+                    })
+                };
+                if hit {
+                    violated[oi] = true;
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    /// Returns whether a single axis-aligned edge `[p, q]` collides with any obstacle
+    /// (skipping slabs when `ignore_slabs` is `true`, e.g., for vertical riser fallback discovery).
+    fn edge_clashes_filtered(
+        &self,
+        p: [f64; 3],
+        q: [f64; 3],
+        section: Section,
+        pad: f64,
+        ignore_slabs: bool,
+    ) -> bool {
         if dist3(p, q) <= 1e-6 {
             return false;
         }
@@ -481,26 +896,36 @@ impl<'a> RouteEnv<'a> {
             p[1].max(q[1]) + pad,
             p[2].max(q[2]) + pad,
         ];
-        // Fast check: collect only obstacles whose AABB overlaps the swept edge box.
         let hits: Vec<&Obstacle<'_>> = self
             .obstacles
             .iter()
-            .filter(|obs| aabb_overlaps(lo, hi, obs.min, obs.max))
+            .filter(|obs| {
+                !(ignore_slabs && obs.is_slab)
+                    && aabb_overlaps(lo, hi, obs.min, obs.max)
+                    && (obs.leg_boxes.is_empty()
+                        || obs.leg_boxes.iter().any(|&(bo, bi)| aabb_overlaps(lo, hi, bo, bi)))
+            })
             .collect();
         if hits.is_empty() {
             return false;
         }
-        // Verify with the actual segment mesh so pipes can thread SlabOpenings & doorway voids.
         let Some(mesh) = segment_mesh(p, q, section) else { return false };
         let (m_min, m_max) = mesh_aabb(&mesh);
         for obs in hits {
             if aabb_overlaps(m_min, m_max, obs.min, obs.max)
-                && intersection_volume(&mesh, obs.mesh) > HARD_MIN_VOLUME
+                && (obs.leg_boxes.is_empty()
+                    || obs.leg_boxes.iter().any(|&(bo, bi)| aabb_overlaps(m_min, m_max, bo, bi)))
+                && intersection_volume(&mesh, &obs.mesh) > HARD_MIN_VOLUME
             {
                 return true;
             }
         }
         false
+    }
+
+    /// Returns whether a single axis-aligned edge `[p, q]` collides with any obstacle.
+    fn edge_clashes(&self, p: [f64; 3], q: [f64; 3], section: Section, pad: f64) -> bool {
+        self.edge_clashes_filtered(p, q, section, pad, false)
     }
 
     /// Fast per-leg clash count using convex `segment_mesh` prisms, aborting early once `clashes`
@@ -519,7 +944,9 @@ impl<'a> RouteEnv<'a> {
                     continue;
                 }
                 if aabb_overlaps(l_min, l_max, obs.min, obs.max)
-                    && intersection_volume(&leg, obs.mesh) > HARD_MIN_VOLUME
+                    && (obs.leg_boxes.is_empty()
+                        || obs.leg_boxes.iter().any(|&(bo, bi)| aabb_overlaps(l_min, l_max, bo, bi)))
+                    && intersection_volume(&leg, &obs.mesh) > HARD_MIN_VOLUME
                 {
                     hit[oi] = true;
                     clashes += 1;
@@ -533,7 +960,16 @@ impl<'a> RouteEnv<'a> {
     }
 
     /// Picks the best orthogonal collision-free polyline from `a` to `b`.
-    fn route_pair(&self, a: [f64; 3], b: [f64; 3], section: Section, apply_hints: bool) -> (Vec<[f64; 3]>, u64) {
+    /// When `drain_slope` is `Some(s)`, candidate scoring evaluates the sloped polyline so
+    /// drainage segments maintain exact downhill fall without introducing clashes.
+    fn route_pair(
+        &self,
+        a: [f64; 3],
+        b: [f64; 3],
+        section: Section,
+        apply_hints: bool,
+        drain_slope: Option<f64>,
+    ) -> (Vec<[f64; 3]>, u64) {
         if dist3(a, b) <= 1e-6 {
             return (vec![a, b], 0);
         }
@@ -544,48 +980,84 @@ impl<'a> RouteEnv<'a> {
         let seg_chase = if apply_hints { self.chase } else { None };
         let seg_riser = if apply_hints { self.riser } else { None };
 
-        let candidates = self.generate_fast_candidates(a, b, radius, seg_chase, seg_riser);
+        let preferred_z = self.preferred_z_by_storey.and_then(|m| {
+            let st = storey_of(a[2].min(b[2]), self.levels);
+            m.get(&st).copied()
+        });
+
+        let candidates = self.generate_fast_candidates(
+            a,
+            b,
+            radius,
+            seg_chase,
+            seg_riser,
+            preferred_z,
+            self.lane_offset,
+        );
         let mut best_pts: Option<Vec<[f64; 3]>> = None;
-        let mut best_score: (u64, u8, f64) = (u64::MAX, u8::MAX, f64::INFINITY);
+        // (hard_clashes, clearance_violations, hint_penalty, band_penalty, cost)
+        let mut best_score: (u64, u64, u8, u8, f64) = (u64::MAX, u64::MAX, u8::MAX, u8::MAX, f64::INFINITY);
 
         let evaluate = |raw: Vec<[f64; 3]>,
-                        best_score: &mut (u64, u8, f64),
+                        best_score: &mut (u64, u64, u8, u8, f64),
                         best_pts: &mut Option<Vec<[f64; 3]>>| {
-            let pts = simplify_polyline(&raw);
-            if pts.len() < 2 {
+            let simplified = simplify_polyline(&raw);
+            if simplified.len() < 2 {
                 return;
             }
+            let pts = if let Some(min_s) = drain_slope {
+                enforce_drainage_slope(simplified, section, min_s).0
+            } else {
+                simplified
+            };
             let (len, _) = polyline_length_and_elbow_k(&pts);
             let elbows = pts.len().saturating_sub(2) as f64;
             let uses_hint = matches_hints(&pts, seg_chase, seg_riser);
             let hint_penalty: u8 = if uses_hint { 0 } else { 1 };
+            let band_penalty: u8 = if drain_slope.is_none() {
+                match preferred_z {
+                    Some(zv) => {
+                        let horiz_span: f64 = pts
+                            .windows(2)
+                            .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
+                            .sum();
+                        if horiz_span <= 0.1 {
+                            0
+                        } else {
+                            let on_band = pts.windows(2).any(|w| {
+                                let dz = (w[1][2] - w[0][2]).abs();
+                                let dh = (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+                                dh > 0.05 && dz < 0.05 && (w[0][2] - zv).abs() < 0.05
+                            });
+                            if on_band { 0 } else { 1 }
+                        }
+                    }
+                    None => 0,
+                }
+            } else {
+                0
+            };
             let cost = len + 0.1 * elbows;
-            // Branch-and-bound: skip meshing/clash checks if even 0 clashes could not beat best.
+            // Branch-and-bound: skip meshing/clash checks if even (0, 0) could not beat best.
             if best_score.0 == 0
-                && (hint_penalty > best_score.1
-                    || (hint_penalty == best_score.1 && cost >= best_score.2))
+                && best_score.1 == 0
+                && (hint_penalty > best_score.2
+                    || (hint_penalty == best_score.2 && band_penalty > best_score.3)
+                    || (hint_penalty == best_score.2
+                        && band_penalty == best_score.3
+                        && cost >= best_score.4))
             {
                 return;
             }
             let limit = if best_score.0 == u64::MAX {
                 u64::MAX
-            } else if hint_penalty < best_score.1
-                || (hint_penalty == best_score.1 && cost < best_score.2)
-            {
-                best_score.0
             } else {
-                best_score.0.saturating_sub(1)
+                best_score.0
             };
             let Some(leg_clashes) = self.count_clashes_legs_bounded(&pts, section, limit) else {
                 return;
             };
-            let leg_score = (leg_clashes, hint_penalty, cost);
-            let better = leg_score.0 < best_score.0
-                || (leg_score.0 == best_score.0 && leg_score.1 < best_score.1)
-                || (leg_score.0 == best_score.0
-                    && leg_score.1 == best_score.1
-                    && leg_score.2 < best_score.2);
-            if !better {
+            if leg_clashes > best_score.0 {
                 return;
             }
             let clashes = if let Some(mesh) = segment_polyline_mesh(&pts, section) {
@@ -593,10 +1065,24 @@ impl<'a> RouteEnv<'a> {
             } else {
                 leg_clashes
             };
-            let score = (clashes, hint_penalty, cost);
+            let clear_viols = if clashes <= best_score.0 {
+                self.count_clearance_violations(&pts, section)
+            } else {
+                u64::MAX
+            };
+            let score = (clashes, clear_viols, hint_penalty, band_penalty, cost);
             if score.0 < best_score.0
                 || (score.0 == best_score.0 && score.1 < best_score.1)
                 || (score.0 == best_score.0 && score.1 == best_score.1 && score.2 < best_score.2)
+                || (score.0 == best_score.0
+                    && score.1 == best_score.1
+                    && score.2 == best_score.2
+                    && score.3 < best_score.3)
+                || (score.0 == best_score.0
+                    && score.1 == best_score.1
+                    && score.2 == best_score.2
+                    && score.3 == best_score.3
+                    && score.4 < best_score.4)
             {
                 *best_score = score;
                 *best_pts = Some(pts);
@@ -608,20 +1094,58 @@ impl<'a> RouteEnv<'a> {
         }
 
         // If every fast-path candidate collides, run 3D sparse orthogonal Hanan-grid A*.
+        // When hard clashes are already 0 and only inter-system clearance is violated, run at
+        // most one bounded A* pass (skipping if an endpoint is inherently inside the clearance gap).
         if best_pts.is_none() || best_score.0 > 0 {
-            for pad in [radius * 1.45 + 0.02, radius * 1.05 + 0.005] {
-                if let Some(path) = self.hanan_astar(a, b, section, pad) {
+            let extra_pad = if self.self_clearance > 0.0 {
+                self.self_clearance + radius + 0.02
+            } else {
+                radius * 1.45 + 0.02
+            };
+            for pad in [extra_pad, radius * 1.45 + 0.02, radius * 1.05 + 0.005] {
+                if let Some(path) = self.hanan_astar(a, b, section, pad, preferred_z, 2500) {
                     evaluate(path, &mut best_score, &mut best_pts);
                     if best_pts.is_some() && best_score.0 == 0 {
                         break;
                     }
                 }
             }
+        } else if best_score.1 > 0 && self.self_clearance > 0.0 && !self.endpoint_in_clearance_zone(a, b, section) {
+            let pad = self.self_clearance + radius + 0.02;
+            if let Some(path) = self.hanan_astar(a, b, section, pad, preferred_z, 600) {
+                evaluate(path, &mut best_score, &mut best_pts);
+            }
         }
 
         let clashes = if best_pts.is_some() { best_score.0 } else { 0 };
         let pts = best_pts.unwrap_or_else(|| simplify_polyline(&[a, [b[0], a[1], a[2]], [b[0], b[1], a[2]], b]));
         (pts, clashes)
+    }
+
+    /// Returns true if either endpoint sits inside another segment's clearance bounding box.
+    fn endpoint_in_clearance_zone(&self, a: [f64; 3], b: [f64; 3], section: Section) -> bool {
+        let r = match section {
+            Section::Round { diameter } => diameter * 0.5,
+            Section::Rect { width, height } => width.max(height) * 0.5,
+        };
+        for pt in [a, b] {
+            for obs in self.obstacles {
+                if !obs.is_segment {
+                    continue;
+                }
+                let gap = self.self_clearance.max(obs.clearance) + r;
+                if pt[0] >= obs.min[0] - gap
+                    && pt[0] <= obs.max[0] + gap
+                    && pt[1] >= obs.min[1] - gap
+                    && pt[1] <= obs.max[1] + gap
+                    && pt[2] >= obs.min[2] - gap
+                    && pt[2] <= obs.max[2] + gap
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn void_elevations(&self, radius: f64) -> Vec<f64> {
@@ -648,6 +1172,7 @@ impl<'a> RouteEnv<'a> {
         zs
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn generate_fast_candidates(
         &self,
         a: [f64; 3],
@@ -655,8 +1180,42 @@ impl<'a> RouteEnv<'a> {
         radius: f64,
         chase: Option<[f64; 2]>,
         riser: Option<[f64; 2]>,
+        preferred_z: Option<f64>,
+        lane_offset: f64,
     ) -> Vec<Vec<[f64; 3]>> {
         let mut cands: Vec<Vec<[f64; 3]>> = Vec::new();
+
+        // 0. Coordinated pipe-rack elevation band + lateral lane offset routes.
+        if let Some(zv) = preferred_z {
+            cands.push(vec![a, [a[0], a[1], zv], [b[0], a[1], zv], [b[0], b[1], zv], b]);
+            cands.push(vec![a, [a[0], a[1], zv], [a[0], b[1], zv], [b[0], b[1], zv], b]);
+            if lane_offset.abs() > 1e-4 {
+                let yl = a[1] + lane_offset;
+                let xl = a[0] + lane_offset;
+                cands.push(vec![
+                    a,
+                    [a[0], a[1], zv],
+                    [a[0], yl, zv],
+                    [b[0], yl, zv],
+                    [b[0], b[1], zv],
+                    b,
+                ]);
+                cands.push(vec![
+                    a,
+                    [a[0], a[1], zv],
+                    [xl, a[1], zv],
+                    [xl, b[1], zv],
+                    [b[0], b[1], zv],
+                    b,
+                ]);
+            }
+        }
+        if lane_offset.abs() > 1e-4 {
+            let yl = a[1] + lane_offset;
+            let xl = a[0] + lane_offset;
+            cands.push(vec![a, [a[0], yl, a[2]], [b[0], yl, a[2]], [b[0], b[1], a[2]], b]);
+            cands.push(vec![a, [xl, a[1], a[2]], [xl, b[1], a[2]], [b[0], b[1], a[2]], b]);
+        }
 
         // 1. Explicit chase + riser orthogonal routes.
         if let (Some(c), Some(r)) = (chase, riser) {
@@ -749,10 +1308,16 @@ impl<'a> RouteEnv<'a> {
         dedup_sorted(&mut x_detours, 0.02);
         dedup_sorted(&mut y_detours, 0.02);
         for &xd in x_detours.iter().take(8) {
+            if let Some(zv) = preferred_z {
+                cands.push(vec![a, [a[0], a[1], zv], [xd, a[1], zv], [xd, b[1], zv], [b[0], b[1], zv], b]);
+            }
             cands.push(vec![a, [xd, a[1], a[2]], [xd, b[1], a[2]], [b[0], b[1], a[2]], b]);
             cands.push(vec![a, [a[0], a[1], b[2]], [xd, a[1], b[2]], [xd, b[1], b[2]], b]);
         }
         for &yd in y_detours.iter().take(8) {
+            if let Some(zv) = preferred_z {
+                cands.push(vec![a, [a[0], a[1], zv], [a[0], yd, zv], [b[0], yd, zv], [b[0], b[1], zv], b]);
+            }
             cands.push(vec![a, [a[0], yd, a[2]], [b[0], yd, a[2]], [b[0], b[1], a[2]], b]);
             cands.push(vec![a, [a[0], a[1], b[2]], [a[0], yd, b[2]], [b[0], yd, b[2]], b]);
         }
@@ -761,10 +1326,25 @@ impl<'a> RouteEnv<'a> {
     }
 
     /// Sparse 3D orthogonal Hanan-grid A* pathfinder avoiding exact solid intersections.
-    fn hanan_astar(&self, a: [f64; 3], b: [f64; 3], section: Section, pad: f64) -> Option<Vec<[f64; 3]>> {
+    fn hanan_astar(
+        &self,
+        a: [f64; 3],
+        b: [f64; 3],
+        section: Section,
+        pad: f64,
+        preferred_z: Option<f64>,
+        max_expansions: usize,
+    ) -> Option<Vec<[f64; 3]>> {
         let mut xs = vec![a[0], b[0]];
         let mut ys = vec![a[1], b[1]];
         let mut zs = vec![a[2], b[2]];
+        if let Some(zv) = preferred_z {
+            zs.push(zv);
+        }
+        if self.lane_offset.abs() > 1e-4 {
+            xs.push(a[0] + self.lane_offset);
+            ys.push(a[1] + self.lane_offset);
+        }
         if let Some(c) = self.chase {
             xs.push(c[0]);
             ys.push(c[1]);
@@ -898,7 +1478,6 @@ impl<'a> RouteEnv<'a> {
         ];
 
         let mut expansions = 0usize;
-        const MAX_EXPANSIONS: usize = 3500;
         let mut goal_state: Option<State> = None;
 
         while let Some(item) = heap.pop() {
@@ -913,7 +1492,7 @@ impl<'a> RouteEnv<'a> {
                 break;
             }
             expansions += 1;
-            if expansions > MAX_EXPANSIONS {
+            if expansions > max_expansions {
                 break;
             }
 
@@ -995,9 +1574,11 @@ fn synthesize_tree(
     slab_soffits: &[f64],
     slab_openings: &[[f64; 2]],
     env: &RouteEnv<'_>,
+    coord: Option<&SystemCoordPlan>,
 ) -> TreePlan {
     let mut new_ports = Vec::new();
     let mut new_segments = Vec::new();
+    let is_drainage = service == Some("drainage");
 
     // Track used names and EntityIds to guarantee uniqueness.
     let mut used_ids: HashSet<EntityId> = doc.entities().map(|e| e.id).collect();
@@ -1065,14 +1646,38 @@ fn synthesize_tree(
     // Distribution elevation (ceiling void or floor zone) per storey.
     let mut dist_z_map: HashMap<usize, f64> = HashMap::new();
     for &k in &active_storeys {
-        dist_z_map.insert(k, pick_storey_dist_z(k, levels, slab_soffits, service, medium, env, total_flow, fluid, roughness));
+        let z = coord
+            .and_then(|c| c.dist_z_by_storey.get(&k).copied())
+            .unwrap_or_else(|| pick_storey_dist_z(k, levels, slab_soffits, service, medium, env, total_flow, fluid, roughness));
+        dist_z_map.insert(k, z);
     }
-    dist_z_map
-        .entry(root_storey)
-        .or_insert_with(|| pick_storey_dist_z(root_storey, levels, slab_soffits, service, medium, env, total_flow, fluid, roughness));
+    dist_z_map.entry(root_storey).or_insert_with(|| {
+        coord
+            .and_then(|c| c.dist_z_by_storey.get(&root_storey).copied())
+            .unwrap_or_else(|| pick_storey_dist_z(root_storey, levels, slab_soffits, service, medium, env, total_flow, fluid, roughness))
+    });
+    // Keep drainage trunk hubs at or above the drain outlet (`root_xyz[2]`) and at or below
+    // fixtures on the root storey so every synthesized run flows strictly downhill toward the outlet.
+    if is_drainage {
+        let z_floor = levels.get(root_storey).map_or(0.0, |l| l.elevation);
+        let root_min = by_storey
+            .get(&root_storey)
+            .and_then(|idxs| idxs.iter().map(|&ti| ports[ti].xyz[2]).reduce(f64::min))
+            .unwrap_or(root_xyz[2]);
+        let lo = root_xyz[2].min(root_min).max(z_floor + 0.05);
+        let hi = root_xyz[2].max(root_min);
+        let entry = dist_z_map.entry(root_storey).or_insert(root_xyz[2]);
+        if *entry < lo || *entry > hi {
+            // Put the root hub slightly above the drain outlet when room permits.
+            let target = (root_xyz[2] + 0.03).min(hi);
+            *entry = round6(target.max(root_xyz[2]).min(hi));
+        }
+    }
 
     // Determine vertical riser XY coordinate.
-    let riser_xy = if let Some(r) = env.riser {
+    let riser_xy = if let Some(c) = coord.and_then(|c| c.riser_xy) {
+        c
+    } else if let Some(r) = env.riser {
         r
     } else if let Some(c) = env.chase {
         c
@@ -1117,6 +1722,9 @@ fn synthesize_tree(
         if from.0 == to.0 {
             return;
         }
+        // For gravity drainage, orient every synthesized segment downhill from fixture/upper tee
+        // toward the lower tee/riser/drain source so `invert_start >= invert_end` holds.
+        let (from, to) = if is_drainage { (to, from) } else { (from, to) };
         let shape = size_segment(service, medium, &fluid, flow, roughness, is_main);
         let (id, name) = alloc_unique(used_ids, "seg", &mut s_counter);
         new_segments.push(SynthSegment {
@@ -1273,10 +1881,21 @@ fn synthesize_tree(
                     .flat_map(|(_, g)| g.iter())
                     .map(|&ti| ports[ti].demand)
                     .sum();
-                let tee_xyz = if along_x {
-                    [*coord, trunk_cross, z_trunk]
+                let tee_z = if is_drainage {
+                    let dist = (*coord - hub_axis).abs();
+                    let min_fix_z = group
+                        .iter()
+                        .map(|&ti| ports[ti].xyz[2])
+                        .fold(f64::INFINITY, f64::min);
+                    let sloped_z = z_trunk + dist * DEFAULT_DRAINAGE_SLOPE;
+                    if sloped_z <= min_fix_z { round6(sloped_z) } else { z_trunk }
                 } else {
-                    [trunk_cross, *coord, z_trunk]
+                    z_trunk
+                };
+                let tee_xyz = if along_x {
+                    [*coord, trunk_cross, tee_z]
+                } else {
+                    [trunk_cross, *coord, tee_z]
                 };
                 // If only one target remains at this exact station and it lies right at tee_xyz, connect directly.
                 if group.len() == 1 && dist3(ports[group[0]].xyz, tee_xyz) < 1e-3 {
@@ -1737,4 +2356,398 @@ fn push_ortho_xy(path: &mut Vec<[f64; 3]>, target_xy: [f64; 2], x_first: bool) {
 fn matches_hints(pts: &[[f64; 3]], chase: Option<[f64; 2]>, riser: Option<[f64; 2]>) -> bool {
     let has_xy = |xy: [f64; 2]| pts.iter().any(|p| (p[0] - xy[0]).hypot(p[1] - xy[1]) < 1e-3);
     chase.is_none_or(has_xy) && riser.is_none_or(has_xy)
+}
+
+// ------------------------------------------------------------------ coordination & drainage helpers
+
+fn service_priority(service: Option<&str>, medium: Medium) -> u8 {
+    match (medium, service) {
+        (Medium::Air, Some("supply_air")) => 0,
+        (Medium::Air, Some("return_air")) => 1,
+        (Medium::Air, _) => 1,
+        (Medium::Water, Some("drainage")) => 2,
+        (Medium::Water, Some("heating")) => 3,
+        (Medium::Water, Some("hot_water")) => 4,
+        (Medium::Water, Some("cold_water")) => 5,
+        (Medium::Electricity, _) => 6,
+        _ => 7,
+    }
+}
+
+fn inflate_section(section: Section, gap: f64) -> Section {
+    match section {
+        Section::Round { diameter } => Section::Round { diameter: diameter + 2.0 * gap },
+        Section::Rect { width, height } => Section::Rect {
+            width: width + 2.0 * gap,
+            height: height + 2.0 * gap,
+        },
+    }
+}
+
+fn compute_system_envelope(doc: &Document, sys_ent: &Entity) -> SystemEnvelope {
+    let service = opt_text(sys_ent, "service").map(str::to_string);
+    let medium = parse_medium(sys_ent, service.as_deref());
+    let fluid = default_fluid(sys_ent, medium);
+    let clearance = if medium == Medium::Electricity {
+        ELECTRICAL_CLEARANCE
+    } else {
+        INTER_SYSTEM_CLEARANCE
+    };
+    let mut half_w = 0.0f64;
+    let mut half_h = 0.0f64;
+    let mut has_seg = false;
+    for seg in doc.entities().filter(|e| e.kind == "Segment" && segment_belongs_to(doc, e, sys_ent.id)) {
+        if let Some(shape) = segment_shape(seg) {
+            has_seg = true;
+            match shape {
+                Shape::Round { diameter } => {
+                    half_w = half_w.max(diameter * 0.5);
+                    half_h = half_h.max(diameter * 0.5);
+                }
+                Shape::Rect { width, height } => {
+                    half_w = half_w.max(width * 0.5);
+                    half_h = half_h.max(height * 0.5);
+                }
+            }
+        }
+    }
+    let mut total_flow = 0.0f64;
+    for p in doc.entities().filter(|e| e.kind == "Port") {
+        if matches!(p.props.get("system"), Some(Value::Ref(sid)) if *sid == sys_ent.id) {
+            if opt_text(p, "kind") != Some("source") {
+                total_flow += num(p, "flow").unwrap_or(0.0).max(0.0);
+            }
+        }
+    }
+    if !has_seg {
+        let rough = default_roughness(service.as_deref(), medium);
+        let est = size_segment(service.as_deref(), medium, &fluid, total_flow, rough, true);
+        match est {
+            Shape::Round { diameter } => {
+                half_w = diameter * 0.5;
+                half_h = diameter * 0.5;
+            }
+            Shape::Rect { width, height } => {
+                half_w = width * 0.5;
+                half_h = height * 0.5;
+            }
+        }
+    }
+    SystemEnvelope {
+        id: sys_ent.id,
+        service,
+        medium,
+        half_w: half_w.max(0.0125),
+        half_h: half_h.max(0.0125),
+        clearance,
+    }
+}
+
+/// Computes unique non-overlapping XY offsets inside the vertical chase riser rack.
+fn compute_riser_offsets(specs: &[SystemEnvelope]) -> Vec<[f64; 2]> {
+    if specs.len() <= 1 {
+        return vec![[0.0, 0.0]; specs.len()];
+    }
+    let mut offsets = Vec::with_capacity(specs.len());
+    let mut x = 0.0;
+    for (i, s) in specs.iter().enumerate() {
+        if i == 0 {
+            offsets.push([0.0, 0.0]);
+            x = s.half_w;
+        } else {
+            let gap = s.clearance.max(specs[i - 1].clearance);
+            let cx = x + gap + s.half_w;
+            offsets.push([cx, 0.0]);
+            x = cx + s.half_w;
+        }
+    }
+    let center = 0.5 * (offsets.first().unwrap()[0] + offsets.last().unwrap()[0]);
+    for o in &mut offsets {
+        o[0] = round6(o[0] - center);
+    }
+    offsets
+}
+
+/// Computes lateral corridor pipe-rack lane offsets centered around 0.
+fn compute_lane_offsets(specs: &[SystemEnvelope]) -> Vec<f64> {
+    compute_riser_offsets(specs).into_iter().map(|o| o[0]).collect()
+}
+
+/// Allocates non-overlapping elevation bands per storey across all coordinated systems:
+/// air ducts highest, hydronic pipes mid, electrical tray separated, drainage sloped lowest.
+fn allocate_system_bands(
+    specs: &[SystemEnvelope],
+    levels: &[LevelInfo],
+    slab_soffits: &[f64],
+) -> Vec<HashMap<usize, f64>> {
+    let mut out = vec![HashMap::new(); specs.len()];
+    let storey_count = levels.len().max(1);
+
+    for k in 0..storey_count {
+        let z_floor = levels.get(k).map_or(0.0, |l| l.elevation);
+        let z_ceil_lvl = levels.get(k + 1).map_or(z_floor + 3.0, |l| l.elevation);
+        let soffit = slab_soffits
+            .iter()
+            .copied()
+            .filter(|&s| s > z_floor + 0.5 && s <= z_ceil_lvl + 0.05)
+            .min_by(f64::total_cmp)
+            .unwrap_or(z_ceil_lvl - 0.2);
+
+        // Stack overhead services downward from the slab soffit with explicit clearances.
+        let mut cursor = soffit - 0.05;
+        let overhead_order = |s: &SystemEnvelope| match (s.medium, s.service.as_deref()) {
+            (Medium::Air, Some("supply_air")) => Some(0),
+            (Medium::Air, _) => Some(1),
+            (Medium::Water, Some("heating")) => Some(2),
+            (Medium::Water, Some("hot_water")) => Some(3),
+            (Medium::Water, Some("cold_water")) => Some(4),
+            (Medium::Electricity, _) => Some(5),
+            (Medium::Water, Some("drainage")) => None,
+            _ => Some(6),
+        };
+        let mut overhead: Vec<usize> = (0..specs.len()).filter(|&i| overhead_order(&specs[i]).is_some()).collect();
+        overhead.sort_by_key(|&i| (overhead_order(&specs[i]).unwrap(), i));
+
+        let mut prev_gap = 0.0f64;
+        for (pos, &i) in overhead.iter().enumerate() {
+            let s = &specs[i];
+            if pos > 0 {
+                cursor -= prev_gap.max(s.clearance);
+            }
+            let z = cursor - s.half_h;
+            let clamped = z.clamp(z_floor + s.half_h + 0.12, (soffit - s.half_h - 0.04).max(z_floor + s.half_h + 0.12));
+            out[i].insert(k, round6(clamped));
+            cursor = clamped - s.half_h;
+            prev_gap = s.clearance;
+        }
+
+        // Reserve lower sloped elevation band(s) for drainage systems.
+        let mut drain_cursor = z_floor + 0.16;
+        for (i, s) in specs.iter().enumerate() {
+            if s.service.as_deref() == Some("drainage") {
+                let mut z = drain_cursor + s.half_h;
+                // Keep within [z_floor + half_h + 0.10, cursor - clearance - 0.15] so slope drops clear overhead bands.
+                let ceiling_cap = (cursor - s.clearance - s.half_h - 0.15).max(z_floor + s.half_h + 0.10);
+                z = z.clamp(z_floor + s.half_h + 0.10, ceiling_cap);
+                out[i].insert(k, round6(z));
+                drain_cursor = z + s.half_h + 0.15 + s.clearance;
+            }
+        }
+    }
+    out
+}
+
+/// Automatically discovers a vertical chase XY location avoiding structural columns, beams,
+/// walls, slabs (when openings exist), and habitable rooms.
+fn discover_chase(
+    doc: &Document,
+    specs: &[SystemEnvelope],
+    riser_slots: &[[f64; 2]],
+    static_obstacles: &[Obstacle<'_>],
+    levels: &[LevelInfo],
+    slab_openings: &[[f64; 2]],
+) -> [f64; 2] {
+    let sys_ids: HashSet<EntityId> = specs.iter().map(|s| s.id).collect();
+    let mut port_xys: Vec<[f64; 2]> = Vec::new();
+    for p in doc.entities().filter(|e| e.kind == "Port") {
+        if matches!(p.props.get("system"), Some(Value::Ref(sid)) if sys_ids.contains(sid)) {
+            if let (Some(x), Some(y)) = (num(p, "x"), num(p, "y")) {
+                port_xys.push([x, y]);
+            }
+        }
+    }
+    let centroid = if port_xys.is_empty() {
+        [0.0, 0.0]
+    } else {
+        let sx: f64 = port_xys.iter().map(|p| p[0]).sum();
+        let sy: f64 = port_xys.iter().map(|p| p[1]).sum();
+        [sx / port_xys.len() as f64, sy / port_xys.len() as f64]
+    };
+
+    let z_lo = levels.first().map_or(0.0, |l| l.elevation);
+    let z_hi = levels.last().map_or(3.0, |l| l.elevation).max(z_lo + 2.8);
+    let env = RouteEnv {
+        obstacles: static_obstacles,
+        elevations: &[],
+        slab_soffits: &[],
+        chase: None,
+        riser: None,
+        preferred_z_by_storey: None,
+        levels,
+        lane_offset: 0.0,
+        self_clearance: 0.0,
+    };
+
+    let slot_fits = |xy: [f64; 2], ignore_slabs: bool| -> bool {
+        for (s, off) in specs.iter().zip(riser_slots) {
+            let rx = xy[0] + off[0];
+            let ry = xy[1] + off[1];
+            let sec = Section::Round { diameter: 2.0 * s.half_w.max(s.half_h) };
+            let pad = s.half_w.max(s.half_h) + 0.02;
+            if env.edge_clashes_filtered([rx, ry, z_lo], [rx, ry, z_hi], sec, pad, ignore_slabs) {
+                return false;
+            }
+        }
+        true
+    };
+
+    // Collect preferred utility/corridor Space points and habitable room points.
+    let mut service_spaces: Vec<[f64; 2]> = Vec::new();
+    let mut habitable_spaces: Vec<[f64; 2]> = Vec::new();
+    for sp in doc.entities().filter(|e| e.kind == "Space") {
+        let (Some(x), Some(y)) = (num(sp, "x"), num(sp, "y")) else { continue };
+        let use_tag = opt_text(sp, "use").unwrap_or("").to_ascii_lowercase();
+        let name_tag = opt_text(sp, "name").unwrap_or("").to_ascii_lowercase();
+        let is_service = ["shaft", "riser", "chase", "corridor", "hall", "utility", "plant", "service", "cupboard"]
+            .iter()
+            .any(|kw| use_tag.contains(kw) || name_tag.contains(kw));
+        if is_service {
+            service_spaces.push([x, y]);
+        } else {
+            habitable_spaces.push([x, y]);
+        }
+    }
+
+    let dist_centroid = |xy: [f64; 2]| (xy[0] - centroid[0]).hypot(xy[1] - centroid[1]);
+
+    // Tier 1: existing SlabOpening shaft voids (strict, then slab-relaxed).
+    let mut openings = slab_openings.to_vec();
+    openings.sort_by(|a, b| dist_centroid(*a).total_cmp(&dist_centroid(*b)));
+    for &op in &openings {
+        if slot_fits(op, false) {
+            return [round6(op[0]), round6(op[1])];
+        }
+    }
+
+    // Tier 2: utility/corridor space points.
+    service_spaces.sort_by(|a, b| dist_centroid(*a).total_cmp(&dist_centroid(*b)));
+    for &sp in &service_spaces {
+        if slot_fits(sp, false) {
+            return [round6(sp[0]), round6(sp[1])];
+        }
+    }
+
+    let room_penalty = |xy: [f64; 2]| -> u8 {
+        if service_spaces.iter().any(|s| (s[0] - xy[0]).hypot(s[1] - xy[1]) < 1.5) {
+            0
+        } else if habitable_spaces.iter().any(|h| (h[0] - xy[0]).hypot(h[1] - xy[1]) < 1.0) {
+            2
+        } else {
+            1
+        }
+    };
+
+    // Tier 3: bounded XY grid over port / building envelope (preferring corners outside habitable rooms).
+    let mut min_x = centroid[0] - 2.0;
+    let mut max_x = centroid[0] + 2.0;
+    let mut min_y = centroid[1] - 2.0;
+    let mut max_y = centroid[1] + 2.0;
+    for p in &port_xys {
+        min_x = min_x.min(p[0]);
+        max_x = max_x.max(p[0]);
+        min_y = min_y.min(p[1]);
+        max_y = max_y.max(p[1]);
+    }
+    let mut cands: Vec<[f64; 2]> = Vec::new();
+    let steps = 8usize;
+    for ix in 0..=steps {
+        for iy in 0..=steps {
+            let x = min_x + (max_x - min_x) * (ix as f64 / steps as f64);
+            let y = min_y + (max_y - min_y) * (iy as f64 / steps as f64);
+            cands.push([x, y]);
+        }
+    }
+    cands.sort_by(|a, b| {
+        room_penalty(*a)
+            .cmp(&room_penalty(*b))
+            .then_with(|| dist_centroid(*a).total_cmp(&dist_centroid(*b)))
+    });
+
+    for &c in &cands {
+        if slot_fits(c, false) {
+            return [round6(c[0]), round6(c[1])];
+        }
+    }
+    // Pass B: allow vertical slab penetration via HostInterfaceGraph, still avoiding columns/beams/walls.
+    for &sp in &service_spaces {
+        if slot_fits(sp, true) {
+            return [round6(sp[0]), round6(sp[1])];
+        }
+    }
+    for &c in &cands {
+        if slot_fits(c, true) {
+            return [round6(c[0]), round6(c[1])];
+        }
+    }
+    [round6(centroid[0]), round6(centroid[1])]
+}
+
+/// Enforces minimum gravity fall `min_slope` on a drainage polyline, returning the updated
+/// polyline along with `(slope, invert_start, invert_end)`.
+///
+/// When `a.z >= b.z`, interior waypoints are clamped monotonically downhill so no leg rises
+/// (zero backfall/trap) and horizontal legs drop at least `min_slope`. When `a.z - b.z` is
+/// smaller than `horiz_len * min_slope`, `invert_end` records the required design invert drop
+/// while keeping the 3D polyline strictly non-increasing between endpoint Z coordinates.
+pub fn enforce_drainage_slope(
+    pts: Vec<[f64; 3]>,
+    section: Section,
+    min_slope: f64,
+) -> (Vec<[f64; 3]>, Option<f64>, Option<f64>, Option<f64>) {
+    if pts.len() < 2 {
+        return (pts, Some(min_slope), None, None);
+    }
+    let half_z = match section {
+        Section::Round { diameter } => diameter * 0.5,
+        Section::Rect { height, .. } => height * 0.5,
+    };
+    let a = pts[0];
+    let b = *pts.last().unwrap();
+    let horiz_len: f64 = pts
+        .windows(2)
+        .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
+        .sum();
+    if horiz_len <= 1e-6 {
+        let inv_s = round6(a[2] - half_z);
+        let inv_e = round6(b[2] - half_z);
+        return (pts, Some(round6(min_slope)), Some(inv_s), Some(inv_e));
+    }
+    let required_drop = horiz_len * min_slope;
+    let avail_drop = a[2] - b[2];
+    if avail_drop >= -1e-9 {
+        let mut sloped = pts;
+        let mut cum_h = 0.0;
+        let n = sloped.len();
+        for i in 1..n - 1 {
+            let leg_h = (sloped[i][0] - sloped[i - 1][0]).hypot(sloped[i][1] - sloped[i - 1][1]);
+            cum_h += leg_h;
+            let rem_h = (horiz_len - cum_h).max(0.0);
+            let prev_z = sloped[i - 1][2];
+            if avail_drop + 1e-9 >= required_drop {
+                let max_z = prev_z - leg_h * min_slope;
+                let min_z = b[2] + rem_h * min_slope;
+                let lo = min_z.min(max_z);
+                let hi = min_z.max(max_z);
+                sloped[i][2] = round6(sloped[i][2].clamp(lo, hi));
+            } else {
+                // Keep Z monotonically non-increasing between endpoints (no low-point backfall).
+                let hi = prev_z;
+                let lo = b[2].min(hi);
+                sloped[i][2] = round6(sloped[i][2].clamp(lo, hi));
+            }
+        }
+        let inv_s = round6(a[2] - half_z);
+        let inv_e = if avail_drop + 1e-9 >= required_drop {
+            round6(b[2] - half_z)
+        } else {
+            ((inv_s - required_drop) * 1e6).floor() / 1e6
+        };
+        let cleaned = simplify_polyline(&sloped);
+        (cleaned, Some(round6(min_slope)), Some(inv_s), Some(inv_e))
+    } else {
+        // Uphill-authored existing segment: preserve collision-free geometry and report required fall inverts.
+        let inv_s = round6(a[2] - half_z);
+        let inv_e = ((inv_s - required_drop) * 1e6).floor() / 1e6;
+        (pts, Some(round6(min_slope)), Some(inv_s), Some(inv_e))
+    }
 }

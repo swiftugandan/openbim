@@ -449,3 +449,277 @@ fn pure_router_synthesizes_tree_dry_run_and_solves_cleanly() {
     }
 }
 
+#[test]
+fn fittings_k_library_and_combined_minor_loss() {
+    use crate::hydraulics::{fitting_k, fittings_k};
+    assert_eq!(fitting_k("elbow_90"), Some(0.9));
+    assert_eq!(fitting_k("elbow_90_lr"), Some(0.6));
+    assert_eq!(fitting_k("elbow_90_sr"), Some(1.1));
+    assert_eq!(fitting_k("elbow_45"), Some(0.4));
+    assert_eq!(fitting_k("tee_through"), Some(0.6));
+    assert_eq!(fitting_k("tee_branch"), Some(1.8));
+    assert_eq!(fitting_k("gate_valve"), Some(0.2));
+    assert_eq!(fitting_k("ball_valve"), Some(0.05));
+    assert_eq!(fitting_k("globe_valve"), Some(10.0));
+    assert_eq!(fitting_k("check_valve"), Some(2.5));
+    assert_eq!(fitting_k("reducer"), Some(0.5));
+    assert_eq!(fitting_k("expander"), Some(1.0));
+    assert_eq!(fitting_k("entrance"), Some(0.5));
+    assert_eq!(fitting_k("exit"), Some(1.0));
+    // Case/dash/space normalization.
+    assert_eq!(fitting_k("  Elbow-90 LR "), Some(0.6));
+    assert_eq!(fitting_k("nonexistent_gadget"), None);
+    assert_eq!(
+        fittings_k(&["gate_valve".into(), "elbow_90_lr".into(), "tee_branch".into()]).unwrap(),
+        0.2 + 0.6 + 1.8
+    );
+    assert_eq!(fittings_k(&["bad_fit".into()]), Err("bad_fit".into()));
+
+    // Verify Segment combines minor_k + waypoint elbow K + fittings K accurately.
+    let mut d = Doc::new();
+    d.add("W", "MepSystem", &[("medium", t("water")), ("density", n(998.2)), ("viscosity", n(1.002e-3))]);
+    d.add("s", "Port", &[("system", r("W")), ("x", n(0.0)), ("y", n(0.0)), ("z", n(0.0)), ("kind", t("source")), ("pressure", n(4e5))]);
+    d.add("k", "Port", &[("system", r("W")), ("x", n(10.0)), ("y", n(10.0)), ("z", n(0.0)), ("kind", t("sink")), ("flow", n(0.01))]);
+    d.add("seg", "Segment", &[
+        ("from", r("s")), ("to", r("k")), ("shape", t("round")), ("diameter", n(0.1)), ("roughness", n(4.5e-5)),
+        ("minor_k", n(0.5)),
+        ("waypoints", nl(&[10.0, 0.0, 0.0])), // one 90° bend (K=0.9)
+        ("fittings", Value::List(vec![t("gate_valve"), t("check_valve"), t("tee_branch")])), // 0.2 + 2.5 + 1.8 = 4.5
+    ]);
+    let out = d.solve().unwrap();
+    let seg = &out["segments"][0];
+    let total_k = 0.5 + 0.9 + 0.2 + 2.5 + 1.8;
+    let d_m = 0.1;
+    let a = std::f64::consts::PI * d_m * d_m / 4.0;
+    let v = 0.01 / a;
+    let re = 998.2 * v * d_m / 1.002e-3;
+    let f = colebrook(re, 4.5e-5 / d_m).0;
+    let want_dp = (f * 20.0 / d_m + total_k) * 998.2 * v * v / 2.0;
+    assert!((as_f64(&seg["dp"]) - want_dp).abs() < 1e-9 * want_dp, "{} vs {want_dp}", seg["dp"]);
+    assert_eq!(seg["slope"], Json::Null);
+    assert_eq!(seg["invert_ok"], Json::Bool(true));
+
+    // Unknown fitting name must be rejected in strict mode.
+    d.set("seg", "fittings", Value::List(vec![t("mystery_valve")]));
+    assert!(matches!(d.solve(), Err(EngineError::Input(m)) if m.contains("unknown fitting")));
+}
+
+#[test]
+fn drainage_slope_and_invert_verification() {
+    let mut d = Doc::new();
+    d.add("DR", "MepSystem", &[
+        ("service", t("drainage")), ("medium", t("water")), ("density", n(1000.0)), ("viscosity", n(0.001)),
+    ]);
+    d.add("p0", "Port", &[("system", r("DR")), ("x", n(0.0)), ("y", n(0.0)), ("z", n(1.0)), ("kind", t("source")), ("pressure", n(101325.0))]);
+    // Proper 2% fall (0.20 / 10.0 = 0.02 >= 0.0125)
+    d.add("p_ok", "Port", &[("system", r("DR")), ("x", n(10.0)), ("y", n(0.0)), ("z", n(0.8)), ("kind", t("sink")), ("flow", n(0.001))]);
+    // Flat run (0.0 < 0.0125)
+    d.add("p_flat", "Port", &[("system", r("DR")), ("x", n(10.0)), ("y", n(1.0)), ("z", n(1.0)), ("kind", t("sink")), ("flow", n(0.001))]);
+    // Uphill run (-0.10 / 10.0 = -0.01 < 0.0125)
+    d.add("p_up", "Port", &[("system", r("DR")), ("x", n(10.0)), ("y", n(2.0)), ("z", n(1.1)), ("kind", t("sink")), ("flow", n(0.001))]);
+    // Flat ports with explicit valid inverts (0.20 / 10.0 = 0.02 >= 0.0125)
+    d.add("p_inv_ok", "Port", &[("system", r("DR")), ("x", n(10.0)), ("y", n(3.0)), ("z", n(1.0)), ("kind", t("sink")), ("flow", n(0.001))]);
+    // Waypoint backfall/trap even though endpoints drop 0.20 m
+    d.add("p_trap", "Port", &[("system", r("DR")), ("x", n(10.0)), ("y", n(4.0)), ("z", n(0.8)), ("kind", t("sink")), ("flow", n(0.001))]);
+    // Custom slope threshold 0.03 where actual is 0.02 -> fail
+    d.add("p_cust", "Port", &[("system", r("DR")), ("x", n(10.0)), ("y", n(5.0)), ("z", n(0.8)), ("kind", t("sink")), ("flow", n(0.001))]);
+
+    d.add("s_ok", "Segment", &[("from", r("p0")), ("to", r("p_ok")), ("shape", t("round")), ("diameter", n(0.1)), ("roughness", n(1.5e-4))]);
+    d.add("s_flat", "Segment", &[("from", r("p0")), ("to", r("p_flat")), ("shape", t("round")), ("diameter", n(0.1)), ("roughness", n(1.5e-4))]);
+    d.add("s_up", "Segment", &[("from", r("p0")), ("to", r("p_up")), ("shape", t("round")), ("diameter", n(0.1)), ("roughness", n(1.5e-4))]);
+    d.add("s_inv_ok", "Segment", &[
+        ("from", r("p0")), ("to", r("p_inv_ok")), ("shape", t("round")), ("diameter", n(0.1)), ("roughness", n(1.5e-4)),
+        ("invert_start", n(0.95)), ("invert_end", n(0.75)),
+    ]);
+    d.add("s_trap", "Segment", &[
+        ("from", r("p0")), ("to", r("p_trap")), ("shape", t("round")), ("diameter", n(0.1)), ("roughness", n(1.5e-4)),
+        ("waypoints", nl(&[5.0, 4.0, 1.15])),
+    ]);
+    d.add("s_cust", "Segment", &[
+        ("from", r("p0")), ("to", r("p_cust")), ("shape", t("round")), ("diameter", n(0.1)), ("roughness", n(1.5e-4)),
+        ("slope", n(0.03)),
+    ]);
+
+    let out = d.solve().unwrap();
+    let by_id: HashMap<&str, &Json> = out["segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (s["id"].as_str().unwrap(), s))
+        .collect();
+
+    assert!((as_f64(&by_id["s_ok"]["slope"]) - 0.02).abs() < 1e-9);
+    assert_eq!(by_id["s_ok"]["invert_ok"], Json::Bool(true));
+
+    assert!(as_f64(&by_id["s_flat"]["slope"]).abs() < 1e-9);
+    assert_eq!(by_id["s_flat"]["invert_ok"], Json::Bool(false));
+
+    assert!(as_f64(&by_id["s_up"]["slope"]) < 0.0);
+    assert_eq!(by_id["s_up"]["invert_ok"], Json::Bool(false));
+
+    let inv_hl = (10.0_f64).hypot(3.0);
+    assert!((as_f64(&by_id["s_inv_ok"]["slope"]) - (0.20 / inv_hl)).abs() < 1e-9);
+    assert_eq!(by_id["s_inv_ok"]["invert_ok"], Json::Bool(true));
+
+    assert_eq!(by_id["s_trap"]["invert_ok"], Json::Bool(false));
+    assert_eq!(by_id["s_cust"]["invert_ok"], Json::Bool(false));
+}
+
+#[test]
+fn panelboard_schedule_1ph_3ph_breakers_and_overload() {
+    use crate::circuits::next_standard_breaker;
+    assert_eq!(next_standard_breaker(0.0), 6);
+    assert_eq!(next_standard_breaker(6.0), 6);
+    assert_eq!(next_standard_breaker(6.1), 10);
+    assert_eq!(next_standard_breaker(19.5), 20);
+    assert_eq!(next_standard_breaker(250.0), 250);
+    assert_eq!(next_standard_breaker(631.0), 800);
+    assert_eq!(next_standard_breaker(1200.0), 800);
+
+    let mut d = Doc::new();
+    d.add("L0", "Level", &[("elevation", n(0.0))]);
+    d.add("EL", "MepSystem", &[("service", t("electrical")), ("medium", t("electricity"))]);
+    d.add("ld1", "Port", &[("system", r("EL")), ("kind", t("sink"))]);
+    d.add("ld2", "Port", &[("system", r("EL")), ("kind", t("sink"))]);
+    // 1-phase panel, default demand_factor (0.8), connected = 4500 + 2500 = 7000 W, demand = 5600 W, I = 5600/230 = 24.3478 A -> 25 A breaker
+    d.add("PB1", "Panelboard", &[
+        ("system", r("EL")), ("level", r("L0")), ("x", n(0.0)), ("y", n(0.0)), ("z", n(1.5)),
+        ("voltage", n(230.0)), ("max_amps", n(63.0)),
+    ]);
+    // 3-phase overloaded panel: demand_factor 0.9, connected = 30000 W, demand = 27000 W, I = 27000/(sqrt(3)*400) = 38.9711 A -> 40 A breaker, max 32 A -> util = 1.2178
+    d.add("PB3", "Panelboard", &[
+        ("system", r("EL")), ("level", r("L0")), ("x", n(1.0)), ("y", n(0.0)), ("z", n(1.5)),
+        ("voltage", n(400.0)), ("max_amps", n(32.0)), ("demand_factor", n(0.9)), ("phases", n(3.0)),
+    ]);
+    d.add("C1a", "Circuit", &[
+        ("panel", r("PB1")), ("voltage", n(230.0)), ("loads", rl(&["ld1"])), ("load_watts", nl(&[4500.0])),
+        ("conductor_area", n(4e-6)), ("resistivity", n(1.72e-8)), ("length", n(10.0)),
+    ]);
+    d.add("C1b", "Circuit", &[
+        ("panel", r("PB1")), ("voltage", n(230.0)), ("loads", rl(&["ld2"])), ("load_watts", nl(&[2500.0])),
+        ("conductor_area", n(4e-6)), ("resistivity", n(1.72e-8)), ("length", n(10.0)),
+    ]);
+    d.add("C3", "Circuit", &[
+        ("panel", r("PB3")), ("voltage", n(400.0)), ("loads", rl(&["ld1", "ld2"])), ("load_watts", nl(&[18000.0, 12000.0])),
+        ("conductor_area", n(1e-5)), ("resistivity", n(1.72e-8)), ("length", n(15.0)),
+    ]);
+
+    let out = d.solve().unwrap();
+    let pbs: HashMap<&str, &Json> = out["panelboards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|pb| (pb["id"].as_str().unwrap(), pb))
+        .collect();
+    assert_eq!(
+        pbs["PB1"].as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["id", "voltage", "connected_watts", "demand_watts", "demand_amps", "max_amps", "breaker_amps", "utilization"]
+    );
+    assert_eq!(as_f64(&pbs["PB1"]["connected_watts"]), 7000.0);
+    assert_eq!(as_f64(&pbs["PB1"]["demand_watts"]), 5600.0);
+    assert!((as_f64(&pbs["PB1"]["demand_amps"]) - 5600.0 / 230.0).abs() < 1e-12);
+    assert_eq!(pbs["PB1"]["breaker_amps"].as_u64(), Some(25));
+    assert!((as_f64(&pbs["PB1"]["utilization"]) - (5600.0 / 230.0) / 63.0).abs() < 1e-12);
+
+    let want_i3 = 27000.0 / (3.0_f64.sqrt() * 400.0);
+    assert_eq!(as_f64(&pbs["PB3"]["connected_watts"]), 30000.0);
+    assert_eq!(as_f64(&pbs["PB3"]["demand_watts"]), 27000.0);
+    assert!((as_f64(&pbs["PB3"]["demand_amps"]) - want_i3).abs() < 1e-12);
+    assert_eq!(pbs["PB3"]["breaker_amps"].as_u64(), Some(40));
+    assert!(as_f64(&pbs["PB3"]["utilization"]) > 1.0);
+    assert!((as_f64(&pbs["PB3"]["utilization"]) - want_i3 / 32.0).abs() < 1e-12);
+
+    // Invalid phases / demand_factor rejected in strict mode.
+    d.set("PB3", "phases", n(2.0));
+    assert!(matches!(d.solve(), Err(EngineError::Input(m)) if m.contains("phases")));
+    d.set("PB3", "phases", n(3.0));
+    d.set("PB3", "demand_factor", n(1.5));
+    assert!(matches!(d.solve(), Err(EngineError::Input(m)) if m.contains("demand_factor")));
+}
+
+#[test]
+fn coordinated_route_all_multi_system_zero_clashes_and_drainage_slope() {
+    let mut d = Doc::new();
+    d.add("L0", "Level", &[("elevation", n(0.0))]);
+    d.add("L0_SOF", "Level", &[("elevation", n(2.8))]);
+    d.add("L1", "Level", &[("elevation", n(3.0))]);
+    d.add("MC", "Material", &[("name", t("Concrete"))]);
+    d.add("S0", "Slab", &[
+        ("level", r("L1")), ("boundary", nl(&[0.0, 0.0, 10.0, 0.0, 10.0, 8.0, 0.0, 8.0])),
+        ("thickness", n(0.2)), ("material", r("MC")),
+    ]);
+    // Shaft opening in corridor corner for automatic chase discovery.
+    d.add("SHAFT", "SlabOpening", &[
+        ("host", r("S0")), ("boundary", nl(&[0.5, 0.5, 2.5, 0.5, 2.5, 1.5, 0.5, 1.5])),
+    ]);
+    d.add("SP_CORR", "Space", &[("level", r("L0")), ("x", n(1.5)), ("y", n(1.0)), ("name", t("Corridor")), ("use", t("corridor"))]);
+    d.add("COL1", "Column", &[
+        ("x", n(5.0)), ("y", n(4.0)), ("base", r("L0")), ("top", r("L0_SOF")),
+        ("section_b", n(0.4)), ("section_h", n(0.4)), ("material", r("MC")),
+    ]);
+
+    // 5 port-only systems spanning both storeys.
+    d.add("CW", "MepSystem", &[("name", t("CW")), ("service", t("cold_water")), ("medium", t("water")), ("density", n(998.2)), ("viscosity", n(1.002e-3))]);
+    d.add("CW_SRC", "Port", &[("system", r("CW")), ("x", n(1.0)), ("y", n(2.0)), ("z", n(0.8)), ("kind", t("source")), ("pressure", n(350_000.0))]);
+    d.add("CW_S1", "Port", &[("system", r("CW")), ("x", n(8.0)), ("y", n(2.5)), ("z", n(0.9)), ("kind", t("sink")), ("flow", n(0.0003))]);
+    d.add("CW_S2", "Port", &[("system", r("CW")), ("x", n(8.0)), ("y", n(6.0)), ("z", n(3.9)), ("kind", t("sink")), ("flow", n(0.0002))]);
+
+    d.add("HW", "MepSystem", &[("name", t("HW")), ("service", t("hot_water")), ("medium", t("water")), ("density", n(983.0)), ("viscosity", n(0.00047))]);
+    d.add("HW_SRC", "Port", &[("system", r("HW")), ("x", n(1.3)), ("y", n(2.0)), ("z", n(0.8)), ("kind", t("source")), ("pressure", n(320_000.0))]);
+    d.add("HW_S1", "Port", &[("system", r("HW")), ("x", n(8.0)), ("y", n(3.0)), ("z", n(0.9)), ("kind", t("sink")), ("flow", n(0.0002))]);
+    d.add("HW_S2", "Port", &[("system", r("HW")), ("x", n(8.0)), ("y", n(6.5)), ("z", n(3.9)), ("kind", t("sink")), ("flow", n(0.0002))]);
+
+    d.add("DR", "MepSystem", &[("name", t("DR")), ("service", t("drainage")), ("medium", t("water")), ("density", n(1000.0)), ("viscosity", n(0.001))]);
+    d.add("DR_SRC", "Port", &[("system", r("DR")), ("x", n(1.6)), ("y", n(2.0)), ("z", n(0.20)), ("kind", t("source")), ("pressure", n(101_325.0))]);
+    d.add("DR_S1", "Port", &[("system", r("DR")), ("x", n(8.0)), ("y", n(3.5)), ("z", n(0.60)), ("kind", t("sink")), ("flow", n(0.0004))]);
+    d.add("DR_S2", "Port", &[("system", r("DR")), ("x", n(8.0)), ("y", n(5.5)), ("z", n(3.60)), ("kind", t("sink")), ("flow", n(0.0004))]);
+
+    d.add("SA", "MepSystem", &[("name", t("SA")), ("service", t("supply_air")), ("medium", t("air")), ("density", n(1.2)), ("viscosity", n(1.81e-5))]);
+    d.add("SA_SRC", "Port", &[("system", r("SA")), ("x", n(1.9)), ("y", n(2.0)), ("z", n(2.6)), ("kind", t("source")), ("pressure", n(500.0))]);
+    d.add("SA_S1", "Port", &[("system", r("SA")), ("x", n(8.0)), ("y", n(4.0)), ("z", n(2.6)), ("kind", t("sink")), ("flow", n(0.04))]);
+    d.add("SA_S2", "Port", &[("system", r("SA")), ("x", n(8.0)), ("y", n(5.0)), ("z", n(5.6)), ("kind", t("sink")), ("flow", n(0.04))]);
+
+    d.add("EL", "MepSystem", &[("name", t("EL")), ("service", t("electrical")), ("medium", t("electricity"))]);
+    d.add("EL_SRC", "Port", &[("system", r("EL")), ("x", n(2.2)), ("y", n(2.0)), ("z", n(1.5)), ("kind", t("source"))]);
+    d.add("EL_S1", "Port", &[("system", r("EL")), ("x", n(8.0)), ("y", n(4.5)), ("z", n(1.5)), ("kind", t("sink"))]);
+    d.add("EL_S2", "Port", &[("system", r("EL")), ("x", n(8.0)), ("y", n(7.0)), ("z", n(4.5)), ("kind", t("sink"))]);
+
+    // Dry run must leave ops empty.
+    let dry = route::route_all(&d.0, route::RouteOptions { chase: None, riser: None, dry_run: true }).unwrap();
+    assert!(dry.ops.is_empty());
+    assert!(dry.output.chase.is_some());
+    assert_eq!(dry.output.systems.len(), 5);
+
+    // Real coordinated run.
+    let plan = route::route_all(&d.0, route::RouteOptions { chase: None, riser: None, dry_run: false }).unwrap();
+    assert_eq!(plan.output.cross_system_clashes, 0, "cross-system clashes: {:?}", plan.output.routed);
+    assert_eq!(plan.output.total_clashes, 0, "total clashes: {:?}", plan.output.routed);
+    // Automatic chase discovery picks the SlabOpening shaft void!
+    let chase = plan.output.chase.unwrap();
+    assert!(chase[0] >= 0.5 && chase[0] <= 2.5 && chase[1] >= 0.5 && chase[1] <= 1.5, "chase {chase:?} should lie in SHAFT");
+
+    for op in plan.ops {
+        d.0.apply(op).unwrap();
+    }
+
+    // Solve MEP: continuity ~0, every drainage segment reports valid slope & invert_ok == true!
+    let sol = d.solve().unwrap();
+    assert!(sol["continuity_residual"].as_f64().unwrap() < 1e-10);
+    let drain_segs: Vec<&Json> = sol["segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["service"].as_str() == Some("drainage"))
+        .collect();
+    assert!(!drain_segs.is_empty());
+    for ds in drain_segs {
+        assert_eq!(ds["invert_ok"], Json::Bool(true), "drainage seg failed invert check: {ds}");
+    }
+
+    // Exact model clash report has zero hard clashes.
+    let compiled = bim_model::Model::compile(&d.0);
+    let clash_report = bim_model::clash::clash(&d.0, &compiled, bim_model::clash::DEFAULT_CLEARANCE);
+    assert!(clash_report.hard.is_empty(), "hard clashes after route --all: {:?}", clash_report.hard);
+}
+
+

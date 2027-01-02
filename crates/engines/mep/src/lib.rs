@@ -12,14 +12,16 @@
 //! ([`Method::HardyCross`], `bim solve --method hardy-cross`). Elevation head is not modelled.
 //!
 //! The result is the `bim solve --trade mep --json` document of spec/cli.md:
-//! `{"segments":[{"id","flow","velocity","dp","reynolds","friction_factor","size"}],
+//! `{"segments":[{"id","service","flow","velocity","dp","reynolds","friction_factor","size","length","slope","invert_ok"}],
 //! "ports":[{"id","pressure"}],"continuity_residual":r,
-//! "circuits":[{"id","current","voltage_drop","voltage_drop_pct"}]}`, segments, ports and circuits
-//! by name. `flow` is + from `from` to `to`, `dp` = p(from) − p(to), `velocity` = |flow|/area,
-//! `ports[].pressure` the gauge static pressure (a source reports its fixed value), and
-//! `continuity_residual` the largest |inflow − outflow − demand| over the non-source ports. At
-//! zero flow a segment reports Re 0, friction factor 0 and dp 0. `size` is the recommended nominal
-//! size ([`recommend_size`]).
+//! "circuits":[{"id","current","voltage_drop","voltage_drop_pct"}],
+//! "panelboards":[{"id","voltage","connected_watts","demand_watts","demand_amps","max_amps","breaker_amps","utilization"}]}`,
+//! segments, ports, circuits and panelboards by name. `flow` is + from `from` to `to`,
+//! `dp` = p(from) − p(to), `velocity` = |flow|/area, `ports[].pressure` the gauge static pressure
+//! (a source reports its fixed value), and `continuity_residual` the largest |inflow − outflow − demand|
+//! over the non-source ports. At zero flow a segment reports Re 0, friction factor 0 and dp 0.
+//! `size` is the recommended nominal size ([`recommend_size`]). `fittings` names are looked up in
+//! [`hydraulics::FITTING_K_TABLE`] and added to `minor_k` plus automatic waypoint bend elbows.
 //!
 //! **Circuits** ([`circuits`]) are independent of the hydraulics: `current = Σ load_watts /
 //! voltage`, `voltage_drop = current · 2 · resistivity · length / conductor_area` and
@@ -318,6 +320,10 @@ pub struct SolvedSegment {
     pub friction_factor: f64,
     pub size: String,
     pub length: f64,
+    /// Actual gravity fall slope (drop / horizontal run) for drainage segments, or `None`.
+    pub slope: Option<f64>,
+    /// True for non-drainage segments, or when drainage slope/inverts meet the required fall without backfall.
+    pub invert_ok: bool,
 }
 
 /// A solved hydraulic/air port.
@@ -336,7 +342,20 @@ pub struct SolvedCircuit {
     pub voltage_drop_pct: f64,
 }
 
-/// Complete typed result of solving a document's MEP networks and electrical circuits.
+/// A solved electrical panelboard load schedule.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SolvedPanelboard {
+    pub id: String,
+    pub voltage: f64,
+    pub connected_watts: f64,
+    pub demand_watts: f64,
+    pub demand_amps: f64,
+    pub max_amps: f64,
+    pub breaker_amps: u32,
+    pub utilization: f64,
+}
+
+/// Complete typed result of solving a document's MEP networks, circuits, and panelboards.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MepSolution {
     pub segments: Vec<SolvedSegment>,
@@ -346,6 +365,7 @@ pub struct MepSolution {
     /// ports, covering non-electricity systems only.
     pub system_continuity_residuals: HashMap<String, f64>,
     pub circuits: Vec<SolvedCircuit>,
+    pub panelboards: Vec<SolvedPanelboard>,
 }
 
 fn solve_one_circuit(ctx: &EngineContext<'_>, name: &str, e: &Entity) -> Result<SolvedCircuit, EngineError> {
@@ -391,14 +411,176 @@ pub fn solve_circuits_best_effort(ctx: &EngineContext<'_>) -> Vec<SolvedCircuit>
         .collect()
 }
 
+/// Groups `Circuit` loads by `Circuit.panel` and evaluates each `Panelboard` load schedule.
+/// Missing `voltage`/`max_amps` fall back cleanly to preserve compatibility with minimal fixtures
+/// (when present, invalid values are rejected in strict mode).
+fn solve_panelboards(
+    ents: &[(String, &Entity)],
+    strict: bool,
+) -> Result<Vec<SolvedPanelboard>, EngineError> {
+    let mut connected: HashMap<EntityId, f64> = HashMap::new();
+    let mut first_voltage: HashMap<EntityId, f64> = HashMap::new();
+
+    for (_, e) in ents.iter().filter(|(_, e)| e.kind == "Circuit") {
+        let Some(Value::Ref(panel_id)) = e.props.get("panel") else { continue };
+        let watts: f64 = match e.props.get("load_watts") {
+            Some(Value::List(items)) => items
+                .iter()
+                .filter_map(|v| match v {
+                    Value::Num(x) if x.is_finite() => Some(*x),
+                    _ => None,
+                })
+                .sum(),
+            _ => 0.0,
+        };
+        *connected.entry(*panel_id).or_insert(0.0) += watts;
+        if let Some(Value::Num(v)) = e.props.get("voltage") {
+            if v.is_finite() && *v > 0.0 {
+                first_voltage.entry(*panel_id).or_insert(*v);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for (name, e) in ents.iter().filter(|(_, e)| e.kind == "Panelboard") {
+        let parsed = (|| -> Result<SolvedPanelboard, EngineError> {
+            let voltage = match opt_num(name, e, "voltage")? {
+                Some(v) if v > 0.0 => v,
+                Some(v) => {
+                    return Err(input(format!(
+                        "Panelboard `{name}`: `voltage` must be positive, got {v}"
+                    )))
+                }
+                None => first_voltage.get(&e.id).copied().unwrap_or(230.0),
+            };
+            let max_amps = match opt_num(name, e, "max_amps")? {
+                Some(a) if a > 0.0 => a,
+                Some(a) => {
+                    return Err(input(format!(
+                        "Panelboard `{name}`: `max_amps` must be positive, got {a}"
+                    )))
+                }
+                None => 100.0,
+            };
+            let demand_factor = match opt_num(name, e, "demand_factor")? {
+                Some(df) if (0.0..=1.0).contains(&df) => df,
+                Some(df) => {
+                    return Err(input(format!(
+                        "Panelboard `{name}`: `demand_factor` must be in [0, 1], got {df}"
+                    )))
+                }
+                None => circuits::DEFAULT_DEMAND_FACTOR,
+            };
+            let phases: u8 = match opt_num(name, e, "phases")? {
+                Some(p) if (p - 1.0).abs() < 1e-9 => 1,
+                Some(p) if (p - 3.0).abs() < 1e-9 => 3,
+                Some(p) => {
+                    return Err(input(format!(
+                        "Panelboard `{name}`: `phases` must be 1 or 3, got {p}"
+                    )))
+                }
+                None => 1,
+            };
+            if let Some(cb) = opt_num(name, e, "circuit_breaker_amps")? {
+                if cb <= 0.0 {
+                    return Err(input(format!(
+                        "Panelboard `{name}`: `circuit_breaker_amps` must be positive, got {cb}"
+                    )));
+                }
+            }
+            let connected_watts = connected.get(&e.id).copied().unwrap_or(0.0);
+            let res = circuits::panelboard(connected_watts, voltage, max_amps, demand_factor, phases);
+            Ok(SolvedPanelboard {
+                id: name.clone(),
+                voltage,
+                connected_watts: res.connected_watts,
+                demand_watts: res.demand_watts,
+                demand_amps: res.demand_amps,
+                max_amps,
+                breaker_amps: res.breaker_amps,
+                utilization: res.utilization,
+            })
+        })();
+        match parsed {
+            Ok(pb) => out.push(pb),
+            Err(err) if strict => return Err(err),
+            Err(_) => {}
+        }
+    }
+    Ok(out)
+}
+
 /// Standard 90° elbow minor-loss coefficient (matches WNTR / Ashrae / Crane TP-410).
 pub const K_ELBOW_90: f64 = 0.9;
+
+/// Default minimum gravity fall slope for `drainage` segments when `Segment.slope` is unset (1:80).
+pub const DEFAULT_DRAINAGE_SLOPE: f64 = 0.0125;
 
 fn opt_text<'e>(name: &str, e: &'e Entity, key: &str) -> Result<Option<&'e str>, EngineError> {
     match e.props.get(key) {
         None => Ok(None),
         Some(Value::Text(s)) => Ok(Some(s)),
         Some(_) => Err(input(format!("{} `{name}`: `{key}` must be text", e.kind))),
+    }
+}
+
+fn opt_text_list(name: &str, e: &Entity, key: &str) -> Result<Vec<String>, EngineError> {
+    let Some(val) = e.props.get(key) else {
+        return Ok(Vec::new());
+    };
+    let Value::List(items) = val else {
+        return Err(input(format!("{} `{name}`: `{key}` must be a list of strings", e.kind)));
+    };
+    items
+        .iter()
+        .map(|item| match item {
+            Value::Text(s) => Ok(s.clone()),
+            _ => Err(input(format!("{} `{name}`: `{key}` must contain only strings", e.kind))),
+        })
+        .collect()
+}
+
+/// Evaluates gravity drainage fall slope and invert validity for a segment polyline.
+///
+/// For non-drainage segments without an explicit `slope` prop, returns `(None, true)`.
+/// For drainage segments (or segments declaring `slope`), computes `(z_start - z_end) / horiz_len`
+/// using explicit `invert_start`/`invert_end` when present and falling back to endpoint `z`.
+/// Interior waypoint backfalls (rising legs) always mark `invert_ok = false`.
+pub fn evaluate_drainage_slope(
+    pts: &[[f64; 3]],
+    service: Option<&str>,
+    req_slope: Option<f64>,
+    invert_start: Option<f64>,
+    invert_end: Option<f64>,
+) -> (Option<f64>, bool) {
+    let is_drainage = service == Some("drainage");
+    if !is_drainage && req_slope.is_none() {
+        return (None, true);
+    }
+    let min_slope = req_slope.unwrap_or(DEFAULT_DRAINAGE_SLOPE);
+    let horiz_len: f64 = pts
+        .windows(2)
+        .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
+        .sum();
+    let z_start = invert_start.unwrap_or_else(|| pts.first().map_or(0.0, |p| p[2]));
+    let z_end = invert_end.unwrap_or_else(|| pts.last().map_or(0.0, |p| p[2]));
+    let drop = z_start - z_end;
+
+    // When both explicit inverts override a straight 2-point segment, honor them directly;
+    // when interior waypoints are present, verify no leg rises uphill (trap/backfall).
+    let monotone_ok = if invert_start.is_some() && invert_end.is_some() && pts.len() <= 2 {
+        true
+    } else {
+        pts.windows(2).all(|w| w[1][2] <= w[0][2] + 1e-6)
+    };
+
+    if horiz_len > 1e-6 {
+        let actual_slope = drop / horiz_len;
+        let ok = actual_slope + 1e-9 >= min_slope && monotone_ok;
+        (Some(actual_slope), ok)
+    } else {
+        // Purely vertical stack: downward (or zero-height) is OK; upward vertical is not.
+        (None, drop >= -1e-9)
     }
 }
 
@@ -486,6 +668,10 @@ struct SegmentIn {
     k: f64,
     /// Total routed length along the segment polyline (m).
     length: f64,
+    /// Evaluated gravity slope for drainage segments, or `None`.
+    slope: Option<f64>,
+    /// Gravity fall / invert check result.
+    invert_ok: bool,
 }
 
 impl SegmentIn {
@@ -697,6 +883,17 @@ fn parse_mep(ctx: &EngineContext<'_>, ents: &[(String, &Entity)], strict: bool) 
             if roughness < 0.0 || base_k < 0.0 {
                 return Err(input(format!("Segment `{name}`: roughness and minor_k must not be negative")));
             }
+            let fittings = opt_text_list(name, e, "fittings")?;
+            let fittings_k = hydraulics::fittings_k(&fittings)
+                .map_err(|bad| input(format!("Segment `{name}`: unknown fitting `{bad}`")))?;
+            let req_slope = opt_num(name, e, "slope")?;
+            if let Some(s) = req_slope {
+                if s < 0.0 {
+                    return Err(input(format!("Segment `{name}`: `slope` must not be negative, got {s}")));
+                }
+            }
+            let invert_start = opt_num(name, e, "invert_start")?;
+            let invert_end = opt_num(name, e, "invert_end")?;
             let service = opt_text(name, e, "service")?
                 .map(str::to_string)
                 .or_else(|| systems[sys_a].service.clone());
@@ -707,11 +904,18 @@ fn parse_mep(ctx: &EngineContext<'_>, ents: &[(String, &Entity)], strict: bool) 
             pts.extend(waypoints);
             pts.push(pb);
             let (length, elbow_k) = polyline_length_and_elbow_k(&pts);
-            let k = base_k + elbow_k;
+            let k = base_k + elbow_k + fittings_k;
             if length == 0.0 && k == 0.0 {
                 return Err(input(format!("Segment `{name}`: zero length and no minor loss (no resistance)")));
             }
-            Ok(SegmentIn { name: name.clone(), service, from, to, shape, roughness, k, length })
+            let (slope, invert_ok) = evaluate_drainage_slope(
+                &pts,
+                service.as_deref(),
+                req_slope,
+                invert_start,
+                invert_end,
+            );
+            Ok(SegmentIn { name: name.clone(), service, from, to, shape, roughness, k, length, slope, invert_ok })
         })();
         match parsed {
             Ok(seg) => {
@@ -767,6 +971,8 @@ pub fn solve_document_details(ctx: &EngineContext<'_>, method: Method) -> Result
             friction_factor: st.friction_factor,
             size: recommend_size(seg.shape, flow[s], seg.roughness, &fluid, sys.medium),
             length: seg.length,
+            slope: seg.slope,
+            invert_ok: seg.invert_ok,
         });
     }
     let port_out = parsed
@@ -775,12 +981,15 @@ pub fn solve_document_details(ctx: &EngineContext<'_>, method: Method) -> Result
         .zip(&pressure)
         .map(|(p, &pr)| SolvedPort { id: p.name.clone(), pressure: pr })
         .collect();
+    let circuits = solve_circuits(ctx, &ents)?;
+    let panelboards = solve_panelboards(&ents, true)?;
     Ok(MepSolution {
         segments: seg_out,
         ports: port_out,
         continuity_residual: max_residual,
         system_continuity_residuals: sys_residuals,
-        circuits: solve_circuits(ctx, &ents)?,
+        circuits,
+        panelboards,
     })
 }
 
@@ -828,6 +1037,8 @@ pub fn solve_best_effort(ctx: &EngineContext<'_>, method: Method) -> MepSolution
             friction_factor: st.friction_factor,
             size: recommend_size(seg.shape, q, seg.roughness, &fluid, sys.medium),
             length: seg.length,
+            slope: seg.slope,
+            invert_ok: seg.invert_ok,
         });
     }
     let port_out = parsed
@@ -842,6 +1053,7 @@ pub fn solve_best_effort(ctx: &EngineContext<'_>, method: Method) -> MepSolution
         continuity_residual: max_residual,
         system_continuity_residuals: sys_residuals,
         circuits: solve_circuits_best_effort(ctx),
+        panelboards: solve_panelboards(&ents, false).unwrap_or_default(),
     }
 }
 
@@ -861,6 +1073,8 @@ fn solve_document(ctx: &EngineContext<'_>, method: Method) -> Result<Json, Engin
                 "friction_factor": num(s.friction_factor),
                 "size": s.size,
                 "length": num(s.length),
+                "slope": s.slope.map_or(Json::Null, num),
+                "invert_ok": s.invert_ok,
             })
         })
         .collect();
@@ -881,11 +1095,28 @@ fn solve_document(ctx: &EngineContext<'_>, method: Method) -> Result<Json, Engin
             })
         })
         .collect();
+    let panelboard_json: Vec<Json> = sol
+        .panelboards
+        .iter()
+        .map(|pb| {
+            json!({
+                "id": pb.id,
+                "voltage": num(pb.voltage),
+                "connected_watts": num(pb.connected_watts),
+                "demand_watts": num(pb.demand_watts),
+                "demand_amps": num(pb.demand_amps),
+                "max_amps": num(pb.max_amps),
+                "breaker_amps": pb.breaker_amps,
+                "utilization": num(pb.utilization),
+            })
+        })
+        .collect();
     let mut out = Map::new();
     out.insert("segments".into(), Json::Array(seg_json));
     out.insert("ports".into(), Json::Array(port_json));
     out.insert("continuity_residual".into(), num(sol.continuity_residual));
     out.insert("circuits".into(), Json::Array(circuit_json));
+    out.insert("panelboards".into(), Json::Array(panelboard_json));
     Ok(Json::Object(out))
 }
 
