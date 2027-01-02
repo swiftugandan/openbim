@@ -30,9 +30,10 @@ pub fn to_svg(drawing: &Drawing) -> String {
         v = escape(&drawing.view)
     );
     for layer in Layer::ALL {
+        let stroke = if layer == Layer::Hatch { "#59636e" } else { "#000" };
         let _ = writeln!(
             s,
-            "<g id=\"{}\" fill=\"none\" stroke=\"#000\" stroke-linecap=\"round\" stroke-linejoin=\"round\">",
+            "<g id=\"{}\" fill=\"none\" stroke=\"{stroke}\" stroke-linecap=\"round\" stroke-linejoin=\"round\">",
             layer.name()
         );
         let sw = num(layer.width());

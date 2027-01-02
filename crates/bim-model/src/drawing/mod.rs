@@ -59,14 +59,15 @@ use bim_incr::{Db, Query};
 use bim_schema::{kind_discipline, Discipline, PlanRepr};
 
 pub use ir::{
-    format_area, format_elevation, format_length, LayerDef, LineStyle, PathSegment, SymbolText,
-    VectorDimensionSegment, VectorDrawing, VectorPrimitive,
+    format_area, format_datum_elevation, format_elevation, format_length, LayerDef, LineStyle,
+    PathSegment, SymbolText, VectorDimensionSegment, VectorDrawing, VectorPrimitive,
 };
 
 use crate::build::Cx;
+use crate::material::{MaterialDef, PartRole, TextureKind};
 use crate::query::{
     DimensionsForInput, ElementIdsInput, ElementSolid, GlobalKindInput, KindOnLevelInput,
-    OpeningsOfInput, Record, SlabOpeningsOfInput, StairFlightsOfInput, WallLayers,
+    OpeningsOfInput, Record, SlabOpeningsOfInput, SolidIdsInput, StairFlightsOfInput, WallLayers,
 };
 use crate::{entity_name, Mesh, Model, Session};
 
@@ -729,7 +730,7 @@ pub fn draw(doc: &Document, model: &Model, view: &View) -> Drawing {
     let model_min_depth = if matches!(view.kind, ViewKind::Elevation { .. }) && view.depth.is_some() {
         let mut min_d = f64::INFINITY;
         for e in &model.elements {
-            if e.kind == "Opening" || e.kind == "Site" || !view.allows_kind(&e.kind) {
+            if e.kind == "Site" || !view.allows_kind(&e.kind) {
                 continue;
             }
             for p in &e.mesh.positions {
@@ -749,7 +750,7 @@ pub fn draw(doc: &Document, model: &Model, view: &View) -> Drawing {
         .elements
         .iter()
         .filter(|e| {
-            if e.kind == "Opening" || e.kind == "Site" || !view.allows_kind(&e.kind) {
+            if e.kind == "Site" || (is_plan && e.kind == "Opening") || !view.allows_kind(&e.kind) {
                 return false;
             }
             if is_plan && symbology::effective_plan_repr(&e.kind, doc.get(e.id), &get) == PlanRepr::Symbolic2D {
@@ -790,7 +791,14 @@ pub fn draw(doc: &Document, model: &Model, view: &View) -> Drawing {
             .map(|c| (e.id, Rc::new(c)))
         })
         .collect();
-    let parts: Vec<Rc<Cut>> = parts_with_ids.iter().map(|(_, c)| Rc::clone(c)).collect();
+    let mut parts: Vec<Rc<Cut>> = parts_with_ids.iter().map(|(_, c)| Rc::clone(c)).collect();
+    if !is_plan && !view.effective_hidden() {
+        for (id, _) in &parts_with_ids {
+            if let Some(occl) = double_door_astragal_cut(view, *id, far_depth, &get) {
+                parts.push(Rc::new(occl));
+            }
+        }
+    }
 
     let mut dims: Vec<(String, EntityId)> = doc
         .entities()
@@ -823,27 +831,54 @@ pub fn draw(doc: &Document, model: &Model, view: &View) -> Drawing {
             );
         }
         drawing.items.extend(symbology::collect_plan_items(view, &all_ents, &display_units, &get));
-    } else if let Some((u_bounds, z_bounds)) = drawing_geom_uv_bounds(&drawing) {
-        let ref_levels = collect_referenced_levels(parts_with_ids.drain(..).map(|(id, _)| id), &get);
-        let mut ents: Vec<Rc<Entity>> = Vec::new();
-        for lid in ref_levels {
-            if let Some(e) = get(lid).filter(|e| e.kind == "Level") {
-                ents.push(e);
-            }
+    } else {
+        let active_ids: BTreeSet<EntityId> = parts_with_ids.iter().map(|&(id, _)| id).collect();
+        let elem_mats: Vec<(&str, &str, &Mesh, &[MaterialDef])> = model
+            .elements
+            .iter()
+            .filter(|e| active_ids.contains(&e.id))
+            .map(|e| (e.name.as_str(), e.kind.as_str(), &e.mesh, model.materials.as_slice()))
+            .collect();
+        if !view.effective_hidden() {
+            suppress_seam_occluded_projection(view, &mut drawing, &elem_mats, far_depth);
         }
-        for e in &all_ents {
-            if e.kind == "Grid" {
-                ents.push(Rc::clone(e));
+        drawing.items.extend(elevation_surface_details(view, &elem_mats, far_depth));
+
+        let geom_bounds = drawing_geom_uv_bounds(&drawing);
+        if let Some((u_bounds, z_bounds)) = geom_bounds {
+            let ref_levels = collect_referenced_levels(parts_with_ids.drain(..).map(|(id, _)| id), &get);
+            let mut ents: Vec<Rc<Entity>> = Vec::new();
+            for lid in ref_levels {
+                if let Some(e) = get(lid).filter(|e| e.kind == "Level") {
+                    ents.push(e);
+                }
             }
+            for e in &all_ents {
+                if e.kind == "Grid" {
+                    ents.push(Rc::clone(e));
+                }
+            }
+            ents.sort_by(|a, b| entity_name(a).cmp(&entity_name(b)).then_with(|| a.id.cmp(&b.id)));
+            drawing.items.extend(symbology::collect_vertical_annotations(
+                view,
+                &ents,
+                Some(u_bounds),
+                Some(z_bounds),
+                &display_units,
+            ));
         }
-        ents.sort_by(|a, b| entity_name(a).cmp(&entity_name(b)).then_with(|| a.id.cmp(&b.id)));
-        drawing.items.extend(symbology::collect_vertical_annotations(
-            view,
-            &ents,
-            Some(u_bounds),
-            Some(z_bounds),
-            &display_units,
-        ));
+
+        let sites: Vec<Rc<Entity>> = all_ents.iter().filter(|e| e.kind == "Site").cloned().collect();
+        if view.allows_kind("Site") && !sites.is_empty() {
+            let (earth_items, earth_hatches) = emit_site_earth_cut(
+                view,
+                &sites,
+                geom_bounds.map(|(u, _)| u),
+                &drawing,
+            );
+            drawing.items.extend(earth_items);
+            drawing.hatch_regions.extend(earth_hatches);
+        }
     }
     drawing
 }
@@ -1225,7 +1260,7 @@ pub fn compose(view: &View, parts: &[Rc<Cut>], dims: Vec<Item>) -> Drawing {
             }
         }
         for (k, lines) in per.into_iter().enumerate() {
-            if !lines.is_empty() {
+            if !lines.is_empty() && !scene[k].0.is_empty() {
                 drawing.items.push(Item { layer, entity: scene[k].0.to_string(), shape: Shape::Lines(lines) });
             }
         }
@@ -1268,7 +1303,11 @@ impl Query for ElementCut {
         let cx = Cx { db };
         let rec = cx.get(*id);
         let kind = rec.as_ref().map(|e| e.kind.as_str()).unwrap_or(&built.kind);
-        if matches!(view.kind, ViewKind::Plan { .. })
+        let is_plan = matches!(view.kind, ViewKind::Plan { .. });
+        if kind == "Site" || (is_plan && kind == "Opening") || !view.allows_kind(kind) {
+            return None;
+        }
+        if is_plan
             && symbology::effective_plan_repr(kind, rec.as_deref(), &|rid| cx.get(rid)) == PlanRepr::Symbolic2D
         {
             return None;
@@ -1314,7 +1353,12 @@ impl Query for ViewQuery {
     type Value = Option<Rc<Drawing>>;
     fn execute(db: &Db, text: &String) -> Self::Value {
         let view = db.get::<ViewGeometry>(text).as_ref().clone()?;
-        let elem_ids = db.input::<ElementIdsInput>(&()).unwrap_or_default();
+        let is_plan = matches!(view.kind, ViewKind::Plan { .. });
+        let elem_ids = if is_plan {
+            db.input::<ElementIdsInput>(&()).unwrap_or_default()
+        } else {
+            db.input::<SolidIdsInput>(&()).unwrap_or_default()
+        };
         let parts_with_ids: Vec<(EntityId, Rc<Cut>)> = elem_ids
             .iter()
             .filter_map(|(_, id)| {
@@ -1324,8 +1368,16 @@ impl Query for ViewQuery {
                     .map(|c| (*id, c))
             })
             .collect();
-        let parts: Vec<Rc<Cut>> = parts_with_ids.iter().map(|(_, c)| Rc::clone(c)).collect();
+        let mut parts: Vec<Rc<Cut>> = parts_with_ids.iter().map(|(_, c)| Rc::clone(c)).collect();
         let cx = Cx { db };
+        let far_depth = view.far_depth(None);
+        if !is_plan && !view.effective_hidden() {
+            for (id, _) in &parts_with_ids {
+                if let Some(occl) = double_door_astragal_cut(&view, *id, far_depth, &|rid| cx.get(rid)) {
+                    parts.push(Rc::new(occl));
+                }
+            }
+        }
         let dim_ids = db.input::<DimensionsForInput>(&view.text).unwrap_or_default();
         let site_ids = db.input::<GlobalKindInput>(&"Site".to_string()).unwrap_or_default();
         let sites: Vec<Rc<Entity>> = site_ids.iter().filter_map(|(_, id)| cx.get(*id)).collect();
@@ -1354,6 +1406,12 @@ impl Query for ViewQuery {
                 }
                 for (_, id) in db.input::<KindOnLevelInput>(&("Furniture".to_string(), lvl)).unwrap_or_default().iter() {
                     cand_ids.insert(*id);
+                }
+                for (_, sid) in db.input::<KindOnLevelInput>(&("Slab".to_string(), lvl)).unwrap_or_default().iter() {
+                    cand_ids.insert(*sid);
+                    for &soid in db.input::<SlabOpeningsOfInput>(sid).unwrap_or_default().iter() {
+                        cand_ids.insert(soid);
+                    }
                 }
             }
             for &(id, _) in &parts_with_ids {
@@ -1394,16 +1452,8 @@ impl Query for ViewQuery {
                 for &wid in &wall_ids {
                     cand_ids.insert(wid);
                 }
-                for &lvl in &target_levels {
-                    for (_, sid) in db.input::<KindOnLevelInput>(&("Slab".to_string(), lvl)).unwrap_or_default().iter() {
-                        cand_ids.insert(*sid);
-                        for &soid in db.input::<SlabOpeningsOfInput>(sid).unwrap_or_default().iter() {
-                            cand_ids.insert(soid);
-                        }
-                    }
-                }
             }
-            for k in ["Grid", "Scene"] {
+            for k in ["Grid", "Scene", "SectionMarker"] {
                 for (_, id) in db.input::<GlobalKindInput>(&k.to_string()).unwrap_or_default().iter() {
                     cand_ids.insert(*id);
                 }
@@ -1411,27 +1461,53 @@ impl Query for ViewQuery {
             let mut ents: Vec<Rc<Entity>> = cand_ids.into_iter().filter_map(|id| cx.get(id)).collect();
             ents.sort_by(|a, b| entity_name(a).cmp(&entity_name(b)).then_with(|| a.id.cmp(&b.id)));
             drawing.items.extend(symbology::collect_plan_items(&view, &ents, &display_units, &|id| cx.get(id)));
-        } else if let Some((u_bounds, z_bounds)) = drawing_geom_uv_bounds(&drawing) {
-            let ref_levels = collect_referenced_levels(parts_with_ids.iter().map(|&(id, _)| id), &|id| cx.get(id));
-            let mut ents: Vec<Rc<Entity>> = Vec::new();
-            for lid in ref_levels {
-                if let Some(e) = cx.get(lid).filter(|e| e.kind == "Level") {
-                    ents.push(e);
-                }
+        } else {
+            let built_elems: Vec<Rc<crate::build::Built>> = parts_with_ids
+                .iter()
+                .filter_map(|&(id, _)| db.get::<ElementSolid>(&id).as_ref().clone())
+                .collect();
+            let elem_mats: Vec<(&str, &str, &Mesh, &[MaterialDef])> = built_elems
+                .iter()
+                .map(|b| (b.name.as_str(), b.kind.as_str(), &b.mesh, b.materials.as_slice()))
+                .collect();
+            if !view.effective_hidden() {
+                suppress_seam_occluded_projection(&view, &mut drawing, &elem_mats, far_depth);
             }
-            for (_, gid) in db.input::<GlobalKindInput>(&"Grid".to_string()).unwrap_or_default().iter() {
-                if let Some(e) = cx.get(*gid) {
-                    ents.push(e);
+            drawing.items.extend(elevation_surface_details(&view, &elem_mats, far_depth));
+
+            let geom_bounds = drawing_geom_uv_bounds(&drawing);
+            if let Some((u_bounds, z_bounds)) = geom_bounds {
+                let ref_levels = collect_referenced_levels(parts_with_ids.iter().map(|&(id, _)| id), &|id| cx.get(id));
+                let mut ents: Vec<Rc<Entity>> = Vec::new();
+                for lid in ref_levels {
+                    if let Some(e) = cx.get(lid).filter(|e| e.kind == "Level") {
+                        ents.push(e);
+                    }
                 }
+                for (_, gid) in db.input::<GlobalKindInput>(&"Grid".to_string()).unwrap_or_default().iter() {
+                    if let Some(e) = cx.get(*gid) {
+                        ents.push(e);
+                    }
+                }
+                ents.sort_by(|a, b| entity_name(a).cmp(&entity_name(b)).then_with(|| a.id.cmp(&b.id)));
+                drawing.items.extend(symbology::collect_vertical_annotations(
+                    &view,
+                    &ents,
+                    Some(u_bounds),
+                    Some(z_bounds),
+                    &display_units,
+                ));
             }
-            ents.sort_by(|a, b| entity_name(a).cmp(&entity_name(b)).then_with(|| a.id.cmp(&b.id)));
-            drawing.items.extend(symbology::collect_vertical_annotations(
-                &view,
-                &ents,
-                Some(u_bounds),
-                Some(z_bounds),
-                &display_units,
-            ));
+            if view.allows_kind("Site") && !sites.is_empty() {
+                let (earth_items, earth_hatches) = emit_site_earth_cut(
+                    &view,
+                    &sites,
+                    geom_bounds.map(|(u, _)| u),
+                    &drawing,
+                );
+                drawing.items.extend(earth_items);
+                drawing.hatch_regions.extend(earth_hatches);
+            }
         }
         Some(Rc::new(drawing))
     }
@@ -1625,6 +1701,1007 @@ fn clip_line(rings: &[Vec<P2>], n: P2, t: P2, s: f64) -> Vec<[P2; 2]> {
         }
     }
     out
+}
+
+// ------------------------------------------------------------------ v3 elevation/section detailing
+
+fn double_door_astragal_cut(
+    view: &ViewSpec,
+    id: EntityId,
+    far_depth: Option<f64>,
+    get: &impl Fn(EntityId) -> Option<Rc<Entity>>,
+) -> Option<Cut> {
+    let e = get(id)?;
+    if e.kind != "Opening" {
+        return None;
+    }
+    let is_window = matches!(e.props.get("kind"), Some(Value::Text(k)) if k == "window");
+    if is_window {
+        return None;
+    }
+    let eff_num = |k: &str| -> Option<f64> {
+        match e.props.get(k) {
+            Some(Value::Num(x)) if x.is_finite() => Some(*x),
+            None => match e.props.get("product") {
+                Some(Value::Ref(pid)) => match get(*pid)?.props.get(k) {
+                    Some(Value::Num(x)) if x.is_finite() => Some(*x),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    let open_angle = eff_num("open_angle").unwrap_or(0.0);
+    if open_angle.abs() > 1e-4 {
+        return None;
+    }
+    let swing = match e.props.get("swing") {
+        Some(Value::Text(s)) => s.as_str(),
+        _ => "left_in",
+    };
+    let panel_style = match e.props.get("panel_style") {
+        Some(Value::Text(s)) => s.as_str(),
+        _ => "solid",
+    };
+    let Some(Value::Ref(host_id)) = e.props.get("host") else { return None };
+    let host = get(*host_id).filter(|h| h.kind == "Wall")?;
+    let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
+        match host.props.get("x1") { Some(Value::Num(x)) => Some(*x), _ => None },
+        match host.props.get("y1") { Some(Value::Num(x)) => Some(*x), _ => None },
+        match host.props.get("x2") { Some(Value::Num(x)) => Some(*x), _ => None },
+        match host.props.get("y2") { Some(Value::Num(x)) => Some(*x), _ => None },
+    ) else {
+        return None;
+    };
+    let w_len = (x2 - x1).hypot(y2 - y1);
+    if !(w_len > 1e-6) {
+        return None;
+    }
+    let (offset, width, sill, height) = (eff_num("offset")?, eff_num("width")?, eff_num("sill")?, eff_num("height")?);
+    let fw = eff_num("frame_width").filter(|&x| x > 0.0).unwrap_or(0.05).min(width / 4.0).min(height / 4.0);
+    let clear_w = (width - 2.0 * fw).max(0.0);
+    let is_double = swing == "double" || (panel_style == "french" && clear_w >= 1.15 && swing != "sliding" && swing != "fixed");
+    if !is_double || clear_w <= 1e-4 {
+        return None;
+    }
+    let Some(Value::Ref(lvl_id)) = host.props.get("level") else { return None };
+    let lvl = get(*lvl_id).filter(|l| l.kind == "Level")?;
+    let z_lvl = match lvl.props.get("elevation") { Some(Value::Num(x)) if x.is_finite() => *x, _ => return None };
+    let base_off = match host.props.get("base_offset") { Some(Value::Num(x)) if x.is_finite() => *x, _ => 0.0 };
+    let z0 = z_lvl + base_off + sill;
+    let z1 = z0 + height;
+    let th = 0.02f64.min(height / 8.0).min((z1 - fw - z0) / 4.0).max(0.0);
+    let leaf_z0 = z0 + th;
+    let clear_z1 = z1 - fw;
+    if clear_z1 <= leaf_z0 + 1e-4 {
+        return None;
+    }
+    let mid = offset + width * 0.5;
+    let gap = 0.004f64.min(clear_w * 0.02);
+    if gap <= 1e-6 {
+        return None;
+    }
+    let fd = eff_num("frame_depth").filter(|&x| x > 0.0).unwrap_or(0.10);
+    let lt = 0.04f64.min(fd);
+    let (ux, uy) = ((x2 - x1) / w_len, (y2 - y1) / w_len);
+    let (lx, ly) = (-uy, ux);
+    let (_, mut local) = crate::mesh::box_union(&[crate::mesh::Aabb {
+        lo: [mid - gap * 0.5, -lt * 0.5, leaf_z0],
+        hi: [mid + gap * 0.5, lt * 0.5, clear_z1],
+    }]);
+    for p in &mut local.positions {
+        let s = p.x;
+        let l = p.y;
+        *p = Point3::new(x1 + ux * s + lx * l, y1 + uy * s + ly * l, p.z);
+    }
+    let solid = local.to_solid();
+    element_cut_with_layers(view, "", "Opening", &local, &solid, far_depth, None, "solid")
+}
+
+#[derive(Clone, Copy)]
+struct TriRec<'a> {
+    entity: &'a str,
+    q: [P2; 3],
+    d: [f64; 3],
+    det: f64,
+    bb: [f64; 4], // u_min, v_min, u_max, v_max
+    d_min: f64,
+}
+
+impl<'a> TriRec<'a> {
+    fn from_pts(entity: &'a str, p0: Point3, p1: Point3, p2: Point3, f: Vec3, r: Vec3, v: Vec3, min_nf: f64) -> Option<Self> {
+        let e1 = p1 - p0;
+        let e2 = p2 - p0;
+        let n = e1.cross(e2);
+        let nlen = n.norm();
+        if !(nlen > 1e-12) {
+            return None;
+        }
+        let nf = n.dot(f) / nlen;
+        if nf >= -min_nf {
+            return None;
+        }
+        let proj = |p: Point3| -> (P2, f64) {
+            let pv = p.to_vec();
+            ([pv.dot(r), pv.dot(v)], pv.dot(f))
+        };
+        let (q0, d0) = proj(p0);
+        let (q1, d1) = proj(p1);
+        let (q2, d2) = proj(p2);
+        let det = (q1[0] - q0[0]) * (q2[1] - q0[1]) - (q2[0] - q0[0]) * (q1[1] - q0[1]);
+        if det.abs() <= 1e-10 {
+            return None;
+        }
+        let u_min = q0[0].min(q1[0]).min(q2[0]);
+        let u_max = q0[0].max(q1[0]).max(q2[0]);
+        let v_min = q0[1].min(q1[1]).min(q2[1]);
+        let v_max = q0[1].max(q1[1]).max(q2[1]);
+        let d_min = d0.min(d1).min(d2);
+        Some(TriRec { entity, q: [q0, q1, q2], d: [d0, d1, d2], det, bb: [u_min, v_min, u_max, v_max], d_min })
+    }
+
+    fn depth_at(&self, p: P2) -> f64 {
+        let (q0, q1, q2) = (self.q[0], self.q[1], self.q[2]);
+        let w1 = ((p[0] - q0[0]) * (q2[1] - q0[1]) - (q2[0] - q0[0]) * (p[1] - q0[1])) / self.det;
+        let w2 = ((q1[0] - q0[0]) * (p[1] - q0[1]) - (p[0] - q0[0]) * (q1[1] - q0[1])) / self.det;
+        self.d[0] + w1 * (self.d[1] - self.d[0]) + w2 * (self.d[2] - self.d[0])
+    }
+
+    /// Clips the segment `a + t * (b - a)` (`t in [0, 1]`) to this triangle in 2D.
+    fn clip_seg(&self, a: P2, b: P2) -> Option<(f64, f64)> {
+        let (mut t0, mut t1) = (0.0f64, 1.0f64);
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let sgn = self.det.signum();
+        for i in 0..3 {
+            let e0 = self.q[i];
+            let e1 = self.q[(i + 1) % 3];
+            let (ex, ey) = (e1[0] - e0[0], e1[1] - e0[1]);
+            let val_a = sgn * (ex * (a[1] - e0[1]) - ey * (a[0] - e0[0]));
+            let dval = sgn * (ex * dy - ey * dx);
+            if dval.abs() <= 1e-14 {
+                if val_a < -1e-9 {
+                    return None;
+                }
+                continue;
+            }
+            let t_hit = -val_a / dval;
+            if dval > 0.0 {
+                t0 = t0.max(t_hit);
+            } else {
+                t1 = t1.min(t_hit);
+            }
+            if t1 <= t0 + 1e-9 {
+                return None;
+            }
+        }
+        (t1 > t0 + 1e-9).then_some((t0, t1))
+    }
+}
+
+fn subtract_interval(list: &mut Vec<(f64, f64)>, rem: (f64, f64)) {
+    if rem.1 <= rem.0 + 1e-9 {
+        return;
+    }
+    let mut next = Vec::with_capacity(list.len() + 1);
+    for &(a, b) in list.iter() {
+        if rem.1 <= a + 1e-9 || rem.0 >= b - 1e-9 {
+            next.push((a, b));
+        } else {
+            if rem.0 > a + 1e-9 {
+                next.push((a, rem.0));
+            }
+            if rem.1 < b - 1e-9 {
+                next.push((rem.1, b));
+            }
+        }
+    }
+    *list = next;
+}
+
+/// Clips the segment `[a, b]` (lying on depth varying linearly from `da` to `db`) against all
+/// strictly closer triangles in `occluders` (`skip_entity` excluded when `Some`).
+fn visible_subsegments(
+    a: P2,
+    da: f64,
+    b: P2,
+    db: f64,
+    occluders: &[TriRec<'_>],
+    skip_entity: Option<&str>,
+    tol: f64,
+) -> Vec<[P2; 2]> {
+    let mut vis = vec![(0.0f64, 1.0f64)];
+    let sbb = [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])];
+    let d_max = da.max(db);
+    let at = |t: f64| [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
+    let d_at = |t: f64| da + t * (db - da);
+    for tri in occluders {
+        if skip_entity == Some(tri.entity) {
+            continue;
+        }
+        if tri.d_min > d_max - tol {
+            continue;
+        }
+        if tri.bb[2] < sbb[0] || tri.bb[0] > sbb[2] || tri.bb[3] < sbb[1] || tri.bb[1] > sbb[3] {
+            continue;
+        }
+        let Some((t0, t1)) = tri.clip_seg(a, b) else { continue };
+        let f0 = tri.depth_at(at(t0)) - d_at(t0) + tol;
+        let f1 = tri.depth_at(at(t1)) - d_at(t1) + tol;
+        if f0 < 0.0 && f1 < 0.0 {
+            subtract_interval(&mut vis, (t0, t1));
+        } else if f0 < 0.0 {
+            let s = f0 / (f0 - f1);
+            subtract_interval(&mut vis, (t0, t0 + s * (t1 - t0)));
+        } else if f1 < 0.0 {
+            let s = f0 / (f0 - f1);
+            subtract_interval(&mut vis, (t0 + s * (t1 - t0), t1));
+        }
+        if vis.is_empty() {
+            break;
+        }
+    }
+    vis.into_iter().map(|(t0, t1)| [at(t0), at(t1)]).collect()
+}
+
+fn clip_tri_to_slab(tri: [Point3; 3], f: Vec3, c_near: Option<f64>, c_far: Option<f64>) -> Vec<[Point3; 3]> {
+    let mut poly = vec![tri[0], tri[1], tri[2]];
+    let clip_half = |pts: Vec<Point3>, n: Vec3, off: f64| -> Vec<Point3> {
+        let len = pts.len();
+        let mut out = Vec::with_capacity(len + 1);
+        for i in 0..len {
+            let a = pts[i];
+            let b = pts[(i + 1) % len];
+            let da = a.to_vec().dot(n) - off;
+            let db = b.to_vec().dot(n) - off;
+            if da >= -1e-9 {
+                out.push(a);
+            }
+            if (da >= -1e-9) != (db >= -1e-9) {
+                let denom = da - db;
+                if denom.abs() > 1e-18 {
+                    let t = (da / denom).clamp(0.0, 1.0);
+                    out.push(a + (b - a) * t);
+                }
+            }
+        }
+        out
+    };
+    if let Some(cn) = c_near {
+        poly = clip_half(poly, f, cn);
+        if poly.len() < 3 {
+            return Vec::new();
+        }
+    }
+    if let Some(cf) = c_far {
+        poly = clip_half(poly, -f, -cf);
+        if poly.len() < 3 {
+            return Vec::new();
+        }
+    }
+    (1..poly.len() - 1).map(|i| [poly[0], poly[i], poly[i + 1]]).collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ElevMatPattern {
+    Brick,
+    Slate,
+    Tile,
+    Wood,
+    Concrete,
+}
+
+fn elev_material_pattern(mat: &MaterialDef) -> Option<ElevMatPattern> {
+    if mat.is_transmissive() {
+        return None;
+    }
+    match mat.texture {
+        TextureKind::Brick => return Some(ElevMatPattern::Brick),
+        TextureKind::Slate => return Some(ElevMatPattern::Slate),
+        TextureKind::Tile => return Some(ElevMatPattern::Tile),
+        TextureKind::Wood => return Some(ElevMatPattern::Wood),
+        TextureKind::Concrete => return Some(ElevMatPattern::Concrete),
+        TextureKind::Plaster | TextureKind::Grass => return None,
+        TextureKind::None => {}
+    }
+    let hp = mat.hatch_pattern.trim().to_ascii_lowercase();
+    let lower = mat.name.to_ascii_lowercase();
+    if hp == "brick" || lower.contains("brick") {
+        Some(ElevMatPattern::Brick)
+    } else if lower.contains("slate") || lower.contains("shingle") {
+        Some(ElevMatPattern::Slate)
+    } else if lower.contains("tile") || lower.contains("terracotta") {
+        Some(ElevMatPattern::Tile)
+    } else if hp == "wood" || lower.contains("wood") || lower.contains("timber") {
+        Some(ElevMatPattern::Wood)
+    } else if hp == "concrete" {
+        Some(ElevMatPattern::Concrete)
+    } else {
+        None
+    }
+}
+
+fn part_role_of_tri(mesh: &Mesh, ti: usize) -> Option<PartRole> {
+    let t = ti as u32;
+    mesh.parts.iter().find(|p| t >= p.tri_start && t < p.tri_end).map(|p| p.role)
+}
+
+/// Emits crisp diagonal glazing reflection ticks on visible `Opening` panes (elevations & sections)
+/// and subtle material-driven facade/roof hatching (elevations) clipped strictly to visible faces.
+fn elevation_surface_details(
+    view: &ViewSpec,
+    elems: &[(&str, &str, &Mesh, &[MaterialDef])],
+    far_depth: Option<f64>,
+) -> Vec<Item> {
+    let is_elev = matches!(view.kind, ViewKind::Elevation { .. });
+    let is_sec = matches!(view.kind, ViewKind::Section { .. });
+    if !is_elev && !is_sec {
+        return Vec::new();
+    }
+    let [f, r, v] = frame(&view.ortho());
+    let c_near = view.cut_depth();
+
+    let mut occluders: Vec<TriRec<'_>> = Vec::new();
+    for &(name, _kind, mesh, _pal) in elems {
+        for tri in &mesh.triangles {
+            let p0 = mesh.positions[tri[0] as usize];
+            let p1 = mesh.positions[tri[1] as usize];
+            let p2 = mesh.positions[tri[2] as usize];
+            if c_near.is_some() || far_depth.is_some() {
+                for st in clip_tri_to_slab([p0, p1, p2], f, c_near, far_depth) {
+                    if let Some(rec) = TriRec::from_pts(name, st[0], st[1], st[2], f, r, v, 0.05) {
+                        occluders.push(rec);
+                    }
+                }
+            } else if let Some(rec) = TriRec::from_pts(name, p0, p1, p2, f, r, v, 0.05) {
+                occluders.push(rec);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+
+    // 1. Subtle diagonal glazing reflection ticks on visible front-facing Opening glass panes.
+    for &(name, kind, mesh, _pal) in elems {
+        if kind != "Opening" {
+            continue;
+        }
+        let mut glass_tris: Vec<TriRec<'_>> = Vec::new();
+        for p in mesh.parts.iter().filter(|p| p.role == PartRole::Glazing) {
+            for ti in p.tri_start as usize..p.tri_end as usize {
+                let tri = mesh.triangles[ti];
+                let p0 = mesh.positions[tri[0] as usize];
+                let p1 = mesh.positions[tri[1] as usize];
+                let p2 = mesh.positions[tri[2] as usize];
+                let pieces = if c_near.is_some() || far_depth.is_some() {
+                    clip_tri_to_slab([p0, p1, p2], f, c_near, far_depth)
+                } else {
+                    vec![[p0, p1, p2]]
+                };
+                for st in pieces {
+                    if let Some(rec) = TriRec::from_pts(name, st[0], st[1], st[2], f, r, v, 0.7) {
+                        glass_tris.push(rec);
+                    }
+                }
+            }
+        }
+        if glass_tris.is_empty() {
+            continue;
+        }
+        // Group coplanar touching glass triangles into individual window/door panes.
+        let mut visited = vec![false; glass_tris.len()];
+        let mut tick_segs: Vec<[P2; 2]> = Vec::new();
+        for i in 0..glass_tris.len() {
+            if visited[i] {
+                continue;
+            }
+            visited[i] = true;
+            let mut stack = vec![i];
+            let mut pane = vec![i];
+            let d_ref = glass_tris[i].d_min;
+            while let Some(cur) = stack.pop() {
+                let a = glass_tris[cur].bb;
+                for j in 0..glass_tris.len() {
+                    if visited[j] {
+                        continue;
+                    }
+                    let b = glass_tris[j].bb;
+                    let touches = a[2] >= b[0] - 0.005 && b[2] >= a[0] - 0.005 && a[3] >= b[1] - 0.005 && b[3] >= a[1] - 0.005;
+                    if touches && (glass_tris[j].d_min - d_ref).abs() < 0.02 {
+                        visited[j] = true;
+                        stack.push(j);
+                        pane.push(j);
+                    }
+                }
+            }
+            let (mut u0, mut v0, mut u1, mut v1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            let mut d_sum = 0.0;
+            for &idx in &pane {
+                let t = &glass_tris[idx];
+                u0 = u0.min(t.bb[0]);
+                v0 = v0.min(t.bb[1]);
+                u1 = u1.max(t.bb[2]);
+                v1 = v1.max(t.bb[3]);
+                d_sum += (t.d[0] + t.d[1] + t.d[2]) / 3.0;
+            }
+            let d_pane = d_sum / pane.len() as f64;
+            let (pw, ph) = (u1 - u0, v1 - v0);
+            let s = pw.min(ph);
+            if s < 0.08 {
+                continue;
+            }
+            let (cu, cv) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
+            let (pad_u, pad_v) = (pw * 0.08, ph * 0.08);
+            let specs: &[(f64, f64, f64)] = if s >= 0.24 {
+                &[(0.0, 0.0, 0.36 * s), (-0.09 * s, 0.09 * s, 0.20 * s), (0.09 * s, -0.09 * s, 0.16 * s)]
+            } else {
+                &[(0.0, 0.0, 0.38 * s), (-0.09 * s, 0.09 * s, 0.20 * s)]
+            };
+            let inv = std::f64::consts::FRAC_1_SQRT_2;
+            for &(ou, ov, len) in specs {
+                let half = len * 0.5 * inv;
+                let a = [
+                    (cu + ou - half).clamp(u0 + pad_u, u1 - pad_u),
+                    (cv + ov - half).clamp(v0 + pad_v, v1 - pad_v),
+                ];
+                let b = [
+                    (cu + ou + half).clamp(u0 + pad_u, u1 - pad_u),
+                    (cv + ov + half).clamp(v0 + pad_v, v1 - pad_v),
+                ];
+                if (b[0] - a[0]).hypot(b[1] - a[1]) < 0.03 {
+                    continue;
+                }
+                for seg in visible_subsegments(a, d_pane, b, d_pane, &occluders, Some(name), 1e-3) {
+                    if (seg[1][0] - seg[0][0]).hypot(seg[1][1] - seg[0][1]) >= 0.03 {
+                        tick_segs.push(seg);
+                    }
+                }
+            }
+        }
+        if !tick_segs.is_empty() {
+            out.push(Item {
+                layer: Layer::Hatch,
+                entity: name.to_string(),
+                shape: Shape::Lines(tick_segs),
+            });
+        }
+    }
+
+    // 2. Subtle facade/roof material hatching on elevation views (Walls, Roofs, RoofPlanes, Chimneys).
+    if !is_elev {
+        return out;
+    }
+    for &(name, kind, mesh, palette) in elems {
+        if !matches!(kind, "Wall" | "Roof" | "RoofPlane" | "Chimney") || mesh.material_ids.is_empty() {
+            continue;
+        }
+        let mut by_pat: std::collections::HashMap<u8, (ElevMatPattern, Vec<(TriRec<'_>, f64)>)> = std::collections::HashMap::new();
+        for (ti, tri) in mesh.triangles.iter().enumerate() {
+            if let Some(role) = part_role_of_tri(mesh, ti) {
+                if matches!(
+                    role,
+                    PartRole::Glazing
+                        | PartRole::Frame
+                        | PartRole::Leaf
+                        | PartRole::Threshold
+                        | PartRole::Handle
+                        | PartRole::Fascia
+                        | PartRole::Soffit
+                        | PartRole::Gutter
+                        | PartRole::Railing
+                        | PartRole::Footing
+                        | PartRole::Terrain
+                ) {
+                    continue;
+                }
+            }
+            let Some(&mid) = mesh.material_ids.get(ti) else { continue };
+            let Some(mat) = palette.get(mid as usize) else { continue };
+            let Some(pat) = elev_material_pattern(mat) else { continue };
+            let p0 = mesh.positions[tri[0] as usize];
+            let p1 = mesh.positions[tri[1] as usize];
+            let p2 = mesh.positions[tri[2] as usize];
+            let n = (p1 - p0).cross(p2 - p0);
+            let nlen = n.norm();
+            if !(nlen > 1e-12) {
+                continue;
+            }
+            let nf = -(n.dot(f) / nlen);
+            if nf <= 0.15 {
+                continue;
+            }
+            let Some(rec) = TriRec::from_pts(name, p0, p1, p2, f, r, v, 0.15) else { continue };
+            let pat_key = pat as u8;
+            by_pat.entry(pat_key).or_insert((pat, Vec::new())).1.push((rec, nf));
+        }
+
+        let mut segs: Vec<[P2; 2]> = Vec::new();
+        let mut keys: Vec<u8> = by_pat.keys().copied().collect();
+        keys.sort_unstable();
+        for pk in keys {
+            let (pat, tris) = &by_pat[&pk];
+            if tris.is_empty() {
+                continue;
+            }
+            let (mut u0, mut v0, mut u1, mut v1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            let mut nf_sum = 0.0;
+            for (t, nf) in tris {
+                u0 = u0.min(t.bb[0]);
+                v0 = v0.min(t.bb[1]);
+                u1 = u1.max(t.bb[2]);
+                v1 = v1.max(t.bb[3]);
+                nf_sum += *nf;
+            }
+            let nf_avg = (nf_sum / tris.len() as f64).clamp(0.45, 1.0);
+            let (dy, stagger_dx, has_joints) = match pat {
+                ElevMatPattern::Brick => (0.225, 0.45, true),
+                ElevMatPattern::Slate => ((0.30 * nf_avg.max(0.65)).max(0.20), 0.36, true),
+                ElevMatPattern::Tile => ((0.26 * nf_avg.max(0.65)).max(0.18), 0.30, true),
+                ElevMatPattern::Wood => (0.20, 0.0, false),
+                ElevMatPattern::Concrete => (0.60, 0.0, false),
+            };
+            // Global anchored horizontal course lines so storeys align cleanly.
+            let k_start = (v0 / dy).ceil() as i64;
+            let k_end = (v1 / dy).floor() as i64;
+            if k_end - k_start > 200 {
+                continue;
+            }
+            for k in k_start..=k_end {
+                let y = k as f64 * dy;
+                if y <= v0 + 0.015 || y >= v1 - 0.015 {
+                    continue;
+                }
+                let line_a = [u0 - 0.01, y];
+                let line_b = [u1 + 0.01, y];
+                let mut raw: Vec<(f64, f64, f64, f64)> = Vec::new();
+                for (t, _) in tris {
+                    if t.bb[1] > y || t.bb[3] < y {
+                        continue;
+                    }
+                    if let Some((ta, tb)) = t.clip_seg(line_a, line_b) {
+                        let pa = [line_a[0] + ta * (line_b[0] - line_a[0]), y];
+                        let pb = [line_a[0] + tb * (line_b[0] - line_a[0]), y];
+                        raw.push((pa[0], pb[0], t.depth_at(pa), t.depth_at(pb)));
+                    }
+                }
+                if raw.is_empty() {
+                    continue;
+                }
+                raw.sort_by(|x, y| x.0.total_cmp(&y.0));
+                let mut merged: Vec<(f64, f64, f64, f64)> = Vec::new();
+                for item in raw {
+                    if let Some(last) = merged.last_mut() {
+                        if item.0 <= last.1 + 1e-4 && (item.2 - last.3).abs() < 0.02 {
+                            if item.1 > last.1 {
+                                last.1 = item.1;
+                                last.3 = item.3;
+                            }
+                            continue;
+                        }
+                    }
+                    merged.push(item);
+                }
+                for (xa, xb, da, db) in merged {
+                    if xb - xa < 0.06 {
+                        continue;
+                    }
+                    for seg in visible_subsegments([xa, y], da, [xb, y], db, &occluders, Some(name), 1.5e-3) {
+                        if (seg[1][0] - seg[0][0]).hypot(seg[1][1] - seg[0][1]) >= 0.06 {
+                            segs.push(seg);
+                        }
+                    }
+                }
+            }
+            // Subtle staggered vertical joint ticks for brick, slate, and tile courses.
+            if has_joints && stagger_dx > 0.05 {
+                let row_end = k_end.min(k_start + 120);
+                for k in (k_start - 1)..=row_end {
+                    let y0 = (k as f64 * dy).max(v0);
+                    let y1 = ((k + 1) as f64 * dy).min(v1);
+                    if y1 - y0 < dy * 0.6 {
+                        continue;
+                    }
+                    let offset = if k.rem_euclid(2) == 0 { 0.0 } else { stagger_dx * 0.5 };
+                    let j_start = ((u0 - offset) / stagger_dx).ceil() as i64;
+                    let j_end = ((u1 - offset) / stagger_dx).floor() as i64;
+                    if j_end - j_start > 150 {
+                        continue;
+                    }
+                    for j in j_start..=j_end {
+                        let x = offset + j as f64 * stagger_dx;
+                        if x <= u0 + 0.02 || x >= u1 - 0.02 {
+                            continue;
+                        }
+                        let mid = [x, 0.5 * (y0 + y1)];
+                        let Some((t, _)) = tris.iter().find(|(t, _)| {
+                            t.bb[0] <= x && x <= t.bb[2] && t.bb[1] <= mid[1] && mid[1] <= t.bb[3] && t.clip_seg([x, y0], [x, y1]).is_some()
+                        }) else {
+                            continue;
+                        };
+                        let Some((ta, tb)) = t.clip_seg([x, y0], [x, y1]) else { continue };
+                        let pa = [x, y0 + ta * (y1 - y0)];
+                        let pb = [x, y0 + tb * (y1 - y0)];
+                        if (pb[1] - pa[1]).abs() < dy * 0.5 {
+                            continue;
+                        }
+                        for seg in visible_subsegments(pa, t.depth_at(pa), pb, t.depth_at(pb), &occluders, Some(name), 1.5e-3) {
+                            if (seg[1][1] - seg[0][1]).abs() >= dy * 0.45 {
+                                segs.push(seg);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !segs.is_empty() {
+            out.push(Item {
+                layer: Layer::Hatch,
+                entity: name.to_string(),
+                shape: Shape::Lines(segs),
+            });
+        }
+    }
+    out
+}
+
+fn site_num(e: &Entity, key: &str) -> Option<f64> {
+    match e.props.get(key) {
+        Some(Value::Num(x)) if x.is_finite() => Some(*x),
+        _ => None,
+    }
+}
+
+fn site_num_list(e: &Entity, key: &str) -> Option<Vec<f64>> {
+    let Value::List(items) = e.props.get(key)? else { return None };
+    items
+        .iter()
+        .map(|v| match v {
+            Value::Num(x) if x.is_finite() => Some(*x),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Computes the terrain grade profile `[(u, z), ...]` across `[u_lo, u_hi]` from a `Site` entity
+/// (exact section-plane triangle intersections for sections, front-most sampling for elevations,
+/// or flat `ground_elevation` when no terrain mesh is defined).
+fn site_grade_profile(view: &ViewSpec, site: &Entity, u_lo: f64, u_hi: f64) -> Vec<P2> {
+    let g_elev = site_num(site, "ground_elevation").unwrap_or(0.0);
+    let fallback = || vec![[u_lo, g_elev], [u_hi, g_elev]];
+    let (Some(vs), Some(ts)) = (site_num_list(site, "terrain_vertices"), site_num_list(site, "terrain_triangles")) else {
+        return fallback();
+    };
+    if vs.len() < 9 || vs.len() % 3 != 0 || ts.len() < 3 || ts.len() % 3 != 0 {
+        return fallback();
+    }
+    let pts: Vec<Point3> = vs.chunks(3).map(|c| Point3::new(c[0], c[1], c[2])).collect();
+    let tris: Vec<[Point3; 3]> = ts
+        .chunks(3)
+        .filter_map(|c| {
+            let (i0, i1, i2) = (c[0], c[1], c[2]);
+            if [i0, i1, i2].iter().any(|&x| x.fract() != 0.0 || x < 0.0 || x as usize >= pts.len()) {
+                return None;
+            }
+            Some([pts[i0 as usize], pts[i1 as usize], pts[i2 as usize]])
+        })
+        .collect();
+    if tris.is_empty() {
+        return fallback();
+    }
+    let [f, r, _] = frame(&view.ortho());
+    let samples = 24usize;
+    let c_sec = view.cut_depth();
+    let mut profile: Vec<P2> = Vec::with_capacity(samples + 1);
+    for i in 0..=samples {
+        let u = u_lo + (u_hi - u_lo) * (i as f64 / samples as f64);
+        let mut best: Option<(f64, f64)> = None; // (depth, z)
+        for t in &tris {
+            // Find triangle intersection with vertical plane p·r = u.
+            let ds = [t[0].to_vec().dot(r) - u, t[1].to_vec().dot(r) - u, t[2].to_vec().dot(r) - u];
+            let mut hits: Vec<Point3> = Vec::new();
+            for e in 0..3 {
+                let (a, b) = (t[e], t[(e + 1) % 3]);
+                let (da, db) = (ds[e], ds[(e + 1) % 3]);
+                if da.abs() <= 1e-9 {
+                    hits.push(a);
+                } else if (da > 0.0) != (db > 0.0) {
+                    let k = da / (da - db);
+                    hits.push(a + (b - a) * k);
+                }
+            }
+            if hits.len() < 2 {
+                continue;
+            }
+            if let Some(cs) = c_sec {
+                // Section: find exact crossing on cut plane p·f = cs.
+                for w in hits.windows(2) {
+                    let (fa, fb) = (w[0].to_vec().dot(f) - cs, w[1].to_vec().dot(f) - cs);
+                    if fa.abs() <= 1e-9 {
+                        best = Some((0.0, w[0].z));
+                    } else if (fa > 0.0) != (fb > 0.0) {
+                        let k = fa / (fa - fb);
+                        let z = w[0].z + (w[1].z - w[0].z) * k;
+                        best = Some((0.0, z));
+                    }
+                }
+            } else {
+                // Elevation: pick front-most terrain height along viewing ray.
+                for h in &hits {
+                    let depth = h.to_vec().dot(f);
+                    if best.map_or(true, |(bd, _)| depth < bd) {
+                        best = Some((depth, h.z));
+                    }
+                }
+            }
+        }
+        profile.push([u, best.map(|(_, z)| z).unwrap_or(g_elev)]);
+    }
+    // Simplify collinear interior points while preserving exact profile bends.
+    let mut out = Vec::with_capacity(profile.len());
+    for p in profile {
+        if out.len() >= 2 {
+            let a: P2 = out[out.len() - 2];
+            let b: P2 = out[out.len() - 1];
+            let cross = ((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])).abs();
+            if cross <= 1e-6 * (p[0] - a[0]).hypot(p[1] - a[1]) {
+                out.pop();
+            }
+        }
+        out.push(p);
+    }
+    out
+}
+
+/// Emits classic ISO diagonal earth-cut hatching (alternating 3-line 45° / −45° diagonal clusters)
+/// plus the heavy ground grade line for `Site` in elevation and section views, excluding any
+/// overlapping cut concrete foundation/slab regions so hatch never scribbles over cut solids.
+fn emit_site_earth_cut(
+    view: &ViewSpec,
+    sites: &[Rc<Entity>],
+    geom_u_bounds: Option<(f64, f64)>,
+    drawing: &Drawing,
+) -> (Vec<Item>, Vec<HatchRegion>) {
+    let Some(site) = sites.first() else { return (Vec::new(), Vec::new()) };
+    let earth_depth = site_num(site, "earth_depth").unwrap_or(1.5).max(0.0);
+    if earth_depth <= 1e-6 {
+        return (Vec::new(), Vec::new());
+    }
+    let (u_lo, u_hi) = match geom_u_bounds {
+        Some((mn, mx)) => (mn - 1.5, mx + 1.5),
+        None => {
+            if let Some(vs) = site_num_list(site, "terrain_vertices") {
+                if vs.len() >= 9 && vs.len() % 3 == 0 {
+                    let (mut mn, mut mx) = (f64::INFINITY, f64::NEG_INFINITY);
+                    for c in vs.chunks(3) {
+                        let u = view.project(Point3::new(c[0], c[1], c[2]))[0];
+                        mn = mn.min(u);
+                        mx = mx.max(u);
+                    }
+                    if mn.is_finite() && mx > mn + 1e-4 { (mn, mx) } else { (-2.0, 6.0) }
+                } else {
+                    (-2.0, 6.0)
+                }
+            } else {
+                (-2.0, 6.0)
+            }
+        }
+    };
+    if !(u_hi > u_lo + 1e-4) {
+        return (Vec::new(), Vec::new());
+    }
+    let profile = site_grade_profile(view, site, u_lo, u_hi);
+    if profile.len() < 2 {
+        return (Vec::new(), Vec::new());
+    }
+    let min_z = profile.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+    let max_z = profile.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+    let z_bot = min_z - earth_depth;
+    let site_name = entity_name(site);
+
+    let mut earth_ring = profile.clone();
+    earth_ring.push([u_hi, z_bot]);
+    earth_ring.push([u_lo, z_bot]);
+
+    let grade_segs: Vec<[P2; 2]> = profile.windows(2).map(|w| [w[0], w[1]]).collect();
+
+    // Exclude cut concrete/slab regions lying below grade so earth hatch stays strictly in soil.
+    let cut_rings: Vec<Vec<P2>> = drawing
+        .items
+        .iter()
+        .filter(|it| it.layer == Layer::Cut)
+        .filter_map(|it| match &it.shape {
+            Shape::Region(rs) => Some(rs.clone()),
+            _ => None,
+        })
+        .flatten()
+        .filter(|r| r.iter().any(|p| p[1] < max_z + 1e-4))
+        .collect();
+
+    let clip_rings = [earth_ring.clone()];
+    // Generate alternating 3-line ISO 45° / -45° earth-cut diagonal hatch clusters.
+    let cluster_dx = 0.85f64.min((earth_depth * 0.9).max(0.35));
+    let sub_off = 0.085f64.min(cluster_dx * 0.14);
+    let mut hatch_segs: Vec<[P2; 2]> = Vec::new();
+    let nx = ((u_hi - u_lo) / cluster_dx).ceil().max(1.0) as i64;
+    let ny = ((max_z - z_bot) / cluster_dx).ceil().max(1.0) as i64;
+    let inv = std::f64::consts::FRAC_1_SQRT_2;
+    let dash_len = cluster_dx * 0.56;
+    for iy in 0..ny {
+        let cy = z_bot + (iy as f64 + 0.5) * cluster_dx;
+        for ix in 0..nx {
+            let cx = u_lo + (ix as f64 + 0.5) * cluster_dx;
+            let diag_pos = (ix + iy).rem_euclid(2) == 0;
+            let (dir, perp) = if diag_pos { ([inv, inv], [-inv, inv]) } else { ([inv, -inv], [inv, inv]) };
+            for k in -1..=1 {
+                let oc = [cx + perp[0] * (k as f64 * sub_off), cy + perp[1] * (k as f64 * sub_off)];
+                let half = dash_len * 0.5;
+                let a = [oc[0] - dir[0] * half, oc[1] - dir[1] * half];
+                let b = [oc[0] + dir[0] * half, oc[1] + dir[1] * half];
+                let n_line = [-dir[1], dir[0]];
+                let s_val = oc[0] * n_line[0] + oc[1] * n_line[1];
+                let (ta, tb) = (a[0] * dir[0] + a[1] * dir[1], b[0] * dir[0] + b[1] * dir[1]);
+                for seg in clip_line(&clip_rings, n_line, dir, s_val) {
+                    let s0 = (seg[0][0] * dir[0] + seg[0][1] * dir[1]).max(ta);
+                    let s1 = (seg[1][0] * dir[0] + seg[1][1] * dir[1]).min(tb);
+                    if s1 - s0 < 0.04 {
+                        continue;
+                    }
+                    let pa = [n_line[0] * s_val + dir[0] * s0, n_line[1] * s_val + dir[1] * s0];
+                    let pb = [n_line[0] * s_val + dir[0] * s1, n_line[1] * s_val + dir[1] * s1];
+                    // Drop portions landing inside any below-grade CUT region.
+                    if cut_rings.is_empty() {
+                        hatch_segs.push([pa, pb]);
+                    } else {
+                        let mid = [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])];
+                        if !inside(&cut_rings, mid) {
+                            hatch_segs.push([pa, pb]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut dxf_rings = vec![earth_ring.clone()];
+    for r in &cut_rings {
+        if r.len() >= 3 && r.iter().all(|&p| inside(std::slice::from_ref(&earth_ring), p)) {
+            dxf_rings.push(r.clone());
+        }
+    }
+    let mut items = vec![Item {
+        layer: Layer::Cut,
+        entity: site_name.clone(),
+        shape: Shape::Lines(grade_segs),
+    }];
+    if !hatch_segs.is_empty() {
+        items.push(Item {
+            layer: Layer::Hatch,
+            entity: site_name.clone(),
+            shape: Shape::Lines(hatch_segs),
+        });
+    }
+    let hatches = vec![HatchRegion {
+        entity: site_name,
+        pattern: "earth".into(),
+        rings: dxf_rings,
+    }];
+    (items, hatches)
+}
+
+/// Eliminates residual `Layer::Projection` edges that skim along coplanar seams between touching
+/// exterior solids (such as an interior wall's bottom edge at `z = 0.0` or `z = 3.0` behind a closed
+/// exterior wall/slab/door) when `hidden=off`.
+fn suppress_seam_occluded_projection(
+    view: &ViewSpec,
+    drawing: &mut Drawing,
+    elems: &[(&str, &str, &Mesh, &[MaterialDef])],
+    far_depth: Option<f64>,
+) {
+    let [f, r, v] = frame(&view.ortho());
+    let c_near = view.cut_depth();
+    let proj = |p: Point3| -> (P2, f64) {
+        let pv = p.to_vec();
+        ([pv.dot(r), pv.dot(v)], pv.dot(f))
+    };
+
+    let mut occluders: Vec<TriRec<'_>> = Vec::new();
+    let mut edge_map: std::collections::HashMap<&str, Vec<(P2, f64, P2, f64)>> = std::collections::HashMap::new();
+    for &(name, _kind, mesh, _pal) in elems {
+        let entry = edge_map.entry(name).or_default();
+        for tri in &mesh.triangles {
+            let p0 = mesh.positions[tri[0] as usize];
+            let p1 = mesh.positions[tri[1] as usize];
+            let p2 = mesh.positions[tri[2] as usize];
+            let pieces = if c_near.is_some() || far_depth.is_some() {
+                clip_tri_to_slab([p0, p1, p2], f, c_near, far_depth)
+            } else {
+                vec![[p0, p1, p2]]
+            };
+            for st in pieces {
+                if let Some(rec) = TriRec::from_pts(name, st[0], st[1], st[2], f, r, v, 0.05) {
+                    occluders.push(rec);
+                }
+                for e in 0..3 {
+                    let (qa, da) = proj(st[e]);
+                    let (qb, db) = proj(st[(e + 1) % 3]);
+                    if (qb[0] - qa[0]).hypot(qb[1] - qa[1]) > 1e-6 {
+                        entry.push((qa, da, qb, db));
+                    }
+                }
+            }
+        }
+    }
+
+    let point_in_tri_padded = |t: &TriRec<'_>, p: P2, pad: f64| -> bool {
+        if p[0] < t.bb[0] - pad || p[0] > t.bb[2] + pad || p[1] < t.bb[1] - pad || p[1] > t.bb[3] + pad {
+            return false;
+        }
+        let sgn = t.det.signum();
+        for i in 0..3 {
+            let e0 = t.q[i];
+            let e1 = t.q[(i + 1) % 3];
+            let (ex, ey) = (e1[0] - e0[0], e1[1] - e0[1]);
+            let elen = ex.hypot(ey);
+            if elen <= 1e-12 {
+                continue;
+            }
+            let signed_dist = sgn * (ex * (p[1] - e0[1]) - ey * (p[0] - e0[0])) / elen;
+            if signed_dist < -pad {
+                return false;
+            }
+        }
+        true
+    };
+
+    let depth_on_entity = |name: &str, p: P2| -> Option<f64> {
+        let edges = edge_map.get(name)?;
+        let mut best: Option<f64> = None;
+        for &(qa, da, qb, db) in edges {
+            let (dx, dy) = (qb[0] - qa[0], qb[1] - qa[1]);
+            let l2 = dx * dx + dy * dy;
+            if l2 <= 1e-12 {
+                continue;
+            }
+            let t = ((p[0] - qa[0]) * dx + (p[1] - qa[1]) * dy) / l2;
+            if !(-1e-4..=1.0 + 1e-4).contains(&t) {
+                continue;
+            }
+            let t = t.clamp(0.0, 1.0);
+            let dist = (p[0] - (qa[0] + t * dx)).hypot(p[1] - (qa[1] + t * dy));
+            if dist <= 1.5e-3 {
+                let d = da + t * (db - da);
+                best = Some(best.map_or(d, |b| b.min(d)));
+            }
+        }
+        best
+    };
+
+    let is_occluded_pt = |name: &str, p: P2| -> bool {
+        let Some(d_self) = depth_on_entity(name, p) else { return false };
+        for tri in &occluders {
+            if tri.entity == name || tri.d_min > d_self - 0.01 {
+                continue;
+            }
+            if point_in_tri_padded(tri, p, 5e-4) && tri.depth_at(p) < d_self - 0.01 {
+                return true;
+            }
+        }
+        false
+    };
+
+    for item in &mut drawing.items {
+        if item.layer != Layer::Projection {
+            continue;
+        }
+        if let Shape::Lines(segs) = &mut item.shape {
+            let ent = item.entity.as_str();
+            segs.retain(|&[a, b]| {
+                let p = |t: f64| [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
+                !(is_occluded_pt(ent, p(0.25)) && is_occluded_pt(ent, p(0.5)) && is_occluded_pt(ent, p(0.75)))
+            });
+        }
+    }
+    drawing.items.retain(|it| !matches!(&it.shape, Shape::Lines(segs) if segs.is_empty()));
 }
 
 #[cfg(test)]

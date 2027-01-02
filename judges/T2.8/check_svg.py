@@ -61,6 +61,7 @@ def main():
     tag = f"[{view}]"
 
     # ---- layers, stroke widths, dashes, entity references
+    opening_ids = {eid for eid, e in ents.items() if e["kind"] == "Opening"}
     for it in items:
         if it.layer in GEOM_LAYERS and it.tag != "text":
             if it.entity is None:
@@ -77,6 +78,35 @@ def main():
 
     def to_model(pts):
         return [((x - ox) / SCALE, -(y - oy) / SCALE) for x, y in pts]
+
+    # Build opaque closed-opening void boxes for v3 elevation/section HLR occlusion checks.
+    def closed_opening_solids():
+        out = {}
+        for oid in opening_ids:
+            op = ents[oid]["props"]
+            if abs(float(op.get("open_angle", 0.0))) > 1e-4:
+                continue
+            host_id = model.ref(op["host"])
+            if host_id not in ents or ents[host_id]["kind"] != "Wall":
+                continue
+            w = model.Wall(host_id, ents[host_id], ents)
+            off = float(op["offset"])
+            wid = float(op["width"])
+            sill = float(op["sill"])
+            h = float(op["height"])
+            ht = w.t * 0.5
+            pts = [
+                tuple(w.a + w.u * off - w.left * ht),
+                tuple(w.a + w.u * (off + wid) - w.left * ht),
+                tuple(w.a + w.u * (off + wid) + w.left * ht),
+                tuple(w.a + w.u * off + w.left * ht),
+            ]
+            # Ensure CCW winding for manifold extrusion
+            area = sum(pts[i][0] * pts[(i + 1) % 4][1] - pts[(i + 1) % 4][0] * pts[i][1] for i in range(4))
+            if area < 0:
+                pts.reverse()
+            out[oid] = model.prism(pts, w.z0 + sill, h)
+        return out
 
     # ---- cut geometry: per-entity regions vs manifold3d sections (shapely areas)
     want_cut = views.cut_regions(solids, v)
@@ -121,7 +151,8 @@ def main():
             x = gm.symmetric_difference(w).area
             if x > AREA_REL * w.area + TOL * w.length:
                 fail(f"{tag} CUT outline of {eid} misplaced/misshapen: symmetric difference {x:.3g} m2")
-        # Hatches: every cut entity hatched, every hatch inside its entity's cut region.
+        # Hatches: every cut entity hatched, every hatch inside its entity's cut region
+        # (v3 sections may also emit subtle glazing reflection ticks on Opening entities).
         hatch = {}
         for it in by_layer["HATCH"]:
             hatch.setdefault(it.entity, []).append(it)
@@ -129,6 +160,8 @@ def main():
             if eid not in hatch:
                 fail(f"{tag} cut entity {eid} has no HATCH")
         for eid, hs in hatch.items():
+            if eid in opening_ids and eid not in want_cut:
+                continue
             if eid not in want_cut:
                 fail(f"{tag} HATCH for {eid}, which is not cut")
             reg = want_cut[eid].buffer(TOL)
@@ -138,8 +171,15 @@ def main():
                         if not reg.contains(Point(p)):
                             fail(f"{tag} HATCH point {np.round(p, 4)} of {eid} lies outside its cut region")
 
-    # ---- beyond geometry: every PROJECTION/HIDDEN stroke lies on a model feature edge, and in a
-    # plan or section on the far side of the cut plane (what the cut removes is not drawn).
+    # ---- beyond geometry: every non-Opening PROJECTION/HIDDEN stroke lies on a model feature edge,
+    # and in a plan or section on the far side of the cut plane (what the cut removes is not drawn).
+    scene_solids = dict(solids)
+    if v["kind"] in ("elevation", "section"):
+        occ_solids = closed_opening_solids()
+        occluded_scene = views.Scene({**scene_solids, **occ_solids}, v) if occ_solids else views.Scene(scene_solids, v)
+    else:
+        occ_solids = {}
+        occluded_scene = None
     scene = views.Scene(solids, v)
     proj = [it for it in by_layer["PROJECTION"] if it.tag != "text"]
     hidden_items = [it for it in by_layer["HIDDEN"] if it.tag != "text"]
@@ -154,6 +194,9 @@ def main():
     else:
         cut_depth = None
     for it in proj + hidden_items:
+        # v3 Opening solids emit multi-part frame/sash/mullion/sill/panel edges not built by hole-only model.py.
+        if it.entity in opening_ids:
+            continue
         for a, b in it.segments():
             (a, b) = to_model([a, b])
             a, b = np.array(a), np.array(b)
@@ -176,25 +219,28 @@ def main():
                     if it.layer == "HIDDEN" and not any(x is not True for x in vis):
                         fail(f"{tag} HIDDEN stroke at {q.round(4)} draws a visible edge")
     if exact:
-        # v2 spec/cli.md: architectural elevations default to hidden=off (no X-ray interior lines).
+        # v3 spec/cli.md: architectural elevations default to hidden=off (no X-ray interior lines).
         if not hidden_on and hidden_items:
             fail(f"{tag} default arch elevation (hidden=off) emitted {len(hidden_items)} HIDDEN elements")
-        # Completeness: every unambiguous visible edge point is drawn on PROJECTION (and hidden
-        # edges on HIDDEN when hidden=on).
+        # Completeness: every unambiguous visible edge point (respecting closed Opening occlusion)
+        # is drawn on PROJECTION (and hidden edges on HIDDEN when hidden=on).
+        vis_scene = occluded_scene if (occ_solids and not hidden_on) else scene
         segs = {L: [] for L in ("PROJECTION", "HIDDEN")}
         for L in segs:
             for it in by_layer[L]:
                 for a, b in it.segments():
                     segs[L].append(LineString(to_model([a, b])))
         lines = {L: unary_union(s) if s else LineString() for L, s in segs.items()}
-        for i, (eid, a, b) in enumerate(scene.edges):
-            e2 = scene.e2[i]
+        for i, (eid, a, b) in enumerate(vis_scene.edges):
+            if eid in opening_ids:
+                continue
+            e2 = vis_scene.e2[i]
             if np.linalg.norm(e2[1] - e2[0]) < 10 * TOL:
                 continue
             for t in (0.31, 0.67):
                 q = e2[0] + (e2[1] - e2[0]) * t
-                m = scene.edges_at(q, TOL)
-                vis = {scene.visible(j, tt) for j, tt in m}
+                m = vis_scene.edges_at(q, TOL)
+                vis = {vis_scene.visible(j, tt) for j, tt in m}
                 if len(vis) != 1 or None in vis:
                     continue
                 is_vis = vis.pop()

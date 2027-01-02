@@ -269,7 +269,7 @@ fn tables(o: &mut Out, fx: &Fixed, width: f64, height: f64) {
     o.g(370, -3);
     for layer in Layer::ALL {
         record_head(o, "LAYER", "AcDbLayerTableRecord", fx.t_layer, layer.name());
-        o.g(62, 7);
+        o.g(62, if layer == Layer::Hatch { 8 } else { 7 });
         let lt = if layer.dashed() {
             DASHED
         } else if layer.dash_dot() {
@@ -641,6 +641,53 @@ fn entities(o: &mut Out, fx: &Fixed, frame: &Frame, drawing: &Drawing) {
 /// DXF pattern metadata: `(pattern_name, is_solid, pattern_lines)` where each line is
 /// `(angle_deg, base_xy, offset_xy, dashes)`.
 fn dxf_pattern_spec(pattern: &str) -> (&'static str, bool, &'static [(f64, [f64; 2], [f64; 2], &'static [f64])]) {
+    let lower = pattern.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "earth" => {
+            return (
+                "EARTH",
+                false,
+                &[
+                    (45.0, [0.0, 0.0], [-4.2426406871, 4.2426406871], &[3.0, -3.0]),
+                    (45.0, [-0.6363961031, 0.6363961031], [-4.2426406871, 4.2426406871], &[3.0, -3.0]),
+                    (45.0, [-1.2727922061, 1.2727922061], [-4.2426406871, 4.2426406871], &[3.0, -3.0]),
+                    (-45.0, [2.1213203436, 2.1213203436], [4.2426406871, 4.2426406871], &[3.0, -3.0]),
+                    (-45.0, [2.7577164466, 2.7577164466], [4.2426406871, 4.2426406871], &[3.0, -3.0]),
+                    (-45.0, [3.3941125497, 3.3941125497], [4.2426406871, 4.2426406871], &[3.0, -3.0]),
+                ],
+            );
+        }
+        "brick_elev" => {
+            return ("BRICK_ELEV", false, &[(0.0, [0.0, 0.0], [0.0, 2.25], &[])]);
+        }
+        "slate" => {
+            return (
+                "SLATE",
+                false,
+                &[
+                    (0.0, [0.0, 0.0], [0.0, 2.8], &[]),
+                    (90.0, [0.0, 0.0], [2.8, 2.8], &[2.8, -2.8]),
+                ],
+            );
+        }
+        "tile" => {
+            return (
+                "TILE",
+                false,
+                &[
+                    (0.0, [0.0, 0.0], [0.0, 2.5], &[]),
+                    (90.0, [0.0, 0.0], [3.0, 2.5], &[2.5, -2.5]),
+                ],
+            );
+        }
+        "wood_elev" => {
+            return ("WOOD_ELEV", false, &[(0.0, [0.0, 0.0], [0.0, 2.0], &[])]);
+        }
+        "concrete_elev" => {
+            return ("CONC_ELEV", false, &[(0.0, [0.0, 0.0], [0.0, 6.0], &[4.0, -4.0])]);
+        }
+        _ => {}
+    }
     match crate::normalize_hatch_pattern(pattern) {
         "solid" => ("SOLID", true, &[]),
         "brick" => (

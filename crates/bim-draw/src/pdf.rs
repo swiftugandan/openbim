@@ -41,7 +41,8 @@ pub fn to_pdf(drawing: &Drawing) -> Vec<u8> {
             continue;
         }
         let _ = writeln!(c, "/OC /{} BDC", layer.name());
-        let _ = writeln!(c, "q 0 G 0 g 1 J 1 j {} w", num(layer.width() * PT));
+        let stroke_g = if layer == Layer::Hatch { "0.38" } else { "0" };
+        let _ = writeln!(c, "q {stroke_g} G 0 g 1 J 1 j {} w", num(layer.width() * PT));
         if layer.dashed() {
             let d = layer.width();
             let _ = writeln!(c, "[{} {}] 0 d", num(12.0 * d * PT), num(3.0 * d * PT));
@@ -143,8 +144,15 @@ pub fn to_pdf(drawing: &Drawing) -> Vec<u8> {
                                     layer,
                                 );
                             }
-                            SymbolPrim::Circle { center, radius, .. } => {
-                                write_pdf_circle(&mut c, pt_xy(*center), radius.abs() * frame.scale * PT, layer.dash_dot());
+                            SymbolPrim::Circle { center, radius, fill } => {
+                                let white_fill = fill.as_deref().is_some_and(|col| {
+                                    matches!(col.trim().to_ascii_lowercase().as_str(), "#fff" | "#ffffff" | "white")
+                                });
+                                if white_fill {
+                                    write_pdf_circle_filled(&mut c, pt_xy(*center), radius.abs() * frame.scale * PT, layer.dash_dot(), 1.0);
+                                } else {
+                                    write_pdf_circle(&mut c, pt_xy(*center), radius.abs() * frame.scale * PT, layer.dash_dot());
+                                }
                             }
                             SymbolPrim::Polygon { pts, filled } => {
                                 if pts.len() >= 2 {
@@ -300,6 +308,27 @@ pub(crate) fn write_pdf_circle(c: &mut String, center: P2, r: f64, reset_dash: b
     if reset_dash {
         c.push_str("q [] 0 d\n");
     }
+    trace_pdf_circle(c, center, r);
+    c.push_str("h S\n");
+    if reset_dash {
+        c.push_str("Q\n");
+    }
+}
+
+fn write_pdf_circle_filled(c: &mut String, center: P2, r: f64, reset_dash: bool, gray: f64) {
+    if !(r > 1e-5) {
+        return;
+    }
+    c.push_str("q ");
+    if reset_dash {
+        c.push_str("[] 0 d ");
+    }
+    let _ = writeln!(c, "{} g", num(gray));
+    trace_pdf_circle(c, center, r);
+    c.push_str("h B\nQ\n");
+}
+
+fn trace_pdf_circle(c: &mut String, center: P2, r: f64) {
     let k = 0.552_284_749_830_793_6 * r;
     let (cx, cy) = (center[0], center[1]);
     let _ = writeln!(c, "{} {} m", num(cx + r), num(cy));
@@ -307,10 +336,6 @@ pub(crate) fn write_pdf_circle(c: &mut String, center: P2, r: f64, reset_dash: b
     let _ = writeln!(c, "{} {} {} {} {} {} c", num(cx - k), num(cy + r), num(cx - r), num(cy + k), num(cx - r), num(cy));
     let _ = writeln!(c, "{} {} {} {} {} {} c", num(cx - r), num(cy - k), num(cx - k), num(cy - r), num(cx), num(cy - r));
     let _ = writeln!(c, "{} {} {} {} {} {} c", num(cx + k), num(cy - r), num(cx + r), num(cy - k), num(cx + r), num(cy));
-    c.push_str("h S\n");
-    if reset_dash {
-        c.push_str("Q\n");
-    }
 }
 
 /// Standard `/ToUnicode` CMap for `/WinAnsiEncoding` so every ASCII, Latin-1 (`m²`, `°`, `±`, `³`,
