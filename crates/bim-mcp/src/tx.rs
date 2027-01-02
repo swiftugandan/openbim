@@ -90,7 +90,7 @@ pub fn propose(dir: &Path, store: &mut TxStore, ops_value: &Value) -> Result<Val
         project.names_map(),
     ) {
         Ok(ops) => ops,
-        Err(reason) => return Ok(invalid(vec![reason])),
+        Err(reason) => return Ok(invalid(vec![enrich_schema_error(&reason, &project.kinds)])),
     };
 
     let mut after_names: HashMap<EntityId, String> =
@@ -108,7 +108,7 @@ pub fn propose(dir: &Path, store: &mut TxStore, ops_value: &Value) -> Result<Val
 
     let before_ctx = project.engine_context();
     let after_ctx = EngineContext::new(&after_doc)
-        .with_names(after_names)
+        .with_names(after_names.clone())
         .with_kinds(&project.kinds)
         .with_rooms_fn(project::arch_rooms);
 
@@ -151,8 +151,10 @@ pub fn propose(dir: &Path, store: &mut TxStore, ops_value: &Value) -> Result<Val
         trades.insert(name, Value::Object(trade_obj));
     }
 
-    let clashes_before = clash(&project.doc, before_ctx.model(), DEFAULT_CLEARANCE).hard.len();
-    let clashes_after = clash(&after_doc, after_ctx.model(), DEFAULT_CLEARANCE).hard.len();
+    let before_clash = clash(&project.doc, before_ctx.model(), DEFAULT_CLEARANCE);
+    let after_clash = clash(&after_doc, after_ctx.model(), DEFAULT_CLEARANCE);
+    let clashes_before = before_clash.hard.len();
+    let clashes_after = after_clash.hard.len();
 
     let mut before_violations = Vec::new();
     let mut after_violations = Vec::new();
@@ -197,6 +199,8 @@ pub fn propose(dir: &Path, store: &mut TxStore, ops_value: &Value) -> Result<Val
         .cloned()
         .collect();
 
+    let warnings = collect_warnings(&after_doc, &after_names, &ops, &before_clash, &after_clash);
+
     let tx_id = store.insert(project.doc.content_hash(), ops);
 
     Ok(json!({
@@ -219,6 +223,7 @@ pub fn propose(dir: &Path, store: &mut TxStore, ops_value: &Value) -> Result<Val
             "after": after_diags.len(),
             "new": project::diagnostics_json(&new_diags),
         },
+        "warnings": warnings,
     }))
 }
 
@@ -342,4 +347,234 @@ fn evaluate_solver(doc: &Document) -> Value {
         "status": format!("{:?}", report.status),
         "dof": report.dof,
     })
+}
+
+fn enrich_schema_error(reason: &str, kinds: &KindRegistry) -> String {
+    if let Some(idx) = reason.find("declares no prop `") {
+        // Message format: "... kind `<Kind>` declares no prop `<prop>`"
+        let prefix = &reason[..idx];
+        if let Some(kind_start) = prefix.rfind("kind `") {
+            let after_marker = &prefix[kind_start + "kind `".len()..];
+            if let Some(kind_end) = after_marker.find('`') {
+                let kind_name = &after_marker[..kind_end];
+                if let Some(def) = kinds.kind(kind_name) {
+                    let valid_props: Vec<&str> = def.props.keys().map(String::as_str).collect();
+                    if !valid_props.is_empty() {
+                        return format!(
+                            "{reason} (valid props for `{kind_name}`: {}; see bim://doc/schema)",
+                            valid_props.join(", ")
+                        );
+                    }
+                }
+            }
+        }
+        return format!("{reason} (see bim://doc/schema)");
+    }
+    if reason.contains("unknown kind `") {
+        return format!("{reason} (see bim://doc/schema for valid kinds)");
+    }
+    reason.to_string()
+}
+
+fn dedup_boundary_vertices(boundary: &DocValue) -> Option<Vec<[f64; 2]>> {
+    let DocValue::List(items) = boundary else {
+        return None;
+    };
+    if items.len() < 6 || items.len() % 2 != 0 {
+        return None;
+    }
+    let mut flat = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            DocValue::Num(x) if x.is_finite() => flat.push(*x),
+            _ => return None,
+        }
+    }
+    let mut pts: Vec<[f64; 2]> = Vec::with_capacity(flat.len() / 2);
+    for chunk in flat.chunks_exact(2) {
+        let p = [chunk[0], chunk[1]];
+        if pts
+            .last()
+            .is_some_and(|prev| (prev[0] - p[0]).hypot(prev[1] - p[1]) <= 1e-12)
+        {
+            continue;
+        }
+        pts.push(p);
+    }
+    if pts.len() >= 2 {
+        let first = pts[0];
+        let last = pts[pts.len() - 1];
+        if (first[0] - last[0]).hypot(first[1] - last[1]) <= 1e-12 {
+            pts.pop();
+        }
+    }
+    (pts.len() >= 3).then_some(pts)
+}
+
+fn collect_warnings(
+    after_doc: &Document,
+    after_names: &HashMap<EntityId, String>,
+    ops: &[LineOp],
+    before_clash: &bim_model::clash::ClashReport,
+    after_clash: &bim_model::clash::ClashReport,
+) -> Vec<Value> {
+    let mut touched = std::collections::BTreeSet::new();
+    for op in ops {
+        match op {
+            LineOp::Create { seed, .. } | LineOp::Set { seed, .. } => {
+                touched.insert(ops::resolve_id(seed));
+            }
+            LineOp::Delete { .. } => {}
+        }
+    }
+
+    let mut warnings = Vec::new();
+    for id in touched {
+        let Some(entity) = after_doc.get(id) else {
+            continue;
+        };
+        let entity_name = after_names
+            .get(&id)
+            .cloned()
+            .or_else(|| match entity.props.get("_name") {
+                Some(DocValue::Text(s)) => Some(s.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| id.to_string());
+
+        match entity.kind.as_str() {
+            "WallType" => {
+                if let Some(DocValue::List(items)) = entity.props.get("layer_role") {
+                    let roles: Vec<&str> = items
+                        .iter()
+                        .filter_map(|v| match v {
+                            DocValue::Text(s) => Some(s.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    if roles.len() >= 2
+                        && roles[0] == "cladding"
+                        && roles[1..]
+                            .iter()
+                            .any(|r| *r == "core" || *r == "finish_int")
+                    {
+                        warnings.push(json!({
+                            "entity": entity_name,
+                            "code": "hint.wall_type.cladding_first",
+                            "message": format!(
+                                "WallType `{entity_name}` lists `cladding` as layer 0 before `core`/`finish_int`. Layers run left-to-right along wall direction (x1,y1 -> x2,y2), so for CCW exterior perimeter walls layer 0 faces inward and exterior `cladding` normally belongs last."
+                            ),
+                        }));
+                    }
+                }
+            }
+            "RoofPlane" => {
+                if entity.props.contains_key("vault_radius") {
+                    continue;
+                }
+                let has_eave = entity.props.contains_key("eave_elevation");
+                let has_ridge = entity.props.contains_key("ridge_elevation");
+                if has_eave == has_ridge {
+                    continue;
+                }
+                let (Some(slope), Some(angle)) = (
+                    finite_num(entity.props.get("slope")),
+                    finite_num(entity.props.get("angle")),
+                ) else {
+                    continue;
+                };
+                if !(slope > 0.0) {
+                    continue;
+                }
+                let Some(boundary) = entity.props.get("boundary") else {
+                    continue;
+                };
+                let Some(pts) = dedup_boundary_vertices(boundary) else {
+                    continue;
+                };
+                let n = pts.len();
+                let anchor_idx = match entity.props.get("anchor_edge") {
+                    None => 0usize,
+                    Some(DocValue::Num(x))
+                        if x.is_finite()
+                            && x.fract() == 0.0
+                            && *x >= 0.0
+                            && (*x as usize) < n =>
+                    {
+                        *x as usize
+                    }
+                    Some(_) => continue,
+                };
+                let (ca, sa) = (angle.cos(), angle.sin());
+                let projs: Vec<f64> = pts.iter().map(|p| p[0] * ca + p[1] * sa).collect();
+                let s_min = projs.iter().copied().fold(f64::INFINITY, f64::min);
+                let s_max = projs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let pa_proj = projs[anchor_idx];
+                let pb_proj = projs[(anchor_idx + 1) % n];
+
+                if has_eave {
+                    let anchor_s = pa_proj.min(pb_proj);
+                    if anchor_s > s_min + 1e-3 {
+                        let best_edge = (0..n)
+                            .min_by(|&i, &j| {
+                                let mi = projs[i].max(projs[(i + 1) % n]);
+                                let mj = projs[j].max(projs[(j + 1) % n]);
+                                mi.total_cmp(&mj).then_with(|| i.cmp(&j))
+                            })
+                            .unwrap_or(0);
+                        let drop = slope * (anchor_s - s_min);
+                        warnings.push(json!({
+                            "entity": entity_name,
+                            "code": "hint.roof_plane.eave_not_lowest_edge",
+                            "message": format!(
+                                "RoofPlane `{entity_name}` sets `eave_elevation` on `anchor_edge` {anchor_idx}, which is not the lowest edge along `angle` — the eave will drop {drop:.3} m below `eave_elevation`. Reorder `boundary` to start on edge {best_edge}, set `anchor_edge: {best_edge}`, or use `ridge_elevation`."
+                            ),
+                        }));
+                    }
+                } else {
+                    let anchor_s = pa_proj.max(pb_proj);
+                    if anchor_s < s_max - 1e-3 {
+                        let best_edge = (0..n)
+                            .max_by(|&i, &j| {
+                                let mi = projs[i].min(projs[(i + 1) % n]);
+                                let mj = projs[j].min(projs[(j + 1) % n]);
+                                mi.total_cmp(&mj).then_with(|| j.cmp(&i))
+                            })
+                            .unwrap_or(0);
+                        warnings.push(json!({
+                            "entity": entity_name,
+                            "code": "hint.roof_plane.ridge_not_highest_edge",
+                            "message": format!(
+                                "RoofPlane `{entity_name}` sets `ridge_elevation` on `anchor_edge` {anchor_idx}, which is not the highest edge along `angle`. Reorder `boundary` to start on edge {best_edge}, set `anchor_edge: {best_edge}`, or use `eave_elevation`."
+                            ),
+                        }));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let old_pairs: HashSet<(&str, &str)> = before_clash
+        .hard
+        .iter()
+        .map(|c| (c.a.as_str(), c.b.as_str()))
+        .collect();
+    for c in after_clash
+        .hard
+        .iter()
+        .filter(|c| !old_pairs.contains(&(c.a.as_str(), c.b.as_str())))
+        .take(10)
+    {
+        warnings.push(json!({
+            "entity": c.a,
+            "code": "hint.clash.new_hard",
+            "message": format!(
+                "New hard clash between `{}` and `{}` (overlap {:.4} m³). Inspect with `clash_matrix` before committing.",
+                c.a, c.b, c.volume
+            ),
+        }));
+    }
+
+    warnings
 }

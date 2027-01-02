@@ -16,7 +16,8 @@ use bim_geom::{Point2, Point3, Polygon};
 use bim_sketch::geom::Plane;
 use bim_sketch::Shape;
 
-use crate::build::Cx;
+use crate::build::{Built, Cx, Quantities};
+use crate::material::{material_entity, MaterialDef, PartRole};
 use crate::query::IsDefinitionShapeInput;
 use crate::{Element, Mesh, Session};
 
@@ -73,9 +74,15 @@ fn mirrors(m: &Mat4) -> bool {
 
 /// The triangulated mesh of a Shape under `m`, or `None` when it has no faces.
 pub fn shape_mesh(shape: &Shape, m: &Mat4) -> Option<Mesh> {
+    shape_mesh_with_faces(shape, m).map(|(mesh, _)| mesh)
+}
+
+/// Like [`shape_mesh`], also returning the owning `shape.faces` index for each triangle.
+fn shape_mesh_with_faces(shape: &Shape, m: &Mat4) -> Option<(Mesh, Vec<usize>)> {
     // Mesh position of each Shape vertex a face uses, in index order.
     let mut mesh_index: Vec<Option<u32>> = vec![None; shape.vertices.len()];
     let mut mesh = Mesh::default();
+    let mut tri_faces = Vec::new();
     for &v in shape.faces.iter().flat_map(|f| f.loops.iter().flatten()) {
         if mesh_index[v].is_none() {
             mesh_index[v] = Some(mesh.positions.len() as u32);
@@ -83,7 +90,7 @@ pub fn shape_mesh(shape: &Shape, m: &Mat4) -> Option<Mesh> {
         }
     }
     let flip = mirrors(m);
-    for face in &shape.faces {
+    for (fi, face) in shape.faces.iter().enumerate() {
         let points = shape.loop_points(&face.loops[0]);
         let Some(plane) = Plane::from_loop(&points) else { continue };
         let project = |lp: &Vec<usize>| -> Vec<Point2> { lp.iter().map(|&i| plane.project(shape.vertices[i])).collect() };
@@ -95,36 +102,82 @@ pub fn shape_mesh(shape: &Shape, m: &Mat4) -> Option<Mesh> {
                 continue;
             }
             mesh.triangles.push(if flip { [a, c, b] } else { [a, b, c] });
+            tri_faces.push(fi);
         }
     }
     if mesh.triangles.is_empty() {
         return None;
     }
-    Some(mesh)
+    Some((mesh, tri_faces))
 }
 
-/// The mesh of a placed Shape or a ComponentInstance (the Shape/ComponentInstance arm of an
-/// element's solid query): reads the entity's record, for an instance its definition's and the
-/// definition's Shape's, and whether a Shape is a definition's (then it is not placed).
-pub(crate) fn shape_element(cx: &Cx, e: &Entity) -> Option<Mesh> {
-    match e.kind.as_str() {
+/// Applies `Shape.face_materials` to `mesh` parts, returning the deduplicated palette when at least
+/// one face resolves to a live `Material` entity (or an empty vec to keep the single default).
+fn apply_face_materials(
+    cx: &Cx,
+    shape_entity: &Entity,
+    mesh: &mut Mesh,
+    tri_faces: &[usize],
+    face_count: usize,
+) -> Vec<MaterialDef> {
+    let Some(Value::List(items)) = shape_entity.props.get("face_materials") else {
+        return Vec::new();
+    };
+    let resolved: Vec<Option<MaterialDef>> = (0..face_count)
+        .map(|fi| {
+            items
+                .get(fi)
+                .and_then(|v| material_entity(cx, Some(v)))
+                .map(|mat| MaterialDef::from_entity(&mat, &MaterialDef::default()))
+        })
+        .collect();
+    if !resolved.iter().any(Option::is_some) {
+        return Vec::new();
+    }
+    let fallback = MaterialDef::default();
+    let mut palette: Vec<MaterialDef> = Vec::new();
+    let mut face_mat_id: Vec<u32> = Vec::with_capacity(face_count);
+    for entry in resolved {
+        let def = entry.unwrap_or_else(|| fallback.clone());
+        let id = palette.iter().position(|existing| existing == &def).unwrap_or_else(|| {
+            let idx = palette.len();
+            palette.push(def);
+            idx
+        }) as u32;
+        face_mat_id.push(id);
+    }
+    mesh.assign_parts(|tri_i| (PartRole::Solid, face_mat_id[tri_faces[tri_i]]));
+    palette
+}
+
+/// Builds a placed `Shape` or `ComponentInstance` (the Shape/ComponentInstance arm of an element's
+/// solid query), preserving `face_materials` from the placed `Shape` or the definition's `Shape`.
+pub(crate) fn shape_built(cx: &Cx, e: &Entity) -> Option<Built> {
+    let (shape_entity, m) = match e.kind.as_str() {
         "Shape" => {
             if cx.db.input::<IsDefinitionShapeInput>(&e.id).map_or(false, |v| *v) {
                 return None;
             }
-            let (Ok(shape), Some(m)) = (Shape::from_entity(e), transform(e)) else { return None };
-            shape_mesh(&shape, &m)
+            (e.clone(), transform(e)?)
         }
         "ComponentInstance" => {
             let Some(Value::Ref(def)) = e.props.get("definition") else { return None };
             let def = cx.get(*def).filter(|d| d.kind == "ComponentDefinition")?;
             let Some(Value::Ref(sid)) = def.props.get("shape") else { return None };
             let se = cx.get(*sid).filter(|s| s.kind == "Shape")?;
-            let (Ok(shape), Some(ms), Some(mi)) = (Shape::from_entity(&se), transform(&se), transform(e)) else { return None };
-            shape_mesh(&shape, &mul(&mi, &ms))
+            let (Some(ms), Some(mi)) = (transform(&se), transform(e)) else { return None };
+            ((*se).clone(), mul(&mi, &ms))
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    let shape = Shape::from_entity(&shape_entity).ok()?;
+    let (mut mesh, tri_faces) = shape_mesh_with_faces(&shape, &m)?;
+    let palette = apply_face_materials(cx, &shape_entity, &mut mesh, &tri_faces, shape.faces.len());
+    Some(if palette.is_empty() {
+        Built::new(e, Quantities::None, mesh)
+    } else {
+        Built::with_materials(e, Quantities::None, mesh, palette)
+    })
 }
 
 /// The elements of every placed Shape and every ComponentInstance of `doc`, sorted by name.
@@ -263,5 +316,82 @@ mod tests {
         assert_eq!(els.len(), 1);
         assert_eq!((els[0].name.as_str(), els[0].kind.as_str()), ("inst", "ComponentInstance"));
         assert!((els[0].mesh.bounds().unwrap().0.z - 7.0).abs() < 1e-12);
+    }
+
+    fn add_material(doc: &mut Document, name: &str, color: [f64; 3]) -> EntityId {
+        let id = EntityId::parse(name);
+        doc.apply(Op::Create { id, kind: "Material".into() }).unwrap();
+        doc.apply(Op::Set { id, key: "name".into(), value: Value::Text(name.into()) }).unwrap();
+        doc.apply(Op::Set {
+            id,
+            key: "base_color".into(),
+            value: Value::List(color.into_iter().map(Value::Num).collect()),
+        })
+        .unwrap();
+        id
+    }
+
+    #[test]
+    fn shape_face_materials_builds_multi_material_parts() {
+        let mut doc = doc_with(BOX);
+        let wood = add_material(&mut doc, "wood_mat", [0.45, 0.28, 0.14]);
+        let steel = add_material(&mut doc, "steel_mat", [0.55, 0.56, 0.58]);
+        let face_mats = vec![
+            Value::Ref(wood),
+            Value::Ref(wood),
+            Value::Ref(steel),
+            Value::Ref(steel),
+            Value::Ref(wood),
+            Value::Ref(wood),
+        ];
+        doc.apply(Op::Set {
+            id: EntityId::parse("box"),
+            key: "face_materials".into(),
+            value: Value::List(face_mats),
+        })
+        .unwrap();
+        let model = Session::from_document(&doc).model();
+        let el = model.elements.iter().find(|e| e.name == "box").unwrap();
+        assert_eq!(el.mesh.triangles.len(), 12);
+        assert_eq!(el.mesh.parts.len(), 2, "parts={:?}", el.mesh.parts);
+        let mut counts: Vec<(&str, u32)> = el
+            .mesh
+            .parts
+            .iter()
+            .map(|p| (model.materials[p.material_id as usize].name.as_str(), p.tri_end - p.tri_start))
+            .collect();
+        counts.sort();
+        assert_eq!(counts, vec![("steel_mat", 4), ("wood_mat", 8)]);
+    }
+
+    #[test]
+    fn component_instance_inherits_definition_shape_face_materials() {
+        let mut doc = doc_with(BOX);
+        let timber = add_material(&mut doc, "timber_mat", [0.42, 0.26, 0.13]);
+        doc.apply(Op::Set {
+            id: EntityId::parse("box"),
+            key: "face_materials".into(),
+            value: Value::List(vec![Value::Ref(timber); 6]),
+        })
+        .unwrap();
+        let (b, d, i) = (EntityId::parse("box"), EntityId::parse("def"), EntityId::parse("inst"));
+        doc.apply(Op::Create { id: d, kind: "ComponentDefinition".into() }).unwrap();
+        doc.apply(Op::Set { id: d, key: "shape".into(), value: Value::Ref(b) }).unwrap();
+        doc.apply(Op::Create { id: i, kind: "ComponentInstance".into() }).unwrap();
+        doc.apply(Op::Set { id: i, key: "_name".into(), value: Value::Text("inst".into()) }).unwrap();
+        doc.apply(Op::Set { id: i, key: "definition".into(), value: Value::Ref(d) }).unwrap();
+        let model = Session::from_document(&doc).model();
+        let el = model.elements.iter().find(|e| e.name == "inst").unwrap();
+        assert_eq!(el.mesh.parts.len(), 1);
+        assert_eq!(model.materials[el.mesh.parts[0].material_id as usize].name, "timber_mat");
+    }
+
+    #[test]
+    fn shape_without_face_materials_uses_single_default_material() {
+        let doc = doc_with(BOX);
+        let model = Session::from_document(&doc).model();
+        let el = model.elements.iter().find(|e| e.name == "box").unwrap();
+        assert_eq!(el.mesh.parts.len(), 1);
+        assert_eq!(model.materials[el.mesh.parts[0].material_id as usize].name, "builtin:default");
     }
 }

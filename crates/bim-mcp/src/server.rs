@@ -76,7 +76,8 @@ impl Server {
                 "serverInfo": {
                     "name": SERVER_NAME,
                     "version": SERVER_VERSION
-                }
+                },
+                "instructions": "Read `bim://doc/schema` for all core/extension kinds, typed props, Datalog relations, and geometry conventions before authoring. Author changes with `propose_transaction` -> `commit_transaction` and check `warnings`, `diagnostics`, and `clashes` before committing. Call `query` with `{\"program\": \"<rules or empty>\", \"query\": \"<atom>\"}`. Order `WallType` layers interior→exterior (left-to-right of wall direction for CCW perimeter walls). Anchor `RoofPlane` `eave_elevation`/`ridge_elevation` on `anchor_edge` (default edge 0)."
             })),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(tools::list_tools()),
