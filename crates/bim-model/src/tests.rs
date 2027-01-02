@@ -1169,8 +1169,9 @@ fn site_terrain_foundations_and_material_precedence() {
     let site = m.elements.iter().find(|e| e.name == "SITE").unwrap();
     assert!(f1.mesh.is_closed() && (f1.mesh.volume() - 6.0 * 0.6 * 0.3).abs() < 1e-12);
     assert!(f2.mesh.is_closed() && (f2.mesh.volume() - 1.0 * 1.0 * 0.4).abs() < 1e-12);
-    assert_eq!(site.mesh.triangles.len(), 1);
-    assert!(!site.mesh.is_closed());
+    // Default earth_depth = 1.5 m extrudes the flat triangle (area 450 m²) into a closed solid.
+    assert!(site.mesh.is_closed(), "default Site terrain should be closed watertight skirt");
+    assert!((site.mesh.volume() - 450.0 * 1.5).abs() < 1e-6, "got {}", site.mesh.volume());
 
     let glass_mat = |name: &str| -> &MaterialDef {
         let el = m.elements.iter().find(|e| e.name == name).unwrap();

@@ -636,6 +636,40 @@ pub fn chimney_flashing_builtin() -> MaterialDef {
     m
 }
 
+/// Built-in structural softwood timber material for `Roof` attic framing (`rafters` / `trusses`).
+pub fn roof_framing_builtin() -> MaterialDef {
+    def("timber_framing", [0.55, 0.36, 0.18], 0.78, 0.0, 0.0, "wood")
+}
+
+/// Built-in cast stone / limestone material for exterior window sills when `sill_material` is unset.
+pub fn window_sill_builtin() -> MaterialDef {
+    def("stone_sill", [0.64, 0.62, 0.57], 0.82, 0.0, 0.0, "concrete")
+}
+
+/// Built-in painted timber material for interior window boards.
+pub fn window_board_builtin() -> MaterialDef {
+    def("window_board", [0.80, 0.78, 0.74], 0.55, 0.0, 0.0, "wood")
+}
+
+/// Built-in precast stone/concrete material for opening head lintels when `lintel_material` is unset.
+pub fn window_lintel_builtin() -> MaterialDef {
+    def("stone_lintel", [0.56, 0.53, 0.49], 0.84, 0.0, 0.0, "concrete")
+}
+
+/// Built-in earth soil material for `Site` solid-skirt side walls and base cap.
+pub fn site_earth_builtin() -> MaterialDef {
+    let mut m = def("earth_soil", [0.22, 0.14, 0.08], 0.96, 0.0, 0.0, "ansi31");
+    m.join_priority = 100.0;
+    m.cut_color = [0.22, 0.14, 0.08, 1.0];
+    m.texture = TextureKind::None;
+    m
+}
+
+/// Built-in masonry blockwork material for `StairLanding` `"wall_enclosure"` supports.
+pub fn stair_landing_wall_builtin() -> MaterialDef {
+    def("masonry_enclosure", [0.62, 0.60, 0.56], 0.85, 0.0, 0.0, "brick")
+}
+
 // ------------------------------------------------------------------ resolution
 
 /// The `Material` entity a Ref value names, if it is live and of kind `Material`.

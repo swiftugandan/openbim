@@ -2117,6 +2117,9 @@ impl<'a> Importer<'a> {
             .unwrap_or(0.0);
         props.push(("true_north_angle".into(), Value::Num(clean(true_north))));
 
+        if let Some(Value::Num(ed)) = ps.as_ref().and_then(|m| m.get("earth_depth")) {
+            props.push(("earth_depth".into(), Value::Num(clean(*ed))));
+        }
         if let Some(Value::Text(du)) = ps.as_ref().and_then(|m| m.get("display_units")) {
             props.push(("display_units".into(), Value::Text(du.clone())));
         }
@@ -2224,6 +2227,11 @@ impl<'a> Importer<'a> {
                 let Some(ce) = self.f.entity(*cid) else { continue };
                 if let Some(rp_ps) = self.read_pset_raw(ce.id(), "openbim_RoofPlane") {
                     planes.push((ce, rp_ps));
+                } else if matches!(
+                    ce.get_str("ObjectType"),
+                    Some("RidgeCap" | "Downpipe" | "RoofFraming" | "RoofDetailing")
+                ) {
+                    self.handled.insert(ce.id());
                 }
             }
             if planes.is_empty() {
@@ -2236,7 +2244,17 @@ impl<'a> Importer<'a> {
                 rprops.push(("material".into(), Value::Ref(mid)));
             }
             if let Some(ps) = self.read_pset_raw(roof.id(), "openbim_Roof") {
-                for key in ["fascia_depth", "soffit_width", "gutter"] {
+                for key in [
+                    "fascia_depth",
+                    "soffit_width",
+                    "bargeboard_depth",
+                    "gutter",
+                    "ridge_cap",
+                    "downpipe",
+                    "framing",
+                    "rafter_spacing",
+                    "rafter_depth",
+                ] {
                     if let Some(v) = ps.get(key) {
                         rprops.push((key.into(), v.clone()));
                     }
@@ -2404,7 +2422,7 @@ impl<'a> Importer<'a> {
                 self.handled.insert(le.id());
                 let Some(lid) = self.product_id(&le) else { continue };
                 let mut lprops = vec![("stair".into(), Value::Ref(stair_id))];
-                for key in ["boundary", "elevation", "thickness"] {
+                for key in ["boundary", "elevation", "thickness", "support"] {
                     if let Some(v) = ln_ps.get(key) {
                         lprops.push((key.into(), v.clone()));
                     }

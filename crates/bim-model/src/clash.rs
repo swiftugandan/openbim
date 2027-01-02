@@ -245,7 +245,10 @@ pub fn clash(doc: &Document, model: &Model, clearance: f64) -> ClashReport {
     excluded.extend(session.intersecting_wall_slab_pairs());
     excluded.extend(opening_host_pairs(doc));
     excluded.extend(shared_port_segment_pairs(doc));
-    let bounds: Vec<Option<Box3>> = elements.iter().map(|e| mesh_box(&e.mesh)).collect();
+    let bounds: Vec<Option<Box3>> = elements
+        .iter()
+        .map(|e| if e.kind == "Site" { None } else { mesh_box(&e.mesh) })
+        .collect();
     let tree = RStarTree::bulk_load(bounds.iter().enumerate().filter_map(|(i, b)| b.map(|b| (b, i))).collect());
     let prepared: Vec<OnceCell<Prepared>> = elements.iter().map(|_| OnceCell::new()).collect();
     let prepare = |i: usize| {

@@ -519,7 +519,7 @@ impl<'a> Exporter<'a> {
             }
             if let Some(site_el) = model.element(se.id) {
                 let world_frame = Frame { o: [0.0; 3], u: [1.0, 0.0] };
-                if let Some(body) = styled_brep_of(&site_el.mesh, &world_frame, &model.materials, false) {
+                if let Some(body) = styled_brep_of(&site_el.mesh, &world_frame, &model.materials, site_el.mesh.is_closed()) {
                     let rep = self.shape(body);
                     site_attrs.push(("Representation", Param::Ref(rep)));
                 }
@@ -531,6 +531,9 @@ impl<'a> Exporter<'a> {
             let mut sprops = Vec::new();
             let ge = num(doc, se, "ground_elevation").unwrap_or(0.0);
             sprops.push(self.add("IfcPropertySingleValue", &[("Name", Param::string("ground_elevation")), ("NominalValue", Param::typed("IfcReal", Param::Real(ge)))]));
+            if let Some(ed) = num(doc, se, "earth_depth") {
+                sprops.push(self.add("IfcPropertySingleValue", &[("Name", Param::string("earth_depth")), ("NominalValue", Param::typed("IfcReal", Param::Real(ed)))]));
+            }
             if let Some(du) = text(doc, se, "display_units") {
                 sprops.push(self.add("IfcPropertySingleValue", &[("Name", Param::string("display_units")), ("NominalValue", scalar_text_param(du))]));
             }
@@ -878,13 +881,26 @@ impl<'a> Exporter<'a> {
                 by_material.entry(m.id).or_default().push(roof_ifc);
             }
             let mut rprops = Vec::new();
-            for key in ["fascia_depth", "soffit_width"] {
+            for key in ["fascia_depth", "soffit_width", "bargeboard_depth", "rafter_spacing", "rafter_depth"] {
                 if let Some(v) = num(doc, roof_ent, key) {
                     rprops.push(self.add("IfcPropertySingleValue", &[("Name", Param::string(key)), ("NominalValue", Param::typed("IfcReal", Param::Real(v)))]));
                 }
             }
-            if let Some(Value::Bool(g)) = roof_ent.props.get("gutter") {
-                rprops.push(self.add("IfcPropertySingleValue", &[("Name", Param::string("gutter")), ("NominalValue", Param::typed("IfcBoolean", Param::boolean(*g)))]));
+            for key in ["gutter", "ridge_cap", "downpipe"] {
+                if let Some(Value::Bool(b)) = roof_ent.props.get(key) {
+                    rprops.push(self.add("IfcPropertySingleValue", &[("Name", Param::string(key)), ("NominalValue", Param::typed("IfcBoolean", Param::boolean(*b)))]));
+                }
+            }
+            if let Some(fr) = text(doc, roof_ent, "framing") {
+                rprops.push(self.add("IfcPropertySingleValue", &[("Name", Param::string("framing")), ("NominalValue", scalar_text_param(fr))]));
+            }
+            for key in ["fascia_material", "soffit_material", "gutter_material", "framing_material"] {
+                if let Some(m) = target(doc, roof_ent, key, "Material") {
+                    rprops.push(self.add(
+                        "IfcPropertySingleValue",
+                        &[("Name", Param::string(key)), ("NominalValue", Param::typed("IfcIdentifier", Param::string(entity_guid(m.id))))],
+                    ));
+                }
             }
             self.pset_ids(roof_ent.id, roof_ifc, "openbim_Roof", rprops);
             let frame = Frame { o: [0.0, 0.0, elev], u: [1.0, 0.0] };
@@ -892,7 +908,12 @@ impl<'a> Exporter<'a> {
             let mut child_ids = Vec::new();
             for rp in planes {
                 let Some(rp_el) = model.element(rp.id) else { continue };
-                let Some(body) = body_of(&rp_el.mesh, &frame) else { continue };
+                let body_opt = if rp_el.mesh.parts.len() > 1 {
+                    styled_brep_of(&rp_el.mesh, &frame, &model.materials, rp_el.mesh.is_closed())
+                } else {
+                    body_of(&rp_el.mesh, &frame)
+                };
+                let Some(body) = body_opt else { continue };
                 let pl = self.placement(Some(roof_pl), [0.0; 3], [1.0, 0.0]);
                 let shape = self.shape(body);
                 let rp_ifc = self.add_rooted(
@@ -930,6 +951,33 @@ impl<'a> Exporter<'a> {
                 }
                 children.push(rp_ifc);
                 child_ids.push(rp.id);
+            }
+            // Export parent Roof shared detailing (ridge caps, downpipes, attic framing) as IfcMember children.
+            if let Some(roof_el) = model.element(roof_ent.id) {
+                for (pi, part) in roof_el.mesh.parts.iter().enumerate() {
+                    let Some(pm) = roof_el.mesh.part_mesh(pi) else { continue };
+                    let Some(body) = styled_brep_of(&pm, &frame, &model.materials, pm.is_closed()) else { continue };
+                    let (obj_type, predef, tag_suffix) = match part.role {
+                        bim_model::PartRole::RoofCover => ("RidgeCap", "NOTDEFINED", "ridge_cap"),
+                        bim_model::PartRole::Gutter => ("Downpipe", "NOTDEFINED", "downpipe"),
+                        _ => ("RoofFraming", "RAFTER", "framing"),
+                    };
+                    let pl = self.placement(Some(roof_pl), [0.0; 3], [1.0, 0.0]);
+                    let shape = self.shape(body);
+                    let mem_name = format!("{}_{}", entity_name(roof_ent), tag_suffix);
+                    let mem_ifc = self.add_rooted(
+                        "IfcMember",
+                        derived_guid(&format!("IfcMember/roof/{tag_suffix}/{pi}"), roof_ent.id.0),
+                        &mem_name,
+                        vec![
+                            ("ObjectType", Param::string(obj_type)),
+                            ("ObjectPlacement", Param::Ref(pl)),
+                            ("Representation", Param::Ref(shape)),
+                            ("PredefinedType", Param::enumeration(predef)),
+                        ],
+                    );
+                    children.push(mem_ifc);
+                }
             }
             if !children.is_empty() {
                 self.aggregate(derived_guid("IfcRelAggregates/roof", roof_ent.id.0), roof_ifc, children);
@@ -1081,7 +1129,12 @@ impl<'a> Exporter<'a> {
             if let Some(landings) = stair_landings.get(&stair_id) {
                 for ln in landings {
                     let Some(ln_el) = model.element(ln.id) else { continue };
-                    let Some(body) = body_of(&ln_el.mesh, &frame) else { continue };
+                    let body_opt = if ln_el.mesh.parts.len() > 1 {
+                        styled_brep_of(&ln_el.mesh, &frame, &model.materials, ln_el.mesh.is_closed())
+                    } else {
+                        body_of(&ln_el.mesh, &frame)
+                    };
+                    let Some(body) = body_opt else { continue };
                     let pl = self.placement(Some(stair_pl), [0.0; 3], [1.0, 0.0]);
                     let shape = self.shape(body);
                     let ln_ifc = self.add_rooted(
@@ -1105,6 +1158,9 @@ impl<'a> Exporter<'a> {
                         if let Some(v) = num(doc, ln, key) {
                             ln_props.push(self.add("IfcPropertySingleValue", &[("Name", Param::string(key)), ("NominalValue", Param::typed("IfcReal", Param::Real(v)))]));
                         }
+                    }
+                    if let Some(sup) = text(doc, ln, "support") {
+                        ln_props.push(self.add("IfcPropertySingleValue", &[("Name", Param::string("support")), ("NominalValue", scalar_text_param(sup))]));
                     }
                     self.pset_ids(ln.id, ln_ifc, "openbim_StairLanding", ln_props);
                     children.push(ln_ifc);
