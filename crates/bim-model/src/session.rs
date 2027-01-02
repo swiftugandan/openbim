@@ -18,12 +18,13 @@ use crate::material::MaterialTable;
 use crate::query::{
     extension_geometries, DimensionsForInput, ElementIdsInput, ElementSolid, EntitySet,
     ExtensionGeometries, GlobalKindInput, GridAnchoredWallsInput, HasParametricInput,
-    IntersectingSlabsInput, IntersectingWallsInput, IsDefinitionShapeInput, KindOnLevelInput,
-    OpeningsOfInput, Record, ResolvedParams, RoofOpeningsOfInput, RoofPlanesOfInput,
-    SlabOpeningsOfInput, SolidIdsInput, StairFlightsOfInput, StairLandingsOfInput,
-    WallJoinsOfInput, WallLayers, DRAWN_KINDS, ELEMENT_KINDS,
+    HostInterfaceGraphQuery, IntersectingSlabsInput, IntersectingWallsInput,
+    IsDefinitionShapeInput, KindOnLevelInput, OpeningsOfInput, Record, ResolvedParams,
+    RoofOpeningsOfInput, RoofPlanesOfInput, SlabOpeningsOfInput, SolidIdsInput,
+    StairFlightsOfInput, StairLandingsOfInput, WallJoinsOfInput, WallLayers, DRAWN_KINDS,
+    ELEMENT_KINDS,
 };
-use crate::{entity_name, ConflictDiagnostic, Element, Model, ResolvedParamsData, WallJoins};
+use crate::{entity_name, ConflictDiagnostic, Element, HostInterfaceGraph, Model, ResolvedParamsData, WallJoins};
 
 const GLOBAL_KINDS: [&str; 6] = ["Site", "Grid", "Scene", "Level", "SectionMarker", "Constraint"];
 
@@ -682,16 +683,6 @@ impl WallSlabIndex {
         for sid in db_dirty_slabs {
             Self::write_slab(db, sid, self.slab_walls.get(&sid));
         }
-    }
-
-    fn intersecting_pairs(&self) -> HashSet<(EntityId, EntityId)> {
-        let mut out = HashSet::new();
-        for (&wid, slabs) in &self.wall_slabs {
-            for &sid in slabs {
-                out.insert((wid.min(sid), wid.max(sid)));
-            }
-        }
-        out
     }
 }
 
@@ -1614,12 +1605,6 @@ impl Session {
         self.joins.joined_wall_pairs()
     }
 
-    /// Every unordered `(Wall, Slab)` pair whose 3D AABBs strictly overlap (priority-trimmed
-    /// wall–slab interfaces), as `(min, max)` of their ids.
-    pub(crate) fn intersecting_wall_slab_pairs(&self) -> HashSet<(EntityId, EntityId)> {
-        self.wall_slabs.intersecting_pairs()
-    }
-
     /// The current solid of entity `id` (its `_name` or id string), when it has one.
     pub fn solid(&self, id: &str) -> Option<&bim_geom::Solid> {
         self.built.get(&self.resolve(id)).map(|b| b.solid())
@@ -1711,14 +1696,22 @@ impl Session {
         &self.resolved
     }
 
+    /// Stratum 2 [`HostInterfaceGraph`] computed strictly from Stratum 1 footprints
+    /// (intentional contact/penetration edges and per-host auto-void 2D polygons).
+    pub fn host_interface_graph(&self) -> Arc<HostInterfaceGraph> {
+        Arc::clone(&*self.db.get::<HostInterfaceGraphQuery>(&()))
+    }
+
     /// The compiled building as a [`Model`]: every element with a non-empty mesh, the canonical
-    /// [`Model::materials`] palette, quantities, diagnostics, and solver conflicts, all sorted
-    /// by name then id.
+    /// [`Model::materials`] palette, quantities, diagnostics, solver conflicts, and the Stratum 2
+    /// [`HostInterfaceGraph`], all sorted by name then id.
     pub fn model(&self) -> Model {
+        let host_interface_graph = self.host_interface_graph();
         let mut model = Model {
             materials: self.materials.defs().to_vec(),
             conflicts: self.resolved.conflicts.clone(),
             resolved_params: Arc::clone(&self.resolved),
+            host_interface_graph,
             ..Model::default()
         };
         for (_, id) in &self.ids {

@@ -8,14 +8,21 @@
 //! [`IsDefinitionShape`], [`ElementIds`] and [`SolidIds`] cut off when their slice of it is
 //! unchanged, so an edit to one wall's props never dirties another element through the indices.
 //!
-//! **Per-entity derived data & rigid Z-shift separation.** 2D/XY topology queries
-//! ([`SlabPlan2D`], [`SlabWallCutters`], [`SlabCutRegions`], [`SlabBaseMesh`], [`WallPlan2D`],
-//! [`WallOuterLeaf2D`], [`WallBaseSolid`], [`RoofPlaneRegions2D`]) do not read [`Elevation`], so
-//! pure `Level.elevation` edits that alter no 2D topology translate cached solids directly without
-//! re-running polygon booleans (`poly2d::subtract_polygons`) or cell-complex cuts.
+//! **3-stratum acyclic DAG (`spec/schema.md`).**
+//! 1. **Stratum 1 (Parametric & Raw Footprints — zero cross-element booleans):**
+//!    [`ResolvedParams`], [`ResolvedScalar`], [`Elevation`], [`WallPlan2D`], [`WallInput`],
+//!    [`Joins`], [`WallJoinsOf`], [`MaxThickness`], [`WallOuterLeaf2D`], [`WallOuterLeafFootprint`],
+//!    [`OpeningParams`], [`SlabPlan2D`], [`SlabRawFootprint`], [`RoofPlaneRawRegions2D`],
+//!    [`RoofPlaneRawFootprint`], [`ChimneyFootprint`], [`StairVoidFootprint`], [`RampFootprint`],
+//!    [`MepRiserFootprint`], [`FoundationFootprint`], [`SiteTerrainSurface`].
+//! 2. **Stratum 2 (`HostInterfaceGraph` — reads Stratum 1 only, zero booleans):**
+//!    [`PenetratorIndex`], [`SlabAutoVoids2D`], [`RoofPlaneAutoVoids2D`],
+//!    [`HostInterfaceGraphQuery`].
+//! 3. **Stratum 3 (Compiled Solids — reads Stratum 1 + Stratum 2 only):**
+//!    [`SlabWallCutters`], [`SlabCutRegions`], [`SlabBaseMesh`], [`WallBaseSolid`],
+//!    [`RoofPlaneRegions2D`], [`ElementSolid`], [`WallLayers`].
 //!
-//! **Solids.** [`ElementSolid`] builds one entity (the per-element builder). No solid reads
-//! another solid.
+//! No solid reads another solid.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -651,8 +658,159 @@ impl Query for WallBaseSolid {
     }
 }
 
-/// Elevation-independent 2D regions (clipped rings minus `RoofOpening`s) of a `RoofPlane` or
-/// standalone `Roof`. Pure `Level.elevation` shifts never re-run roof polygon booleans.
+/// Stratum 1: elevation-independent clipped 2D rings and authored `RoofOpening` holes of a
+/// `RoofPlane` or standalone `Roof`. Zero cross-element booleans, zero `Elevation` dependency.
+pub struct RoofPlaneRawRegions2D;
+impl Query for RoofPlaneRawRegions2D {
+    type Key = EntityId;
+    type Value = Option<Arc<crate::roof_stair::RoofPlaneRaw2DData>>;
+    fn execute(db: &Db, id: &EntityId) -> Self::Value {
+        crate::roof_stair::roof_plane_raw_regions_2d(&Cx { db }, *id).map(Arc::new)
+    }
+}
+
+/// Stratum 1: raw world-XY rings, slope coefficients, and Z bounds of a `RoofPlane` or standalone
+/// `Roof` (minus `RoofOpening`s only; zero chimney/stair/riser dependencies).
+pub struct RoofPlaneRawFootprint;
+impl Query for RoofPlaneRawFootprint {
+    type Key = EntityId;
+    type Value = Option<Arc<crate::host_graph::RoofPlaneRawFootprintData>>;
+    fn execute(db: &Db, id: &EntityId) -> Self::Value {
+        crate::roof_stair::roof_plane_raw_footprint(&Cx { db }, *id).map(Arc::new)
+    }
+}
+
+/// Stratum 1: raw world-XY footprint and Z span of a `Chimney`.
+pub struct ChimneyFootprint;
+impl Query for ChimneyFootprint {
+    type Key = EntityId;
+    type Value = Option<Arc<crate::host_graph::ChimneyFootprintData>>;
+    fn execute(db: &Db, id: &EntityId) -> Self::Value {
+        crate::host_graph::chimney_footprint(&Cx { db }, *id).map(Arc::new)
+    }
+}
+
+/// Stratum 1: raw world-XY footprint and Z span of a standalone `Stair`, `StairFlight`, or `StairLanding`.
+pub struct StairVoidFootprint;
+impl Query for StairVoidFootprint {
+    type Key = EntityId;
+    type Value = Option<Arc<crate::host_graph::StairVoidFootprintData>>;
+    fn execute(db: &Db, id: &EntityId) -> Self::Value {
+        crate::host_graph::stair_void_footprint(&Cx { db }, *id).map(Arc::new)
+    }
+}
+
+/// Stratum 1: raw world-XY footprint and Z span of a `Ramp`.
+pub struct RampFootprint;
+impl Query for RampFootprint {
+    type Key = EntityId;
+    type Value = Option<Arc<crate::host_graph::RampFootprintData>>;
+    fn execute(db: &Db, id: &EntityId) -> Self::Value {
+        crate::host_graph::ramp_footprint(&Cx { db }, *id).map(Arc::new)
+    }
+}
+
+/// Stratum 1: vertical riser leg footprint(s) of a `Segment` with significant Z span.
+pub struct MepRiserFootprint;
+impl Query for MepRiserFootprint {
+    type Key = EntityId;
+    type Value = Option<Arc<crate::host_graph::MepRiserFootprintData>>;
+    fn execute(db: &Db, id: &EntityId) -> Self::Value {
+        crate::host_graph::mep_riser_footprint(&Cx { db }, *id).map(Arc::new)
+    }
+}
+
+/// Stratum 1: raw XY bbox and Z span of a `Foundation`.
+pub struct FoundationFootprint;
+impl Query for FoundationFootprint {
+    type Key = EntityId;
+    type Value = Option<Arc<crate::host_graph::FoundationFootprintData>>;
+    fn execute(db: &Db, id: &EntityId) -> Self::Value {
+        crate::host_graph::foundation_footprint(&Cx { db }, *id).map(Arc::new)
+    }
+}
+
+/// Stratum 1: terrain XY bounds, elevations, and solid earth skirt depth of a `Site`.
+pub struct SiteTerrainSurface;
+impl Query for SiteTerrainSurface {
+    type Key = EntityId;
+    type Value = Option<Arc<crate::host_graph::SiteTerrainSurfaceData>>;
+    fn execute(db: &Db, id: &EntityId) -> Self::Value {
+        crate::host_graph::site_terrain_surface(&Cx { db }, *id).map(Arc::new)
+    }
+}
+
+/// Stratum 2: spatial index of all penetrating footprints (`Chimney`, `Stair`/`StairFlight`/
+/// `StairLanding`, `Ramp`, vertical `Segment` risers). Zero dependency on walls, slabs, or roofs.
+pub struct PenetratorIndex;
+impl Query for PenetratorIndex {
+    type Key = ();
+    type Value = Arc<crate::host_graph::PenetratorIndexData>;
+    fn execute(db: &Db, _: &()) -> Self::Value {
+        Arc::new(crate::host_graph::build_penetrator_index(&Cx { db }))
+    }
+}
+
+/// Stratum 2 early-cutoff projection: auto-void 2D polygons penetrating `Slab` `id`.
+/// Returns an equal `Vec` on rigid Z-shifts so [`SlabCutRegions`] never re-runs booleans.
+pub struct SlabAutoVoids2D;
+impl Query for SlabAutoVoids2D {
+    type Key = EntityId;
+    type Value = Arc<Vec<Vec<[f64; 2]>>>;
+    fn execute(db: &Db, id: &EntityId) -> Self::Value {
+        let Some(sr) = db.get::<SlabRawFootprint>(id).as_ref().clone() else {
+            return Arc::new(Vec::new());
+        };
+        let index = db.get::<PenetratorIndex>(&());
+        let outers: Vec<Vec<[f64; 2]>> = if sr.regions.is_empty() {
+            vec![sr.outer.clone()]
+        } else {
+            sr.regions.iter().map(|r| r.outer.clone()).collect()
+        };
+        let voids = crate::host_graph::auto_voids_for_slab(
+            &index,
+            &crate::host_graph::SlabRawFootprintDataLike {
+                bbox: sr.bbox,
+                outers: &outers,
+                z_bottom: sr.z_bottom,
+                z_top: sr.z_top,
+            },
+        );
+        Arc::new(voids.into_iter().map(|v| v.polygon).collect())
+    }
+}
+
+/// Stratum 2 early-cutoff projection: auto-void 2D polygons penetrating `RoofPlane` (or
+/// standalone `Roof`) `id`. Returns an equal `Vec` on rigid Z-shifts so [`RoofPlaneRegions2D`]
+/// never re-runs booleans.
+pub struct RoofPlaneAutoVoids2D;
+impl Query for RoofPlaneAutoVoids2D {
+    type Key = EntityId;
+    type Value = Arc<Vec<Vec<[f64; 2]>>>;
+    fn execute(db: &Db, id: &EntityId) -> Self::Value {
+        let Some(rp) = db.get::<RoofPlaneRawFootprint>(id).as_ref().clone() else {
+            return Arc::new(Vec::new());
+        };
+        let index = db.get::<PenetratorIndex>(&());
+        let voids = crate::host_graph::auto_voids_for_roof_plane(&index, &rp);
+        Arc::new(voids.into_iter().map(|v| v.polygon).collect())
+    }
+}
+
+/// Stratum 2: complete relational [`crate::host_graph::HostInterfaceGraph`] computed strictly
+/// from Stratum 1 queries and [`PenetratorIndex`] (zero Stratum 3 deps, zero polygon booleans).
+pub struct HostInterfaceGraphQuery;
+impl Query for HostInterfaceGraphQuery {
+    type Key = ();
+    type Value = Arc<crate::host_graph::HostInterfaceGraph>;
+    fn execute(db: &Db, _: &()) -> Self::Value {
+        Arc::new(crate::host_graph::build_host_interface_graph(&Cx { db }))
+    }
+}
+
+/// Stratum 3: final 2D regions (clipped rings minus `RoofOpening`s and Stratum 2
+/// [`RoofPlaneAutoVoids2D`]) of a `RoofPlane` or standalone `Roof`. Pure `Level.elevation` shifts
+/// hit early-cutoff on [`RoofPlaneAutoVoids2D`] and never re-run roof polygon booleans.
 pub struct RoofPlaneRegions2D;
 impl Query for RoofPlaneRegions2D {
     type Key = EntityId;
@@ -662,7 +820,7 @@ impl Query for RoofPlaneRegions2D {
     }
 }
 
-/// The solid of one entity (the per-element builder); `None` when it has none.
+/// Stratum 3: the solid of one entity (the per-element builder); `None` when it has none.
 pub struct ElementSolid;
 impl Query for ElementSolid {
     type Key = EntityId;
@@ -672,9 +830,9 @@ impl Query for ElementSolid {
     }
 }
 
-/// The lazily built, memoized per-layer solids of a Wall ([`build::LayerSolid`]): `None` for an
-/// entity that is not a buildable wall. Demanded only by section cuts, BOQ volumes, IFC export and
-/// [`crate::Session::wall_layers`], never by interactive rendering.
+/// Stratum 3: the lazily built, memoized per-layer solids of a Wall ([`build::LayerSolid`]): `None`
+/// for an entity that is not a buildable wall. Demanded only by section cuts, BOQ volumes, IFC
+/// export and [`crate::Session::wall_layers`], never by interactive rendering.
 pub struct WallLayers;
 impl Query for WallLayers {
     type Key = EntityId;
@@ -682,4 +840,63 @@ impl Query for WallLayers {
     fn execute(db: &Db, id: &EntityId) -> Self::Value {
         build::wall_layers(&Cx { db }, *id).map(Arc::new)
     }
+}
+
+/// Canonical stratum assignment (`1`, `2`, or `3`) for every compilation query type name,
+/// used by DAG stratification verification tests.
+pub const QUERY_STRATA: &[(&str, u8)] = &[
+    // Stratum 1: parametric, indices & raw footprints
+    ("ResolvedParams", 1),
+    ("ResolvedScalar", 1),
+    ("Catalog", 1),
+    ("KindList", 1),
+    ("OpeningsOf", 1),
+    ("SlabOpeningsOf", 1),
+    ("RoofOpeningsOf", 1),
+    ("RoofPlanesOf", 1),
+    ("StairFlightsOf", 1),
+    ("StairLandingsOf", 1),
+    ("DimensionsFor", 1),
+    ("IsDefinitionShape", 1),
+    ("KindGeometry", 1),
+    ("ElementIds", 1),
+    ("SolidIds", 1),
+    ("Elevation", 1),
+    ("WallPlan2D", 1),
+    ("WallInput", 1),
+    ("OpeningParams", 1),
+    ("Joins", 1),
+    ("WallJoinsOf", 1),
+    ("MaxThickness", 1),
+    ("SlabPlan2D", 1),
+    ("SlabRawFootprint", 1),
+    ("WallOuterLeaf2D", 1),
+    ("WallOuterLeafFootprint", 1),
+    ("RoofPlaneRawRegions2D", 1),
+    ("RoofPlaneRawFootprint", 1),
+    ("ChimneyFootprint", 1),
+    ("StairVoidFootprint", 1),
+    ("RampFootprint", 1),
+    ("MepRiserFootprint", 1),
+    ("FoundationFootprint", 1),
+    ("SiteTerrainSurface", 1),
+    // Stratum 2: HostInterfaceGraph & penetrator index
+    ("PenetratorIndex", 2),
+    ("SlabAutoVoids2D", 2),
+    ("RoofPlaneAutoVoids2D", 2),
+    ("HostInterfaceGraphQuery", 2),
+    // Stratum 3: compiled solids & cut regions
+    ("SlabWallCutters", 3),
+    ("SlabCutRegions", 3),
+    ("SlabBaseMesh", 3),
+    ("WallBaseSolid", 3),
+    ("RoofPlaneRegions2D", 3),
+    ("ElementSolid", 3),
+    ("WallLayers", 3),
+];
+
+/// Looks up the stratum (`1`, `2`, or `3`) for a `bim-incr` `Executed::query_name()` string.
+pub fn stratum_of_query_name(full_name: &str) -> Option<u8> {
+    let short = full_name.rsplit("::").next().unwrap_or(full_name);
+    QUERY_STRATA.iter().find_map(|&(name, s)| (name == short).then_some(s))
 }

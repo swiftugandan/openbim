@@ -70,10 +70,11 @@ pub mod drawing;
 pub mod extension;
 mod fenestration;
 pub mod gltf;
+pub mod host_graph;
 pub mod material;
 pub mod mesh;
 pub mod parametric;
-pub(crate) mod poly2d;
+pub mod poly2d;
 pub mod query;
 mod roof_stair;
 pub mod segment;
@@ -89,11 +90,17 @@ pub use build::{
     SlabRawFootprintData, WallBaseSolidData, WallIn, WallJoins, WallOuterLeafData,
     WallOuterLeafLayer, WallPlan2DData,
 };
+pub use host_graph::{
+    AutoVoid, ChimneyFootprintData, FoundationFootprintData, HostInterfaceEdge, HostInterfaceGraph,
+    InterfaceKind, MepRiserFootprintData, MepRiserLeg, PenetratorEntry, PenetratorIndexData,
+    RampFootprintData, RoofPlaneRawFootprintData, SiteTerrainSurfaceData, StairVoidFootprintData,
+};
 #[doc(hidden)]
 pub use poly2d::poly_bool_calls;
 pub use material::{MaterialDef, MaterialTable, PartRange, PartRole};
 pub use mesh::{box_union, cut_prism, cut_prism_clipped, cut_prism_clipped_trimmed, Aabb, LayerTrimSpec, Mesh, RoofClip, RoofPlaneClip, SlabTrimZone, Slot};
 pub use parametric::{ConflictDiagnostic, ResolvedParamsData};
+pub use roof_stair::RoofPlaneRaw2DData;
 pub use session::{RecomputeStats, Session};
 
 /// Endpoint coincidence tolerance for wall joins (spec/schema.md).
@@ -248,6 +255,8 @@ pub struct Model {
     pub conflicts: Vec<ConflictDiagnostic>,
     /// Stratum 1 resolved numeric parameter overrides produced by `bim-solver`.
     pub resolved_params: std::sync::Arc<ResolvedParamsData>,
+    /// Stratum 2 relational graph of intentional contacts, penetrations, and auto-void 2D polygons.
+    pub host_interface_graph: std::sync::Arc<HostInterfaceGraph>,
 }
 
 impl Default for Model {
@@ -263,6 +272,7 @@ impl Default for Model {
             diagnostics: Vec::new(),
             conflicts: Vec::new(),
             resolved_params: std::sync::Arc::new(ResolvedParamsData::default()),
+            host_interface_graph: std::sync::Arc::new(HostInterfaceGraph::default()),
         }
     }
 }
