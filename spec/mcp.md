@@ -1,6 +1,6 @@
-# `bim-mcp` contract (v2)
+# `bim-mcp` contract (v3)
 
-Frozen v2 contract. `bim-mcp <dir>` speaks the Model Context Protocol (protocol version `2025-06-18`)
+Frozen v3 contract (clean break to `"schema": 3`; no legacy v1/v2 shims). `bim-mcp <dir>` speaks the Model Context Protocol (protocol version `2025-06-18`)
 over stdio, JSON-RPC 2.0, one message per line. It interoperates with the official
 `@modelcontextprotocol/sdk` client (`initialize`, `tools/list`, `tools/call`, `resources/list`,
 `resources/read`). Every tool declares a JSON Schema `inputSchema` and returns `structuredContent`
@@ -14,10 +14,11 @@ over stdio, JSON-RPC 2.0, one message per line. It interoperates with the offici
 | `get_entity` | `{"id"}` | as `bim show --json` |
 | `propose_transaction` | `{"ops": [JSON ops]}` | `{"tx", "valid", "solver": {"status", "dof"}, "trades": {"<trade>": {"<metric>": {"before", "after"}}}, "clashes": {"before", "after"}, "violations": {"before", "after", "new": [violation]}, "conflicts": [diagnostic]}` — document unchanged; `trades` has one entry per `Registry::engine_names()` with metrics (spec/plugins.md) |
 | `commit_transaction` | `{"tx"}` | `{"hash"}`; error if stale or tx unknown |
-| `render_view` | `{"view", "format": "svg"\|"png", "depth"?, "hidden"?, "discipline"?, "eye"?, "target"?, "size"?, "fov"?, "ortho"?, "sun"?, "style"?, "quality"?, "section_box"?, "hide_kinds"?}` | For `"svg"`: `{"svg": "<svg…>"}` matching `bim export --format svg` (`ViewSpec` options). For `"png"`: `{"png_base64": "<b64>", "width": n, "height": n}` matching `bim render` (3D PBR `wgpu` render). |
-| `route_mep` | `{"system", "chase"?, "riser"?, "dry_run"?}` | as `bim route --json` |
+| `render_view` | `{"view", "format": "svg"\|"png", "depth"?, "hidden"?, "auto_dims"?, "discipline"?, "eye"?, "target"?, "size"?, "fov"?, "ortho"?, "sun"?, "style"?, "quality"?, "section_box"?, "hide_kinds"?}` | For `"svg"`: `{"svg": "<svg…>"}` matching `bim export --format svg` (`ViewSpec` options). For `"png"`: `{"png_base64": "<b64>", "width": n, "height": n}` matching `bim render` (3D PBR `wgpu` render). |
+| `compose_sheet` | `{"spec": <sheet.json object>, "format": "svg"\|"pdf"\|"dxf"}` | For `"svg"`: `{"svg": "<svg…>"}`; for `"dxf"`: `{"dxf": "<dxf…>"}`; for `"pdf"`: `{"pdf_base64": "<b64>"}` — matches `bim sheet`. |
+| `route_mep` | `{"system", "chase"?, "riser"?, "dry_run"?}` | as `bim route --json` (synthesizes trunk-and-branch `Segment`s + velocity sizing when `source`/`sink` `Port`s lack connecting `Segment`s) |
 | `clash_matrix` | `{"clearance"?, "discipline"?}` | as `bim clash --json` |
-| `structural_utilization` | `{}` | `{"members": [{"id", "utilization"}], "lintels": [{"opening", "utilization"}]}` sorted by utilization descending |
+| `structural_utilization` | `{}` | `{"members": [{"id", "utilization"}], "lintels": [{"opening", "utilization"}], "walls": [{"id", "utilization"}], "foundations": [{"id", "utilization"}]}` sorted by utilization descending |
 
 ## Resources
 
@@ -44,3 +45,6 @@ Evaluation is semi-naive bottom-up to a fixpoint. Built-in (extensional) relatio
 | `foundation(Fnd, Host)` | foundation supports `Host` wall or column |
 | `bears_on(Upper, Lower)` | load path: slab→beam/wall, beam→column/wall, column→column/foundation, wall→foundation, foundation→support |
 | `feeds(A, B)` | MEP directed flow from port A to port B through one segment (from solved flow sign) |
+| `opening_tag(Opening, Tag)` | resolved door/window tag (`D01`, `W01`, …) matching `bim solve --trade arch` and drawing bubbles |
+| `chimney(Id)` | `Chimney` entity |
+| `section_marker(Id, Label)` | `SectionMarker` entity and its section label (e.g. `"A"`) |
