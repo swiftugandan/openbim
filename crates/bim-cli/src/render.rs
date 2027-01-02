@@ -1,16 +1,18 @@
 //! `bim render <dir> --eye x,y,z --target x,y,z --size WxH [--out f.png] [--section-box x0,y0,z0,x1,y1,z1] [--ids ids.png] [--no-ssao] [--pick px,py]`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::Path;
 
 use bim_doc::{Document, EntityId, Value};
-use bim_model::Model;
+use bim_model::Session;
 use bim_render::gpu::{
     encode_rgb_png, render_scene, Camera, RenderOptions, RenderQuality, RenderStyle,
 };
-use bim_render::{hatch_pattern_id, EntityMeta, MaterialUniform, RenderScene, VisibilityFilter};
+use bim_render::{
+    hatch_pattern_id, EntityMeta, MaterialUniform, RenderScene, VisibilityFilter, WallLayerCap,
+};
 use bim_schema::{kind_discipline, Discipline};
 
 use crate::geometry::write_atomically;
@@ -196,49 +198,12 @@ pub(crate) fn render(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliEr
     }
 
     let project = Project::open(Path::new(dir))?;
-    let model = Model::compile_with_kinds(&project.doc, &project.kinds);
-
-    let mat_uniforms: Vec<MaterialUniform> = model
-        .materials
-        .iter()
-        .map(material_uniform_from_def)
-        .collect();
-
-    let mut scene = RenderScene::new();
-    scene.set_materials(&mat_uniforms);
     let vis_filter = VisibilityFilter {
         disciplines,
         hide_kinds,
         hide_levels: BTreeSet::new(),
     };
-    if !vis_filter.is_empty() {
-        scene.set_visibility(vis_filter.clone());
-    }
-    let lights = extract_luminaire_lights(&project.doc, &model, &vis_filter, &project);
-    scene.set_point_lights(&lights);
-    for el in &model.elements {
-        if el.mesh.triangles.is_empty() {
-            continue;
-        }
-        let meta = EntityMeta {
-            discipline: kind_discipline(&el.kind).name().to_string(),
-            kind: el.kind.clone(),
-            level: element_level(&project.doc, el.id).map(|lid| project.name(lid)),
-        };
-        scene.set_mesh_with_materials(
-            el.id,
-            &el.mesh.positions,
-            &el.mesh.triangles,
-            &el.mesh.material_ids,
-            meta,
-        );
-    }
-    scene.flush();
-
-    let has_site_terrain = model
-        .elements
-        .iter()
-        .any(|el| el.kind == "Site" && !el.mesh.triangles.is_empty());
+    let (scene, has_site_terrain) = build_render_scene(&project, &vis_filter, section_box);
 
     let mut camera = Camera::new(eye, target);
     if let Some(deg) = fov {
@@ -313,7 +278,8 @@ pub fn render_png(project: &Project, params: PngRenderParams) -> Result<(Vec<u8>
         other => return Err(format!("unknown quality `{other}` (expected interactive|presentation)")),
     };
 
-    let model = Model::compile_with_kinds(&project.doc, &project.kinds);
+    let session = Session::from_document_with_kinds(&project.doc, &project.kinds);
+    let model = session.model();
 
     // Compute scene bounding box for automatic camera placement when eye/target are omitted.
     let mut bmin = [f64::INFINITY; 3];
@@ -366,47 +332,13 @@ pub fn render_png(project: &Project, params: PngRenderParams) -> Result<(Vec<u8>
         return Err("view direction must not be parallel to +z".to_string());
     }
 
-    let mat_uniforms: Vec<MaterialUniform> = model
-        .materials
-        .iter()
-        .map(material_uniform_from_def)
-        .collect();
-
-    let mut scene = RenderScene::new();
-    scene.set_materials(&mat_uniforms);
     let vis_filter = VisibilityFilter {
         disciplines: params.disciplines,
         hide_kinds: params.hide_kinds,
         hide_levels: BTreeSet::new(),
     };
-    if !vis_filter.is_empty() {
-        scene.set_visibility(vis_filter.clone());
-    }
-    let lights = extract_luminaire_lights(&project.doc, &model, &vis_filter, project);
-    scene.set_point_lights(&lights);
-    for el in &model.elements {
-        if el.mesh.triangles.is_empty() {
-            continue;
-        }
-        let meta = EntityMeta {
-            discipline: kind_discipline(&el.kind).name().to_string(),
-            kind: el.kind.clone(),
-            level: element_level(&project.doc, el.id).map(|lid| project.name(lid)),
-        };
-        scene.set_mesh_with_materials(
-            el.id,
-            &el.mesh.positions,
-            &el.mesh.triangles,
-            &el.mesh.material_ids,
-            meta,
-        );
-    }
-    scene.flush();
-
-    let has_site_terrain = model
-        .elements
-        .iter()
-        .any(|el| el.kind == "Site" && !el.mesh.triangles.is_empty());
+    let (scene, has_site_terrain) =
+        build_render_scene_from_session(project, &session, &model, &vis_filter, params.section_box);
 
     let mut camera = Camera::new(eye, target);
     if let Some(deg) = params.fov {
@@ -428,6 +360,138 @@ pub fn render_png(project: &Project, params: PngRenderParams) -> Result<(Vec<u8>
     let png = encode_rgb_png(rendered.width, rendered.height, &rendered.color_rgb)
         .map_err(|e| e.to_string())?;
     Ok((png, rendered.width, rendered.height))
+}
+
+fn build_render_scene(
+    project: &Project,
+    vis_filter: &VisibilityFilter,
+    section_box: Option<[f64; 6]>,
+) -> (RenderScene, bool) {
+    let session = Session::from_document_with_kinds(&project.doc, &project.kinds);
+    let model = session.model();
+    build_render_scene_from_session(project, &session, &model, vis_filter, section_box)
+}
+
+fn build_render_scene_from_session(
+    project: &Project,
+    session: &Session,
+    model: &bim_model::Model,
+    vis_filter: &VisibilityFilter,
+    section_box: Option<[f64; 6]>,
+) -> (RenderScene, bool) {
+    let mut mats: Vec<bim_model::MaterialDef> = model.materials.clone();
+    let mut scene = RenderScene::new();
+    if !vis_filter.is_empty() {
+        scene.set_visibility(vis_filter.clone());
+    }
+    let lights = extract_luminaire_lights(&project.doc, model, vis_filter, project);
+    scene.set_point_lights(&lights);
+
+    let wall_layer_counts: HashMap<EntityId, usize> = if section_box.is_some() {
+        model.walls.iter().map(|w| (w.id, w.layers.len())).collect()
+    } else {
+        HashMap::new()
+    };
+
+    let mut has_site_terrain = false;
+    for el in &model.elements {
+        if el.mesh.triangles.is_empty() {
+            continue;
+        }
+        if el.kind == "Site" {
+            has_site_terrain = true;
+        }
+        let meta = EntityMeta {
+            discipline: kind_discipline(&el.kind).name().to_string(),
+            kind: el.kind.clone(),
+            level: element_level(&project.doc, el.id).map(|lid| project.name(lid)),
+        };
+        let visible = vis_filter.is_visible(&meta);
+        scene.set_mesh_with_materials(
+            el.id,
+            &el.mesh.positions,
+            &el.mesh.triangles,
+            &el.mesh.material_ids,
+            meta,
+        );
+
+        // Lazily obtain per-layer WallLayer(i) solids ONLY when --section-box actively cuts a
+        // visible multi-layer wall.
+        if let Some(sbox) = section_box {
+            if visible
+                && el.kind == "Wall"
+                && wall_layer_counts.get(&el.id).copied().unwrap_or(0) > 1
+            {
+                let (mut bmin, mut bmax) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                for p in &el.mesh.positions {
+                    bmin[0] = bmin[0].min(p.x);
+                    bmin[1] = bmin[1].min(p.y);
+                    bmin[2] = bmin[2].min(p.z);
+                    bmax[0] = bmax[0].max(p.x);
+                    bmax[1] = bmax[1].max(p.y);
+                    bmax[2] = bmax[2].max(p.z);
+                }
+                if aabb_intersects_section_box_plane(&bmin, &bmax, &sbox) {
+                    if let Some(layers) = session.wall_layers_by_id(el.id) {
+                        let mut caps = Vec::with_capacity(layers.len());
+                        for ls in layers.iter() {
+                            if ls.thickness <= 0.0
+                                || ls.mesh.triangles.is_empty()
+                                || ls.material.transmission > 0.0
+                                || ls.material.base_color[3] < 1.0
+                            {
+                                continue;
+                            }
+                            let mat_id = mats
+                                .iter()
+                                .position(|d| d == &ls.material)
+                                .unwrap_or_else(|| {
+                                    mats.push(ls.material.clone());
+                                    mats.len() - 1
+                                }) as u32;
+                            caps.push(WallLayerCap {
+                                material_id: mat_id,
+                                positions: ls.mesh.positions.clone(),
+                                triangles: ls.mesh.triangles.clone(),
+                            });
+                        }
+                        if !caps.is_empty() {
+                            scene.set_wall_layer_caps(el.id, caps);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mat_uniforms: Vec<MaterialUniform> = mats.iter().map(material_uniform_from_def).collect();
+    let cut_colors: Vec<[f32; 4]> = mats.iter().map(|m| m.cut_color).collect();
+    scene.set_materials(&mat_uniforms);
+    scene.set_cut_colors(&cut_colors);
+    scene.flush();
+    (scene, has_site_terrain)
+}
+
+fn aabb_intersects_section_box_plane(min: &[f64; 3], max: &[f64; 3], b: &[f64; 6]) -> bool {
+    if !min[0].is_finite() {
+        return false;
+    }
+    let eps = 1e-5;
+    if max[0] < b[0] - eps
+        || min[0] > b[3] + eps
+        || max[1] < b[1] - eps
+        || min[1] > b[4] + eps
+        || max[2] < b[2] - eps
+        || min[2] > b[5] + eps
+    {
+        return false;
+    }
+    (min[0] < b[0] - eps && max[0] > b[0] + eps)
+        || (min[0] < b[3] - eps && max[0] > b[3] + eps)
+        || (min[1] < b[1] - eps && max[1] > b[1] + eps)
+        || (min[1] < b[4] - eps && max[1] > b[4] + eps)
+        || (min[2] < b[2] - eps && max[2] > b[2] + eps)
+        || (min[2] < b[5] - eps && max[2] > b[5] + eps)
 }
 
 fn material_uniform_from_def(m: &bim_model::material::MaterialDef) -> MaterialUniform {
@@ -490,7 +554,7 @@ fn is_luminaire_entity(doc: &Document, id: EntityId) -> bool {
 
 fn extract_luminaire_lights(
     doc: &Document,
-    model: &Model,
+    model: &bim_model::Model,
     vis_filter: &VisibilityFilter,
     project: &Project,
 ) -> Vec<[f32; 4]> {
