@@ -282,6 +282,11 @@ pub(crate) fn collect_plan_items(
         emit_section_markers(ents, scale, &mut out);
     }
 
+    // 5b. DetailMarker crop boxes and callout bubbles (D1 / A301).
+    if view.allows_kind("DetailMarker") && view.crop.is_none() {
+        emit_detail_markers(view, ents, scale, &mut out);
+    }
+
     // 6. Legacy section callout markers from Scene entities defining a section line.
     if view.allows_kind("Scene") {
         emit_section_callouts(ents, scale, &mut out);
@@ -1276,6 +1281,118 @@ fn emit_section_markers(ents: &[Arc<Entity>], scale: f64, out: &mut Vec<Item>) {
     }
 }
 
+/// Emits dashed `DetailMarker` crop boxes + leader + white-filled callout bubbles (`D1 / A301`
+/// with horizontal divider bar, matching `SectionMarker`) on parent views.
+fn emit_detail_markers(view: &ViewSpec, ents: &[Arc<Entity>], scale: f64, out: &mut Vec<Item>) {
+    let sc = scale.max(1e-6);
+    for e in ents {
+        if e.kind != "DetailMarker" {
+            continue;
+        }
+        let Some(mview) = text_prop(e, "view").map(str::trim) else {
+            continue;
+        };
+        let (base_part, _) = super::split_view_options(mview);
+        let base_head = match base_part.split_once(':') {
+            Some((k, arg)) => {
+                let (head, _) = super::split_comma_options(arg);
+                format!("{k}:{head}")
+            }
+            None => base_part.to_string(),
+        };
+        if base_head != view.text {
+            continue;
+        }
+        let (Some(x), Some(y), Some(w), Some(h)) =
+            (num_prop(e, "x"), num_prop(e, "y"), num_prop(e, "w"), num_prop(e, "h"))
+        else {
+            continue;
+        };
+        if !(w > 1e-6 && h > 1e-6) {
+            continue;
+        }
+        let ent = entity_name(e);
+        let label = text_prop(e, "label")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| ent.clone());
+        let sheet_ref = text_prop(e, "sheet_ref").map(str::trim).filter(|s| !s.is_empty());
+        let bubble_r = if sheet_ref.is_some() { 4.5 / sc } else { 3.6 / sc };
+
+        let mut prims: Vec<SymbolPrim> = Vec::new();
+        let corners = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
+        let dash = 2.6 / sc;
+        let gap = 1.4 / sc;
+        for i in 0..4 {
+            let p0 = corners[i];
+            let p1 = corners[(i + 1) % 4];
+            let len = (p1[0] - p0[0]).hypot(p1[1] - p0[1]);
+            if len <= 1e-6 {
+                continue;
+            }
+            let (ux, uy) = ((p1[0] - p0[0]) / len, (p1[1] - p0[1]) / len);
+            let mut s = 0.0;
+            while s < len - 1e-6 {
+                let s_end = (s + dash).min(len);
+                prims.push(SymbolPrim::Line([
+                    [p0[0] + ux * s, p0[1] + uy * s],
+                    [p0[0] + ux * s_end, p0[1] + uy * s_end],
+                ]));
+                s = s_end + gap;
+            }
+        }
+        let stub = 4.5 / sc;
+        let anchor = [x + w, y + h];
+        let bc = [
+            anchor[0] + stub + bubble_r * std::f64::consts::FRAC_1_SQRT_2,
+            anchor[1] + stub + bubble_r * std::f64::consts::FRAC_1_SQRT_2,
+        ];
+        let dir_x = bc[0] - anchor[0];
+        let dir_y = bc[1] - anchor[1];
+        let dlen = dir_x.hypot(dir_y).max(1e-6);
+        let edge_pt = [bc[0] - (dir_x / dlen) * bubble_r, bc[1] - (dir_y / dlen) * bubble_r];
+        prims.push(SymbolPrim::Line([anchor, edge_pt]));
+        prims.push(SymbolPrim::Circle { center: bc, radius: bubble_r, fill: Some("#ffffff".into()) });
+        if let Some(sr) = sheet_ref {
+            prims.push(SymbolPrim::Line([[bc[0] - bubble_r, bc[1]], [bc[0] + bubble_r, bc[1]]]));
+            prims.push(SymbolPrim::Text {
+                at: [bc[0], bc[1] + bubble_r * 0.44],
+                text: label,
+                height_mm: 2.5,
+                anchor: TextAnchor::Center,
+                rotation: 0.0,
+            });
+            prims.push(SymbolPrim::Text {
+                at: [bc[0], bc[1] - bubble_r * 0.44],
+                text: sr.to_string(),
+                height_mm: 1.85,
+                anchor: TextAnchor::Center,
+                rotation: 0.0,
+            });
+        } else {
+            prims.push(SymbolPrim::Text {
+                at: bc,
+                text: label,
+                height_mm: 2.7,
+                anchor: TextAnchor::Center,
+                rotation: 0.0,
+            });
+        }
+
+        out.push(Item {
+            layer: Layer::Annotation,
+            entity: ent,
+            shape: Shape::Symbol {
+                symbol_type: "detail_marker".into(),
+                origin: [x + w * 0.5, y + h * 0.5],
+                rotation: 0.0,
+                primitives: prims,
+            },
+        });
+    }
+}
+
 fn emit_section_callouts(ents: &[Arc<Entity>], scale: f64, out: &mut Vec<Item>) {
     let bubble_r = 3.2 / scale.max(1e-6);
     for e in ents {
@@ -1467,6 +1584,10 @@ pub(crate) fn collect_vertical_annotations(
                 });
             }
         }
+    }
+
+    if view.allows_kind("DetailMarker") && view.crop.is_none() {
+        emit_detail_markers(view, ents, scale, &mut out);
     }
 
     out

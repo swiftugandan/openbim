@@ -23,8 +23,8 @@ use super::{Drawing, Item, Layer, Shape, ViewKind, ViewSpec, P2};
 pub(crate) const TIER1_MM: f64 = 9.5;
 /// Paper-mm spacing between consecutive exterior horizontal dimension tiers.
 pub(crate) const TIER_STEP_MM: f64 = 7.0;
-/// Paper-mm spacing between consecutive vertical dimension tiers (wide enough for horizontal 4–5 digit mm labels).
-pub(crate) const VERT_TIER_STEP_MM: f64 = 12.5;
+/// Paper-mm spacing between consecutive vertical dimension tiers (ISO 129-1 rotated 90° CCW labels).
+pub(crate) const VERT_TIER_STEP_MM: f64 = 8.0;
 /// Paper-mm offset of Tier 3 dimension line from outermost exterior projection.
 pub(crate) const TIER3_MM: f64 = TIER1_MM + 2.0 * TIER_STEP_MM;
 /// Extra paper-mm margin outside Tier 3 for framing grid bubbles when `auto_dims=on`.
@@ -605,13 +605,13 @@ pub(crate) fn emit_vertical_auto_dims(
         kept.sort_by(f64::total_cmp);
         kept
     };
-    let tol_t1 = (5.5 / sc).max(0.65);
-    let tol_t2 = (7.0 / sc).max(0.85);
-    let mut t1_sec = eave_ridge_zs.clone();
-    t1_sec.extend_from_slice(&sill_head_zs);
+    let tol_t1 = (5.5 / sc).max(0.55);
+    let tol_t2 = (5.5 / sc).max(0.55);
+    let mut t2_sec = eave_ridge_zs.clone();
+    t2_sec.extend_from_slice(&sill_head_zs);
 
-    let t1 = dedup_prioritized(z_min_bldg, z_max_bldg, &level_zs, &t1_sec, tol_t1);
-    let t2 = dedup_prioritized(z_min_bldg, z_max_bldg, &level_zs, &eave_ridge_zs, tol_t2);
+    let t1 = dedup_prioritized(z_min_bldg, z_max_bldg, &level_zs, &[], tol_t1);
+    let t2 = dedup_prioritized(z_min_bldg, z_max_bldg, &sill_head_zs, &t2_sec, tol_t2);
     let t3 = [z_min_bldg, z_max_bldg];
 
     let mut out = Vec::new();
@@ -619,10 +619,37 @@ pub(crate) fn emit_vertical_auto_dims(
     let d2 = (TIER1_MM + VERT_TIER_STEP_MM) / sc;
     let d3 = (TIER1_MM + 2.0 * VERT_TIER_STEP_MM) / sc;
 
+    let mut emitted_spans: Vec<(f64, f64)> = Vec::new();
+    let mut push_unique_chain = |breaks: &[f64], line_pos: f64| {
+        for w in breaks.windows(2) {
+            let (lo, hi) = (w[0], w[1]);
+            let len = hi - lo;
+            if len < 0.04 {
+                continue;
+            }
+            if emitted_spans.iter().any(|&(ea, eb)| (lo - ea).abs() < 0.02 && (hi - eb).abs() < 0.02) {
+                continue;
+            }
+            emitted_spans.push((lo, hi));
+            // Left normal of +y is -x, so offset = anchor - line_pos shifts line to x = line_pos.
+            out.push(Item {
+                layer: Layer::Dimension,
+                entity: String::new(),
+                shape: Shape::OffsetDimension {
+                    a: [proj_u_min, lo],
+                    b: [proj_u_min, hi],
+                    offset: proj_u_min - line_pos,
+                    text: format_length(len, display_units),
+                },
+            });
+        }
+    };
+
     // Strictly to the left of proj_u_min so Level datums on the right stay completely clear.
-    push_chain(&mut out, &t1, false, proj_u_min, proj_u_min - d1, display_units);
-    push_chain(&mut out, &t2, false, proj_u_min, proj_u_min - d2, display_units);
-    push_chain(&mut out, &t3, false, proj_u_min, proj_u_min - d3, display_units);
+    // Tier 1: storey/floor chain; Tier 2: sill/head/eave/ridge chain; Tier 3: overall height.
+    push_unique_chain(&t1, proj_u_min - d1);
+    push_unique_chain(&t2, proj_u_min - d2);
+    push_unique_chain(&t3, proj_u_min - d3);
 
     out
 }

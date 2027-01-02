@@ -44,6 +44,17 @@ impl Frame {
     /// `2·MARGIN` square).
     pub fn of(drawing: &Drawing) -> Frame {
         let scale = if drawing.scale > 0.0 && drawing.scale.is_finite() { drawing.scale } else { SCALE };
+        if let Some([cx, cy, cw, ch]) = drawing.crop {
+            let lo = [cx, cy];
+            let hi = [cx + cw.max(1e-6), cy + ch.max(1e-6)];
+            return Frame {
+                lo,
+                hi,
+                scale,
+                width: (hi[0] - lo[0]) * scale + 2.0 * MARGIN,
+                height: (hi[1] - lo[1]) * scale + 2.0 * MARGIN,
+            };
+        }
         let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
         fn grow(lo: &mut P2, hi: &mut P2, p: P2) {
             if p[0].is_finite() && p[1].is_finite() {
@@ -145,9 +156,10 @@ impl Frame {
 pub fn text_advance_ratio(s: &str) -> f64 {
     s.chars()
         .map(|ch| match ch {
-            ' ' | '.' | ',' | '/' | ':' | ';' | '!' | 'I' | 'f' | 't' => 278,
+            ' ' | '.' | ',' | '/' | ':' | ';' | '!' | 'I' | 'f' | 't' | '\'' => 278,
             'i' | 'j' | 'l' => 222,
-            '-' | '(' | ')' | 'r' | '\u{00b2}' | '\u{00b3}' | '\u{00b0}' => 333,
+            '-' | '(' | ')' | 'r' | '"' | '\u{00b2}' | '\u{00b3}' | '\u{00b0}' => 333,
+            '\u{00bc}' | '\u{00bd}' | '\u{00be}' | '\u{215b}' | '\u{215c}' | '\u{215d}' | '\u{215e}' => 833,
             'm' | 'M' => 833,
             'W' | '\u{2014}' => 944,
             'w' => 722,
@@ -184,10 +196,12 @@ pub struct DimMarks {
 pub fn dim_marks(a: P2, b: P2) -> DimMarks {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
     let len = dx.hypot(dy);
-    // Unit direction along the line and its normal pointing up/left on paper.
+    // Unit direction along the line and its normal pointing up/left on paper (y down).
+    // For vertical lines (ny == 0), keep nx < 0 so 90° CCW text sits left of the line and
+    // reads upward from the right with the baseline facing the line (ISO 129-1).
     let (ux, uy) = if len > 1e-9 { (dx / len, dy / len) } else { (1.0, 0.0) };
     let (mut nx, mut ny) = (uy, -ux);
-    if ny > 0.0 || (ny == 0.0 && nx < 0.0) {
+    if ny > 1e-9 || (ny.abs() <= 1e-9 && nx > 0.0) {
         nx = -nx;
         ny = -ny;
     }

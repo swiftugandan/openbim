@@ -390,14 +390,14 @@ impl SceneObs {
                                 let bb = text_bbox_mm(to_mm(*at), text, *height_mm, *anchor, *rotation);
                                 placed_boxes.push((it.entity.clone(), bb));
                             }
-                            SymbolPrim::Line([a, b]) if symbol_type != "level_datum" => {
+                            SymbolPrim::Line([a, b]) if symbol_type != "level_datum" && symbol_type != "detail_marker" => {
                                 hard_segs.push(SegObs {
                                     a: to_mm(*a),
                                     b: to_mm(*b),
                                     entity: it.entity.clone(),
                                 });
                             }
-                            SymbolPrim::Line([a, b]) => {
+                            SymbolPrim::Line([a, b]) if symbol_type == "level_datum" => {
                                 dim_segs.push([to_mm(*a), to_mm(*b)]);
                             }
                             _ => {}
@@ -613,38 +613,69 @@ pub(crate) fn solve(drawing: &mut Drawing, view: &ViewSpec, hints: &LayoutHints)
         obs.placed_boxes.push((st.entity.clone(), final_bb));
     }
 
-    // ------------------------------------------------------------------ 3. Space room tags (pole-of-inaccessibility / leader fallback)
+    // ------------------------------------------------------------------ 3. Space room tags (compact / pole-of-inaccessibility / bounded leader fallback)
     let bldg_mm = hints.building_bounds_model.map(|[lo, hi]| RectMm::new(lo[0] * scale, lo[1] * scale, hi[0] * scale, hi[1] * scale));
-    for sp in &hints.spaces {
-        let name_h = 2.8;
-        let area_h = 2.2;
-        let gap_mm = sp.line_gap_m * scale;
-        let w_name = text_advance_ratio(&sp.label_text).max(0.5) * name_h;
-        let w_area = sp.area_text.as_deref().map(|t| text_advance_ratio(t) * area_h).unwrap_or(0.0);
-        let box_w = w_name.max(w_area) + 1.0;
-        let (box_h, top_dy, bot_dy) = if sp.area_text.is_some() {
-            (gap_mm * 1.1 + 0.5 * name_h + 0.5 * area_h + 0.8, 0.5 * gap_mm, -0.6 * gap_mm)
-        } else {
-            (name_h + 0.8, 0.0, 0.0)
-        };
-        let authored_mm = to_mm(sp.anchor_model);
-        let box_at = |cx: f64, cy: f64| RectMm::centered(cx, cy, box_w, box_h);
-
-        let poly_mm: Option<Vec<P2>> = sp.room_poly.as_ref().map(|p| p.iter().map(|&q| to_mm(q)).collect());
-
-        // Score interior candidates using a deterministic clearance grid inside the room polygon.
-        let mut chosen_in: Option<P2> = None;
-        if let Some(poly) = poly_mm.as_deref().filter(|p| p.len() >= 3) {
-            let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-            for &p in poly {
+    let outer_dim_mm: Option<RectMm> = {
+        let mut x0 = f64::INFINITY;
+        let mut y0 = f64::INFINITY;
+        let mut x1 = f64::NEG_INFINITY;
+        let mut y1 = f64::NEG_INFINITY;
+        if let Some(bb) = bldg_mm {
+            x0 = x0.min(bb.x0);
+            y0 = y0.min(bb.y0);
+            x1 = x1.max(bb.x1);
+            y1 = y1.max(bb.y1);
+        }
+        for &[a, b] in &obs.dim_segs {
+            for p in [a, b] {
                 x0 = x0.min(p[0]);
                 y0 = y0.min(p[1]);
                 x1 = x1.max(p[0]);
                 y1 = y1.max(p[1]);
             }
-            let room_w = x1 - x0;
-            let room_h = y1 - y0;
-            if room_w >= box_w + 0.4 && room_h >= box_h + 0.4 {
+        }
+        (x0.is_finite() && x1.is_finite()).then_some(RectMm::new(x0, y0, x1, y1))
+    };
+    let within_rect = |r: RectMm, bound: RectMm| -> bool {
+        r.x0 >= bound.x0 - 0.1 && r.x1 <= bound.x1 + 0.1 && r.y0 >= bound.y0 - 0.1 && r.y1 <= bound.y1 + 0.1
+    };
+
+    for sp in &hints.spaces {
+        let authored_mm = to_mm(sp.anchor_model);
+        let poly_mm: Option<Vec<P2>> = sp.room_poly.as_ref().map(|p| p.iter().map(|&q| to_mm(q)).collect());
+
+        // Try standard size first, then compact sizes so small rooms keep tags cleanly inside.
+        let tiers: &[(f64, f64, f64, f64)] = &[
+            (2.8, 2.2, (sp.line_gap_m * scale).max(2.6), 0.4),
+            (2.1, 1.7, 2.2, 0.25),
+            (1.65, 1.35, 1.75, 0.15),
+        ];
+
+        let mut chosen_in: Option<(P2, f64, f64, f64, f64, f64, f64)> = None;
+        for &(name_h, area_h, gap_mm, pad_mm) in tiers {
+            let w_name = text_advance_ratio(&sp.label_text).max(0.5) * name_h;
+            let w_area = sp.area_text.as_deref().map(|t| text_advance_ratio(t) * area_h).unwrap_or(0.0);
+            let box_w = w_name.max(w_area) + 0.8;
+            let (box_h, top_dy, bot_dy) = if sp.area_text.is_some() {
+                (gap_mm + 0.5 * name_h + 0.5 * area_h + 0.5, 0.5 * gap_mm, -0.5 * gap_mm)
+            } else {
+                (name_h + 0.6, 0.0, 0.0)
+            };
+            let box_at = |cx: f64, cy: f64| RectMm::centered(cx, cy, box_w, box_h);
+
+            if let Some(poly) = poly_mm.as_deref().filter(|p| p.len() >= 3) {
+                let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                for &p in poly {
+                    x0 = x0.min(p[0]);
+                    y0 = y0.min(p[1]);
+                    x1 = x1.max(p[0]);
+                    y1 = y1.max(p[1]);
+                }
+                let room_w = x1 - x0;
+                let room_h = y1 - y0;
+                if room_w < box_w + pad_mm || room_h < box_h + pad_mm {
+                    continue;
+                }
                 let mut candidates: Vec<P2> = vec![authored_mm, [0.5 * (x0 + x1), 0.5 * (y0 + y1)]];
                 let nx = 14usize;
                 let ny = 14usize;
@@ -664,8 +695,7 @@ pub(crate) fn solve(drawing: &mut Drawing, view: &ViewSpec, hints: &LayoutHints)
                     if !rect_inside_poly(r, poly) {
                         continue;
                     }
-                    let padded = r.pad(0.4);
-                    if obs.hits_hard(padded, Some(&sp.entity), true) {
+                    if obs.hits_hard(r.pad(pad_mm), Some(&sp.entity), true) {
                         continue;
                     }
                     let clear = obs.min_clearance(r, Some(&sp.entity), true);
@@ -683,7 +713,6 @@ pub(crate) fn solve(drawing: &mut Drawing, view: &ViewSpec, hints: &LayoutHints)
                         best_pt = Some(c);
                     }
                 }
-                // Deterministic 3x3 local refinement around the winning cell.
                 if let Some(win) = best_pt {
                     let step_x = room_w / (nx as f64 * 3.0);
                     let step_y = room_h / (ny as f64 * 3.0);
@@ -694,7 +723,7 @@ pub(crate) fn solve(drawing: &mut Drawing, view: &ViewSpec, hints: &LayoutHints)
                             if !rect_inside_poly(r, poly) {
                                 continue;
                             }
-                            if obs.hits_hard(r.pad(0.4), Some(&sp.entity), true) {
+                            if obs.hits_hard(r.pad(pad_mm), Some(&sp.entity), true) {
                                 continue;
                             }
                             let clear = obs.min_clearance(r, Some(&sp.entity), true);
@@ -713,31 +742,48 @@ pub(crate) fn solve(drawing: &mut Drawing, view: &ViewSpec, hints: &LayoutHints)
                             }
                         }
                     }
+                    chosen_in = best_pt.map(|c| (c, name_h, area_h, box_w, box_h, top_dy, bot_dy));
+                    break;
                 }
-                chosen_in = best_pt;
-            }
-        } else {
-            // No room polygon (unbounded space): keep authored point if collision-free, else nudge locally.
-            let r = box_at(authored_mm[0], authored_mm[1]);
-            if !obs.hits_hard(r.pad(0.4), Some(&sp.entity), true) {
-                chosen_in = Some(authored_mm);
+            } else {
+                let r = box_at(authored_mm[0], authored_mm[1]);
+                if !obs.hits_hard(r.pad(pad_mm), Some(&sp.entity), true) {
+                    chosen_in = Some((authored_mm, name_h, area_h, box_w, box_h, top_dy, bot_dy));
+                    break;
+                }
             }
         }
 
-        if let Some(c) = chosen_in {
-            if let Some(Item { shape: Shape::Text { at, .. }, .. }) = drawing.items.get_mut(sp.name_idx) {
+        if let Some((c, name_h, area_h, box_w, box_h, top_dy, bot_dy)) = chosen_in {
+            if let Some(Item { shape: Shape::Text { at, height_mm, .. }, .. }) = drawing.items.get_mut(sp.name_idx) {
                 *at = from_mm([c[0], c[1] + top_dy]);
+                *height_mm = name_h;
             }
             if let Some(ai) = sp.area_idx {
-                if let Some(Item { shape: Shape::Text { at, .. }, .. }) = drawing.items.get_mut(ai) {
+                if let Some(Item { shape: Shape::Text { at, height_mm, .. }, .. }) = drawing.items.get_mut(ai) {
                     *at = from_mm([c[0], c[1] + bot_dy]);
+                    *height_mm = area_h;
                 }
             }
-            obs.placed_boxes.push((sp.entity.clone(), box_at(c[0], c[1])));
+            obs.placed_boxes.push((sp.entity.clone(), RectMm::centered(c[0], c[1], box_w, box_h)));
             continue;
         }
 
-        // Tight room fallback: compute best interior leader anchor and pull label outside with an elbow leader.
+        // Tight room fallback: use compact label with short elbow leader anchored inside the room,
+        // staying strictly inside outer dimension chains whenever possible.
+        let name_h = 2.0_f64;
+        let area_h = 1.6_f64;
+        let gap_mm = 2.1_f64;
+        let w_name = text_advance_ratio(&sp.label_text).max(0.5) * name_h;
+        let w_area = sp.area_text.as_deref().map(|t| text_advance_ratio(t) * area_h).unwrap_or(0.0);
+        let box_w = w_name.max(w_area) + 0.8;
+        let (box_h, top_dy, bot_dy) = if sp.area_text.is_some() {
+            (gap_mm + 0.5 * name_h + 0.5 * area_h + 0.4, 0.5 * gap_mm, -0.5 * gap_mm)
+        } else {
+            (name_h + 0.6, 0.0, 0.0)
+        };
+        let box_at = |cx: f64, cy: f64| RectMm::centered(cx, cy, box_w, box_h);
+
         let leader_start = if let Some(poly) = poly_mm.as_deref().filter(|p| p.len() >= 3) {
             let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
             for &p in poly {
@@ -746,7 +792,10 @@ pub(crate) fn solve(drawing: &mut Drawing, view: &ViewSpec, hints: &LayoutHints)
                 x1 = x1.max(p[0]);
                 y1 = y1.max(p[1]);
             }
-            let mut best_a = authored_mm;
+            let mut best_a = [0.5 * (x0 + x1), 0.5 * (y0 + y1)];
+            if !point_in_poly(poly, best_a) {
+                best_a = authored_mm;
+            }
             let mut best_c = -1.0;
             for ix in 1..8 {
                 for iy in 1..8 {
@@ -754,7 +803,7 @@ pub(crate) fn solve(drawing: &mut Drawing, view: &ViewSpec, hints: &LayoutHints)
                     if !point_in_poly(poly, pt) {
                         continue;
                     }
-                    let probe = RectMm::centered(pt[0], pt[1], 1.2, 1.2);
+                    let probe = RectMm::centered(pt[0], pt[1], 1.0, 1.0);
                     let c = obs.min_clearance(probe, Some(&sp.entity), false);
                     if c > best_c {
                         best_c = c;
@@ -767,7 +816,6 @@ pub(crate) fn solve(drawing: &mut Drawing, view: &ViewSpec, hints: &LayoutHints)
             authored_mm
         };
 
-        // Choose preferred outward direction toward the closest exterior building edge.
         let preferred_angle = if let Some(bb) = bldg_mm {
             let d_l = (leader_start[0] - bb.x0).abs();
             let d_r = (bb.x1 - leader_start[0]).abs();
@@ -788,38 +836,60 @@ pub(crate) fn solve(drawing: &mut Drawing, view: &ViewSpec, hints: &LayoutHints)
         };
 
         let mut best_out: Option<(f64, P2)> = None;
-        for &radius in &[8.0, 12.0, 16.0, 21.0, 26.0, 32.0, 40.0, 48.0, 58.0, 70.0] {
+        for &radius in &[3.5, 5.5, 7.5, 10.0, 13.0, 16.5, 20.0, 24.0] {
             for k in 0..24 {
                 let ang = preferred_angle + (k as f64 / 24.0) * TAU;
                 let c = [leader_start[0] + radius * ang.cos(), leader_start[1] + radius * ang.sin()];
-                let r = box_at(c[0], c[1]).pad(0.6);
+                let r = box_at(c[0], c[1]).pad(0.35);
                 if obs.hits_hard(r, Some(&sp.entity), true) {
                     continue;
                 }
-                let inside_bldg = bldg_mm.is_some_and(|bb| r.intersects(bb));
+                let escapes_dims = outer_dim_mm.is_some_and(|od| !within_rect(r, od));
                 let grids = obs.grid_crossings(r) as f64;
                 let ang_diff = (ang - preferred_angle).sin().abs() + (1.0 - (ang - preferred_angle).cos()) * 0.5;
-                let score = radius + if inside_bldg { 30.0 } else { 0.0 } + grids * 8.0 + ang_diff * 4.0;
+                let score = radius + if escapes_dims { 200.0 } else { 0.0 } + grids * 6.0 + ang_diff * 2.0;
                 if best_out.is_none_or(|(bs, _)| score < bs) {
                     best_out = Some((score, c));
                 }
             }
-            if best_out.as_ref().is_some_and(|&(bs, _)| bs < 30.0) {
+            if best_out.as_ref().is_some_and(|&(bs, _)| bs < 200.0) {
                 break;
             }
         }
 
-        let target_mm = best_out.map(|(_, c)| c).unwrap_or([leader_start[0] + 18.0, leader_start[1] + 18.0]);
+        // If every collision-free candidate escaped the outer dim chains, anchor compactly right
+        // at the room interior center (with white halo) rather than shoving past outer dims.
+        let target_mm = match best_out {
+            Some((sc, c)) if sc < 200.0 => c,
+            _ if outer_dim_mm.is_some() => {
+                // Place directly inside the room (with crisp white halo) rather than past outer dim chains.
+                if let Some(Item { shape: Shape::Text { at, height_mm, .. }, .. }) = drawing.items.get_mut(sp.name_idx) {
+                    *at = from_mm([leader_start[0], leader_start[1] + top_dy]);
+                    *height_mm = 1.65;
+                }
+                if let Some(ai) = sp.area_idx {
+                    if let Some(Item { shape: Shape::Text { at, height_mm, .. }, .. }) = drawing.items.get_mut(ai) {
+                        *at = from_mm([leader_start[0], leader_start[1] + bot_dy]);
+                        *height_mm = 1.3;
+                    }
+                }
+                obs.placed_boxes.push((sp.entity.clone(), box_at(leader_start[0], leader_start[1])));
+                continue;
+            }
+            Some((_, c)) => c,
+            None => leader_start,
+        };
+
         let going_right = target_mm[0] >= leader_start[0];
         let (text_anchor, shelf_x) = if going_right {
-            (TextAnchor::Left, target_mm[0] - box_w * 0.5 - 0.6)
+            (TextAnchor::Left, target_mm[0] - box_w * 0.5 - 0.5)
         } else {
-            (TextAnchor::Right, target_mm[0] + box_w * 0.5 + 0.6)
+            (TextAnchor::Right, target_mm[0] + box_w * 0.5 + 0.5)
         };
-        let text_x = if going_right { target_mm[0] - box_w * 0.5 + 0.5 } else { target_mm[0] + box_w * 0.5 - 0.5 };
-        let shelf_end_x = if going_right { shelf_x - 2.2 } else { shelf_x + 2.2 };
+        let text_x = if going_right { target_mm[0] - box_w * 0.5 + 0.4 } else { target_mm[0] + box_w * 0.5 - 0.4 };
+        let shelf_end_x = if going_right { shelf_x - 1.8 } else { shelf_x + 1.8 };
 
-        // Emit crisp architectural elbow leader (dot anchor -> angled elbow -> horizontal shelf).
+        // Emit crisp architectural elbow leader (interior anchor -> angled elbow -> horizontal shelf).
         new_items.push(Item {
             layer: Layer::Annotation,
             entity: sp.entity.clone(),
@@ -828,14 +898,16 @@ pub(crate) fn solve(drawing: &mut Drawing, view: &ViewSpec, hints: &LayoutHints)
                 [from_mm([shelf_end_x, target_mm[1]]), from_mm([shelf_x, target_mm[1]])],
             ]),
         });
-        if let Some(Item { shape: Shape::Text { at, anchor, .. }, .. }) = drawing.items.get_mut(sp.name_idx) {
+        if let Some(Item { shape: Shape::Text { at, anchor, height_mm, .. }, .. }) = drawing.items.get_mut(sp.name_idx) {
             *at = from_mm([text_x, target_mm[1] + top_dy]);
             *anchor = text_anchor;
+            *height_mm = name_h;
         }
         if let Some(ai) = sp.area_idx {
-            if let Some(Item { shape: Shape::Text { at, anchor, .. }, .. }) = drawing.items.get_mut(ai) {
+            if let Some(Item { shape: Shape::Text { at, anchor, height_mm, .. }, .. }) = drawing.items.get_mut(ai) {
                 *at = from_mm([text_x, target_mm[1] + bot_dy]);
                 *anchor = text_anchor;
+                *height_mm = area_h;
             }
         }
         obs.placed_boxes.push((sp.entity.clone(), box_at(target_mm[0], target_mm[1])));

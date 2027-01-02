@@ -19,12 +19,16 @@ use bim_struct::StructEngine;
 use serde_json::Value as Json;
 
 use crate::dxf::{
-    arc, build_dxf, circle, closed_polyline, entity_head, entity_head_lt, line, line_plain, mtext,
-    mtext_item, xdata, Fixed, Out, DASHED,
+    arc, build_dxf_multi, circle, closed_polyline, entity_head, entity_head_lt, insert_block, line,
+    line_plain, mtext, mtext_item, sanitize_dxf_name, xdata, DxfBlockHandle, DxfLayoutSpec, Fixed, Out,
+    DASHED,
 };
 use crate::paper::{dim_marks, num, TEXT};
 use crate::pdf::{build_pdf, pdf_string, text_width, write_pdf_arc, write_pdf_circle, write_pdf_text, PT};
-use crate::{draw, hatch_lines, inside, Drawing, Layer, Shape, SymbolPrim, TextAnchor, View, ViewError, P2};
+use crate::{
+    draw, format_length, hatch_lines, inside, project_display_units, view_bounds, Drawing, Layer, Shape,
+    SymbolPrim, TextAnchor, View, ViewError, P2,
+};
 
 /// Named ISO 216 landscape sheet sizes or custom `(width, height)` in paper millimetres.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -215,6 +219,14 @@ pub struct SheetSpec {
     pub tables: Vec<TableSpec>,
 }
 
+/// Unified 1-to-N sheet set specification (`spec.json` is either a single sheet object or
+/// `{"sheets": [...], "fonts"?: [...]}`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SheetSetSpec {
+    pub sheets: Vec<SheetSpec>,
+    pub fonts: Vec<String>,
+}
+
 /// Standard hatch patterns mapped from layer or entity material names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum HatchPattern {
@@ -279,6 +291,8 @@ pub struct ClippedDimension {
     pub text: String,
     /// Text anchor in sheet mm (y up), `None` if clipped outside the frame.
     pub text_at: Option<P2>,
+    /// Text rotation in radians CCW (`0.0` horizontal, `+PI/2` vertical per ISO 129-1).
+    pub text_rotation: f64,
 }
 
 /// Clipped 2D primitive on `GRID`, `SYMBOL`, or `ANNOTATION` layer in sheet mm (y up).
@@ -323,6 +337,18 @@ pub enum ClippedPrim {
     },
 }
 
+/// Grouped clipped symbol metadata for DXF `BLOCK`/`INSERT` emission.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClippedSymbol {
+    pub symbol_type: String,
+    pub layer: Layer,
+    pub entity: String,
+    pub origin: P2,
+    pub rotation: f64,
+    pub prims: Vec<ClippedPrim>,
+    pub prim_range: (usize, usize),
+}
+
 /// Viewport geometry transformed to sheet mm (y up) and strictly clipped to its frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComposedViewport {
@@ -343,6 +369,7 @@ pub struct ComposedViewport {
     pub grid_prims: Vec<ClippedPrim>,
     pub symbol_prims: Vec<ClippedPrim>,
     pub annotation_prims: Vec<ClippedPrim>,
+    pub dxf_symbols: Vec<ClippedSymbol>,
 }
 
 /// A resolved embedded schedule table ready for SVG, PDF, or DXF rendering.
@@ -362,6 +389,7 @@ pub struct ComposedTable {
 /// A composed multi-viewport sheet ready for SVG, PDF, or DXF serialization.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sheet {
+    pub name: String,
     pub width: f64,
     pub height: f64,
     pub paper_name: &'static str,
@@ -370,7 +398,23 @@ pub struct Sheet {
     pub title: Vec<(String, String)>,
     /// True North angle in radians CCW from +y (from `Site.true_north_angle`, default 0).
     pub true_north_angle: f64,
+    /// Resolved North arrow center in sheet mm (y up), `None` if sheet has no Plan viewport or doesn't fit.
+    pub north_arrow_pos: Option<P2>,
+    /// Project display units (`"mm"`, `"m"`, `"ft-in"`).
+    pub display_units: String,
 }
+
+/// Composed 1-to-N sheet set (including any automatically paginated table continuation sheets).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SheetSet {
+    pub sheets: Vec<Sheet>,
+    pub fonts: Vec<String>,
+}
+
+/// Strict ISO 5455 reduction scale denominators used by two-pass `AUTO` scale resolution.
+pub const ISO_5455_SCALES: &[f64] = &[
+    1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0,
+];
 
 /// ISO 5455 preferred reduction scale denominators (`1:n`; no non-standard `1:150`, `1:75`, `1:125`, `1:1250`).
 pub const STANDARD_SCALES: &[f64] = &[
@@ -540,6 +584,36 @@ fn title_bar_height(vp_h: f64) -> f64 {
     9.0_f64.min(vp_h * 0.25)
 }
 
+fn fit_auto_scale_for_view(lo: P2, hi: P2, vp_w: f64, vp_h: f64, view: &View) -> f64 {
+    let model_w = (hi[0] - lo[0]).max(1e-6);
+    let model_h = (hi[1] - lo[1]).max(1e-6);
+    let bar_h = title_bar_height(vp_h);
+    let is_plan = matches!(view.kind, bim_model::drawing::ViewKind::Plan { .. });
+    // Paper-mm reserve computed analytically from view options (no guessed-scale drafting!).
+    let (res_l, res_r, res_b, res_t) = if view.crop.is_some() {
+        (3.0, 3.0, 3.0, 3.0)
+    } else if view.auto_dims && is_plan {
+        // 3 tiers on all 4 sides + grid bubbles outside Tier 3.
+        (34.0, 34.0, 32.0, 32.0)
+    } else if view.auto_dims {
+        // 3 vertical tiers on left + Level datum arm/label on right + grid bubbles top/bottom.
+        (30.0, 32.0, 10.0, 10.0)
+    } else if is_plan {
+        (8.0, 8.0, 8.0, 8.0)
+    } else {
+        (6.0, 28.0, 6.0, 8.0)
+    };
+    let avail_w = (vp_w - res_l - res_r).max(vp_w * 0.4).max(1.0);
+    let avail_h = (vp_h - bar_h - res_b - res_t).max((vp_h - bar_h) * 0.4).max(1.0);
+    let raw_denom = (model_w * 1000.0 / avail_w).max(model_h * 1000.0 / avail_h);
+    ISO_5455_SCALES
+        .iter()
+        .copied()
+        .find(|&s| s >= raw_denom - 1e-9)
+        .unwrap_or_else(|| raw_denom.ceil().max(1.0))
+}
+
+#[allow(dead_code)]
 fn fit_auto_scale(lo: P2, hi: P2, vp_w: f64, vp_h: f64) -> f64 {
     let model_w = (hi[0] - lo[0]).max(1e-6);
     let model_h = (hi[1] - lo[1]).max(1e-6);
@@ -549,14 +623,295 @@ fn fit_auto_scale(lo: P2, hi: P2, vp_w: f64, vp_h: f64) -> f64 {
     let avail_w = (vp_w - 2.0 * pad_x).max(1.0);
     let avail_h = (vp_h - bar_h - pad_top).max(1.0);
     let raw_denom = (model_w * 1000.0 / avail_w).max(model_h * 1000.0 / avail_h);
-    STANDARD_SCALES.iter().copied().find(|&s| s >= raw_denom).unwrap_or_else(|| raw_denom.ceil().max(1.0))
+    ISO_5455_SCALES.iter().copied().find(|&s| s >= raw_denom).unwrap_or_else(|| raw_denom.ceil().max(1.0))
 }
 
-/// Composes `spec` from `doc` and its compiled `model`.
+fn sheet_number_from_title(title: &[(String, String)], fallback_idx: usize) -> String {
+    title
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("number"))
+        .map(|(_, v)| v.trim())
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Layout{}", fallback_idx + 1))
+}
+
+fn table_row_capacity(h: f64) -> usize {
+    let title_h = 6.2_f64.min(h * 0.35);
+    let hdr_h = 5.2_f64.min((h - title_h).max(0.0) * 0.45);
+    let body_h = (h - title_h - hdr_h).max(0.0);
+    if body_h >= 2.8 {
+        (body_h / 2.8).floor() as usize
+    } else {
+        0
+    }
+}
+
+/// Paginates/splits overflowing tables:
+/// 1) If rows fit in the table box, keep as-is.
+/// 2) Else try side-by-side multi-column splitting within `[tbl.x, tbl.x + tbl.w]`.
+/// 3) Else place `cap` rows on this sheet and emit continuation sheet specs for the remaining rows.
+fn paginate_sheet_tables(
+    raw_tables: Vec<ComposedTable>,
+    size: SheetSize,
+    base_title: &[(String, String)],
+    display_units: &str,
+    true_north_angle: f64,
+    allow_continuation: bool,
+) -> (Vec<ComposedTable>, Vec<Sheet>) {
+    let (width, height) = size.dimensions_mm();
+    let mut on_sheet: Vec<ComposedTable> = Vec::new();
+    let mut cont_sheets: Vec<Sheet> = Vec::new();
+    let mut next_idx = 0usize;
+
+    for tbl in raw_tables {
+        let cap = table_row_capacity(tbl.h);
+        if tbl.rows.len() <= cap || cap == 0 {
+            if !tbl.rows.is_empty() && cap == 0 && allow_continuation {
+                // Table box too short for even 1 row: move all rows to continuation sheet.
+                push_continuation_sheets(
+                    &mut cont_sheets,
+                    &tbl,
+                    &tbl.rows,
+                    size,
+                    base_title,
+                    display_units,
+                    true_north_angle,
+                );
+            } else {
+                let mut t = tbl;
+                t.index = next_idx;
+                next_idx += 1;
+                on_sheet.push(t);
+            }
+            continue;
+        }
+
+        // Try in-sheet multi-column split within [tbl.x, tbl.x + tbl.w].
+        let n_cols = tbl.columns.len().max(tbl.rows.iter().map(Vec::len).max().unwrap_or(0)).max(1);
+        let gutter = 2.0_f64;
+        let needed_panels = (tbl.rows.len() + cap - 1) / cap;
+        let max_panels_by_w = ((tbl.w + gutter) / (n_cols as f64 * 10.0 + gutter)).floor() as usize;
+        if needed_panels <= max_panels_by_w && max_panels_by_w >= 2 {
+            let panel_w = (tbl.w - gutter * (needed_panels - 1) as f64) / needed_panels as f64;
+            for (pi, chunk) in tbl.rows.chunks(cap).enumerate() {
+                on_sheet.push(ComposedTable {
+                    index: next_idx,
+                    source: tbl.source,
+                    title: if pi == 0 {
+                        format!("{} ({}/{needed_panels})", tbl.title, pi + 1)
+                    } else {
+                        format!("{} ({}/{needed_panels})", tbl.title, pi + 1)
+                    },
+                    x: tbl.x + pi as f64 * (panel_w + gutter),
+                    y: tbl.y,
+                    w: panel_w,
+                    h: tbl.h,
+                    columns: tbl.columns.clone(),
+                    rows: chunk.to_vec(),
+                });
+                next_idx += 1;
+            }
+            continue;
+        }
+
+        if allow_continuation {
+            let (first, rest) = tbl.rows.split_at(cap);
+            on_sheet.push(ComposedTable {
+                index: next_idx,
+                source: tbl.source,
+                title: format!("{} (1)", tbl.title),
+                x: tbl.x,
+                y: tbl.y,
+                w: tbl.w,
+                h: tbl.h,
+                columns: tbl.columns.clone(),
+                rows: first.to_vec(),
+            });
+            next_idx += 1;
+            push_continuation_sheets(
+                &mut cont_sheets,
+                &tbl,
+                rest,
+                size,
+                base_title,
+                display_units,
+                true_north_angle,
+            );
+        } else {
+            // Single-sheet fallback: split into max readable columns fitting tbl.w, packing rows evenly
+            // (zero silent row truncation — caller receives smaller row height if necessary).
+            let panels = max_panels_by_w.max(1).min(needed_panels);
+            let panel_w = (tbl.w - gutter * (panels - 1) as f64) / panels as f64;
+            let per_panel = (tbl.rows.len() + panels - 1) / panels;
+            for (pi, chunk) in tbl.rows.chunks(per_panel).enumerate() {
+                on_sheet.push(ComposedTable {
+                    index: next_idx,
+                    source: tbl.source,
+                    title: if panels > 1 { format!("{} ({}/{panels})", tbl.title, pi + 1) } else { tbl.title.clone() },
+                    x: tbl.x + pi as f64 * (panel_w + gutter),
+                    y: tbl.y,
+                    w: panel_w,
+                    h: tbl.h,
+                    columns: tbl.columns.clone(),
+                    rows: chunk.to_vec(),
+                });
+                next_idx += 1;
+            }
+        }
+    }
+
+    let _ = (width, height);
+    (on_sheet, cont_sheets)
+}
+
+fn push_continuation_sheets(
+    out: &mut Vec<Sheet>,
+    orig: &ComposedTable,
+    remaining: &[Vec<String>],
+    size: SheetSize,
+    base_title: &[(String, String)],
+    display_units: &str,
+    true_north_angle: f64,
+) {
+    let (width, height) = size.dimensions_mm();
+    let m = if width > 30.0 && height > 30.0 { 10.0 } else { 0.0 };
+    let pad = 4.0_f64.min((width - 2.0 * m).max(0.0) * 0.05);
+    let base_num = sheet_number_from_title(base_title, 0);
+    let build_cont_title = |page_num: usize, total_pages: usize| -> Vec<(String, String)> {
+        let sheet_num = format!("{base_num}-{page_num}");
+        let mut title = Vec::with_capacity(base_title.len() + 2);
+        let mut has_num = false;
+        let mut has_drawing = false;
+        for (k, v) in base_title {
+            if k.eq_ignore_ascii_case("number") {
+                has_num = true;
+                title.push((k.clone(), sheet_num.clone()));
+            } else if k.eq_ignore_ascii_case("drawing") {
+                has_drawing = true;
+                title.push((k.clone(), format!("{v} (cont. {page_num}/{total_pages})")));
+            } else if k.eq_ignore_ascii_case("scale") {
+                title.push((k.clone(), "NTS".into()));
+            } else {
+                title.push((k.clone(), v.clone()));
+            }
+        }
+        if !has_num {
+            title.push(("number".into(), sheet_num));
+        }
+        if !has_drawing {
+            title.push(("drawing".into(), format!("{} (cont. {page_num}/{total_pages})", orig.title)));
+        }
+        resolve_title_fields(&title, &[], size)
+    };
+
+    // Reserve title block area based on the exact resolved continuation title fields.
+    let probe_title = build_cont_title(2, 2);
+    let tb_top = title_block_rect(width, height, &probe_title).map(|tb| tb[3]).unwrap_or(m);
+    let area_x = m + pad;
+    let area_w = (width - 2.0 * (m + pad)).max(20.0);
+    let area_y = (tb_top + pad).min(height - m - 25.0).max(m + pad);
+    let area_h = (height - m - pad - area_y).max(20.0);
+
+    let n_cols = orig.columns.len().max(orig.rows.iter().map(Vec::len).max().unwrap_or(0)).max(1);
+    let gutter = 4.0_f64;
+    let max_cols_per_page = ((area_w + gutter) / (n_cols as f64 * 12.0 + gutter)).floor().max(1.0) as usize;
+    let cols_per_page = max_cols_per_page.min(3);
+    let rows_per_panel = table_row_capacity(area_h).max(1);
+    let rows_per_page = rows_per_panel * cols_per_page;
+
+    let total_cont = (remaining.len() + rows_per_page - 1) / rows_per_page;
+    let total_pages = total_cont + 1;
+
+    for (pi, page_rows) in remaining.chunks(rows_per_page).enumerate() {
+        let page_num = pi + 2;
+        let sheet_num = format!("{base_num}-{page_num}");
+        let resolved_title = build_cont_title(page_num, total_pages);
+
+        let actual_panels = ((page_rows.len() + rows_per_panel - 1) / rows_per_panel).max(1);
+        let used_panel_w = (area_w - gutter * (actual_panels - 1) as f64) / actual_panels as f64;
+        let mut tables = Vec::with_capacity(actual_panels);
+        for (ci, chunk) in page_rows.chunks(rows_per_panel).enumerate() {
+            tables.push(ComposedTable {
+                index: ci,
+                source: orig.source,
+                title: format!("{} (cont. {page_num}/{total_pages})", orig.title),
+                x: area_x + ci as f64 * (used_panel_w + gutter),
+                y: area_y,
+                w: used_panel_w,
+                h: area_h,
+                columns: orig.columns.clone(),
+                rows: chunk.to_vec(),
+            });
+        }
+        out.push(Sheet {
+            name: sanitize_dxf_name(&sheet_num, "SheetCont"),
+            width,
+            height,
+            paper_name: size.dxf_name(),
+            viewports: Vec::new(),
+            tables,
+            title: resolved_title,
+            true_north_angle,
+            north_arrow_pos: None,
+            display_units: display_units.to_string(),
+        });
+    }
+}
+
+/// Composes a single [`SheetSpec`] (backwards-compatible single-sheet API used by `bim-mcp`/`bim-wasm`).
 pub fn compose_sheet(doc: &Document, model: &Model, spec: &SheetSpec) -> Result<Sheet, SheetError> {
+    let mut sheets = compose_single_spec(doc, model, spec, 0, false)?;
+    Ok(sheets.remove(0))
+}
+
+/// Unified 1-to-N two-pass sheet set composer (`spec.json` single object or `{"sheets": [...]}`).
+pub fn compose_sheet_set(doc: &Document, model: &Model, spec: &SheetSetSpec) -> Result<SheetSet, SheetError> {
+    let mut all_sheets = Vec::new();
+    let mut used_names: BTreeSet<String> = BTreeSet::new();
+    for (si, sheet_spec) in spec.sheets.iter().enumerate() {
+        let mut composed = compose_single_spec(doc, model, sheet_spec, si, true)?;
+        for s in &mut composed {
+            let base = sanitize_dxf_name(&s.name, &format!("Layout{}", all_sheets.len() + 1));
+            let mut candidate = base.clone();
+            let mut k = 2usize;
+            while used_names.contains(&candidate) {
+                candidate = format!("{base}_{k}");
+                k += 1;
+            }
+            used_names.insert(candidate.clone());
+            s.name = candidate;
+            all_sheets.push(std::mem::replace(
+                s,
+                Sheet {
+                    name: String::new(),
+                    width: 0.0,
+                    height: 0.0,
+                    paper_name: "A3",
+                    viewports: Vec::new(),
+                    tables: Vec::new(),
+                    title: Vec::new(),
+                    true_north_angle: 0.0,
+                    north_arrow_pos: None,
+                    display_units: "mm".into(),
+                },
+            ));
+        }
+    }
+    Ok(SheetSet { sheets: all_sheets, fonts: spec.fonts.clone() })
+}
+
+fn compose_single_spec(
+    doc: &Document,
+    model: &Model,
+    spec: &SheetSpec,
+    sheet_idx: usize,
+    allow_continuation: bool,
+) -> Result<Vec<Sheet>, SheetError> {
     let (width, height) = spec.size.dimensions_mm();
     validate_layout(width, height, spec)?;
     let true_north_angle = site_true_north_angle(doc);
+    let display_units = project_display_units(doc);
     let by_name: HashMap<String, &Entity> = doc.entities().map(|e| (entity_name(e), e)).collect();
     let walls = parse_walls(doc);
     let joins = find_joins(&walls);
@@ -566,30 +921,31 @@ pub fn compose_sheet(doc: &Document, model: &Model, spec: &SheetSpec) -> Result<
 
     let mut viewports = Vec::with_capacity(spec.viewports.len());
     for (index, vp) in spec.viewports.iter().enumerate() {
-        let view = View::parse(doc, &vp.view)?;
+        // ---- PASS 1: pure model-space bounds (no drafting text/hatches/dims at a guessed scale) ----
+        let mut view = View::parse(doc, &vp.view)?;
+        let (p1_lo, p1_hi) = view_bounds(doc, model, &view);
+        let scale = match vp.scale {
+            ViewportScale::Fixed(s) => s,
+            ViewportScale::Auto => fit_auto_scale_for_view(p1_lo, p1_hi, vp.w, vp.h, &view),
+        };
+
+        // ---- PASS 2: draft geometry, hatches, tags, halos, markers, and dims at exact resolved scale ----
+        view.scale_denom = Some(scale);
         let drawing = draw(doc, model, &view);
-        let (lo, hi) = drawing_bounds(&drawing);
-        let (scale, dy) = match vp.scale {
-            ViewportScale::Fixed(s) => {
-                let mm_per_m = 1000.0 / s;
-                let content_h = (hi[1] - lo[1]) * mm_per_m;
-                (s, vp.y + (vp.h - content_h) / 2.0 - lo[1] * mm_per_m)
-            }
-            ViewportScale::Auto => {
-                let s = fit_auto_scale(lo, hi, vp.w, vp.h);
-                let mm_per_m = 1000.0 / s;
-                let bar_h = title_bar_height(vp.h);
-                let pad_top = 4.0_f64.min(vp.h * 0.1);
-                let avail_h = (vp.h - bar_h - pad_top).max(1.0);
-                let content_h = (hi[1] - lo[1]) * mm_per_m;
-                (s, vp.y + bar_h + (avail_h - content_h) / 2.0 - lo[1] * mm_per_m)
-            }
+        let (lo, hi) = if view.crop.is_some() {
+            (p1_lo, p1_hi)
+        } else {
+            drawing_bounds(&drawing)
         };
         let mm_per_m = 1000.0 / scale;
+        let bar_h = title_bar_height(vp.h);
+        let avail_h = (vp.h - bar_h).max(1.0);
         let content_w = (hi[0] - lo[0]) * mm_per_m;
+        let content_h = (hi[1] - lo[1]) * mm_per_m;
         let dx = vp.x + (vp.w - content_w) / 2.0 - lo[0] * mm_per_m;
+        let dy = vp.y + bar_h + (avail_h - content_h) / 2.0 - lo[1] * mm_per_m;
         let to_sheet = |p: P2| -> P2 { [p[0] * mm_per_m + dx, p[1] * mm_per_m + dy] };
-        let rect = ClipRect { x0: vp.x, y0: vp.y, x1: vp.x + vp.w, y1: vp.y + vp.h };
+        let rect = ClipRect { x0: vp.x, y0: vp.y + bar_h, x1: vp.x + vp.w, y1: vp.y + vp.h };
 
         let mut cut_regions: Vec<(String, Vec<Vec<P2>>)> = Vec::new();
         let mut hatches: Vec<HatchRegion> = Vec::new();
@@ -601,7 +957,9 @@ pub fn compose_sheet(doc: &Document, model: &Model, spec: &SheetSpec) -> Result<
         let mut grid_prims: Vec<ClippedPrim> = Vec::new();
         let mut symbol_prims: Vec<ClippedPrim> = Vec::new();
         let mut annotation_prims: Vec<ClippedPrim> = Vec::new();
-        let text_scale = (mm_per_m / drawing.scale.max(1e-6)).clamp(0.75, 1.25);
+        let mut dxf_symbols: Vec<ClippedSymbol> = Vec::new();
+        // Drafted at exact resolved scale, so text_scale is 1.0 exactly!
+        let text_scale = 1.0;
 
         let use_drawing_hatches = !drawing.hatch_regions.is_empty();
         if use_drawing_hatches {
@@ -623,7 +981,7 @@ pub fn compose_sheet(doc: &Document, model: &Model, spec: &SheetSpec) -> Result<
             }
         }
 
-        for it in &drawing.items {
+        for (item_idx, it) in drawing.items.iter().enumerate() {
             match (it.layer, &it.shape) {
                 (Layer::Cut, Shape::Region(rings)) => {
                     let sheet_rings: Vec<Vec<P2>> = rings
@@ -684,7 +1042,11 @@ pub fn compose_sheet(doc: &Document, model: &Model, spec: &SheetSpec) -> Result<
                             segs.push(s);
                         }
                     }
-                    let anchor = flip(marks.text_at);
+                    let (anchor, rot) = drawing
+                        .dim_label_overrides
+                        .get(&item_idx)
+                        .map(|&(p, r)| (to_sheet(p), r))
+                        .unwrap_or((flip(marks.text_at), marks.text_rotation));
                     let text_at = rect.contains(anchor).then_some(anchor);
                     if !segs.is_empty() || text_at.is_some() {
                         dimensions.push(ClippedDimension {
@@ -692,6 +1054,7 @@ pub fn compose_sheet(doc: &Document, model: &Model, spec: &SheetSpec) -> Result<
                             segments: segs,
                             text: text.clone(),
                             text_at,
+                            text_rotation: rot,
                         });
                     }
                 }
@@ -711,7 +1074,11 @@ pub fn compose_sheet(doc: &Document, model: &Model, spec: &SheetSpec) -> Result<
                             segs.push(s);
                         }
                     }
-                    let anchor = flip(marks.text_at);
+                    let (anchor, rot) = drawing
+                        .dim_label_overrides
+                        .get(&item_idx)
+                        .map(|&(p, r)| (to_sheet(p), r))
+                        .unwrap_or((flip(marks.text_at), marks.text_rotation));
                     let text_at = rect.contains(anchor).then_some(anchor);
                     if !segs.is_empty() || text_at.is_some() {
                         dimensions.push(ClippedDimension {
@@ -719,6 +1086,7 @@ pub fn compose_sheet(doc: &Document, model: &Model, spec: &SheetSpec) -> Result<
                             segments: segs,
                             text: text.clone(),
                             text_at,
+                            text_rotation: rot,
                         });
                     }
                 }
@@ -729,7 +1097,21 @@ pub fn compose_sheet(doc: &Document, model: &Model, spec: &SheetSpec) -> Result<
                         Layer::Annotation => &mut annotation_prims,
                         _ => unreachable!(),
                     };
+                    let start = target.len();
                     push_clipped_shape(target, &it.entity, shape, &to_sheet, mm_per_m, text_scale, rect);
+                    if let Shape::Symbol { symbol_type, origin, rotation, .. } = shape {
+                        if target.len() > start {
+                            dxf_symbols.push(ClippedSymbol {
+                                symbol_type: symbol_type.clone(),
+                                layer: it.layer,
+                                entity: it.entity.clone(),
+                                origin: to_sheet(*origin),
+                                rotation: *rotation,
+                                prims: target[start..].to_vec(),
+                                prim_range: (start, target.len()),
+                            });
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -758,13 +1140,24 @@ pub fn compose_sheet(doc: &Document, model: &Model, spec: &SheetSpec) -> Result<
             grid_prims,
             symbol_prims,
             annotation_prims,
+            dxf_symbols,
         });
     }
 
     let title = resolve_title_fields(&spec.title, &viewports, spec.size);
-    let tables = resolve_tables(doc, &spec.tables);
+    let raw_tables = resolve_tables(doc, &spec.tables, &display_units);
+    let (tables, cont_sheets) = paginate_sheet_tables(
+        raw_tables,
+        spec.size,
+        &spec.title,
+        &display_units,
+        true_north_angle,
+        allow_continuation,
+    );
 
-    Ok(Sheet {
+    let name = sanitize_dxf_name(&sheet_number_from_title(&title, sheet_idx), &format!("Layout{}", sheet_idx + 1));
+    let mut sheet = Sheet {
+        name,
         width,
         height,
         paper_name: spec.size.dxf_name(),
@@ -772,18 +1165,33 @@ pub fn compose_sheet(doc: &Document, model: &Model, spec: &SheetSpec) -> Result<
         tables,
         title,
         true_north_angle,
-    })
+        north_arrow_pos: None,
+        display_units,
+    };
+    sheet.north_arrow_pos = solve_north_arrow_pos(&sheet);
+    validate_final_sheet(&sheet)?;
+
+    let mut out = Vec::with_capacity(1 + cont_sheets.len());
+    out.push(sheet);
+    for cs in cont_sheets {
+        validate_final_sheet(&cs)?;
+        out.push(cs);
+    }
+    Ok(out)
 }
 
-/// Resolves `"AUTO"` (or empty/omitted) `scale` to `"1:<n> @ <paper>"` (single shared scale) or
-/// `"As Shown @ <paper>"` (mixed scales), and resolves `"AUTO"`/empty `paper` to the sheet label.
+/// Resolves `"AUTO"` (or empty/omitted) `scale` to `"1:<n> @ <paper>"` (single shared scale),
+/// `"As Shown @ <paper>"` (mixed scales), or `"NTS @ <paper>"` (no viewports), and resolves
+/// `"AUTO"`/empty `paper` to the sheet label.
 fn resolve_title_fields(raw_title: &[(String, String)], viewports: &[ComposedViewport], size: SheetSize) -> Vec<(String, String)> {
     if raw_title.is_empty() {
         return Vec::new();
     }
     let paper = size.paper_label();
     let unique_scales: BTreeSet<String> = viewports.iter().map(|vp| format_scale_denom(vp.scale)).collect();
-    let resolved_scale = if unique_scales.len() == 1 {
+    let resolved_scale = if unique_scales.is_empty() {
+        format!("NTS @ {paper}")
+    } else if unique_scales.len() == 1 {
         let denom = unique_scales.iter().next().unwrap();
         format!("1:{denom} @ {paper}")
     } else {
@@ -833,9 +1241,13 @@ fn json_str_or(v: Option<&Json>, fallback: &str) -> String {
     }
 }
 
-fn default_table_columns(source: TableSource) -> Vec<String> {
+fn default_table_columns(source: TableSource, display_units: &str) -> Vec<String> {
+    let ft = display_units == "ft-in";
     match source {
+        TableSource::Rooms if ft => vec!["ID", "Room", "Level", "Area (ft²)", "Vol (ft³)", "Glaz %"],
         TableSource::Rooms => vec!["ID", "Room", "Level", "Area (m²)", "Vol (m³)", "Glaz %"],
+        TableSource::Openings if ft => vec!["Tag", "ID", "Type", "Host", "W×H", "Area (ft²)", "U"],
+        TableSource::Openings if display_units == "mm" => vec!["Tag", "ID", "Type", "Host", "W×H (mm)", "Area (m²)", "U"],
         TableSource::Openings => vec!["Tag", "ID", "Type", "Host", "W×H (m)", "Area (m²)", "U"],
         TableSource::Boq => vec!["Category", "Material", "Unit", "Quantity"],
         TableSource::Struct => vec!["Type", "Element", "Demand / Info", "Util %"],
@@ -847,7 +1259,7 @@ fn default_table_columns(source: TableSource) -> Vec<String> {
     .collect()
 }
 
-fn resolve_tables(doc: &Document, specs: &[TableSpec]) -> Vec<ComposedTable> {
+fn resolve_tables(doc: &Document, specs: &[TableSpec], display_units: &str) -> Vec<ComposedTable> {
     if specs.is_empty() {
         return Vec::new();
     }
@@ -869,7 +1281,7 @@ fn resolve_tables(doc: &Document, specs: &[TableSpec]) -> Vec<ComposedTable> {
     let mut out = Vec::with_capacity(specs.len());
     for (index, ts) in specs.iter().enumerate() {
         let title = ts.title.clone().unwrap_or_else(|| ts.source.default_title().to_string());
-        let columns = ts.columns.clone().unwrap_or_else(|| default_table_columns(ts.source));
+        let columns = ts.columns.clone().unwrap_or_else(|| default_table_columns(ts.source, display_units));
         let rows = if let Some(explicit) = &ts.rows {
             explicit.clone()
         } else {
@@ -889,8 +1301,24 @@ fn resolve_tables(doc: &Document, specs: &[TableSpec]) -> Vec<ComposedTable> {
                                     .unwrap_or(&id)
                                     .to_string();
                                 let level = json_str_or(r.get("level"), "-");
-                                let area = fmt_json_num(r.get("area"), 2);
-                                let vol = fmt_json_num(r.get("volume"), 2);
+                                let area = if display_units == "ft-in" {
+                                    r.get("area")
+                                        .and_then(Json::as_f64)
+                                        .filter(|x| x.is_finite())
+                                        .map(|x| format!("{:.0}", x * 10.763_910_416_709_722))
+                                        .unwrap_or_else(|| "-".to_string())
+                                } else {
+                                    fmt_json_num(r.get("area"), 2)
+                                };
+                                let vol = if display_units == "ft-in" {
+                                    r.get("volume")
+                                        .and_then(Json::as_f64)
+                                        .filter(|x| x.is_finite())
+                                        .map(|x| format!("{:.0}", x * 35.314_666_721_488_59))
+                                        .unwrap_or_else(|| "-".to_string())
+                                } else {
+                                    fmt_json_num(r.get("volume"), 2)
+                                };
                                 let glaz = r
                                     .get("glazing_ratio")
                                     .and_then(Json::as_f64)
@@ -914,8 +1342,20 @@ fn resolve_tables(doc: &Document, specs: &[TableSpec]) -> Vec<ComposedTable> {
                                 let host = json_str_or(o.get("host"), "-");
                                 let w = o.get("width").and_then(Json::as_f64).unwrap_or(0.0);
                                 let h = o.get("height").and_then(Json::as_f64).unwrap_or(0.0);
-                                let wh = format!("{w:.2}x{h:.2}");
-                                let area = fmt_json_num(o.get("area"), 2);
+                                let wh = match display_units {
+                                    "ft-in" => format!("{}×{}", format_length(w, "ft-in"), format_length(h, "ft-in")),
+                                    "mm" => format!("{}×{}", format_length(w, "mm"), format_length(h, "mm")),
+                                    _ => format!("{w:.2}x{h:.2}"),
+                                };
+                                let area = if display_units == "ft-in" {
+                                    o.get("area")
+                                        .and_then(Json::as_f64)
+                                        .filter(|x| x.is_finite())
+                                        .map(|x| format!("{:.1}", x * 10.763_910_416_709_722))
+                                        .unwrap_or_else(|| "-".to_string())
+                                } else {
+                                    fmt_json_num(o.get("area"), 2)
+                                };
                                 let u = fmt_json_num(o.get("u_value"), 2);
                                 vec![tag, id, kind, host, wh, area, u]
                             })
@@ -1041,7 +1481,49 @@ fn resolve_tables(doc: &Document, specs: &[TableSpec]) -> Vec<ComposedTable> {
     out
 }
 
-/// Parses a `sheet.json` string into a [`SheetSpec`].
+/// Parses a `spec.json` string accepting EITHER a single sheet object OR `{"sheets": [...], "fonts"?: [...]}`.
+pub fn parse_sheet_set_spec(raw: &str) -> Result<SheetSetSpec, String> {
+    let root: Json = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    parse_sheet_set_spec_value(&root)
+}
+
+/// Parses a decoded JSON [`serde_json::Value`] into a [`SheetSetSpec`].
+pub fn parse_sheet_set_spec_value(root: &Json) -> Result<SheetSetSpec, String> {
+    let obj = root
+        .as_object()
+        .ok_or_else(|| format!("expected a JSON object, got {}", json_type_name(root)))?;
+    if let Some(sheets_val) = obj.get("sheets") {
+        let arr = sheets_val
+            .as_array()
+            .ok_or_else(|| format!("`sheets` must be an array, got {}", json_type_name(sheets_val)))?;
+        if arr.is_empty() {
+            return Err("`sheets` array must not be empty".into());
+        }
+        let mut sheets = Vec::with_capacity(arr.len());
+        for (i, item) in arr.iter().enumerate() {
+            sheets.push(parse_sheet_spec_value(item).map_err(|e| format!("sheets[{i}]: {e}"))?);
+        }
+        let fonts = match obj.get("fonts") {
+            None => Vec::new(),
+            Some(Json::Array(farr)) => {
+                let mut out = Vec::with_capacity(farr.len());
+                for (i, fv) in farr.iter().enumerate() {
+                    let s = fv
+                        .as_str()
+                        .ok_or_else(|| format!("fonts[{i}] must be a string, got {}", json_type_name(fv)))?;
+                    out.push(s.to_string());
+                }
+                out
+            }
+            Some(other) => return Err(format!("`fonts` must be an array, got {}", json_type_name(other))),
+        };
+        Ok(SheetSetSpec { sheets, fonts })
+    } else {
+        Ok(SheetSetSpec { sheets: vec![parse_sheet_spec_value(root)?], fonts: Vec::new() })
+    }
+}
+
+/// Parses a single-sheet `sheet.json` string into a [`SheetSpec`].
 pub fn parse_sheet_spec(raw: &str) -> Result<SheetSpec, String> {
     let root: Json = serde_json::from_str(raw).map_err(|e| e.to_string())?;
     parse_sheet_spec_value(&root)
@@ -2195,7 +2677,7 @@ struct ViewportChrome {
     bar_labels: Vec<(P2, f64, String)>,
 }
 
-fn viewport_chrome(vp: &ComposedViewport) -> ViewportChrome {
+fn viewport_chrome(vp: &ComposedViewport, display_units: &str) -> ViewportChrome {
     let bar_h = title_bar_height(vp.h);
     let pad = 2.5_f64.min(vp.w * 0.04);
     let divider = [[vp.x, vp.y + bar_h], [vp.x + vp.w, vp.y + bar_h]];
@@ -2206,23 +2688,43 @@ fn viewport_chrome(vp: &ComposedViewport) -> ViewportChrome {
     let scale_pos = [vp.x + pad, vp.y + (bar_h - title_fs * 1.25 - scale_fs).max(0.5) * 0.45 + 0.5];
     let scale_text = format!("1:{}", format_scale_denom(vp.scale));
 
-    let max_bar_mm = (vp.w * 0.35).clamp(12.0, 50.0).min((vp.w - 2.0 * pad).max(4.0));
-    let total_m = nice_scale_bar_m(max_bar_mm * vp.scale / 1000.0);
-    let bar_w = (total_m * 1000.0 / vp.scale).clamp(4.0, max_bar_mm);
-    let seg_w = bar_w / 4.0;
+    let est_text_w = (vp.title.chars().count() as f64 * title_fs * 0.58)
+        .max(scale_text.chars().count() as f64 * scale_fs * 0.58);
+    let remaining_w = (vp.w - 3.0 * pad - est_text_w).max(0.0);
+    let max_bar_mm = (vp.w * 0.35).clamp(12.0, 50.0).min(remaining_w.max(0.0));
+    let (total_m, unit_lbl, bar_w) = if max_bar_mm >= 10.0 {
+        if display_units == "ft-in" {
+            let max_ft = (max_bar_mm * vp.scale / 1000.0) / 0.3048;
+            let total_ft = nice_scale_bar_m(max_ft);
+            let w_mm = (total_ft * 0.3048 * 1000.0 / vp.scale).clamp(4.0, max_bar_mm);
+            (total_ft, "ft", w_mm)
+        } else {
+            let total = nice_scale_bar_m(max_bar_mm * vp.scale / 1000.0);
+            let w_mm = (total * 1000.0 / vp.scale).clamp(4.0, max_bar_mm);
+            (total, "m", w_mm)
+        }
+    } else {
+        (0.0, "", 0.0)
+    };
     let bar_t = 1.6_f64.min(bar_h * 0.22);
     let bx0 = vp.x + vp.w - pad - bar_w;
     let by0 = vp.y + (bar_h - bar_t) * 0.62;
-    let bar_rects = (0..4)
-        .map(|i| ([bx0 + i as f64 * seg_w, by0, seg_w, bar_t], i % 2 == 0))
-        .collect();
-    let label_fs = 1.6_f64.min(bar_h * 0.22);
-    let ly = (by0 - label_fs * 1.15).max(vp.y + 0.6);
-    let bar_labels = vec![
-        ([bx0, ly], label_fs, "0".into()),
-        ([bx0 + bar_w * 0.5, ly], label_fs, format_bar_len(total_m * 0.5)),
-        ([bx0 + bar_w, ly], label_fs, format!("{} m", format_bar_len(total_m))),
-    ];
+    let (bar_rects, bar_labels) = if bar_w >= 10.0 {
+        let seg_w = bar_w / 4.0;
+        let rects = (0..4)
+            .map(|i| ([bx0 + i as f64 * seg_w, by0, seg_w, bar_t], i % 2 == 0))
+            .collect();
+        let label_fs = 1.6_f64.min(bar_h * 0.22);
+        let ly = (by0 - label_fs * 1.15).max(vp.y + 0.6);
+        let labels = vec![
+            ([bx0, ly], label_fs, "0".into()),
+            ([bx0 + bar_w * 0.5, ly], label_fs, format_bar_len(total_m * 0.5)),
+            ([bx0 + bar_w, ly], label_fs, format!("{} {unit_lbl}", format_bar_len(total_m))),
+        ];
+        (rects, labels)
+    } else {
+        (Vec::new(), Vec::new())
+    };
 
     ViewportChrome {
         divider,
@@ -2247,50 +2749,272 @@ struct NorthArrow {
     label_fs: f64,
 }
 
-fn has_plan_viewport(sheet: &Sheet) -> bool {
-    sheet.viewports.iter().any(|vp| {
-        let v = vp.view.trim_start();
-        v.len() >= 5 && v[..5].eq_ignore_ascii_case("plan:")
-    })
+fn is_plan_view_str(view: &str) -> bool {
+    let v = view.trim_start();
+    let inner = v.strip_prefix("detail:").or_else(|| v.strip_prefix("DETAIL:")).unwrap_or(v);
+    inner.len() >= 5 && inner[..5].eq_ignore_ascii_case("plan:")
 }
 
-fn north_arrow(sheet: &Sheet) -> Option<NorthArrow> {
+fn has_plan_viewport(sheet: &Sheet) -> bool {
+    sheet.viewports.iter().any(|vp| is_plan_view_str(&vp.view))
+}
+
+fn north_arrow_bbox(cx: f64, cy: f64, r: f64) -> [f64; 4] {
+    [cx - r - 1.5, cy - r - 1.5, cx + r + 1.5, cy + r + 4.5]
+}
+
+fn prim_bbox(p: &ClippedPrim) -> Option<[f64; 4]> {
+    match p {
+        ClippedPrim::Lines { segments, .. } => {
+            let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for &[a, b] in segments {
+                for pt in [a, b] {
+                    x0 = x0.min(pt[0]);
+                    y0 = y0.min(pt[1]);
+                    x1 = x1.max(pt[0]);
+                    y1 = y1.max(pt[1]);
+                }
+            }
+            (x0.is_finite()).then_some([x0, y0, x1, y1])
+        }
+        ClippedPrim::Arc { center, radius, .. } | ClippedPrim::Circle { center, radius, .. } => {
+            let r = radius.abs();
+            Some([center[0] - r, center[1] - r, center[0] + r, center[1] + r])
+        }
+        ClippedPrim::Polygon { pts, .. } => {
+            let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for pt in pts {
+                x0 = x0.min(pt[0]);
+                y0 = y0.min(pt[1]);
+                x1 = x1.max(pt[0]);
+                y1 = y1.max(pt[1]);
+            }
+            (x0.is_finite()).then_some([x0, y0, x1, y1])
+        }
+        ClippedPrim::Fill { rings, .. } => {
+            let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for pt in rings.iter().flatten() {
+                x0 = x0.min(pt[0]);
+                y0 = y0.min(pt[1]);
+                x1 = x1.max(pt[0]);
+                y1 = y1.max(pt[1]);
+            }
+            (x0.is_finite()).then_some([x0, y0, x1, y1])
+        }
+        ClippedPrim::Text { at, text, height_mm, anchor, .. } => {
+            let w = (text.chars().count() as f64) * height_mm * 0.58;
+            let x0 = match anchor {
+                TextAnchor::Left => at[0],
+                TextAnchor::Center => at[0] - w * 0.5,
+                TextAnchor::Right => at[0] - w,
+            };
+            Some([x0, at[1] - height_mm * 0.5, x0 + w, at[1] + height_mm * 0.5])
+        }
+    }
+}
+
+fn solve_north_arrow_pos(sheet: &Sheet) -> Option<P2> {
     if !has_plan_viewport(sheet) || sheet.width < 60.0 || sheet.height < 60.0 {
         return None;
     }
     let m = if sheet.width > 30.0 && sheet.height > 30.0 { 10.0 } else { 0.0 };
     let r = 7.5_f64;
-    let tb_top = title_block_rect(sheet.width, sheet.height, &sheet.title).map(|tb| tb[3]).unwrap_or(m);
-    let mut cx = sheet.width - m - r - 4.0;
-    let mut cy = tb_top + r + 8.0;
-    if cy + r + 5.0 > sheet.height - m {
-        return None;
-    }
-    let overlaps_table = |px: f64, py: f64| -> bool {
-        let bx0 = px - r - 2.0;
-        let by0 = py - r - 2.0;
-        let bx1 = px + r + 2.0;
-        let by1 = py + r + 4.5;
-        sheet.tables.iter().any(|t| bx0 < t.x + t.w && bx1 > t.x && by0 < t.y + t.h && by1 > t.y)
+    let tb = title_block_rect(sheet.width, sheet.height, &sheet.title);
+    let tb_top = tb.map(|b| b[3]).unwrap_or(m);
+    let sheet_inner = [m, m, sheet.width - m, sheet.height - m];
+
+    let in_bounds = |bb: [f64; 4]| {
+        bb[0] >= sheet_inner[0] - 1e-3
+            && bb[1] >= sheet_inner[1] - 1e-3
+            && bb[2] <= sheet_inner[2] + 1e-3
+            && bb[3] <= sheet_inner[3] + 1e-3
     };
-    if overlaps_table(cx, cy) {
-        if let Some(vp) = sheet
-            .viewports
-            .iter()
-            .filter(|vp| {
-                let v = vp.view.trim_start();
-                v.len() >= 5 && v[..5].eq_ignore_ascii_case("plan:")
-            })
-            .max_by(|a, b| (a.x + a.w).total_cmp(&(b.x + b.w)))
-        {
-            let fx = vp.x + vp.w - r - 6.0;
-            let fy = vp.y + vp.h - r - 8.0;
-            if !overlaps_table(fx, fy) && fx - r >= m && fy + r + 4.5 <= sheet.height - m {
-                cx = fx;
-                cy = fy;
+    let hits_fixed = |bb: [f64; 4]| {
+        if let Some(tbb) = tb {
+            if rects_overlap(bb, tbb) {
+                return true;
+            }
+        }
+        if sheet.tables.iter().any(|t| rects_overlap(bb, [t.x, t.y, t.x + t.w, t.y + t.h])) {
+            return true;
+        }
+        if sheet.viewports.iter().any(|vp| rects_overlap(bb, [vp.x, vp.y, vp.x + vp.w, vp.y + vp.h])) {
+            return true;
+        }
+        false
+    };
+
+    // 1. Preferred spots outside all viewports, tables, and title block.
+    let mut cands: Vec<P2> = vec![
+        [sheet.width - m - r - 4.0, tb_top + r + 8.0],
+        [sheet.width - m - r - 4.0, sheet.height - m - r - 6.0],
+        [m + r + 4.0, sheet.height - m - r - 6.0],
+        [m + r + 4.0, m + r + 4.0],
+    ];
+    let mut y = tb_top + r + 6.0;
+    while y + r + 4.5 <= sheet.height - m {
+        cands.push([sheet.width - m - r - 4.0, y]);
+        y += 8.0;
+    }
+    for &[cx, cy] in &cands {
+        let bb = north_arrow_bbox(cx, cy, r);
+        if in_bounds(bb) && !hits_fixed(bb) {
+            return Some([cx, cy]);
+        }
+    }
+
+    // 2. Deterministic grid scan over free sheet margin space outside all viewports/tables/title block.
+    let mut gx = sheet.width - m - r - 2.0;
+    while gx >= m + r + 2.0 {
+        let mut gy = tb_top + r + 2.0;
+        while gy <= sheet.height - m - r - 4.5 {
+            let bb = north_arrow_bbox(gx, gy, r);
+            if in_bounds(bb) && !hits_fixed(bb) {
+                return Some([gx, gy]);
+            }
+            gy += 8.0;
+        }
+        gx -= 8.0;
+    }
+    let mut gx2 = m + r + 2.0;
+    while gx2 <= sheet.width - m - r - 2.0 {
+        let mut gy = m + r + 2.0;
+        while gy <= sheet.height - m - r - 4.5 {
+            let bb = north_arrow_bbox(gx2, gy, r);
+            if in_bounds(bb) && !hits_fixed(bb) {
+                return Some([gx2, gy]);
+            }
+            gy += 8.0;
+        }
+        gx2 += 8.0;
+    }
+
+    // 3. Fallback: clear corner inside a plan viewport avoiding geometry, annotations, and title bar.
+    for vp in sheet.viewports.iter().filter(|vp| is_plan_view_str(&vp.view)) {
+        let bar_h = title_bar_height(vp.h);
+        let mut geom_boxes: Vec<[f64; 4]> = Vec::new();
+        for (_, rings) in &vp.cut_regions {
+            for ring in rings {
+                if let Some(b) = ring_bbox(ring) {
+                    geom_boxes.push(b);
+                }
+            }
+        }
+        for (_, segs) in vp.projection_lines.iter().chain(vp.hidden_lines.iter()) {
+            for &[a, b] in segs {
+                geom_boxes.push([a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])]);
+            }
+        }
+        for d in &vp.dimensions {
+            for &[a, b] in &d.segments {
+                geom_boxes.push([a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])]);
+            }
+            if let Some(at) = d.text_at {
+                geom_boxes.push([at[0] - 4.0, at[1] - 2.0, at[0] + 4.0, at[1] + 2.0]);
+            }
+        }
+        for p in vp.symbol_prims.iter().chain(vp.annotation_prims.iter()) {
+            if let Some(b) = prim_bbox(p) {
+                geom_boxes.push(b);
+            }
+        }
+        let vp_inner = [vp.x + 2.0, vp.y + bar_h + 2.0, vp.x + vp.w - 2.0, vp.y + vp.h - 2.0];
+        let corners = [
+            [vp.x + vp.w - r - 4.0, vp.y + vp.h - r - 6.0],
+            [vp.x + r + 4.0, vp.y + vp.h - r - 6.0],
+            [vp.x + vp.w - r - 4.0, vp.y + bar_h + r + 4.0],
+            [vp.x + r + 4.0, vp.y + bar_h + r + 4.0],
+        ];
+        for &[cx, cy] in &corners {
+            let bb = north_arrow_bbox(cx, cy, r);
+            if bb[0] >= vp_inner[0] - 1e-3
+                && bb[1] >= vp_inner[1] - 1e-3
+                && bb[2] <= vp_inner[2] + 1e-3
+                && bb[3] <= vp_inner[3] + 1e-3
+                && geom_boxes.iter().all(|&gb| !rects_overlap(bb, gb))
+            {
+                return Some([cx, cy]);
             }
         }
     }
+    None
+}
+
+fn ring_bbox(ring: &[P2]) -> Option<[f64; 4]> {
+    let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for p in ring {
+        x0 = x0.min(p[0]);
+        y0 = y0.min(p[1]);
+        x1 = x1.max(p[0]);
+        y1 = y1.max(p[1]);
+    }
+    x0.is_finite().then_some([x0, y0, x1, y1])
+}
+
+/// Final unified sheet-level collision verifier across viewports, tables, title block,
+/// North arrow, and sheet bounds.
+fn validate_final_sheet(sheet: &Sheet) -> Result<(), SheetError> {
+    const EPS: f64 = 1e-4;
+    let tb = title_block_rect(sheet.width, sheet.height, &sheet.title);
+    for (i, vp) in sheet.viewports.iter().enumerate() {
+        let rv = [vp.x, vp.y, vp.x + vp.w, vp.y + vp.h];
+        if rv[0] < -EPS || rv[1] < -EPS || rv[2] > sheet.width + EPS || rv[3] > sheet.height + EPS {
+            return Err(SheetError::Overlap(format!("viewport {i} ({}) extends outside sheet bounds", vp.view)));
+        }
+        if let Some(tbb) = tb {
+            if rects_overlap(rv, tbb) {
+                return Err(SheetError::Overlap(format!("viewport {i} ({}) overlaps title block", vp.view)));
+            }
+        }
+        for (j, other) in sheet.viewports.iter().enumerate().skip(i + 1) {
+            if rects_overlap(rv, [other.x, other.y, other.x + other.w, other.y + other.h]) {
+                return Err(SheetError::Overlap(format!("viewport {i} overlaps viewport {j}")));
+            }
+        }
+    }
+    for (i, tbl) in sheet.tables.iter().enumerate() {
+        let rt = [tbl.x, tbl.y, tbl.x + tbl.w, tbl.y + tbl.h];
+        if rt[0] < -EPS || rt[1] < -EPS || rt[2] > sheet.width + EPS || rt[3] > sheet.height + EPS {
+            return Err(SheetError::Overlap(format!("table {i} ({}) extends outside sheet bounds", tbl.source.as_str())));
+        }
+        if let Some(tbb) = tb {
+            if rects_overlap(rt, tbb) {
+                return Err(SheetError::Overlap(format!("table {i} ({}) overlaps title block", tbl.source.as_str())));
+            }
+        }
+        for (j, other) in sheet.tables.iter().enumerate().skip(i + 1) {
+            if rects_overlap(rt, [other.x, other.y, other.x + other.w, other.y + other.h]) {
+                return Err(SheetError::Overlap(format!("table {i} overlaps table {j}")));
+            }
+        }
+        for (j, vp) in sheet.viewports.iter().enumerate() {
+            if rects_overlap(rt, [vp.x, vp.y, vp.x + vp.w, vp.y + vp.h]) {
+                return Err(SheetError::Overlap(format!("table {i} overlaps viewport {j}")));
+            }
+        }
+    }
+    if let Some([cx, cy]) = sheet.north_arrow_pos {
+        let nb = north_arrow_bbox(cx, cy, 7.5);
+        if nb[0] < -EPS || nb[1] < -EPS || nb[2] > sheet.width + EPS || nb[3] > sheet.height + EPS {
+            return Err(SheetError::Overlap("North arrow extends outside sheet bounds".into()));
+        }
+        if let Some(tbb) = tb {
+            if rects_overlap(nb, tbb) {
+                return Err(SheetError::Overlap("North arrow overlaps title block".into()));
+            }
+        }
+        for (i, tbl) in sheet.tables.iter().enumerate() {
+            if rects_overlap(nb, [tbl.x, tbl.y, tbl.x + tbl.w, tbl.y + tbl.h]) {
+                return Err(SheetError::Overlap(format!("North arrow overlaps table {i}")));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn north_arrow(sheet: &Sheet) -> Option<NorthArrow> {
+    let [cx, cy] = sheet.north_arrow_pos.or_else(|| solve_north_arrow_pos(sheet))?;
+    let r = 7.5_f64;
     // 0 rad = +y north, rotated CCW by `true_north_angle`.
     let theta = sheet.true_north_angle;
     let n = [-theta.sin(), theta.cos()];
@@ -2456,10 +3180,9 @@ fn build_table_layout(tbl: &ComposedTable) -> TableLayout {
         }
     }
 
-    // Body rows.
-    let row_count = tbl.rows.len();
-    let max_fit_rows = if body_h > 0.5 { (body_h / 2.8).floor().max(1.0) as usize } else { 0 };
-    let draw_rows = row_count.min(max_fit_rows);
+    // Body rows: render every row assigned to this table panel (pagination splits overflowing
+    // tables across columns or continuation sheets so zero rows are ever silently truncated).
+    let draw_rows = tbl.rows.len();
     let row_h = if draw_rows > 0 {
         4.6_f64.min(body_h / draw_rows as f64)
     } else {
@@ -2520,6 +3243,53 @@ fn build_table_layout(tbl: &ComposedTable) -> TableLayout {
 
 // ------------------------------------------------------------------ SVG output
 
+/// Renders a 1-to-N [`SheetSet`] as SVG (identical single-sheet SVG for 1 sheet; stacked
+/// multi-sheet SVG with unique prefixed IDs for N > 1 sheets).
+pub fn to_svg_set(set: &SheetSet) -> String {
+    if set.sheets.len() == 1 {
+        return to_svg(&set.sheets[0]);
+    }
+    let gap = 20.0_f64;
+    let max_w = set.sheets.iter().map(|s| s.width).fold(0.0_f64, f64::max).max(1.0);
+    let total_h = set.sheets.iter().map(|s| s.height).sum::<f64>()
+        + gap * set.sheets.len().saturating_sub(1) as f64;
+    let mut out = String::new();
+    let _ = writeln!(out, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
+    let _ = writeln!(
+        out,
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}mm\" height=\"{h}mm\" viewBox=\"0 0 {w} {h}\" data-sheet-count=\"{n}\">",
+        w = num(max_w),
+        h = num(total_h),
+        n = set.sheets.len(),
+    );
+    let mut y_off = 0.0_f64;
+    for (si, sheet) in set.sheets.iter().enumerate() {
+        let single = to_svg(sheet);
+        // Strip XML prolog and outer <svg ...> ... </svg>, prefixing IDs with `s{si}-` for XML uniqueness.
+        let inner = single
+            .split_once('\n')
+            .and_then(|(_, rest)| rest.split_once('\n').map(|(_, body)| body))
+            .unwrap_or(&single);
+        let inner = inner.rsplit_once("</svg>").map(|(b, _)| b).unwrap_or(inner);
+        let prefixed = inner
+            .replace("id=\"", &format!("id=\"s{si}-"))
+            .replace("url(#", &format!("url(#s{si}-"));
+        let _ = writeln!(
+            out,
+            "<g id=\"sheet-{si}\" class=\"sheet\" data-sheet-index=\"{si}\" data-sheet-number=\"{num_lbl}\" data-sheet-width=\"{sw}\" data-sheet-height=\"{sh}\" transform=\"translate(0 {oy})\">",
+            num_lbl = escape_xml(&sheet.name),
+            sw = num(sheet.width),
+            sh = num(sheet.height),
+            oy = num(y_off),
+        );
+        out.push_str(&prefixed);
+        out.push_str("</g>\n");
+        y_off += sheet.height + gap;
+    }
+    out.push_str("</svg>\n");
+    out
+}
+
 /// Renders `sheet` as an SVG document with absolute `mm` dimensions, unique per-viewport layer
 /// group ids, clip paths, paper-mm lineweights, ISO 128-20 dashed `HIDDEN`, material hatch lines,
 /// and the title block.
@@ -2536,6 +3306,7 @@ pub fn to_svg(sheet: &Sheet) -> String {
     if !sheet.viewports.is_empty() {
         s.push_str("<defs>\n");
         for vp in &sheet.viewports {
+            let bar_h = title_bar_height(vp.h);
             let _ = writeln!(
                 s,
                 "<clipPath id=\"clip-vp-{i}\"><rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\"/></clipPath>",
@@ -2543,7 +3314,7 @@ pub fn to_svg(sheet: &Sheet) -> String {
                 x = num(vp.x),
                 y = num(h - (vp.y + vp.h)),
                 w = num(vp.w),
-                h = num(vp.h),
+                h = num((vp.h - bar_h).max(0.0)),
             );
         }
         s.push_str("</defs>\n");
@@ -2628,11 +3399,24 @@ pub fn to_svg(sheet: &Sheet) -> String {
                             let _ = writeln!(body, "<path data-entity=\"{ent}\" stroke-width=\"{sw}\" d=\"{d}\"/>");
                         }
                         if let Some(m) = dim.text_at {
+                            let (tx, ty) = (m[0], h - m[1]);
+                            let rot_attr = if dim.text_rotation.abs() > 1e-6 {
+                                format!(
+                                    " transform=\"rotate({} {} {})\"",
+                                    num(-dim.text_rotation.to_degrees()),
+                                    num(tx),
+                                    num(ty)
+                                )
+                            } else {
+                                String::new()
+                            };
+                            let ea = if ent.is_empty() { String::new() } else { format!(" data-entity=\"{ent}\"") };
+                            let halo_w = num((TEXT * 0.35).clamp(0.55, 1.1));
                             let _ = writeln!(
                                 body,
-                                "<text data-entity=\"{ent}\" x=\"{}\" y=\"{}\" font-size=\"{}\" font-family=\"sans-serif\" text-anchor=\"middle\" fill=\"#000\" stroke=\"none\">{}</text>",
-                                num(m[0]),
-                                num(h - m[1]),
+                                "<text{ea} x=\"{}\" y=\"{}\" font-size=\"{}\" font-family=\"sans-serif\" text-anchor=\"middle\" dominant-baseline=\"central\"{rot_attr} fill=\"#000\" stroke=\"#ffffff\" stroke-width=\"{halo_w}\" stroke-linejoin=\"round\" paint-order=\"stroke\">{}</text>",
+                                num(tx),
+                                num(ty),
                                 num(TEXT),
                                 escape_xml(&dim.text),
                             );
@@ -2681,7 +3465,7 @@ pub fn to_svg(sheet: &Sheet) -> String {
             num(vp.w),
             num(vp.h),
         );
-        let ch = viewport_chrome(vp);
+        let ch = viewport_chrome(vp, &sheet.display_units);
         let _ = writeln!(
             s,
             "<path stroke-width=\"{ann_sw}\" d=\"{}\"/>",
@@ -2998,7 +3782,73 @@ fn escape_xml(s: &str) -> String {
 /// Renders `sheet` as a single-page PDF 1.7 document whose MediaBox equals the sheet size in
 /// points (`1 mm = 72/25.4 pt`), with layer OCGs, clipped viewports, paper-mm line widths, and
 /// extractable title block text.
+/// Renders a 1-to-N [`SheetSet`] as PDF 1.7 (reusing `pdf.rs` for 1 sheet; emitting a valid
+/// multi-page PDF 1.7 for N > 1 sheets without modifying `pdf.rs`).
+pub fn to_pdf_set(set: &SheetSet) -> Vec<u8> {
+    if set.sheets.len() == 1 {
+        return to_pdf(&set.sheets[0]);
+    }
+    let streams: Vec<(f64, f64, String)> = set
+        .sheets
+        .iter()
+        .map(|s| (s.width, s.height, sheet_pdf_content(s)))
+        .collect();
+    build_multipage_pdf(&streams)
+}
+
+fn build_multipage_pdf(pages: &[(f64, f64, String)]) -> Vec<u8> {
+    let n = pages.len();
+    // Object numbering: 1=Catalog, 2=Pages, 3=Font, 4=OCProperties/layers, then per page (Page, Stream).
+    let mut objs: Vec<Vec<u8>> = Vec::with_capacity(3 + 2 * n);
+    let kids: String = (0..n).map(|i| format!("{} 0 R", 4 + 2 * i)).collect::<Vec<_>>().join(" ");
+    objs.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
+    objs.push(format!("<< /Type /Pages /Kids [ {kids} ] /Count {n} >>").into_bytes());
+    objs.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec());
+    for (i, (w, h, content)) in pages.iter().enumerate() {
+        let page_obj = format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>",
+            num(*w * PT),
+            num(*h * PT),
+            5 + 2 * i
+        );
+        let stream_obj = format!(
+            "<< /Length {} >>\nstream\n{}\nendstream",
+            content.len(),
+            content
+        );
+        objs.push(page_obj.into_bytes());
+        objs.push(stream_obj.into_bytes());
+    }
+    let mut pdf = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n");
+    let mut offsets = Vec::with_capacity(objs.len() + 1);
+    offsets.push(0usize);
+    for (i, obj) in objs.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        pdf.extend_from_slice(obj);
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let xref_pos = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for off in &offsets[1..] {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+            objs.len() + 1
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
 pub fn to_pdf(sheet: &Sheet) -> Vec<u8> {
+    build_pdf(sheet.width, sheet.height, &sheet_pdf_content(sheet))
+}
+
+fn sheet_pdf_content(sheet: &Sheet) -> String {
     let mut c = String::new();
     for vp in &sheet.viewports {
         let _ = writeln!(
@@ -3051,9 +3901,28 @@ pub fn to_pdf(sheet: &Sheet) -> Vec<u8> {
                         pdf_segs(&mut body, &dim.segments);
                         if let Some(at) = dim.text_at {
                             let size = TEXT * PT;
-                            let x = at[0] * PT - text_width(&dim.text) * size / 2.0;
-                            let y = at[1] * PT;
-                            let _ = writeln!(body, "BT /F1 {} Tf {} {} Td ({}) Tj ET", num(size), num(x), num(y), pdf_string(&dim.text));
+                            if dim.text_rotation.abs() > 1e-6 {
+                                let (sa, ca) = dim.text_rotation.sin_cos();
+                                let half = text_width(&dim.text) * size * 0.5;
+                                let tx = at[0] * PT - ca * half;
+                                let ty = at[1] * PT - sa * half;
+                                let _ = writeln!(
+                                    body,
+                                    "BT /F1 {} Tf {} {} {} {} {} {} Tm ({}) Tj ET",
+                                    num(size),
+                                    num(ca),
+                                    num(sa),
+                                    num(-sa),
+                                    num(ca),
+                                    num(tx),
+                                    num(ty),
+                                    pdf_string(&dim.text)
+                                );
+                            } else {
+                                let x = at[0] * PT - text_width(&dim.text) * size / 2.0;
+                                let y = at[1] * PT;
+                                let _ = writeln!(body, "BT /F1 {} Tf {} {} Td ({}) Tj ET", num(size), num(x), num(y), pdf_string(&dim.text));
+                            }
                         }
                     }
                 }
@@ -3099,7 +3968,7 @@ pub fn to_pdf(sheet: &Sheet) -> Vec<u8> {
     }
     for vp in &sheet.viewports {
         let _ = writeln!(c, "{} {} {} {} re S", num(vp.x * PT), num(vp.y * PT), num(vp.w * PT), num(vp.h * PT));
-        let ch = viewport_chrome(vp);
+        let ch = viewport_chrome(vp, &sheet.display_units);
         pdf_segs(&mut c, &[ch.divider]);
         let _ = writeln!(
             c,
@@ -3208,7 +4077,7 @@ pub fn to_pdf(sheet: &Sheet) -> Vec<u8> {
         c.push_str("Q\nEMC\n");
     }
 
-    build_pdf(sheet.width, sheet.height, &c)
+    c
 }
 
 fn write_sheet_pdf_prims(body: &mut String, prims: &[ClippedPrim], layer: Layer) {
@@ -3283,98 +4152,353 @@ fn pdf_segs(out: &mut String, segs: &[[P2; 2]]) {
 /// Renders `sheet` as an AutoCAD 2013 (`AC1027`) DXF document in 1:1 paper mm (`$INSUNITS` = 4,
 /// `$LIMMIN` = `(0, 0)`, `$LIMMAX` = `(width, height)`), with geometrically clipped viewports,
 /// predefined ISO hatch patterns per material, and title block text on `ANNOTATION`.
-pub fn to_dxf(sheet: &Sheet) -> String {
-    build_dxf(sheet.width, sheet.height, sheet.paper_name, |body, fx| {
-        for vp in &sheet.viewports {
+enum SheetBlockKind {
+    NorthArrow,
+    TitleFrame(usize),
+    ScaleBar(usize, usize),
+    ViewportSym {
+        layer: Layer,
+        prims: Vec<LocalSheetSymPrim>,
+    },
+}
+
+#[derive(Clone)]
+enum LocalSheetSymPrim {
+    Lines { segments: Vec<[P2; 2]>, dashed: bool },
+    Arc { center: P2, radius: f64, start_angle: f64, end_angle: f64, dashed: bool },
+    Circle { center: P2, radius: f64 },
+    Polygon { pts: Vec<P2>, filled: bool },
+}
+
+struct SheetBlockDef {
+    name: String,
+    kind: SheetBlockKind,
+}
+
+fn local_sheet_pt(p: P2, origin: P2, cos_r: f64, sin_r: f64) -> P2 {
+    let dx = p[0] - origin[0];
+    let dy = p[1] - origin[1];
+    [dx * cos_r + dy * sin_r, -dx * sin_r + dy * cos_r]
+}
+
+fn round_sq(x: f64) -> i64 {
+    (x * 100.0).round() as i64
+}
+
+fn sheet_sym_signature(layer: Layer, sym_type: &str, prims: &[LocalSheetSymPrim]) -> String {
+    let mut sig = format!("{}:{sym_type}:", layer.name());
+    for p in prims {
+        match p {
+            LocalSheetSymPrim::Lines { segments, dashed } => {
+                let _ = write!(sig, "L{}:", u8::from(*dashed));
+                for [a, b] in segments {
+                    let _ = write!(sig, "{},{},{},{}|", round_sq(a[0]), round_sq(a[1]), round_sq(b[0]), round_sq(b[1]));
+                }
+                sig.push(';');
+            }
+            LocalSheetSymPrim::Arc { center, radius, start_angle, end_angle, dashed } => {
+                let _ = write!(
+                    sig,
+                    "A{},{},{},{},{},{};",
+                    round_sq(center[0]),
+                    round_sq(center[1]),
+                    round_sq(*radius),
+                    round_sq(*start_angle * 100.0),
+                    round_sq(*end_angle * 100.0),
+                    u8::from(*dashed),
+                );
+            }
+            LocalSheetSymPrim::Circle { center, radius } => {
+                let _ = write!(sig, "C{},{},{};", round_sq(center[0]), round_sq(center[1]), round_sq(*radius));
+            }
+            LocalSheetSymPrim::Polygon { pts, filled } => {
+                let _ = write!(sig, "P{}:", u8::from(*filled));
+                for pt in pts {
+                    let _ = write!(sig, "{},{}|", round_sq(pt[0]), round_sq(pt[1]));
+                }
+                sig.push(';');
+            }
+        }
+    }
+    sig
+}
+
+/// Renders a 1-to-N [`SheetSet`] as an AutoCAD 2013 (`AC1027`) DXF with reusable `BLOCK`/`INSERT`
+/// definitions (doors, windows, fixtures, callout bubbles, North arrow, title frames, scale bars)
+/// and genuine Paper Space `LAYOUT` tabs (one per sheet).
+pub fn to_dxf_set(set: &SheetSet) -> String {
+    if set.sheets.is_empty() {
+        return to_dxf(&Sheet {
+            name: "Layout1".into(),
+            width: 420.0,
+            height: 297.0,
+            paper_name: "A3",
+            viewports: Vec::new(),
+            tables: Vec::new(),
+            title: Vec::new(),
+            true_north_angle: 0.0,
+            north_arrow_pos: None,
+            display_units: "mm".into(),
+        });
+    }
+
+    // Collect deduplicated layout tab specs.
+    let mut used_tabs: BTreeSet<String> = BTreeSet::new();
+    let layouts: Vec<DxfLayoutSpec> = set
+        .sheets
+        .iter()
+        .enumerate()
+        .map(|(si, s)| {
+            let base = sanitize_dxf_name(&s.name, &format!("Layout{}", si + 1));
+            let mut name = base.clone();
+            let mut k = 2usize;
+            while used_tabs.contains(&name) {
+                name = format!("{base}_{k}");
+                k += 1;
+            }
+            used_tabs.insert(name.clone());
+            DxfLayoutSpec { name, width: s.width, height: s.height, paper_name: s.paper_name }
+        })
+        .collect();
+
+    // Collect reusable BLOCK definitions across all sheets.
+    let mut block_defs: Vec<SheetBlockDef> = Vec::new();
+    let mut north_block_idx: Option<usize> = None;
+    let mut title_block_idx: Vec<usize> = Vec::with_capacity(set.sheets.len());
+    let mut scale_bar_idx: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    let mut sym_block_idx: BTreeMap<(usize, usize, usize), usize> = BTreeMap::new();
+    let mut sym_sig_map: BTreeMap<String, usize> = BTreeMap::new();
+
+    for (si, sheet) in set.sheets.iter().enumerate() {
+        if north_arrow(sheet).is_some() && north_block_idx.is_none() {
+            north_block_idx = Some(block_defs.len());
+            block_defs.push(SheetBlockDef { name: "NORTH_ARROW".into(), kind: SheetBlockKind::NorthArrow });
+        }
+        let tb_i = block_defs.len();
+        block_defs.push(SheetBlockDef {
+            name: format!("TITLE_BLOCK_{}", si + 1),
+            kind: SheetBlockKind::TitleFrame(si),
+        });
+        title_block_idx.push(tb_i);
+
+        for (vi, vp) in sheet.viewports.iter().enumerate() {
+            let ch = viewport_chrome(vp, &sheet.display_units);
+            if !ch.bar_rects.is_empty() {
+                let sb_i = block_defs.len();
+                block_defs.push(SheetBlockDef {
+                    name: format!("SCALE_BAR_{}_{}", si + 1, vi + 1),
+                    kind: SheetBlockKind::ScaleBar(si, vi),
+                });
+                scale_bar_idx.insert((si, vi), sb_i);
+            }
+            for (syi, sym) in vp.dxf_symbols.iter().enumerate() {
+                let (sr, cr) = sym.rotation.sin_cos();
+                let mut local = Vec::new();
+                for p in &sym.prims {
+                    match p {
+                        ClippedPrim::Lines { segments, dashed, .. } => {
+                            let segs: Vec<[P2; 2]> = segments
+                                .iter()
+                                .map(|&[a, b]| [local_sheet_pt(a, sym.origin, cr, sr), local_sheet_pt(b, sym.origin, cr, sr)])
+                                .collect();
+                            if !segs.is_empty() {
+                                local.push(LocalSheetSymPrim::Lines { segments: segs, dashed: *dashed });
+                            }
+                        }
+                        ClippedPrim::Arc { center, radius, start_angle, end_angle, dashed, .. } => {
+                            local.push(LocalSheetSymPrim::Arc {
+                                center: local_sheet_pt(*center, sym.origin, cr, sr),
+                                radius: *radius,
+                                start_angle: start_angle - sym.rotation,
+                                end_angle: end_angle - sym.rotation,
+                                dashed: *dashed,
+                            });
+                        }
+                        ClippedPrim::Circle { center, radius, .. } => {
+                            local.push(LocalSheetSymPrim::Circle {
+                                center: local_sheet_pt(*center, sym.origin, cr, sr),
+                                radius: *radius,
+                            });
+                        }
+                        ClippedPrim::Polygon { pts, filled, .. } => {
+                            if pts.len() >= 3 {
+                                local.push(LocalSheetSymPrim::Polygon {
+                                    pts: pts.iter().map(|&pt| local_sheet_pt(pt, sym.origin, cr, sr)).collect(),
+                                    filled: *filled,
+                                });
+                            }
+                        }
+                        ClippedPrim::Fill { .. } | ClippedPrim::Text { .. } => {}
+                    }
+                }
+                if local.is_empty() {
+                    continue;
+                }
+                let sig = sheet_sym_signature(sym.layer, &sym.symbol_type, &local);
+                let bi = if let Some(&existing) = sym_sig_map.get(&sig) {
+                    existing
+                } else {
+                    let next_i = block_defs.len();
+                    let base = sanitize_dxf_name(&sym.symbol_type.to_ascii_uppercase(), "SYM");
+                    block_defs.push(SheetBlockDef {
+                        name: format!("BLK_{base}_{}", next_i + 1),
+                        kind: SheetBlockKind::ViewportSym { layer: sym.layer, prims: local },
+                    });
+                    sym_sig_map.insert(sig, next_i);
+                    next_i
+                };
+                sym_block_idx.insert((si, vi, syi), bi);
+            }
+        }
+    }
+
+    let block_names: Vec<String> = block_defs.iter().map(|b| b.name.clone()).collect();
+    let total_w = if set.sheets.len() == 1 {
+        set.sheets[0].width
+    } else {
+        set.sheets.iter().map(|s| s.width).sum::<f64>() + 20.0 * (set.sheets.len() - 1) as f64
+    };
+    let max_h = set.sheets.iter().map(|s| s.height).fold(0.0_f64, f64::max).max(1.0);
+
+    let emit_sheet = |body: &mut Out, fx: &Fixed, si: usize, x_off: f64, bh: &[DxfBlockHandle]| {
+        let sheet = &set.sheets[si];
+        let sh = |p: P2| [p[0] + x_off, p[1]];
+        for (vi, vp) in sheet.viewports.iter().enumerate() {
             for hr in &vp.hatches {
-                emit_dxf_hatch(body, fx, hr);
+                let shifted = HatchRegion {
+                    entity: hr.entity.clone(),
+                    pattern: hr.pattern,
+                    rings: hr.rings.iter().map(|rg| rg.iter().map(|&p| sh(p)).collect()).collect(),
+                };
+                emit_dxf_hatch(body, fx, &shifted);
             }
             for (ent, segs) in &vp.hatch_lines {
                 for [a, b] in segs {
-                    line(body, fx, Layer::Hatch, ent, *a, *b);
+                    line(body, fx, Layer::Hatch, ent, sh(*a), sh(*b));
                 }
             }
             for (ent, segs) in &vp.hidden_lines {
                 for [a, b] in segs {
-                    line(body, fx, Layer::Hidden, ent, *a, *b);
+                    line(body, fx, Layer::Hidden, ent, sh(*a), sh(*b));
                 }
             }
             for (ent, segs) in &vp.projection_lines {
                 for [a, b] in segs {
-                    line(body, fx, Layer::Projection, ent, *a, *b);
+                    line(body, fx, Layer::Projection, ent, sh(*a), sh(*b));
                 }
             }
             for (ent, rings) in &vp.cut_regions {
                 for ring in rings {
-                    closed_polyline(body, fx, Layer::Cut, ent, ring);
+                    let sring: Vec<P2> = ring.iter().map(|&p| sh(p)).collect();
+                    closed_polyline(body, fx, Layer::Cut, ent, &sring);
                 }
             }
             for dim in &vp.dimensions {
                 for [a, b] in &dim.segments {
-                    line(body, fx, Layer::Dimension, &dim.entity, *a, *b);
+                    line(body, fx, Layer::Dimension, &dim.entity, sh(*a), sh(*b));
                 }
                 if let Some(at) = dim.text_at {
                     entity_head(body, fx, "MTEXT", Layer::Dimension, "AcDbMText");
-                    body.point(10, at);
+                    body.point(10, sh(at));
                     body.f(40, TEXT);
                     body.f(41, 0.0);
-                    body.g(71, 8);
+                    body.g(71, 5); // middle center (aligns cleanly with rotated ISO 129-1 anchor)
                     body.g(72, 1);
                     body.g(1, mtext(&dim.text));
                     body.g(7, "Standard");
+                    if dim.text_rotation.abs() > 1e-6 {
+                        body.point(11, [dim.text_rotation.cos(), dim.text_rotation.sin()]);
+                    }
                     xdata(body, &dim.entity);
                 }
             }
-            emit_sheet_dxf_prims(body, fx, Layer::Grid, &vp.grid_prims);
-            emit_sheet_dxf_prims(body, fx, Layer::Symbol, &vp.symbol_prims);
-            emit_sheet_dxf_prims(body, fx, Layer::Annotation, &vp.annotation_prims);
+            // Emit non-symbol primitives directly; emit grouped symbols via reusable BLOCK INSERTs.
+            let mut owned_ranges: Vec<(Layer, (usize, usize))> = Vec::new();
+            for (syi, sym) in vp.dxf_symbols.iter().enumerate() {
+                if let Some(&bi) = sym_block_idx.get(&(si, vi, syi)) {
+                    insert_block(body, fx, sym.layer, &bh[bi].name, &sym.entity, sh(sym.origin), sym.rotation);
+                    for p in &sym.prims {
+                        match p {
+                            ClippedPrim::Text { entity, at, text, height_mm, anchor, rotation } => {
+                                mtext_item(body, fx, sym.layer, entity, sh(*at), text, *height_mm, *anchor, *rotation);
+                            }
+                            ClippedPrim::Fill { entity, rings, .. } => {
+                                for ring in rings {
+                                    if ring.len() >= 3 {
+                                        let sring: Vec<P2> = ring.iter().map(|&pt| sh(pt)).collect();
+                                        closed_polyline(body, fx, sym.layer, entity, &sring);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    owned_ranges.push((sym.layer, sym.prim_range));
+                }
+            }
+            if vp.dxf_symbols.is_empty() {
+                emit_sheet_dxf_prims_off(body, fx, Layer::Grid, &vp.grid_prims, x_off);
+                emit_sheet_dxf_prims_off(body, fx, Layer::Symbol, &vp.symbol_prims, x_off);
+                emit_sheet_dxf_prims_off(body, fx, Layer::Annotation, &vp.annotation_prims, x_off);
+            } else {
+                for (layer, prims) in [
+                    (Layer::Grid, &vp.grid_prims),
+                    (Layer::Symbol, &vp.symbol_prims),
+                    (Layer::Annotation, &vp.annotation_prims),
+                ] {
+                    let leftover: Vec<ClippedPrim> = prims
+                        .iter()
+                        .enumerate()
+                        .filter(|(pi, _)| !owned_ranges.iter().any(|&(l, (a, b))| l == layer && *pi >= a && *pi < b))
+                        .map(|(_, p)| p.clone())
+                        .collect();
+                    emit_sheet_dxf_prims_off(body, fx, layer, &leftover, x_off);
+                }
+            }
         }
 
+        // Title block frame + border via reusable BLOCK INSERT; texts directly as MTEXT for readability.
+        insert_block(body, fx, Layer::Annotation, &bh[title_block_idx[si]].name, "", sh([0.0, 0.0]), 0.0);
         let tl = title_layout(sheet);
-        if let Some([bx, by, bw, bh]) = tl.border {
-            let pts = [[bx, by], [bx + bw, by], [bx + bw, by + bh], [bx, by + bh]];
-            for i in 0..4 {
-                line_plain(body, fx, Layer::Annotation, pts[i], pts[(i + 1) % 4]);
-            }
+        for (p, fs, txt) in tl.labels.iter().chain(tl.values.iter()) {
+            entity_head(body, fx, "MTEXT", Layer::Annotation, "AcDbMText");
+            body.point(10, sh(*p));
+            body.f(40, *fs);
+            body.f(41, 0.0);
+            body.g(71, 7);
+            body.g(72, 1);
+            body.g(1, mtext(txt));
+            body.g(7, "Standard");
         }
-        for vp in &sheet.viewports {
-            let pts = [[vp.x, vp.y], [vp.x + vp.w, vp.y], [vp.x + vp.w, vp.y + vp.h], [vp.x, vp.y + vp.h]];
+
+        for (vi, vp) in sheet.viewports.iter().enumerate() {
+            let pts = [sh([vp.x, vp.y]), sh([vp.x + vp.w, vp.y]), sh([vp.x + vp.w, vp.y + vp.h]), sh([vp.x, vp.y + vp.h])];
             for i in 0..4 {
                 line_plain(body, fx, Layer::Annotation, pts[i], pts[(i + 1) % 4]);
             }
-            let ch = viewport_chrome(vp);
-            line_plain(body, fx, Layer::Annotation, ch.divider[0], ch.divider[1]);
+            let ch = viewport_chrome(vp, &sheet.display_units);
+            line_plain(body, fx, Layer::Annotation, sh(ch.divider[0]), sh(ch.divider[1]));
             for (p, fs, txt) in [(&ch.title_pos, ch.title_fs, &ch.title_text), (&ch.scale_pos, ch.scale_fs, &ch.scale_text)] {
                 entity_head(body, fx, "MTEXT", Layer::Annotation, "AcDbMText");
-                body.point(10, *p);
+                body.point(10, sh(*p));
                 body.f(40, fs);
                 body.f(41, 0.0);
-                body.g(71, 7); // bottom left
+                body.g(71, 7);
                 body.g(72, 1);
                 body.g(1, mtext(txt));
                 body.g(7, "Standard");
             }
-            for ([bx, by, bw, bh], filled) in &ch.bar_rects {
-                let rpts = [[*bx, *by], [*bx + *bw, *by], [*bx + *bw, *by + *bh], [*bx, *by + *bh]];
-                for i in 0..4 {
-                    line_plain(body, fx, Layer::Annotation, rpts[i], rpts[(i + 1) % 4]);
-                }
-                if *filled {
-                    entity_head(body, fx, "SOLID", Layer::Annotation, "AcDbTrace");
-                    body.point(10, rpts[0]);
-                    body.point(11, rpts[1]);
-                    body.point(12, rpts[3]);
-                    body.point(13, rpts[2]);
-                }
+            if let Some(&sb_i) = scale_bar_idx.get(&(si, vi)) {
+                insert_block(body, fx, Layer::Annotation, &bh[sb_i].name, "", sh([0.0, 0.0]), 0.0);
             }
             for (i, (p, fs, txt)) in ch.bar_labels.iter().enumerate() {
                 let attach = match i {
-                    0 => 7, // bottom left
-                    1 => 8, // bottom center
-                    _ => 9, // bottom right
+                    0 => 7,
+                    1 => 8,
+                    _ => 9,
                 };
                 entity_head(body, fx, "MTEXT", Layer::Annotation, "AcDbMText");
-                body.point(10, *p);
+                body.point(10, sh(*p));
                 body.f(40, *fs);
                 body.f(41, 0.0);
                 body.g(71, attach);
@@ -3383,31 +4507,19 @@ pub fn to_dxf(sheet: &Sheet) -> String {
                 body.g(7, "Standard");
             }
         }
-        for [a, b] in &tl.lines {
-            line_plain(body, fx, Layer::Annotation, *a, *b);
-        }
-        for (p, fs, txt) in tl.labels.iter().chain(tl.values.iter()) {
-            entity_head(body, fx, "MTEXT", Layer::Annotation, "AcDbMText");
-            body.point(10, *p);
-            body.f(40, *fs);
-            body.f(41, 0.0);
-            body.g(71, 7); // bottom left
-            body.g(72, 1);
-            body.g(1, mtext(txt));
-            body.g(7, "Standard");
-        }
+
         for tbl in &sheet.tables {
             let lay = build_table_layout(tbl);
             let pad = 1.4_f64.min(tbl.w * 0.02);
             for [a, b] in &lay.lines {
-                line_plain(body, fx, Layer::Annotation, *a, *b);
+                line_plain(body, fx, Layer::Annotation, sh(*a), sh(*b));
             }
             let (tp, tfs, ttxt) = &lay.title;
             entity_head(body, fx, "MTEXT", Layer::Annotation, "AcDbMText");
-            body.point(10, *tp);
+            body.point(10, sh(*tp));
             body.f(40, *tfs);
             body.f(41, 0.0);
-            body.g(71, 7); // bottom left
+            body.g(71, 7);
             body.g(72, 1);
             body.g(1, mtext(ttxt));
             body.g(7, "Standard");
@@ -3416,9 +4528,9 @@ pub fn to_dxf(sheet: &Sheet) -> String {
                     continue;
                 }
                 let (pos, attach) = if cell.align_right {
-                    ([cell.x + cell.w - pad, cell.y + (cell.h - cell.fs) * 0.35], 9) // bottom right
+                    (sh([cell.x + cell.w - pad, cell.y + (cell.h - cell.fs) * 0.35]), 9)
                 } else {
-                    ([cell.x + pad, cell.y + (cell.h - cell.fs) * 0.35], 7) // bottom left
+                    (sh([cell.x + pad, cell.y + (cell.h - cell.fs) * 0.35]), 7)
                 };
                 entity_head(body, fx, "MTEXT", Layer::Annotation, "AcDbMText");
                 body.point(10, pos);
@@ -3430,31 +4542,132 @@ pub fn to_dxf(sheet: &Sheet) -> String {
                 body.g(7, "Standard");
             }
         }
+
         if let Some(na) = north_arrow(sheet) {
-            entity_head(body, fx, "CIRCLE", Layer::Symbol, "AcDbCircle");
-            body.point(10, na.center);
-            body.f(40, na.radius);
-            line_plain(body, fx, Layer::Symbol, na.axis[0], na.axis[1]);
-            for tri in [na.arrow_left, na.arrow_right] {
-                for i in 0..3 {
-                    line_plain(body, fx, Layer::Symbol, tri[i], tri[(i + 1) % 3]);
-                }
+            if let Some(nb_i) = north_block_idx {
+                insert_block(body, fx, Layer::Symbol, &bh[nb_i].name, "", sh(na.center), sheet.true_north_angle);
             }
-            entity_head(body, fx, "SOLID", Layer::Symbol, "AcDbTrace");
-            body.point(10, na.arrow_left[0]);
-            body.point(11, na.arrow_left[1]);
-            body.point(12, na.arrow_left[2]);
-            body.point(13, na.arrow_left[2]);
             entity_head(body, fx, "MTEXT", Layer::Symbol, "AcDbMText");
-            body.point(10, na.label_pos);
+            body.point(10, sh(na.label_pos));
             body.f(40, na.label_fs);
             body.f(41, 0.0);
-            body.g(71, 5); // middle center
+            body.g(71, 5);
             body.g(72, 1);
             body.g(1, mtext("N"));
             body.g(7, "Standard");
         }
-    })
+    };
+
+    build_dxf_multi(
+        total_w,
+        max_h,
+        &layouts,
+        &block_names,
+        |out, fx, bi, _br_h| match &block_defs[bi].kind {
+            SheetBlockKind::NorthArrow => {
+                let r = 7.5_f64;
+                let tip = [0.0, r];
+                let notch = [0.0, -r * 0.25];
+                let left = [-r * 0.44, -r * 0.58];
+                let right = [r * 0.44, -r * 0.58];
+                entity_head(out, fx, "CIRCLE", Layer::Symbol, "AcDbCircle");
+                out.point(10, [0.0, 0.0]);
+                out.f(40, r);
+                line_plain(out, fx, Layer::Symbol, [0.0, -r], [0.0, r]);
+                for tri in [[tip, left, notch], [tip, right, notch]] {
+                    for i in 0..3 {
+                        line_plain(out, fx, Layer::Symbol, tri[i], tri[(i + 1) % 3]);
+                    }
+                }
+                entity_head(out, fx, "SOLID", Layer::Symbol, "AcDbTrace");
+                out.point(10, tip);
+                out.point(11, left);
+                out.point(12, notch);
+                out.point(13, notch);
+            }
+            SheetBlockKind::TitleFrame(si) => {
+                let tl = title_layout(&set.sheets[*si]);
+                if let Some([bx, by, bw, bh]) = tl.border {
+                    let pts = [[bx, by], [bx + bw, by], [bx + bw, by + bh], [bx, by + bh]];
+                    for i in 0..4 {
+                        line_plain(out, fx, Layer::Annotation, pts[i], pts[(i + 1) % 4]);
+                    }
+                }
+                for [a, b] in &tl.lines {
+                    line_plain(out, fx, Layer::Annotation, *a, *b);
+                }
+            }
+            SheetBlockKind::ScaleBar(si, vi) => {
+                let sheet = &set.sheets[*si];
+                let ch = viewport_chrome(&sheet.viewports[*vi], &sheet.display_units);
+                for ([bx, by, bw, bh], filled) in &ch.bar_rects {
+                    let rpts = [[*bx, *by], [*bx + *bw, *by], [*bx + *bw, *by + *bh], [*bx, *by + *bh]];
+                    for i in 0..4 {
+                        line_plain(out, fx, Layer::Annotation, rpts[i], rpts[(i + 1) % 4]);
+                    }
+                    if *filled {
+                        entity_head(out, fx, "SOLID", Layer::Annotation, "AcDbTrace");
+                        out.point(10, rpts[0]);
+                        out.point(11, rpts[1]);
+                        out.point(12, rpts[3]);
+                        out.point(13, rpts[2]);
+                    }
+                }
+            }
+            SheetBlockKind::ViewportSym { layer, prims } => {
+                for p in prims {
+                    match p {
+                        LocalSheetSymPrim::Lines { segments, dashed } => {
+                            let lt = if *dashed && !layer.dashed() { Some(DASHED) } else { None };
+                            for &[a, b] in segments {
+                                entity_head_lt(out, fx, "LINE", *layer, lt, "AcDbLine");
+                                out.point(10, a);
+                                out.point(11, b);
+                            }
+                        }
+                        LocalSheetSymPrim::Arc { center, radius, start_angle, end_angle, dashed } => {
+                            arc(out, fx, *layer, "", *center, *radius, *start_angle, *end_angle, *dashed);
+                        }
+                        LocalSheetSymPrim::Circle { center, radius } => {
+                            circle(out, fx, *layer, "", *center, *radius);
+                        }
+                        LocalSheetSymPrim::Polygon { pts, filled } => {
+                            closed_polyline(out, fx, *layer, "", pts);
+                            if *filled && pts.len() >= 3 {
+                                for i in 1..(pts.len() - 1) {
+                                    entity_head(out, fx, "SOLID", *layer, "AcDbTrace");
+                                    out.point(10, pts[0]);
+                                    out.point(11, pts[i]);
+                                    out.point(12, pts[i + 1]);
+                                    out.point(13, pts[i + 1]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        |body, fx, bh| {
+            // Model space holds sheet 0 (or all sheets laid out side-by-side for multi-sheet sets),
+            // preserving backwards compatibility with single-sheet readers scanning modelspace.
+            let mut x_off = 0.0_f64;
+            for si in 0..set.sheets.len() {
+                emit_sheet(body, fx, si, x_off, bh);
+                x_off += set.sheets[si].width + 20.0;
+            }
+        },
+        |body, fx, si, _br_h, bh| {
+            // Each genuine Paper Space LAYOUT tab holds its own sheet at 1:1 paper mm (origin 0,0).
+            emit_sheet(body, fx, si, 0.0, bh);
+        },
+    )
+}
+
+/// Renders `sheet` as an AutoCAD 2013 (`AC1027`) DXF document in 1:1 paper mm (`$INSUNITS` = 4,
+/// `$LIMMIN` = `(0, 0)`, `$LIMMAX` = `(width, height)`), with reusable `BLOCK`/`INSERT`
+/// definitions and a genuine Paper Space `LAYOUT` tab.
+pub fn to_dxf(sheet: &Sheet) -> String {
+    to_dxf_set(&SheetSet { sheets: vec![sheet.clone()], fonts: Vec::new() })
 }
 
 fn emit_dxf_hatch(o: &mut Out, fx: &Fixed, hr: &HatchRegion) {
@@ -3502,41 +4715,43 @@ fn emit_dxf_hatch(o: &mut Out, fx: &Fixed, hr: &HatchRegion) {
     xdata(o, &hr.entity);
 }
 
-fn emit_sheet_dxf_prims(body: &mut Out, fx: &Fixed, layer: Layer, prims: &[ClippedPrim]) {
+fn emit_sheet_dxf_prims_off(body: &mut Out, fx: &Fixed, layer: Layer, prims: &[ClippedPrim], x_off: f64) {
+    let sh = |p: P2| [p[0] + x_off, p[1]];
     for p in prims {
         match p {
             ClippedPrim::Lines { entity, segments, dashed } => {
                 if *dashed && !layer.dashed() {
                     for &[a, b] in segments {
                         entity_head_lt(body, fx, "LINE", layer, Some(DASHED), "AcDbLine");
-                        body.point(10, a);
-                        body.point(11, b);
+                        body.point(10, sh(a));
+                        body.point(11, sh(b));
                         xdata(body, entity);
                     }
                 } else {
                     for &[a, b] in segments {
-                        line(body, fx, layer, entity, a, b);
+                        line(body, fx, layer, entity, sh(a), sh(b));
                     }
                 }
             }
             ClippedPrim::Arc { entity, center, radius, start_angle, end_angle, dashed } => {
-                arc(body, fx, layer, entity, *center, *radius, *start_angle, *end_angle, *dashed);
+                arc(body, fx, layer, entity, sh(*center), *radius, *start_angle, *end_angle, *dashed);
             }
             ClippedPrim::Circle { entity, center, radius, .. } => {
-                circle(body, fx, layer, entity, *center, *radius);
+                circle(body, fx, layer, entity, sh(*center), *radius);
             }
             ClippedPrim::Polygon { entity, pts, filled } => {
                 if pts.len() < 3 {
                     continue;
                 }
-                closed_polyline(body, fx, layer, entity, pts);
+                let spts: Vec<P2> = pts.iter().map(|&p| sh(p)).collect();
+                closed_polyline(body, fx, layer, entity, &spts);
                 if *filled {
-                    for i in 1..(pts.len() - 1) {
+                    for i in 1..(spts.len() - 1) {
                         entity_head(body, fx, "SOLID", layer, "AcDbTrace");
-                        body.point(10, pts[0]);
-                        body.point(11, pts[i]);
-                        body.point(12, pts[i + 1]);
-                        body.point(13, pts[i + 1]);
+                        body.point(10, spts[0]);
+                        body.point(11, spts[i]);
+                        body.point(12, spts[i + 1]);
+                        body.point(13, spts[i + 1]);
                         xdata(body, entity);
                     }
                 }
@@ -3544,12 +4759,13 @@ fn emit_sheet_dxf_prims(body: &mut Out, fx: &Fixed, layer: Layer, prims: &[Clipp
             ClippedPrim::Fill { entity, rings, .. } => {
                 for ring in rings {
                     if ring.len() >= 3 {
-                        closed_polyline(body, fx, layer, entity, ring);
+                        let sring: Vec<P2> = ring.iter().map(|&p| sh(p)).collect();
+                        closed_polyline(body, fx, layer, entity, &sring);
                     }
                 }
             }
             ClippedPrim::Text { entity, at, text, height_mm, anchor, rotation } => {
-                mtext_item(body, fx, layer, entity, *at, text, *height_mm, *anchor, *rotation);
+                mtext_item(body, fx, layer, entity, sh(*at), text, *height_mm, *anchor, *rotation);
             }
         }
     }
@@ -3935,5 +5151,84 @@ mod tests {
         .unwrap();
         let custom_sheet = compose_sheet(&doc, &model, &custom_spec).unwrap();
         assert!(to_svg(&custom_sheet).contains("1:50 @ 500x350"));
+    }
+
+    #[test]
+    fn t241_sheet_set_two_pass_pagination_ft_in_and_dxf_blocks_layouts() {
+        let mut ops = Vec::new();
+        create(&mut ops, "S0", "Site", &[("name", Value::Text("US Plot".into())), ("display_units", Value::Text("ft-in".into()))]);
+        create(&mut ops, "L0", "Level", &[("elevation", n(0.0)), ("name", Value::Text("Ground".into()))]);
+        create(&mut ops, "L1", "Level", &[("elevation", n(150.5 * 0.0254)), ("name", Value::Text("Upper".into()))]);
+        create(&mut ops, "MC", "Material", &[("name", Value::Text("concrete".into()))]);
+        create(&mut ops, "WT", "WallType", &[("layer_thickness", Value::List(vec![n(0.2)])), ("layer_material", Value::List(vec![r("MC")]))]);
+        create(&mut ops, "W_S", "Wall", &[("level", r("L0")), ("x1", n(0.0)), ("y1", n(0.0)), ("x2", n(8.0)), ("y2", n(0.0)), ("height", n(3.0)), ("type", r("WT"))]);
+        create(&mut ops, "W_E", "Wall", &[("level", r("L0")), ("x1", n(8.0)), ("y1", n(0.0)), ("x2", n(8.0)), ("y2", n(5.0)), ("height", n(3.0)), ("type", r("WT"))]);
+        create(&mut ops, "W_N", "Wall", &[("level", r("L0")), ("x1", n(8.0)), ("y1", n(5.0)), ("x2", n(0.0)), ("y2", n(5.0)), ("height", n(3.0)), ("type", r("WT"))]);
+        create(&mut ops, "W_W", "Wall", &[("level", r("L0")), ("x1", n(0.0)), ("y1", n(5.0)), ("x2", n(0.0)), ("y2", n(0.0)), ("height", n(3.0)), ("type", r("WT"))]);
+        create(&mut ops, "W1_S", "Wall", &[("level", r("L1")), ("x1", n(0.0)), ("y1", n(0.0)), ("x2", n(8.0)), ("y2", n(0.0)), ("height", n(3.0)), ("type", r("WT"))]);
+        create(&mut ops, "D1", "Opening", &[("host", r("W_S")), ("kind", Value::Text("door".into())), ("offset", n(1.5)), ("sill", n(0.0)), ("width", n(0.9)), ("height", n(2.1))]);
+        create(&mut ops, "D2", "Opening", &[("host", r("W_S")), ("kind", Value::Text("door".into())), ("offset", n(4.0)), ("sill", n(0.0)), ("width", n(0.9)), ("height", n(2.1))]);
+        create(&mut ops, "SP1", "Space", &[("level", r("L0")), ("x", n(4.0)), ("y", n(2.5)), ("name", Value::Text("Hall".into()))]);
+        let mut doc = Document::new();
+        for op in ops {
+            doc.apply(op).unwrap();
+        }
+        let model = Model::compile(&doc);
+
+        let kn_rows: String = (1..=25)
+            .map(|i| format!("[\"KN-{i:02}\",\"Note {i:02}\"]"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let spec_json = format!(
+            r#"{{
+                "fonts": [],
+                "sheets": [
+                    {{
+                        "size": "A3",
+                        "viewports": [{{"view": "plan:L0@1.2", "scale": "auto", "x": 14, "y": 110, "w": 200, "h": 170}}],
+                        "tables": [
+                            {{"source": "rooms", "x": 222, "y": 190, "w": 180, "h": 80}},
+                            {{"source": "keynotes", "x": 14, "y": 14, "w": 100, "h": 26, "columns": ["Key", "Note"], "rows": [{kn_rows}]}}
+                        ],
+                        "title": {{"project": "T241", "number": "A101", "scale": "AUTO"}}
+                    }},
+                    {{
+                        "size": "A3",
+                        "viewports": [{{"view": "elevation:s,auto_dims=on", "scale": "auto", "x": 14, "y": 90, "w": 392, "h": 190}}],
+                        "title": {{"project": "T241", "number": "A201", "scale": "AUTO"}}
+                    }}
+                ]
+            }}"#
+        );
+        let set_spec = parse_sheet_set_spec(&spec_json).unwrap();
+        assert_eq!(set_spec.sheets.len(), 2);
+        assert!(parse_sheet_set_spec(r#"{"sheets":[]}"#).is_err());
+
+        let set = compose_sheet_set(&doc, &model, &set_spec).unwrap();
+        assert!(set.sheets.len() >= 3, "expected paginated continuation sheet(s), got {}", set.sheets.len());
+        let vp_count: usize = set.sheets.iter().map(|s| s.viewports.len()).sum();
+        assert_eq!(vp_count, 2);
+        for s in &set.sheets {
+            for vp in &s.viewports {
+                assert!(ISO_5455_SCALES.contains(&vp.scale), "non-ISO-5455 scale {}", vp.scale);
+            }
+        }
+
+        let svg = to_svg_set(&set);
+        for i in 1..=25 {
+            assert!(svg.contains(&format!("KN-{i:02}")), "missing paginated row KN-{i:02} in SVG");
+        }
+        assert!(svg.contains("Area (ft²)"), "rooms table should use ft² for ft-in site");
+        assert!(svg.contains("+12&apos;-6\u{00bd}&quot;") || svg.contains("+12'-6\u{00bd}\""), "elevation datum should format in ft-in fractions");
+        assert!(svg.contains("rotate(-90 "), "sheet SVG should rotate vertical dims 90 CCW");
+        assert!(!svg.contains(">AUTO<"), "AUTO scale must resolve");
+
+        let dxf = to_dxf_set(&set);
+        assert!(dxf.contains("NORTH_ARROW") && dxf.contains("TITLE_BLOCK_1") && dxf.contains("*Paper_Space0"));
+        assert!(dxf.contains("\nINSERT\n") && dxf.contains("A101") && dxf.contains("A201"));
+
+        let pdf = to_pdf_set(&set);
+        assert!(pdf.starts_with(b"%PDF-1.7\n"));
+        assert!(String::from_utf8_lossy(&pdf).contains(&format!("/Count {}", set.sheets.len())));
     }
 }
