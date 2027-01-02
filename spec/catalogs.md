@@ -72,7 +72,7 @@ Every product may supply an optional `geometry` object, compiled deterministical
 - `Wall.finish_left`, `Wall.finish_right`: wall finishes per face (left looking from `(x1,y1)` to `(x2,y2)`).
 - `Slab.finish_top`: floor finish. `Slab.finish_bottom`: ceiling finish. `Roof.covering`: roof covering.
 
-**Effective props.** Where an element has a `product`, each prop the element itself lacks takes the value of the product's prop with the same key; the element's own value always wins. Geometry, renderers, glTF/GLB, engines (`arch`, `struct`, `mep`, `energy`, `carbon`, `cost_schedule`), code rule packs, IFC4X3_ADD2 export/import, `bim-draw`, and Studio all use effective props. Finishes and coverings add optical/drafting appearance with zero geometric thickness.
+**Effective props.** Where an element has a `product`, each prop the element itself lacks takes the value of the product's prop with the same key; the element's own value always wins. Geometry, renderers, glTF/GLB, engines (`arch`, `struct`, `mep`, `energy`, `carbon`, `cost_schedule`), code rule packs, IFC4X3_ADD2 export/import, `bim-draw`, and Studio all use effective props. Finishes and coverings apply optical/drafting appearance via `Product.material` with zero geometric thickness.
 
 ## Take-off
 
