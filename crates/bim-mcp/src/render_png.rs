@@ -50,25 +50,16 @@ pub fn render_png_with_phase_option(
     project::mount_doc_links(&project.doc, &project.dir, &mut model, None)?;
     let model = model.filter_phase_option(phase_id, option_id);
 
-    let mut bmin = [f64::INFINITY; 3];
-    let mut bmax = [f64::NEG_INFINITY; 3];
-    for el in &model.elements {
-        if el.mesh.triangles.is_empty() {
-            continue;
-        }
-        for p in &el.mesh.positions {
-            bmin[0] = bmin[0].min(p.x);
-            bmin[1] = bmin[1].min(p.y);
-            bmin[2] = bmin[2].min(p.z);
-            bmax[0] = bmax[0].max(p.x);
-            bmax[1] = bmax[1].max(p.y);
-            bmax[2] = bmax[2].max(p.z);
-        }
-    }
-    if !bmin[0].is_finite() {
-        bmin = [0.0, 0.0, 0.0];
-        bmax = [6.0, 6.0, 3.0];
-    }
+    let (bmin, bmax) = bim_cli::render::building_bounds(&model);
+    let aspect = (params.width as f64) / (params.height as f64).max(1.0);
+    let fov_deg = params.fov.unwrap_or(45.0);
+    let (preset_eye, preset_target) = if let Some(preset_name) = params.preset.as_deref() {
+        let preset = preset_name.parse::<bim_render::camera::CameraPreset>()?;
+        let (e, t) = bim_render::camera::camera_for_bounds(preset, bmin, bmax, aspect, fov_deg);
+        (Some(e), Some(t))
+    } else {
+        (None, None)
+    };
     let center = [
         0.5 * (bmin[0] + bmax[0]),
         0.5 * (bmin[1] + bmax[1]),
@@ -79,8 +70,8 @@ pub fn render_png_with_phase_option(
         .max(2.0);
     let dist = extent * 1.35;
 
-    let target = params.target.unwrap_or(center);
-    let eye = params.eye.unwrap_or_else(|| match params.view.to_ascii_lowercase().as_str() {
+    let target = params.target.or(preset_target).unwrap_or(center);
+    let eye = params.eye.or(preset_eye).unwrap_or_else(|| match params.view.to_ascii_lowercase().as_str() {
         "elevation:n" | "north" => [target[0], target[1] + dist, target[2]],
         "elevation:s" | "south" => [target[0], target[1] - dist, target[2]],
         "elevation:e" | "east" => [target[0] + dist, target[1], target[2]],

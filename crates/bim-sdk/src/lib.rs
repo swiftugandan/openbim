@@ -98,6 +98,25 @@ impl ProjectBuilder {
         WallTypeBuilder { draft: self.push(id, "WallType", BTreeMap::new()) }
     }
 
+    /// Creates an exterior `WallType` with layers ordered interior → exterior
+    /// (`core` → optional `insulation` → exterior `cladding`) matching CCW perimeter walls.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wall_type_exterior(
+        &mut self,
+        id: &str,
+        core: (f64, &Handle<kinds::Material>),
+        insulation: Option<(f64, &Handle<kinds::Material>)>,
+        cladding: (f64, &Handle<kinds::Material>),
+    ) -> WallTypeBuilder<'_> {
+        let mut b = self.wall_type(id);
+        b.layer(core.0, core.1, LayerRole::Core);
+        if let Some((t, m)) = insulation {
+            b.layer(t, m, LayerRole::Insulation);
+        }
+        b.layer(cladding.0, cladding.1, LayerRole::Cladding);
+        b
+    }
+
     pub fn wall(
         &mut self,
         id: &str,
@@ -278,6 +297,38 @@ impl ProjectBuilder {
         p.insert("angle".into(), num_json(angle));
         p.insert("thickness".into(), num_json(thickness));
         RoofPlaneBuilder { draft: self.push(id, "RoofPlane", p) }
+    }
+
+    /// Creates a `RoofPlane` anchored at its lowest eave edge by rotating `boundary` so the
+    /// lowest edge along `angle` starts at index `0` (`anchor_edge = 0`), preventing inverted slopes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn roof_plane_from_eave(
+        &mut self,
+        id: &str,
+        roof: &Handle<kinds::Roof>,
+        boundary: &[[f64; 2]],
+        eave_elevation: f64,
+        slope: f64,
+        angle: f64,
+        thickness: f64,
+    ) -> RoofPlaneBuilder<'_> {
+        let mut rotated = boundary.to_vec();
+        if rotated.len() >= 3 && slope > 0.0 {
+            let (ca, sa) = (angle.cos(), angle.sin());
+            let n = rotated.len();
+            let projs: Vec<f64> = rotated.iter().map(|p| p[0] * ca + p[1] * sa).collect();
+            let best = (0..n)
+                .min_by(|&i, &j| {
+                    let mi = projs[i].max(projs[(i + 1) % n]);
+                    let mj = projs[j].max(projs[(j + 1) % n]);
+                    mi.total_cmp(&mj).then_with(|| i.cmp(&j))
+                })
+                .unwrap_or(0);
+            rotated.rotate_left(best);
+        }
+        let mut b = self.roof_plane(id, roof, &rotated, slope, angle, thickness);
+        b.eave_elevation(eave_elevation).anchor_edge(0);
+        b
     }
 
     pub fn roof_opening(&mut self, id: &str, host: impl Into<EntityRef>, boundary: &[[f64; 2]]) -> RoofOpeningBuilder<'_> {

@@ -159,7 +159,7 @@ impl MaterialBuilder<'_> {
 
 define_builder!(WallTypeBuilder, kinds::WallType);
 impl WallTypeBuilder<'_> {
-    /// Appends one parallel `(thickness, material, role)` layer (exterior → interior).
+    /// Appends one parallel `(thickness, material, role)` layer (interior → exterior, left-to-right along wall direction).
     pub fn layer(&mut self, thickness: f64, material: &Handle<kinds::Material>, role: LayerRole) -> &mut Self {
         let lt = self.draft.props.entry("layer_thickness".to_string()).or_insert_with(|| json!([]));
         if let JsonValue::Array(arr) = lt {

@@ -216,11 +216,11 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "sheet",
-        summary: "Compose multi-viewport ISO 19650 sheets as SVG, PDF, or DXF.",
-        synopsis: "bim sheet <dir> <sheet.json> --format svg|pdf|dxf [--font <path.ttf>] --out <file>",
-        flags: &["--format svg|pdf|dxf", "--font <path.ttf>", "--out <file>"],
-        exit_codes: "0 ok, 1 overlap, 2 error",
-        example: "bim sheet ./my-house a101.json --format pdf --out a101.pdf",
+        summary: "Compose multi-viewport ISO 19650 sheets as SVG, PDF, or DXF, or preflight layout with `--dry-run`.",
+        synopsis: "bim sheet <dir> <sheet.json> (--dry-run [--json] | --format svg|pdf|dxf [--font <path.ttf>] --out <file>)",
+        flags: &["--dry-run", "--json", "--format svg|pdf|dxf", "--font <path.ttf>", "--out <file>"],
+        exit_codes: "0 ok/valid, 1 overlap, 2 error",
+        example: "bim sheet ./my-house a101.json --dry-run --json",
     },
     CommandSpec {
         name: "bcf",
@@ -264,11 +264,11 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "render",
-        summary: "Render a 3D PBR PNG via wgpu.",
-        synopsis: "bim render <dir> --eye x,y,z --target x,y,z --size WxH [--out f.png] [--ids ids.png] [--pick px,py] [--section-box x0,y0,z0,x1,y1,z1] [--fov <deg>] [--ortho <m>] [--sun <az,el>] [--datetime <ISO8601>] [--style realistic|clay|technical] [--quality interactive|presentation] [--phase <p>] [--option <o>] [--link-root <dir>] [--discipline <list>] [--hide-kinds <list>] [--no-ssao]",
-        flags: &["--eye x,y,z", "--target x,y,z", "--size WxH", "--out <f.png>", "--ids <f.png>", "--pick px,py", "--section-box x0,y0,z0,x1,y1,z1", "--fov <deg>", "--ortho <m>", "--sun <az,el>", "--datetime <ISO8601>", "--style realistic|clay|technical", "--quality interactive|presentation", "--phase <p>", "--option <o>", "--link-root <dir>", "--discipline <list>", "--hide-kinds <list>", "--no-ssao"],
+        summary: "Render a 3D PBR PNG via wgpu using a camera preset or explicit eye/target.",
+        synopsis: "bim render <dir> (--preset <sw|se|ne|nw|aerial|front|rear|left|right|fit> | --eye x,y,z --target x,y,z) --size WxH [--out f.png] [--ids ids.png] [--pick px,py] [--section-box x0,y0,z0,x1,y1,z1] [--fov <deg>] [--ortho <m>] [--sun <az,el>] [--datetime <ISO8601>] [--style realistic|clay|technical] [--quality interactive|presentation] [--phase <p>] [--option <o>] [--link-root <dir>] [--discipline <list>] [--hide-kinds <list>] [--no-ssao]",
+        flags: &["--preset <sw|se|ne|nw|aerial|front|rear|left|right|fit>", "--eye x,y,z", "--target x,y,z", "--size WxH", "--out <f.png>", "--ids <f.png>", "--pick px,py", "--section-box x0,y0,z0,x1,y1,z1", "--fov <deg>", "--ortho <m>", "--sun <az,el>", "--datetime <ISO8601>", "--style realistic|clay|technical", "--quality interactive|presentation", "--phase <p>", "--option <o>", "--link-root <dir>", "--discipline <list>", "--hide-kinds <list>", "--no-ssao"],
         exit_codes: "0 ok, 2 error",
-        example: "bim render ./my-house --eye 12,-8,5 --target 4,3,1.5 --size 1200x800 --quality presentation --out view.png",
+        example: "bim render ./my-house --preset sw --size 1200x800 --quality presentation --out view.png",
     },
     CommandSpec {
         name: "bench",

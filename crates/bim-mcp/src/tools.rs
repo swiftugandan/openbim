@@ -109,6 +109,11 @@ pub fn list_tools() -> Value {
                         "option": { "type": "string" },
                         "eye": { "type": "string" },
                         "target": { "type": "string" },
+                        "preset": {
+                            "type": "string",
+                            "enum": ["sw", "se", "ne", "nw", "aerial", "front", "rear", "left", "right", "fit"],
+                            "description": "Optional camera preset framing the building AABB (excluding Site terrain)."
+                        },
                         "size": { "type": "string" },
                         "fov": { "type": "number" },
                         "ortho": { "type": "number" },
@@ -511,6 +516,7 @@ fn tool_render_view(dir: &Path, args: &Value) -> Result<Value, String> {
             "option",
             "eye",
             "target",
+            "preset",
             "size",
             "fov",
             "ortho",
@@ -660,11 +666,17 @@ fn tool_render_view(dir: &Path, args: &Value) -> Result<Value, String> {
                     .collect(),
                 Some(_) => return Err("argument `hide_kinds` must be a string".to_string()),
             };
+            let preset = match obj.get("preset") {
+                None => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(_) => return Err("argument `preset` must be a string".to_string()),
+            };
             let (phase_id, option_id) = project::resolve_phase_option(&project.doc, phase, option)?;
             let params = bim_cli::render::PngRenderParams {
                 view: view.to_string(),
                 eye,
                 target,
+                preset,
                 width,
                 height,
                 fov,

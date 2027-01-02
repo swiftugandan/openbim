@@ -8,28 +8,44 @@ use std::path::Path;
 
 use bim_draw::pdf::validate_font;
 use bim_draw::sheet::{
-    compose_sheet_set, parse_sheet_set_spec, to_dxf_set, to_pdf_set_with_fonts, to_svg_set, SheetError,
+    compose_sheet_set, parse_sheet_set_spec, title_block_rect, to_dxf_set, to_pdf_set_with_fonts,
+    to_svg_set, SheetError,
 };
 use bim_model::Model;
 
+use crate::commands::emit;
 use crate::geometry::write_atomically;
 use crate::project::Project;
 use crate::CliError;
 
 type Outcome = Result<u8, CliError>;
 
-/// Runs `bim sheet <dir> <sheet.json> --format svg|pdf|dxf [--font <path.ttf>] --out <file>`.
-pub(crate) fn sheet(args: &[OsString], _out: &mut dyn Write, err: &mut dyn Write) -> Outcome {
-    let form = "sheet <dir> <sheet.json> --format svg|pdf|dxf [--font <path.ttf>] --out <file>";
+/// Runs `bim sheet <dir> <sheet.json> (--dry-run [--json] | --format svg|pdf|dxf [--font <path.ttf>] --out <file>)`.
+pub(crate) fn sheet(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> Outcome {
+    let form = "sheet <dir> <sheet.json> (--dry-run [--json] | --format svg|pdf|dxf [--font <path.ttf>] --out <file>)";
     let usage = |what: String| CliError::Usage(format!("`bim {form}`: {what}"));
 
     let mut positional: Vec<&OsString> = Vec::new();
     let mut format: Option<&OsString> = None;
     let mut out_path: Option<&OsString> = None;
     let mut font_paths: Vec<&OsString> = Vec::new();
+    let mut dry_run = false;
+    let mut as_json = false;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.to_str() {
+            Some("--dry-run") => {
+                if dry_run {
+                    return Err(usage("`--dry-run` given twice".into()));
+                }
+                dry_run = true;
+            }
+            Some("--json") => {
+                if as_json {
+                    return Err(usage("`--json` given twice".into()));
+                }
+                as_json = true;
+            }
             Some("--format") => {
                 if format.is_some() {
                     return Err(usage("`--format` given twice".into()));
@@ -54,16 +70,108 @@ pub(crate) fn sheet(args: &[OsString], _out: &mut dyn Write, err: &mut dyn Write
     if positional.len() != 2 {
         return Err(usage(format!("takes <dir> and <sheet.json>, got {} operand(s)", positional.len())));
     }
-    let format = format.ok_or_else(|| usage("`--format` is required".into()))?;
-    let out_path = out_path.ok_or_else(|| usage("`--out` is required".into()))?;
-    let Some(format) = format.to_str().filter(|f| matches!(*f, "svg" | "pdf" | "dxf")) else {
-        return Err(usage(format!("unknown sheet format `{}` (known: svg, pdf, dxf)", format.to_string_lossy())));
-    };
 
     let project = Project::open(Path::new(positional[0]))?;
     let spec_path = Path::new(positional[1]);
     let raw = fs::read_to_string(spec_path).map_err(|e| CliError::Input(format!("{}: {e}", spec_path.display())))?;
-    let spec = parse_sheet_set_spec(&raw).map_err(|e| CliError::Input(format!("{}: {e}", spec_path.display())))?;
+    let spec = match parse_sheet_set_spec(&raw) {
+        Ok(s) => s,
+        Err(e) => {
+            if dry_run && as_json {
+                let payload = serde_json::json!({
+                    "valid": false,
+                    "paper_size": null,
+                    "title_block_rect": null,
+                    "viewports": [],
+                    "errors": [format!("{}: {e}", spec_path.display())],
+                });
+                emit(out, &serde_json::to_string(&payload).map_err(|er| CliError::Internal(er.to_string()))?)?;
+            }
+            return Err(CliError::Input(format!("{}: {e}", spec_path.display())));
+        }
+    };
+
+    if dry_run {
+        let mut errors: Vec<String> = Vec::new();
+        let mut viewports_out = Vec::new();
+        let mut first_paper = serde_json::Value::Null;
+        let mut first_tb = serde_json::Value::Null;
+        for (si, sh) in spec.sheets.iter().enumerate() {
+            let (w, h) = sh.size.dimensions_mm();
+            let tb = title_block_rect(w, h, &sh.title);
+            if si == 0 {
+                first_paper = serde_json::json!({ "width_mm": w, "height_mm": h });
+                first_tb = serde_json::json!(tb);
+            }
+            for (vi, vp) in sh.viewports.iter().enumerate() {
+                if vp.x < 0.0 || vp.y < 0.0 || vp.x + vp.w > w + 1e-6 || vp.y + vp.h > h + 1e-6 {
+                    errors.push(format!(
+                        "sheet[{si}] viewport[{vi}] ({}) exceeds paper bounds ({w}x{h} mm)",
+                        vp.view
+                    ));
+                }
+                if let Some(t) = tb {
+                    if vp.x < t[2] && vp.x + vp.w > t[0] && vp.y < t[3] && vp.y + vp.h > t[1] {
+                        errors.push(format!(
+                            "sheet[{si}] viewport[{vi}] ({}) overlaps title block",
+                            vp.view
+                        ));
+                    }
+                }
+                viewports_out.push(serde_json::json!({
+                    "sheet": si,
+                    "view": vp.view,
+                    "x": vp.x,
+                    "y": vp.y,
+                    "w": vp.w,
+                    "h": vp.h,
+                }));
+            }
+            for i in 0..sh.viewports.len() {
+                for j in (i + 1)..sh.viewports.len() {
+                    let (a, b) = (&sh.viewports[i], &sh.viewports[j]);
+                    if a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y {
+                        errors.push(format!(
+                            "sheet[{si}] viewports {i} ({}) and {j} ({}) overlap",
+                            a.view, b.view
+                        ));
+                    }
+                }
+            }
+        }
+        let model = Model::compile_with_kinds(&project.doc, &project.kinds);
+        if let Err(e) = compose_sheet_set(&project.doc, &model, &spec) {
+            errors.push(e.to_string());
+        }
+        let valid = errors.is_empty();
+        if as_json {
+            let payload = serde_json::json!({
+                "valid": valid,
+                "paper_size": first_paper,
+                "title_block_rect": first_tb,
+                "viewports": viewports_out,
+                "errors": errors,
+            });
+            emit(out, &serde_json::to_string(&payload).map_err(|e| CliError::Internal(e.to_string()))?)?;
+        } else if valid {
+            emit(out, &format!("valid sheets={} viewports={}", spec.sheets.len(), viewports_out.len()))?;
+        } else {
+            for e in &errors {
+                emit(out, &format!("error: {e}"))?;
+            }
+        }
+        return if valid {
+            Ok(0)
+        } else {
+            Err(CliError::Input(errors.join("; ")))
+        };
+    }
+
+    let format = format.ok_or_else(|| usage("`--format` is required (or pass `--dry-run`)".into()))?;
+    let out_path = out_path.ok_or_else(|| usage("`--out` is required (or pass `--dry-run`)".into()))?;
+    let Some(format) = format.to_str().filter(|f| matches!(*f, "svg" | "pdf" | "dxf")) else {
+        return Err(usage(format!("unknown sheet format `{}` (known: svg, pdf, dxf)", format.to_string_lossy())));
+    };
 
     let mut font_buffers: Vec<Vec<u8>> = Vec::new();
     if format == "pdf" {
