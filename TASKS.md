@@ -961,7 +961,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Implement WASM plugin host on **`openbim:plugin@1.0.0` / `openbim:trade@1.0.0`** adding the `geometry-provider` world (`build-mesh` invoked from `bim-model/src/extension.rs`, `draw-2d` IR invoked from `bim-draw/src/lib.rs`) and `generator` world (`generate` returning validated ops), semver ABI range enforcement (`@^1.0`), **Ed25519 manifest/binary signature verification**, and `signed` field in `bim plugin list`. Ship `crates/bim-sdk/` providing a typed fluent authoring builder (with schema validation, declarative roof/wall/stair helpers, and zero raw op-string boilerplate) for Rust and Python bindings.
   - Details: `judges/T28.1.sh` compiles and executes sample `geometry-provider` and `generator` WASM components rendering custom 3D mesh + 2D symbology, rejects tampered manifests and incompatible ABI versions (exit 2), and builds a multi-element building cleanly via `bim-sdk` without manual math duplication.
 
-- [ ] T28.2: 18-tool `bim-mcp` server & 7 new Datalog relations
+- [x] T28.2: 18-tool `bim-mcp` server & 7 new Datalog relations
   - Files: crates/bim-mcp/, crates/bim-query/, judges/T28.2.sh
   - Opens: T26.1, T27.2, T28.1
   - Needs: .oracles/node/node_modules/@modelcontextprotocol/sdk
