@@ -1,14 +1,14 @@
 # Direct modelling
 
-Frozen contract. openbim includes SketchUp-style direct modelling: draw edges, faces appear, push/pull them into
+Canonical contract (`"schema": 4`). openbim includes SketchUp-style direct modelling: draw edges, faces appear, push/pull them into
 solids, with inference snapping and typed measurements. The geometry operations and the inference engine live in the
-Rust crate `bim-sketch`, so the CLI, MCP and the Studio (through WebAssembly) share one deterministic implementation.
+Rust crate `bim-sketch`, so the CLI, MCP (`sketch` tool) and the Studio (through WebAssembly Web Worker execution) share one deterministic implementation.
 
 ## Kinds
 
 | Kind | Props |
 |---|---|
-| `Shape` | `vertices` List[Num] (x, y, z, … in the shape's local frame), `faces` List (one entry per face: a List of loops, each a List of vertex indices; the first loop is the outer boundary, counter-clockwise seen from the front, holes clockwise), `face_ids` List[Num] (a stable id per face), `edges` List[Num] (loose edges as index pairs: edges on no face), `transform`† List[Num] (16, column-major, identity), `level`† Ref Level, `face_products`† List (per face: Ref Product or `""`), `classification`† Text (an IFC class, default `IfcBuildingElementProxy`) |
+| `Shape` | `vertices` List[Num] (x, y, z, … in the shape's local frame), `faces` List (one entry per face: a List of loops, each a List of vertex indices; the first loop is the outer boundary, counter-clockwise seen from the front, holes clockwise), `face_ids` List[Num] (a stable id per face), `edges` List[Num] (loose edges as index pairs: edges on no face), `transform`† List[Num] (16, column-major, identity), `level`† Ref Level, `face_materials`† List[Ref Material] (parallel to `face_ids`), `classification`† Text (an IFC class, default `IfcBuildingElementProxy`) |
 | `ComponentDefinition` | `name` Text, `shape` Ref Shape |
 | `ComponentInstance` | `definition` Ref ComponentDefinition, `transform` List[Num] (16, column-major), `level`† Ref Level |
 | `Guide` | `point` List[Num] (3), `direction`† List[Num] (3; a guide line through `point`; without it a guide point) |
@@ -30,8 +30,8 @@ Rules:
 - A Shape is placed in the model at `transform` · local coordinates.
 - A command naming a face, edge or vertex the shape does not have, or breaking a field constraint (such as u ⟂ v), is
   invalid.
-- Shapes and instances join every generic surface through their solid or surface: glTF export, rendering, clash
-  (solids only), drawings, Datalog, and IFC export (T5.9). In glTF each placed Shape and each ComponentInstance is one
+- Shapes and instances join every generic surface through their solid or surface: glTF/GLB export, rendering, clash
+  (solids only), drawings, Datalog, and IFC4X3_ADD2 export. In glTF each placed Shape and each ComponentInstance is one
   mesh node with `extras.id` = its id; a definition's Shape has none. An open-surface Shape's node holds its
   triangulated faces once (single-sided) and is not closed: the one exception to the closed-mesh rule of spec/cli.md.
 
@@ -39,11 +39,11 @@ Rules:
 
 A `normal` or `axis` field is a direction and need not be unit length.
 
-`bim sketch <dir> <file.json>` applies a list of commands atomically: an invalid command exits 2 and changes nothing.
+`bim sketch <dir> <file.json>` (and MCP tool `sketch` with `{"commands": [...]}`) applies a list of commands atomically: an invalid command exits 2 (or returns `isError: true` in MCP) and changes nothing. In Studio, batch `sketch` calls execute inside the `bim-wasm` Web Worker without blocking viewport frames.
 Coordinates are in metres in the named shape's local frame. A drawing command on a missing shape creates it.
 
 ```json
-{"schema": 1, "commands": [
+{"schema": 4, "commands": [
   {"op": "rect", "shape": "box", "corner": [0, 0, 0], "u": [4, 0, 0], "v": [0, 3, 0]},
   {"op": "pushpull", "shape": "box", "face": 1, "distance": 2.5}
 ]}
@@ -60,7 +60,7 @@ Coordinates are in metres in the named shape's local frame. A drawing command on
 | `followme` | `face`, `path` (List of points) | Sweeps the face along the polyline (first segment perpendicular to the face, starting on its plane), with mitred joints, replacing the face with the swept solid. |
 | `move` / `rotate` / `scale` | `vertices`† `edges`† `faces`† (indices, index pairs, face ids), `vector` / `centre` `axis` `angle` / `origin` `factors`; `copy`† (false), `array`† (1) | Transforms the selection, stretching connected faces. A face made non-planar is split into triangles fanned from its lowest-index vertex; fan order runs along the outer loop from the fan vertex, and the triangle containing the face's first outer-loop vertex keeps the id (the first triangle when that vertex is the fan vertex) while the others take new ids in fan order. With `copy`, the transformed copy is added `array` times to the same Shape (the nth copy transformed n times), its faces numbered after the existing ones. |
 | `erase` | `edges` (index pairs) | Removes edges and the faces they bound; an edge between two coplanar faces merges them (the merged face keeps the lower id). |
-| `paint` | `faces`, `product` (Product id or null) | Sets `face_products`. |
+| `paint` | `faces`, `material` (`Material` id, `Product` id resolved to `Product.material`, or null) | Sets `face_materials`. |
 | `make_component` | `shape`, `definition`, `instance`, `name` | Creates a ComponentDefinition `definition` for the shape and a ComponentInstance `instance` with the shape's former `transform`; the shape's `transform` becomes identity. |
 
 ## Inference
