@@ -7,13 +7,18 @@
 //! vertex/index buffers. Views remain valid until the next successful `apply`, `setVisibility`,
 //! or `setPhase`; callers re-fetch after `generation()` changes.
 
+mod history;
 mod infer;
 mod ops;
+mod spatial;
 
 use std::collections::{BTreeSet, HashMap};
 
 use bim_arch::ArchEngine;
+use bim_carbon::CarbonEngine;
+use bim_cost_schedule::CostScheduleEngine;
 use bim_doc::{Document, EntityId, Op, Value};
+use bim_energy::EnergyEngine;
 use bim_mep::MepEngine;
 use bim_model::Session;
 use bim_plugin::{EngineContext, Registry};
@@ -21,10 +26,12 @@ use bim_render::{
     hatch_pattern_id, EntityMeta, MaterialUniform, RenderScene, VisibilityFilter,
     ENTITY_FLAG_PHASE_DEMOLISHED,
 };
-use bim_schema::kind_discipline;
+use bim_schema::{kind_discipline, KindRegistry};
 use bim_sketch::{InferScene, Measurement};
 use bim_struct::StructEngine;
-use js_sys::{Float32Array, Uint32Array};
+use history::HistoryEntry;
+use js_sys::{Float32Array, Uint32Array, Uint8Array};
+use spatial::SpatialIndex;
 use wasm_bindgen::prelude::*;
 
 fn js_err(msg: impl Into<String>) -> JsValue {
@@ -134,6 +141,9 @@ fn trade_registry() -> Registry {
     registry.register_engine(Box::new(ArchEngine::new()));
     registry.register_engine(Box::new(StructEngine::new()));
     registry.register_engine(Box::new(MepEngine::new()));
+    registry.register_engine(Box::new(EnergyEngine::new()));
+    registry.register_engine(Box::new(CarbonEngine::new()));
+    registry.register_engine(Box::new(CostScheduleEngine::new()));
     for rule_set in bim_codes::shipped() {
         registry.register_rule_set(rule_set);
     }
@@ -166,6 +176,9 @@ pub struct Model {
     active_option: Option<String>,
     scene: RenderScene,
     infer_scene: Option<InferScene>,
+    spatial_index: Option<SpatialIndex>,
+    undo_stack: Vec<HistoryEntry>,
+    redo_stack: Vec<HistoryEntry>,
 }
 
 #[wasm_bindgen]
@@ -182,16 +195,43 @@ impl Model {
             active_option: None,
             scene: RenderScene::new(),
             infer_scene: None,
+            spatial_index: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
         };
         let (doc_ops, names) = ops::validate_and_prepare(model.session.document(), json).map_err(js_err)?;
-        model.commit(doc_ops, names, false);
+        model.commit(doc_ops, names, false, false);
         Ok(model)
     }
 
     /// Atomically applies a JSON ops document. On error, state and `generation()` are unchanged.
     pub fn apply(&mut self, json: &str) -> Result<(), JsValue> {
         let (doc_ops, names) = ops::validate_and_prepare(self.session.document(), json).map_err(js_err)?;
-        self.commit(doc_ops, names, true);
+        self.commit(doc_ops, names, true, true);
+        Ok(())
+    }
+
+    /// Reverts the last mutating transaction by appending compensating forward ops (never truncating
+    /// `Document::log()`), bumping `generation()`. Throws if the undo stack is empty.
+    pub fn undo(&mut self) -> Result<(), JsValue> {
+        let entry = self
+            .undo_stack
+            .pop()
+            .ok_or_else(|| js_err("cannot undo: history is empty"))?;
+        self.commit(entry.undo_ops.clone(), entry.names.clone(), true, false);
+        self.redo_stack.push(entry);
+        Ok(())
+    }
+
+    /// Re-applies the last undone transaction by appending compensating forward ops (never
+    /// truncating `Document::log()`), bumping `generation()`. Throws if the redo stack is empty.
+    pub fn redo(&mut self) -> Result<(), JsValue> {
+        let entry = self
+            .redo_stack
+            .pop()
+            .ok_or_else(|| js_err("cannot redo: redo stack is empty"))?;
+        self.commit(entry.redo_ops.clone(), entry.names.clone(), true, false);
+        self.undo_stack.push(entry);
         Ok(())
     }
 
@@ -329,7 +369,8 @@ impl Model {
         self.name_of(self.scene.entity_id(index))
     }
 
-    /// Runs a built-in trade engine (`arch`, `struct`, `mep`) and returns JSON matching `bim solve --json`.
+    /// Runs a built-in trade engine (`arch`, `struct`, `mep`, `energy`, `carbon`, `cost_schedule`)
+    /// and returns JSON matching `bim solve --json`.
     pub fn solve(&self, trade: &str) -> Result<String, JsValue> {
         let registry = trade_registry();
         let engine = registry
@@ -338,6 +379,25 @@ impl Model {
         let ctx = EngineContext::new(self.session.document()).with_names(self.names.clone());
         let result = engine.solve(&ctx).map_err(|e| js_err(e.to_string()))?;
         serde_json::to_string(&result).map_err(|e| js_err(format!("JSON serialization failed: {e}")))
+    }
+
+    /// Queries the live `bim-spatial` BVH/R*-tree (`within`, `nearest`, `raycast`, `clearance`).
+    /// Returns JSON `{"hits":[{"entity","distance","point"?}]}` matching `spec/web.md` / `spec/mcp.md`.
+    #[wasm_bindgen(js_name = spatialQuery)]
+    pub fn spatial_query(&mut self, query_json: &str) -> Result<String, JsValue> {
+        if self.spatial_index.is_none() {
+            let compiled = self.session.model();
+            self.spatial_index = Some(SpatialIndex::build(
+                self.session.document(),
+                &self.names,
+                &compiled,
+            ));
+        }
+        self.spatial_index
+            .as_ref()
+            .expect("spatial index populated")
+            .query(query_json)
+            .map_err(js_err)
     }
 
     /// Runs a built-in standard rule set (`ibc`, `eurocode`, `accessibility`) and returns JSON
@@ -480,25 +540,37 @@ impl Model {
         serde_json::to_string(&out).map_err(|e| js_err(format!("JSON serialization failed: {e}")))
     }
 
-    /// Synthesizes and/or routes MEP segments for `system_id` via `bim_mep::route::route_document_with_model`.
+    /// Synthesizes and/or routes MEP segments for `system_id` (or `"all"` for coordinated routing
+    /// across every `MepSystem`) via `bim_mep::route`.
     /// Optional `opts_json`: `{"chase"?: [x, y], "riser"?: [x, y], "dry_run"?: bool}`.
     /// Applies ops atomically (bumping `generation()`) unless `dry_run` is `true`, and returns JSON matching `bim route --json`.
     #[wasm_bindgen(js_name = routeSystem)]
     pub fn route_system(&mut self, system_id: &str, opts_json: Option<String>) -> Result<String, JsValue> {
         let opts = parse_route_options(opts_json.as_deref()).map_err(js_err)?;
         let model = self.session.model();
-        let plan = bim_mep::route::route_document_with_model(
-            self.session.document(),
-            &model,
-            system_id,
-            opts,
-        )
-        .map_err(|e| js_err(e.to_string()))?;
+        let (plan_ops, output_json) = if system_id == "all" {
+            let plan = bim_mep::route::route_all_with_model(
+                self.session.document(),
+                &model,
+                opts,
+            )
+            .map_err(|e| js_err(e.to_string()))?;
+            (plan.ops, plan.output.to_json())
+        } else {
+            let plan = bim_mep::route::route_document_with_model(
+                self.session.document(),
+                &model,
+                system_id,
+                opts,
+            )
+            .map_err(|e| js_err(e.to_string()))?;
+            (plan.ops, plan.output.to_json())
+        };
 
-        if !opts.dry_run && !plan.ops.is_empty() {
+        if !opts.dry_run && !plan_ops.is_empty() {
             let mut scratch = self.session.document().clone();
             let mut new_names: Vec<(EntityId, String)> = Vec::new();
-            for op in &plan.ops {
+            for op in &plan_ops {
                 if let Op::Set {
                     id,
                     key,
@@ -513,19 +585,19 @@ impl Model {
                     .apply(op.clone())
                     .map_err(|e| js_err(format!("route op failed: {e}")))?;
             }
-            self.commit(plan.ops, new_names, true);
+            self.commit(plan_ops, new_names, true, true);
         }
 
-        serde_json::to_string(&plan.output.to_json())
+        serde_json::to_string(&output_json)
             .map_err(|e| js_err(format!("JSON serialization failed: {e}")))
     }
 
-    /// Exports the full model as `"ifc"`, `"ifcjson"`, `"gltf"`, or `"glb_base64"` matching `bim export`.
+    /// Exports the full model as `"ifc"` / `"IFC4X3_ADD2"`, `"ifcjson"`, `"gltf"`, `"glb_base64"`, or `"gbxml"` matching `bim export`.
     #[wasm_bindgen(js_name = exportModel)]
     pub fn export_model(&self, format: &str) -> Result<String, JsValue> {
         let doc = self.session.document();
         match format {
-            "ifc" => {
+            "ifc" | "IFC4X3_ADD2" | "ifc4x3_add2" => {
                 let text = bim_ifc::export::export_ifc4_string(doc, "model.ifc");
                 if text.is_empty() {
                     return Err(js_err("the model has values IFC cannot represent"));
@@ -542,32 +614,257 @@ impl Model {
                 let bytes = bim_model::gltf::model_to_glb_with_doc(doc, &model);
                 Ok(bim_model::gltf::base64(&bytes))
             }
+            "gbxml" => {
+                let ctx = EngineContext::new(doc).with_names(self.names.clone());
+                let energy_model = bim_energy::build_energy_model(&ctx);
+                let bld_name = doc
+                    .entities()
+                    .find(|e| e.kind == "Site")
+                    .and_then(|e| match e.props.get("name") {
+                        Some(Value::Text(s)) if !s.trim().is_empty() => Some(s.as_str()),
+                        _ => None,
+                    })
+                    .unwrap_or("Building");
+                Ok(bim_energy::gbxml::to_gbxml(&energy_model, doc, bld_name))
+            }
             _ => Err(js_err(format!(
-                "unsupported model format `{format}` (expected ifc, ifcjson, gltf, or glb_base64)"
+                "unsupported model format `{format}` (expected ifc, IFC4X3_ADD2, ifcjson, gltf, glb_base64, or gbxml)"
             ))),
         }
     }
 
-    /// Composes a multi-viewport ISO 19650 sheet from `spec_json` and exports as
-    /// `"svg"`, `"dxf"`, or `"pdf_base64"` matching `bim sheet`.
-    #[wasm_bindgen(js_name = composeSheet)]
-    pub fn compose_sheet(&self, spec_json: &str, format: &str) -> Result<String, JsValue> {
-        if !matches!(format, "svg" | "dxf" | "pdf_base64") {
-            return Err(js_err(format!(
-                "unsupported sheet format `{format}` (expected svg, dxf, or pdf_base64)"
-            )));
-        }
-        let spec = bim_draw::sheet::parse_sheet_spec(spec_json).map_err(js_err)?;
+    /// Exports the full model directly as binary GLB bytes without base64 encoding.
+    #[wasm_bindgen(js_name = exportGlb)]
+    pub fn export_glb(&self) -> Uint8Array {
         let doc = self.session.document();
         let model = self.session.model();
-        let composed = bim_draw::sheet::compose_sheet(doc, &model, &spec)
-            .map_err(|e| js_err(e.to_string()))?;
-        match format {
-            "svg" => Ok(bim_draw::sheet::to_svg(&composed)),
-            "dxf" => Ok(bim_draw::sheet::to_dxf(&composed)),
-            "pdf_base64" => Ok(bim_model::gltf::base64(&bim_draw::sheet::to_pdf(&composed))),
-            _ => unreachable!(),
+        let bytes = bim_model::gltf::model_to_glb_with_doc(doc, &model);
+        Uint8Array::from(bytes.as_slice())
+    }
+
+    /// Imports an IFC4X3/IFC4/IFC2X3 STEP or ifcJSON payload atomically into this model,
+    /// returning JSON `{"ops": "<schema-4 JSON ops>", "warnings": [...], "count": <n>}`.
+    #[wasm_bindgen(js_name = importIfc)]
+    pub fn import_ifc(&mut self, data: &[u8], format: Option<String>) -> Result<String, JsValue> {
+        let fmt = format.as_deref().unwrap_or("auto").to_ascii_lowercase();
+        let is_json = match fmt.as_str() {
+            "ifcjson" | "json" => true,
+            "ifc" | "step" | "ifc4x3" | "ifc4x3_add2" => false,
+            "auto" => data.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(b'{'),
+            other => {
+                return Err(js_err(format!(
+                    "unsupported IFC import format `{other}` (expected auto, ifc, or ifcjson)"
+                )));
+            }
+        };
+        let imported = if is_json {
+            let text = std::str::from_utf8(data)
+                .map_err(|_| js_err("ifcJSON input is not valid UTF-8"))?;
+            bim_ifc::ifcjson::import_ifcjson(text).map_err(|e| js_err(e.to_string()))?
+        } else {
+            let step = bim_ifc::StepFile::read(data).map_err(|e| js_err(e.to_string()))?;
+            bim_ifc::import::import_ifc(&step).map_err(|e| js_err(e.to_string()))?
+        };
+
+        let seeds: HashMap<EntityId, String> = imported
+            .entities
+            .iter()
+            .map(|e| (e.id, e.seed.clone()))
+            .collect();
+        let name_for = |id: EntityId| -> String {
+            seeds
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| self.name_of(id))
+        };
+
+        let kinds = KindRegistry::core();
+        let mut scratch = self.session.document().clone();
+        let mut doc_ops: Vec<Op> = Vec::new();
+        let mut new_names: Vec<(EntityId, String)> = Vec::new();
+        let mut out_ops: Vec<serde_json::Value> = Vec::new();
+
+        for ent in &imported.entities {
+            let mut props_obj = serde_json::Map::new();
+            let existing = match scratch.get(ent.id) {
+                Some(e) if e.kind != ent.kind => {
+                    return Err(js_err(format!(
+                        "{} cannot be imported as a {}: the model holds it as a {}",
+                        ent.seed, ent.kind, e.kind
+                    )));
+                }
+                Some(e) => Some(e.props.clone()),
+                None => {
+                    if kinds.kind(&ent.kind).is_some() {
+                        kinds
+                            .check_author_create(&ent.kind, &[])
+                            .map_err(|e| js_err(e.to_string()))?;
+                    } else if bim_schema::is_kernel_only(&ent.kind) {
+                        return Err(js_err(format!(
+                            "kind `{}` is kernel-materialized and cannot be imported",
+                            ent.kind
+                        )));
+                    }
+                    let create_op = Op::Create {
+                        id: ent.id,
+                        kind: ent.kind.clone(),
+                    };
+                    let name_op = Op::Set {
+                        id: ent.id,
+                        key: "_name".to_string(),
+                        value: Value::Text(ent.seed.clone()),
+                    };
+                    let schema_op = Op::Set {
+                        id: ent.id,
+                        key: "_schema".to_string(),
+                        value: Value::Num(f64::from(Document::SCHEMA_VERSION)),
+                    };
+                    for op in [create_op, name_op, schema_op] {
+                        scratch.apply(op.clone()).map_err(|e| js_err(e.to_string()))?;
+                        doc_ops.push(op);
+                    }
+                    new_names.push((ent.id, ent.seed.clone()));
+                    None
+                }
+            };
+
+            let mut changed_any = existing.is_none();
+            for (key, value) in &ent.props {
+                if key.starts_with('_') {
+                    continue;
+                }
+                if existing.as_ref().and_then(|p| p.get(key)) == Some(value) {
+                    continue;
+                }
+                if kinds.kind(&ent.kind).is_some()
+                    && !(key.contains('.') && bim_schema::core_spec(&ent.kind).is_some())
+                {
+                    kinds
+                        .check_author_set(&ent.kind, key, value)
+                        .map_err(|e| js_err(e.to_string()))?;
+                }
+                let sop = Op::Set {
+                    id: ent.id,
+                    key: key.clone(),
+                    value: value.clone(),
+                };
+                scratch.apply(sop.clone()).map_err(|e| js_err(e.to_string()))?;
+                doc_ops.push(sop);
+                if existing.is_none() {
+                    props_obj.insert(key.clone(), doc_value_to_json(value, &name_for));
+                } else {
+                    out_ops.push(serde_json::json!({
+                        "op": "set",
+                        "id": ent.seed,
+                        "key": key,
+                        "value": doc_value_to_json(value, &name_for),
+                    }));
+                }
+                changed_any = true;
+            }
+            if existing.is_none() && changed_any {
+                out_ops.push(serde_json::json!({
+                    "op": "create",
+                    "id": ent.seed,
+                    "kind": ent.kind,
+                    "props": props_obj,
+                }));
+            }
         }
+
+        if !doc_ops.is_empty() {
+            self.commit(doc_ops, new_names, true, true);
+        }
+
+        let ops_doc = serde_json::json!({
+            "schema": Document::SCHEMA_VERSION,
+            "ops": out_ops,
+        });
+        let ops_str = serde_json::to_string(&ops_doc)
+            .map_err(|e| js_err(format!("JSON serialization failed: {e}")))?;
+        let out = serde_json::json!({
+            "ops": ops_str,
+            "warnings": imported.warnings,
+            "count": imported.entities.len(),
+        });
+        serde_json::to_string(&out).map_err(|e| js_err(format!("JSON serialization failed: {e}")))
+    }
+
+    /// Serializes the current document state as a `"schema": 4` JSON ops document.
+    #[wasm_bindgen(js_name = toOps)]
+    pub fn to_ops(&self) -> Result<String, JsValue> {
+        let doc = self.session.document();
+        let name_for = |id: EntityId| -> String { self.name_of(id) };
+        let mut out_ops = Vec::new();
+        for ent in doc.entities() {
+            let mut props = serde_json::Map::new();
+            for (k, v) in &ent.props {
+                if k.starts_with('_') {
+                    continue;
+                }
+                props.insert(k.clone(), doc_value_to_json(v, &name_for));
+            }
+            out_ops.push(serde_json::json!({
+                "op": "create",
+                "id": self.name_of(ent.id),
+                "kind": ent.kind,
+                "props": props,
+            }));
+        }
+        let ops_doc = serde_json::json!({
+            "schema": Document::SCHEMA_VERSION,
+            "ops": out_ops,
+        });
+        serde_json::to_string(&ops_doc)
+            .map_err(|e| js_err(format!("JSON serialization failed: {e}")))
+    }
+
+    /// Composes a 1-to-N sheet ISO 19650 set from `spec_json` and exports as `"svg"`, `"dxf"`, or
+    /// `"pdf"` matching `bim sheet`. Returns UTF-8 bytes (SVG/DXF) or PDF 1.7 bytes with the
+    /// compact built-in TTF plus optional injected TTF/OTF font buffers (`fonts?: Uint8Array[]`),
+    /// outline bookmarks, and clickable callout links.
+    #[wasm_bindgen(js_name = composeSheet)]
+    pub fn compose_sheet(
+        &self,
+        spec_json: &str,
+        format: &str,
+        #[wasm_bindgen(unchecked_param_type = "Uint8Array[] | null | undefined")]
+        fonts: Option<js_sys::Array>,
+    ) -> Result<Uint8Array, JsValue> {
+        if !matches!(format, "svg" | "dxf" | "pdf") {
+            return Err(js_err(format!(
+                "unsupported sheet format `{format}` (expected svg, dxf, or pdf)"
+            )));
+        }
+        let spec = bim_draw::sheet::parse_sheet_set_spec(spec_json).map_err(js_err)?;
+        let mut font_buffers: Vec<Vec<u8>> = Vec::new();
+        if format == "pdf" {
+            if let Some(arr) = fonts {
+                for (i, item) in arr.iter().enumerate() {
+                    if !item.is_instance_of::<Uint8Array>() {
+                        return Err(js_err(format!("fonts[{i}] must be a Uint8Array")));
+                    }
+                    let bytes = Uint8Array::new(&item).to_vec();
+                    bim_draw::pdf::validate_font(&bytes)
+                        .map_err(|e| js_err(format!("fonts[{i}]: {e}")))?;
+                    font_buffers.push(bytes);
+                }
+            }
+        }
+        let doc = self.session.document();
+        let model = self.session.model();
+        let composed = bim_draw::sheet::compose_sheet_set(doc, &model, &spec)
+            .map_err(|e| js_err(e.to_string()))?;
+        let bytes = match format {
+            "svg" => bim_draw::sheet::to_svg_set(&composed).into_bytes(),
+            "dxf" => bim_draw::sheet::to_dxf_set(&composed).into_bytes(),
+            "pdf" => {
+                let slices: Vec<&[u8]> = font_buffers.iter().map(Vec::as_slice).collect();
+                bim_draw::sheet::to_pdf_set_with_fonts(&composed, &slices)
+            }
+            _ => unreachable!(),
+        };
+        Ok(Uint8Array::from(bytes.as_slice()))
     }
 
     /// Exports a 2D view (`plan:...`, `section:...`, `elevation:...`) as SVG, DXF, or PDF (base64).
@@ -742,7 +1039,7 @@ impl Model {
     pub fn sketch(&mut self, json: &str) -> Result<(), JsValue> {
         let outcome = bim_sketch::apply(self.session.document(), json)
             .map_err(|e| js_err(e.to_string()))?;
-        self.commit(outcome.ops, outcome.names.into_iter().collect(), true);
+        self.commit(outcome.ops, outcome.names.into_iter().collect(), true, true);
         Ok(())
     }
 
@@ -899,15 +1196,35 @@ impl Model {
             .unwrap_or_else(|| id.to_ulid_string())
     }
 
-    fn commit(&mut self, doc_ops: Vec<Op>, names: Vec<(EntityId, String)>, bump: bool) {
+    fn commit(
+        &mut self,
+        doc_ops: Vec<Op>,
+        names: Vec<(EntityId, String)>,
+        bump: bool,
+        record_history: bool,
+    ) {
+        let tracked = if record_history {
+            Some(history::snapshot_touched(self.session.document(), &doc_ops))
+        } else {
+            None
+        };
         self.session.apply(doc_ops);
-        for (id, name) in names {
-            self.names.entry(id).or_insert(name);
+        for (id, name) in &names {
+            self.names.entry(*id).or_insert_with(|| name.clone());
+        }
+        if let Some((touched, before)) = tracked {
+            if let Some(entry) =
+                history::build_entry(&touched, &before, self.session.document(), names)
+            {
+                self.undo_stack.push(entry);
+                self.redo_stack.clear();
+            }
         }
         if bump {
             self.generation = self.generation.wrapping_add(1);
         }
         self.infer_scene = None;
+        self.spatial_index = None;
         self.rebuild_buffers();
     }
 
@@ -1094,6 +1411,9 @@ mod tests {
             active_option: None,
             scene: RenderScene::new(),
             infer_scene: None,
+            spatial_index: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
         };
         let ops_json = r##"{
             "schema": 4,
@@ -1108,7 +1428,7 @@ mod tests {
             ]
         }"##;
         let (doc_ops, names) = ops::validate_and_prepare(model.session.document(), ops_json).unwrap();
-        model.commit(doc_ops, names, false);
+        model.commit(doc_ops, names, false, false);
 
         let mats = model.scene.materials();
         assert_eq!(mats.len() % 12, 0);
@@ -1219,5 +1539,129 @@ mod tests {
         let hash_before = doc.content_hash();
         session.apply(plan.ops);
         assert_ne!(session.document().content_hash(), hash_before);
+    }
+
+    #[test]
+    fn undo_redo_compensating_ops_and_all_six_engines_and_spatial_and_gbxml_and_sheet_set() {
+        let mut model = Model {
+            session: Session::new(),
+            names: HashMap::new(),
+            generation: 0,
+            visibility: VisibilityMask::default(),
+            active_phase: None,
+            active_option: None,
+            scene: RenderScene::new(),
+            infer_scene: None,
+            spatial_index: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        };
+        let ops_json = r##"{
+            "schema": 4,
+            "ops": [
+                {"op": "create", "id": "L0", "kind": "Level", "props": {"elevation": 0.0, "name": "Ground"}},
+                {"op": "create", "id": "L1", "kind": "Level", "props": {"elevation": 3.0, "name": "Roof"}},
+                {"op": "create", "id": "M1", "kind": "Material", "props": {"name": "brick", "base_color": "#a84632", "conductivity": 0.7, "density": 1800, "embodied_carbon": 0.24, "cost_rate": 120.0}},
+                {"op": "create", "id": "WT", "kind": "WallType", "props": {"layer_thickness": [0.2], "layer_material": [{"ref": "M1"}], "layer_role": ["cladding"]}},
+                {"op": "create", "id": "W1", "kind": "Wall", "props": {"level": {"ref": "L0"}, "x1": 0, "y1": 0, "x2": 6, "y2": 0, "height": 3.0, "type": {"ref": "WT"}}},
+                {"op": "create", "id": "W2", "kind": "Wall", "props": {"level": {"ref": "L0"}, "x1": 6, "y1": 0, "x2": 6, "y2": 4, "height": 3.0, "type": {"ref": "WT"}}},
+                {"op": "create", "id": "W3", "kind": "Wall", "props": {"level": {"ref": "L0"}, "x1": 6, "y1": 4, "x2": 0, "y2": 4, "height": 3.0, "type": {"ref": "WT"}}},
+                {"op": "create", "id": "W4", "kind": "Wall", "props": {"level": {"ref": "L0"}, "x1": 0, "y1": 4, "x2": 0, "y2": 0, "height": 3.0, "type": {"ref": "WT"}}},
+                {"op": "create", "id": "SP1", "kind": "Space", "props": {"level": {"ref": "L0"}, "x": 3, "y": 2, "name": "Room", "use": "office"}},
+                {"op": "create", "id": "S1", "kind": "Slab", "props": {"level": {"ref": "L1"}, "boundary": [0, 0, 6, 0, 6, 4, 0, 4], "thickness": 0.2}},
+                {"op": "create", "id": "SYS1", "kind": "MepSystem", "props": {"name": "CW", "service": "cold_water", "medium": "water", "density": 998.2, "viscosity": 0.001}},
+                {"op": "create", "id": "P1", "kind": "Port", "props": {"system": {"ref": "SYS1"}, "x": 0.5, "y": 1.0, "z": 1.0, "kind": "source", "pressure": 300000.0}},
+                {"op": "create", "id": "P2", "kind": "Port", "props": {"system": {"ref": "SYS1"}, "x": 5.0, "y": 1.0, "z": 1.0, "kind": "sink", "flow": 0.001}},
+                {"op": "create", "id": "SYS2", "kind": "MepSystem", "props": {"name": "HW", "service": "hot_water", "medium": "water", "density": 983.2, "viscosity": 0.0005}},
+                {"op": "create", "id": "P3", "kind": "Port", "props": {"system": {"ref": "SYS2"}, "x": 0.5, "y": 3.0, "z": 1.0, "kind": "source", "pressure": 300000.0}},
+                {"op": "create", "id": "P4", "kind": "Port", "props": {"system": {"ref": "SYS2"}, "x": 5.0, "y": 3.0, "z": 1.0, "kind": "sink", "flow": 0.001}}
+            ]
+        }"##;
+        let (doc_ops, names) = ops::validate_and_prepare(model.session.document(), ops_json).unwrap();
+        model.commit(doc_ops, names, false, false);
+        let h0 = model.hash();
+        let log0 = model.session.document().log().len();
+
+        // All 6 built-in engines registered.
+        let reg = trade_registry();
+        for trade in ["arch", "struct", "mep", "energy", "carbon", "cost_schedule"] {
+            let eng = reg.engine(trade).unwrap_or_else(|| panic!("missing engine {trade}"));
+            let ctx = EngineContext::new(model.session.document()).with_names(model.names.clone());
+            assert!(eng.solve(&ctx).is_ok(), "engine {trade} failed");
+        }
+
+        // Undo / redo via compensating forward ops preserves append-only log.
+        let edit_json = r#"{"schema":4,"ops":[{"op":"set","id":"W1","key":"height","value":3.5},{"op":"set","id":"SP1","key":"name","value":"Studio"}]}"#;
+        let (e_ops, e_names) = ops::validate_and_prepare(model.session.document(), edit_json).unwrap();
+        model.commit(e_ops, e_names, true, true);
+        let h1 = model.hash();
+        let log1 = model.session.document().log().len();
+        assert_ne!(h0, h1);
+        assert!(log1 > log0);
+        let entry = model.undo_stack.pop().unwrap();
+        model.commit(entry.undo_ops.clone(), entry.names.clone(), true, false);
+        model.redo_stack.push(entry);
+        assert_eq!(model.hash(), h0);
+        assert!(model.session.document().log().len() > log1, "undo must append forward ops");
+        let entry = model.redo_stack.pop().unwrap();
+        model.commit(entry.redo_ops.clone(), entry.names.clone(), true, false);
+        model.undo_stack.push(entry);
+        assert_eq!(model.hash(), h1);
+
+        // Undo back to h0 so spatial/gbxml tests see clean heights.
+        let entry = model.undo_stack.pop().unwrap();
+        model.commit(entry.undo_ops.clone(), entry.names.clone(), true, false);
+        assert_eq!(model.hash(), h0);
+
+        // Spatial queries (all 4 kinds).
+        let compiled = model.session.model();
+        let idx = SpatialIndex::build(model.session.document(), &model.names, &compiled);
+        let within: serde_json::Value = serde_json::from_str(
+            &idx.query(r#"{"kind":"within","min":[-1,-1,-1],"max":[7,0.5,4]}"#).unwrap(),
+        ).unwrap();
+        assert!(within["hits"].as_array().unwrap().iter().any(|h| h["entity"] == "W1"));
+
+        let nearest: serde_json::Value = serde_json::from_str(
+            &idx.query(r#"{"kind":"nearest","point":[3,0.05,1.5],"k":1}"#).unwrap(),
+        ).unwrap();
+        assert_eq!(nearest["hits"][0]["entity"], "W1");
+
+        let ray: serde_json::Value = serde_json::from_str(
+            &idx.query(r#"{"kind":"raycast","origin":[3,-2,1.5],"direction":[0,1,0]}"#).unwrap(),
+        ).unwrap();
+        assert_eq!(ray["hits"][0]["entity"], "W1");
+        assert!((ray["hits"][0]["distance"].as_f64().unwrap() - 1.9).abs() < 1e-4);
+
+        let clr: serde_json::Value = serde_json::from_str(
+            &idx.query(r#"{"kind":"clearance","entity":"W1","radius":5.0}"#).unwrap(),
+        ).unwrap();
+        assert!(!clr["hits"].as_array().unwrap().is_empty());
+
+        // gbXML export.
+        let ctx = EngineContext::new(model.session.document()).with_names(model.names.clone());
+        let em = bim_energy::build_energy_model(&ctx);
+        let gbxml = bim_energy::gbxml::to_gbxml(&em, model.session.document(), "Building");
+        assert!(gbxml.contains("<gbXML") && gbxml.contains("</gbXML>"));
+
+        // Coordinated route_all_with_model.
+        let multi = bim_mep::route::route_all_with_model(
+            model.session.document(),
+            &compiled,
+            bim_mep::route::RouteOptions { dry_run: true, ..Default::default() },
+        ).unwrap();
+        assert!(!multi.output.to_json().is_null());
+
+        // 1-to-N sheet set composition.
+        let set_json = r#"{"sheets":[
+            {"size":"A3","viewports":[{"view":"plan:L0@1.2","scale":"auto","x":15,"y":120,"w":180,"h":140}],"title":{"project":"T","number":"A101"}},
+            {"size":"A3","viewports":[{"view":"elevation:s","scale":"auto","x":15,"y":120,"w":180,"h":140}],"title":{"project":"T","number":"A201"}}
+        ]}"#;
+        let spec = bim_draw::sheet::parse_sheet_set_spec(set_json).unwrap();
+        let set = bim_draw::sheet::compose_sheet_set(model.session.document(), &compiled, &spec).unwrap();
+        assert!(bim_draw::sheet::to_svg_set(&set).contains("data-sheet-count=\"2\""));
+        assert!(bim_draw::sheet::to_dxf_set(&set).contains("*Paper_Space0"));
+        let pdf = bim_draw::sheet::to_pdf_set_with_fonts(&set, &[]);
+        assert!(pdf.starts_with(b"%PDF-1.7"));
+        assert!(String::from_utf8_lossy(&pdf).contains("/Count 2"));
     }
 }

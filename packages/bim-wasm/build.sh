@@ -42,10 +42,14 @@ fs.writeFileSync(nodeJsPath, nodeJs);
 
 const nodeDtsPath = path.join(outNode, "bim_wasm.d.ts");
 let nodeDts = fs.readFileSync(nodeDtsPath, "utf8");
+nodeDts = nodeDts.replace(
+  "fonts: Uint8Array[] | null | undefined",
+  "fonts?: Uint8Array[] | null",
+);
 if (!nodeDts.includes("export const memory:")) {
   nodeDts += "\nexport const memory: WebAssembly.Memory;\n";
-  fs.writeFileSync(nodeDtsPath, nodeDts);
 }
+fs.writeFileSync(nodeDtsPath, nodeDts);
 
 // pkg-web: expose a live ESM `memory` binding populated when init / initSync finishes.
 const webJsPath = path.join(outWeb, "bim_wasm.js");
@@ -77,13 +81,23 @@ fs.writeFileSync(webJsPath, webJs);
 
 const webDtsPath = path.join(outWeb, "bim_wasm.d.ts");
 let webDts = fs.readFileSync(webDtsPath, "utf8");
+webDts = webDts.replace(
+  "fonts: Uint8Array[] | null | undefined",
+  "fonts?: Uint8Array[] | null",
+);
 if (!webDts.includes("export const memory:")) {
   webDts += "\nexport const memory: WebAssembly.Memory;\n";
-  fs.writeFileSync(webDtsPath, webDts);
 }
+fs.writeFileSync(webDtsPath, webDts);
 
 const webPkgPath = path.join(outWeb, "package.json");
 const webPkg = JSON.parse(fs.readFileSync(webPkgPath, "utf8"));
 webPkg.type = "module";
 fs.writeFileSync(webPkgPath, `${JSON.stringify(webPkg, null, 2)}\n`);
 EOF
+
+if [ -x "$ROOT/node_modules/.bin/tsc" ] && [ -d "$ROOT/node_modules/esbuild" ]; then
+  node "$ROOT/packages/bim-wasm/build.mjs"
+  "$ROOT/node_modules/.bin/tsc" -p "$ROOT/packages/bim-wasm/tsconfig.json" --emitDeclarationOnly
+fi
+

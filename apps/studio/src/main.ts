@@ -262,21 +262,21 @@ async function bootstrap(): Promise<void> {
       if (fmt === "svg") {
         const text =
           sel.kind === "sheet"
-            ? model.composeSheet(store.buildSheetSpecJson(sel.sheetId), "svg")
+            ? new TextDecoder().decode(model.composeSheet(store.buildSheetSpecJson(sel.sheetId), "svg"))
             : model.exportView(store.buildView2DSpecString(sel), "svg");
         triggerDownload(new Blob([text], { type: "image/svg+xml" }), `${stem}.svg`);
       } else if (fmt === "dxf") {
         const text =
           sel.kind === "sheet"
-            ? model.composeSheet(store.buildSheetSpecJson(sel.sheetId), "dxf")
+            ? new TextDecoder().decode(model.composeSheet(store.buildSheetSpecJson(sel.sheetId), "dxf"))
             : model.exportView(store.buildView2DSpecString(sel), "dxf");
         triggerDownload(new Blob([text], { type: "application/dxf" }), `${stem}.dxf`);
       } else if (fmt === "pdf") {
-        const b64 =
+        const pdfBytes =
           sel.kind === "sheet"
-            ? model.composeSheet(store.buildSheetSpecJson(sel.sheetId), "pdf_base64")
-            : model.exportView(store.buildView2DSpecString(sel), "pdf_base64");
-        triggerDownload(new Blob([base64ToBytes(b64)], { type: "application/pdf" }), `${stem}.pdf`);
+            ? new Uint8Array(model.composeSheet(store.buildSheetSpecJson(sel.sheetId), "pdf"))
+            : base64ToBytes(model.exportView(store.buildView2DSpecString(sel), "pdf_base64"));
+        triggerDownload(new Blob([pdfBytes], { type: "application/pdf" }), `${stem}.pdf`);
       } else if (fmt === "ifc") {
         const text = model.exportModel("ifc");
         triggerDownload(new Blob([text], { type: "application/x-step" }), "model.ifc");

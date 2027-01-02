@@ -971,7 +971,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
 
 ## M29 Stateless compute `bim-wasm` Web Worker and OpenBIM Studio
 
-- [ ] T29.1: `bim-wasm` canonical family views, unified `composeSheet` & stateless compute Web Worker
+- [x] T29.1: `bim-wasm` canonical family views, unified `composeSheet` & stateless compute Web Worker
   - Files: crates/bim-wasm/, packages/bim-wasm/, judges/T29.1.sh, judges/T7.1.sh
   - Opens: T23.2, T26.1, T27.2, T28.1
   - Needs: .oracles/node/node_modules/playwright-core
