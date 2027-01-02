@@ -989,7 +989,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
 
 ## M30 Golden house & campus gate
 
-- [ ] T30.1: Author Oakridge House & Oakridge Campus via `bim-sdk` and run golden gate
+- [x] T30.1: Author Oakridge House & Oakridge Campus via `bim-sdk` and run golden gate
   - Files: examples/oakridge-house/, examples/oakridge-campus/, judges/T30.1.sh, judges/T30.1/
   - Opens: T29.2
   - Needs: .oracles/py/bin/python, .oracles/node/node_modules/playwright-core, .oracles/node/node_modules/gltf-validator
