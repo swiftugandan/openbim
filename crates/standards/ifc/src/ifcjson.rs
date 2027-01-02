@@ -837,7 +837,8 @@ mod tests {
     fn building() -> Vec<Ent> {
         let s = |x: &str| x.to_string();
         let wall = |level: &str, x2: f64, y2: f64| {
-            vec![("level", r(level)), ("type", r("WT")), ("x1", n(0.0)), ("y1", n(0.0)), ("x2", n(x2)), ("y2", n(y2)), ("height", n(3.0))]
+            // Stop at slab soffit (2.8 m) so W1 exports as SweptSolid without T15.1 priority trimming.
+            vec![("level", r(level)), ("type", r("WT")), ("x1", n(0.0)), ("y1", n(0.0)), ("x2", n(x2)), ("y2", n(y2)), ("height", n(2.8))]
         };
         let mut awkward = vec![0.1 + 0.2, 5e-324, 1e300, -0.0, 123_456_789_012_345_680.0, f64::MAX, f64::MIN_POSITIVE, 1.0 / 3.0, 2.0];
         awkward.extend(random_doubles(500));

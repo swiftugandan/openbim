@@ -313,7 +313,8 @@ pub(crate) static IFC4: &[EntityDef] = &[
     EntityDef { name: "IfcWindowStandardCase", supertype: Some("IfcWindow"), is_abstract: false, attributes: &["GlobalId", "OwnerHistory", "Name", "Description", "ObjectType", "ObjectPlacement", "Representation", "Tag", "OverallHeight", "OverallWidth", "PredefinedType", "PartitioningType", "UserDefinedPartitioningType"] },
     EntityDef { name: "IfcWindowType", supertype: Some("IfcBuildingElementType"), is_abstract: false, attributes: &["GlobalId", "OwnerHistory", "Name", "Description", "ApplicableOccurrence", "HasPropertySets", "RepresentationMaps", "Tag", "ElementType", "PredefinedType", "PartitioningType", "ParameterTakesPrecedence", "UserDefinedPartitioningType"] },
     EntityDef { name: "IfcZone", supertype: Some("IfcSystem"), is_abstract: false, attributes: &["GlobalId", "OwnerHistory", "Name", "Description", "ObjectType", "LongName"] },
-    // v2 architectural, structural, site, grid & MEP entities
+    // v2/v3 architectural, structural, site, grid, annotation & MEP entities
+    EntityDef { name: "IfcAnnotation", supertype: Some("IfcProduct"), is_abstract: false, attributes: &["GlobalId", "OwnerHistory", "Name", "Description", "ObjectType", "ObjectPlacement", "Representation"] },
     EntityDef { name: "IfcChimney", supertype: Some("IfcBuildingElement"), is_abstract: false, attributes: &["GlobalId", "OwnerHistory", "Name", "Description", "ObjectType", "ObjectPlacement", "Representation", "Tag", "PredefinedType"] },
     EntityDef { name: "IfcCoordinateOperation", supertype: None, is_abstract: true, attributes: &["SourceCRS", "TargetCRS"] },
     EntityDef { name: "IfcCoordinateReferenceSystem", supertype: None, is_abstract: true, attributes: &["Name", "Description", "GeodeticDatum", "VerticalDatum"] },
