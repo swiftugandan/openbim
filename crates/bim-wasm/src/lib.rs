@@ -1,9 +1,11 @@
 //! `bim-wasm`: WebAssembly bindings implementing the `Model` contract of `spec/web.md`.
 //!
-//! Geometry buffers (`positions`, `normals`, `indices`, `triangleEntity`, `triangleMaterial`,
-//! `materials`, `entityFlags`, `instances`, `instanceMesh`) are exposed as zero-copy typed-array
-//! views directly over WebAssembly linear memory. Views remain valid until the next successful
-//! `apply` or `setVisibility`; callers re-fetch after `generation()` changes.
+//! Geometry buffers (`familyPositions`, `familyNormals`, `familyIndices`,
+//! `familyTriangleMaterial`, `familyRanges`, `instances`, `instanceMesh`, `instanceEntity`,
+//! `materials`, `entityFlags`) are exposed as zero-copy typed-array views directly over
+//! WebAssembly linear memory via `bim_render::RenderScene`. There are no flat world-space
+//! vertex/index buffers. Views remain valid until the next successful `apply`, `setVisibility`,
+//! or `setPhase`; callers re-fetch after `generation()` changes.
 
 mod infer;
 mod ops;
@@ -15,6 +17,10 @@ use bim_doc::{Document, EntityId, Op, Value};
 use bim_mep::MepEngine;
 use bim_model::Session;
 use bim_plugin::{EngineContext, Registry};
+use bim_render::{
+    hatch_pattern_id, EntityMeta, MaterialUniform, RenderScene, VisibilityFilter,
+    ENTITY_FLAG_PHASE_DEMOLISHED,
+};
 use bim_schema::kind_discipline;
 use bim_sketch::{InferScene, Measurement};
 use bim_struct::StructEngine;
@@ -73,11 +79,27 @@ impl VisibilityMask {
     }
 }
 
-fn hatch_id(pattern: &str) -> f32 {
-    bim_model::material::HATCH_PATTERNS
-        .iter()
-        .position(|&h| h == pattern)
-        .unwrap_or(0) as f32
+fn material_uniform_from_def(m: &bim_model::MaterialDef) -> MaterialUniform {
+    let texture_scale = if m.texture_scale.is_finite() && m.texture_scale > 0.0 {
+        m.texture_scale as f32
+    } else {
+        1.0
+    };
+    MaterialUniform {
+        base_color: [
+            m.base_color[0].clamp(0.0, 1.0),
+            m.base_color[1].clamp(0.0, 1.0),
+            m.base_color[2].clamp(0.0, 1.0),
+            m.base_color[3].clamp(0.0, 1.0),
+        ],
+        roughness: m.roughness.clamp(0.0, 1.0),
+        metallic: m.metallic.clamp(0.0, 1.0),
+        transmission: m.transmission.clamp(0.0, 1.0),
+        hatch: hatch_pattern_id(&m.hatch_pattern) as f32,
+        texture_id: m.texture.id() as f32,
+        texture_scale,
+        _pad: [0.0, 0.0],
+    }
 }
 
 fn element_level(doc: &Document, id: EntityId) -> Option<EntityId> {
@@ -133,23 +155,16 @@ pub fn parse_measurement(text: &str, default_unit: &str, angle: bool) -> Result<
     serde_json::to_string(&val).map_err(|e| js_err(format!("JSON serialization failed: {e}")))
 }
 
-/// WebAssembly BIM document, incremental geometry compiler, trade solver, and drawing exporter.
+/// WebAssembly BIM document, incremental canonical instanced scene, trade solver, and drawing exporter.
 #[wasm_bindgen]
 pub struct Model {
     session: Session,
     names: HashMap<EntityId, String>,
     generation: u32,
     visibility: VisibilityMask,
-    positions: Vec<f32>,
-    normals: Vec<f32>,
-    indices: Vec<u32>,
-    triangle_entity: Vec<u32>,
-    triangle_material: Vec<u32>,
-    materials: Vec<f32>,
-    entity_names: Vec<String>,
-    entity_flags: Vec<u32>,
-    instances: Vec<f32>,
-    instance_mesh: Vec<u32>,
+    active_phase: Option<String>,
+    active_option: Option<String>,
+    scene: RenderScene,
     infer_scene: Option<InferScene>,
 }
 
@@ -163,16 +178,9 @@ impl Model {
             names: HashMap::new(),
             generation: 0,
             visibility: VisibilityMask::default(),
-            positions: Vec::new(),
-            normals: Vec::new(),
-            indices: Vec::new(),
-            triangle_entity: Vec::new(),
-            triangle_material: Vec::new(),
-            materials: Vec::new(),
-            entity_names: Vec::new(),
-            entity_flags: Vec::new(),
-            instances: Vec::new(),
-            instance_mesh: Vec::new(),
+            active_phase: None,
+            active_option: None,
+            scene: RenderScene::new(),
             infer_scene: None,
         };
         let (doc_ops, names) = ops::validate_and_prepare(model.session.document(), json).map_err(js_err)?;
@@ -192,55 +200,78 @@ impl Model {
         format!("{:016x}", self.session.document().content_hash())
     }
 
-    /// Monotonic counter bumped on every successful `apply` or visibility change.
+    /// Monotonic counter bumped on every successful `apply`, visibility, or phase change.
     pub fn generation(&self) -> u32 {
         self.generation
     }
 
-    /// Zero-copy view of flattened world-space vertex coordinates (metres, z-up).
-    pub fn positions(&self) -> Float32Array {
-        // SAFETY: the caller must re-fetch views after `apply`/`setVisibility`; no allocations occur before returning.
-        unsafe { Float32Array::view(&self.positions) }
+    /// Zero-copy view of canonical local-space family mesh vertex coordinates (metres, z-up).
+    #[wasm_bindgen(js_name = familyPositions)]
+    pub fn family_positions(&self) -> Float32Array {
+        // SAFETY: caller must re-fetch views after `apply`/`setVisibility`/`setPhase`.
+        unsafe { Float32Array::view(self.scene.family_positions()) }
     }
 
-    /// Zero-copy view of unit outward vertex normals matching `positions()`.
-    pub fn normals(&self) -> Float32Array {
-        // SAFETY: the caller must re-fetch views after `apply`/`setVisibility`; no allocations occur before returning.
-        unsafe { Float32Array::view(&self.normals) }
+    /// Zero-copy view of canonical local-space family outward unit normals.
+    #[wasm_bindgen(js_name = familyNormals)]
+    pub fn family_normals(&self) -> Float32Array {
+        // SAFETY: caller must re-fetch views after `apply`/`setVisibility`/`setPhase`.
+        unsafe { Float32Array::view(self.scene.family_normals()) }
     }
 
-    /// Zero-copy view of triangle vertex indices into `positions()`.
-    pub fn indices(&self) -> Uint32Array {
-        // SAFETY: the caller must re-fetch views after `apply`/`setVisibility`; no allocations occur before returning.
-        unsafe { Uint32Array::view(&self.indices) }
+    /// Zero-copy view of canonical family triangle vertex indices (`0..v_cnt` per family range).
+    #[wasm_bindgen(js_name = familyIndices)]
+    pub fn family_indices(&self) -> Uint32Array {
+        // SAFETY: caller must re-fetch views after `apply`/`setVisibility`/`setPhase`.
+        unsafe { Uint32Array::view(self.scene.family_indices()) }
     }
 
-    /// Zero-copy view mapping each triangle index to its entity index.
-    #[wasm_bindgen(js_name = triangleEntity)]
-    pub fn triangle_entity(&self) -> Uint32Array {
-        // SAFETY: the caller must re-fetch views after `apply`/`setVisibility`; no allocations occur before returning.
-        unsafe { Uint32Array::view(&self.triangle_entity) }
+    /// Zero-copy view mapping each canonical family triangle to its material index into `materials()`.
+    #[wasm_bindgen(js_name = familyTriangleMaterial)]
+    pub fn family_triangle_material(&self) -> Uint32Array {
+        // SAFETY: caller must re-fetch views after `apply`/`setVisibility`/`setPhase`.
+        unsafe { Uint32Array::view(self.scene.family_triangle_material()) }
     }
 
-    /// Zero-copy view mapping each triangle index to its material index into `materials()`.
-    #[wasm_bindgen(js_name = triangleMaterial)]
-    pub fn triangle_material(&self) -> Uint32Array {
-        // SAFETY: the caller must re-fetch views after `apply`/`setVisibility`; no allocations occur before returning.
-        unsafe { Uint32Array::view(&self.triangle_material) }
+    /// Zero-copy view of packed `[v_off, v_cnt, i_off, i_cnt]` descriptors (4 `u32`s per family mesh).
+    #[wasm_bindgen(js_name = familyRanges)]
+    pub fn family_ranges(&self) -> Uint32Array {
+        // SAFETY: caller must re-fetch views after `apply`/`setVisibility`/`setPhase`.
+        unsafe { Uint32Array::view(self.scene.family_ranges()) }
+    }
+
+    /// Zero-copy view of column-major 4x4 proper-rigid instance transforms (16 floats per instance).
+    pub fn instances(&self) -> Float32Array {
+        // SAFETY: caller must re-fetch views after `apply`/`setVisibility`/`setPhase`.
+        unsafe { Float32Array::view(self.scene.instances()) }
+    }
+
+    /// Zero-copy view mapping each instance index to its canonical family mesh index.
+    #[wasm_bindgen(js_name = instanceMesh)]
+    pub fn instance_mesh(&self) -> Uint32Array {
+        // SAFETY: caller must re-fetch views after `apply`/`setVisibility`/`setPhase`.
+        unsafe { Uint32Array::view(self.scene.instance_mesh()) }
+    }
+
+    /// Zero-copy view mapping each instance index to its entity index.
+    #[wasm_bindgen(js_name = instanceEntity)]
+    pub fn instance_entity(&self) -> Uint32Array {
+        // SAFETY: caller must re-fetch views after `apply`/`setVisibility`/`setPhase`.
+        unsafe { Uint32Array::view(self.scene.instance_entity()) }
     }
 
     /// Zero-copy view of the packed PBR material table (`12` floats, `3 × vec4<f32>`, 48 B per
     /// material: `[r, g, b, a, roughness, metallic, transmission, hatch, texture_id, texture_scale, 0, 0]`).
     pub fn materials(&self) -> Float32Array {
-        // SAFETY: the caller must re-fetch views after `apply`/`setVisibility`; no allocations occur before returning.
-        unsafe { Float32Array::view(&self.materials) }
+        // SAFETY: caller must re-fetch views after `apply`/`setVisibility`/`setPhase`.
+        unsafe { Float32Array::view(self.scene.materials()) }
     }
 
-    /// Zero-copy view of per-entity render flags (bit 0 = `Site` terrain entity for horizon fade).
+    /// Zero-copy view of per-entity render flags (bit 0 = `Site`, bit 1 = `PhaseDemolished`, bit 2 = `Selected`).
     #[wasm_bindgen(js_name = entityFlags)]
     pub fn entity_flags(&self) -> Uint32Array {
-        // SAFETY: the caller must re-fetch views after `apply`/`setVisibility`; no allocations occur before returning.
-        unsafe { Uint32Array::view(&self.entity_flags) }
+        // SAFETY: caller must re-fetch views after `apply`/`setVisibility`/`setPhase`.
+        unsafe { Uint32Array::view(self.scene.entity_flags()) }
     }
 
     /// Applies a JSON visibility filter (`{disciplines?, hideKinds?, hideLevels?}`), refreshing views.
@@ -255,23 +286,47 @@ impl Model {
         Ok(())
     }
 
-    /// Returns the entity `_name` (or id string) for an entity index from `triangleEntity()`.
+    /// Sets the active `Phase` and `DesignOption` filters (`null` clears the filter), refreshing views.
+    #[wasm_bindgen(js_name = setPhase)]
+    pub fn set_phase(&mut self, phase_id: Option<String>, option_id: Option<String>) {
+        let p = phase_id.filter(|s| !s.trim().is_empty());
+        let o = option_id.filter(|s| !s.trim().is_empty());
+        if self.active_phase != p || self.active_option != o {
+            self.active_phase = p;
+            self.active_option = o;
+            self.generation = self.generation.wrapping_add(1);
+            self.rebuild_buffers();
+        }
+    }
+
+    /// Computes physical solar angles for an ISO-8601 timestamp using the model's `Site`
+    /// `latitude`, `longitude`, and `true_north_angle` via `bim_render::solar` (NOAA/Meeus SPA).
+    #[wasm_bindgen(js_name = solarPosition)]
+    pub fn solar_position(&self, iso: &str) -> Result<String, JsValue> {
+        let (lat, lon, true_north_rad) = self.site_geo();
+        let angles = bim_render::solar::solar_position_iso(iso, lat, lon, true_north_rad)
+            .map_err(js_err)?;
+        let out = serde_json::json!({
+            "azimuthDeg": angles.azimuth_model_deg,
+            "azimuthTrueDeg": angles.azimuth_true_deg,
+            "elevationDeg": angles.elevation_deg,
+            "apparentElevationDeg": angles.apparent_elevation_deg,
+            "declinationDeg": angles.declination_deg,
+            "equationOfTimeMin": angles.equation_of_time_min,
+            "latitude": lat,
+            "longitude": lon,
+            "trueNorthAngle": true_north_rad,
+        });
+        serde_json::to_string(&out).map_err(|e| js_err(format!("JSON serialization failed: {e}")))
+    }
+
+    /// Returns the entity `_name` (or id string) for an entity index from `instanceEntity()`.
     #[wasm_bindgen(js_name = entityName)]
     pub fn entity_name(&self, index: u32) -> String {
-        self.entity_names.get(index as usize).cloned().unwrap_or_default()
-    }
-
-    /// Zero-copy view of column-major 4x4 instance transforms (16 floats per instance).
-    pub fn instances(&self) -> Float32Array {
-        // SAFETY: the caller must re-fetch views after `apply`/`setVisibility`; no allocations occur before returning.
-        unsafe { Float32Array::view(&self.instances) }
-    }
-
-    /// Zero-copy view mapping each instance index to its family mesh index.
-    #[wasm_bindgen(js_name = instanceMesh)]
-    pub fn instance_mesh(&self) -> Uint32Array {
-        // SAFETY: the caller must re-fetch views after `apply`/`setVisibility`; no allocations occur before returning.
-        unsafe { Uint32Array::view(&self.instance_mesh) }
+        if (index as usize) >= self.scene.entity_flags().len() {
+            return String::new();
+        }
+        self.name_of(self.scene.entity_id(index))
     }
 
     /// Runs a built-in trade engine (`arch`, `struct`, `mep`) and returns JSON matching `bim solve --json`.
@@ -856,136 +911,159 @@ impl Model {
         self.rebuild_buffers();
     }
 
-    fn is_element_visible(&self, doc: &Document, id: EntityId, kind: &str) -> bool {
-        if let Some(allowed) = &self.visibility.disciplines {
-            let disc = kind_discipline(kind).name();
-            if !allowed.contains(disc) {
-                return false;
+    fn site_geo(&self) -> (f64, f64, f64) {
+        let doc = self.session.document();
+        for ent in doc.entities() {
+            if ent.kind == "Site" {
+                let num_or_zero = |k: &str| match ent.props.get(k) {
+                    Some(Value::Num(v)) if v.is_finite() => *v,
+                    _ => 0.0,
+                };
+                let lat = num_or_zero("latitude").clamp(-90.0, 90.0);
+                let lon = num_or_zero("longitude").clamp(-180.0, 180.0);
+                let tn = num_or_zero("true_north_angle");
+                return (lat, lon, tn);
             }
         }
-        if self.visibility.hide_kinds.contains(kind) {
-            return false;
-        }
-        if !self.visibility.hide_levels.is_empty() {
-            if let Some(lid) = element_level(doc, id) {
-                let lname = self.name_of(lid);
-                if self.visibility.hide_levels.contains(&lname)
-                    || self.visibility.hide_levels.contains(&lid.to_ulid_string())
-                {
-                    return false;
+        (0.0, 0.0, 0.0)
+    }
+
+    fn resolve_entity_by_label(&self, doc: &Document, kind: &str, label: &str) -> Option<EntityId> {
+        doc.entities().find(|e| {
+            e.kind == kind
+                && (self.name_of(e.id) == label
+                    || e.id.to_ulid_string() == label
+                    || matches!(e.props.get("name"), Some(Value::Text(n)) if n == label))
+        }).map(|e| e.id)
+    }
+
+    fn evaluate_phase_and_option(
+        &self,
+        doc: &Document,
+        id: EntityId,
+        active_phase_order: Option<f64>,
+        active_option: Option<(EntityId, String)>,
+    ) -> (bool, u32) {
+        let Some(ent) = doc.get(id) else {
+            return (true, 0);
+        };
+        let mut extra_flags = 0u32;
+
+        if let Some(p_order) = active_phase_order {
+            if let Some(Value::Ref(cid)) = ent.props.get("phase_created") {
+                if let Some(Value::Num(c_order)) = doc.get(*cid).and_then(|p| p.props.get("order")) {
+                    if *c_order > p_order {
+                        return (false, 0);
+                    }
+                }
+            }
+            if let Some(Value::Ref(did)) = ent.props.get("phase_demolished") {
+                if let Some(Value::Num(d_order)) = doc.get(*did).and_then(|p| p.props.get("order")) {
+                    if *d_order < p_order {
+                        return (false, 0);
+                    }
+                    if (*d_order - p_order).abs() <= 1e-9 {
+                        extra_flags |= ENTITY_FLAG_PHASE_DEMOLISHED;
+                    }
                 }
             }
         }
-        true
+
+        if let Some(Value::Ref(oid)) = ent.props.get("design_option") {
+            if let Some(opt_ent) = doc.get(*oid) {
+                let opt_set = match opt_ent.props.get("set") {
+                    Some(Value::Text(s)) => s.as_str(),
+                    _ => "",
+                };
+                let is_primary = matches!(opt_ent.props.get("is_primary"), Some(Value::Bool(true)));
+                if let Some((active_oid, ref active_set)) = active_option {
+                    if opt_set == active_set.as_str() {
+                        if *oid != active_oid {
+                            return (false, 0);
+                        }
+                    } else if !is_primary {
+                        return (false, 0);
+                    }
+                } else if !is_primary {
+                    return (false, 0);
+                }
+            }
+        }
+
+        (true, extra_flags)
     }
 
     fn rebuild_buffers(&mut self) {
-        self.positions.clear();
-        self.normals.clear();
-        self.indices.clear();
-        self.triangle_entity.clear();
-        self.triangle_material.clear();
-        self.materials.clear();
-        self.entity_names.clear();
-        self.entity_flags.clear();
-        self.instances.clear();
-        self.instance_mesh.clear();
-
+        let mut scene = RenderScene::new();
         let model = self.session.model();
-        let default_mat;
-        let mat_slice: &[bim_model::MaterialDef] = if model.materials.is_empty() {
-            default_mat = [bim_model::MaterialDef::default()];
-            &default_mat
+
+        let mat_uniforms: Vec<MaterialUniform> = if model.materials.is_empty() {
+            vec![MaterialUniform::default()]
         } else {
-            &model.materials
+            model.materials.iter().map(material_uniform_from_def).collect()
         };
-        self.materials.reserve(mat_slice.len() * 12);
-        for m in mat_slice {
-            let tex_id = m.texture.id() as f32;
-            let tex_scale = if m.texture_scale.is_finite() && m.texture_scale > 0.0 {
-                m.texture_scale as f32
-            } else {
-                1.0
-            };
-            self.materials.extend_from_slice(&[
-                m.base_color[0].clamp(0.0, 1.0),
-                m.base_color[1].clamp(0.0, 1.0),
-                m.base_color[2].clamp(0.0, 1.0),
-                m.base_color[3].clamp(0.0, 1.0),
-                m.roughness.clamp(0.0, 1.0),
-                m.metallic.clamp(0.0, 1.0),
-                m.transmission.clamp(0.0, 1.0),
-                hatch_id(&m.hatch_pattern),
-                tex_id,
-                tex_scale,
-                0.0,
-                0.0,
-            ]);
-        }
-        let n_mats = mat_slice.len() as u32;
+        let n_mats = mat_uniforms.len() as u32;
+        scene.set_materials(&mat_uniforms);
 
         let doc = self.session.document();
-        let total_tris: usize = model.elements.iter().map(|el| el.mesh.triangles.len()).sum();
-        self.positions.reserve(total_tris * 9);
-        self.normals.reserve(total_tris * 9);
-        self.indices.reserve(total_tris * 3);
-        self.triangle_entity.reserve(total_tris);
-        self.triangle_material.reserve(total_tris);
-        self.entity_names.reserve(model.elements.len());
-        self.entity_flags.reserve(model.elements.len());
-        self.instances.reserve(model.elements.len() * 16);
-        self.instance_mesh.reserve(model.elements.len());
+        let active_phase_order = self.active_phase.as_deref().and_then(|label| {
+            let pid = self.resolve_entity_by_label(doc, "Phase", label)?;
+            match doc.get(pid)?.props.get("order") {
+                Some(Value::Num(o)) if o.is_finite() => Some(*o),
+                _ => None,
+            }
+        });
+        let active_option = self.active_option.as_deref().and_then(|label| {
+            let oid = self.resolve_entity_by_label(doc, "DesignOption", label)?;
+            let set = match doc.get(oid)?.props.get("set") {
+                Some(Value::Text(s)) => s.clone(),
+                _ => String::new(),
+            };
+            Some((oid, set))
+        });
+
+        let filter = VisibilityFilter {
+            disciplines: self.visibility.disciplines.clone(),
+            hide_kinds: self.visibility.hide_kinds.clone(),
+            hide_levels: self.visibility.hide_levels.clone(),
+        };
+        scene.set_visibility(filter);
 
         for el in &model.elements {
             if el.mesh.bounds().is_none() || el.mesh.triangles.is_empty() {
                 continue;
             }
-            if !self.is_element_visible(doc, el.id, &el.kind) {
+            let (phase_vis, extra_flags) =
+                self.evaluate_phase_and_option(doc, el.id, active_phase_order, active_option.clone());
+            if !phase_vis {
                 continue;
             }
-            let ent_idx = self.entity_names.len() as u32;
-            self.entity_names.push(el.name.clone());
-            self.entity_flags.push(if el.kind == "Site" { 1 } else { 0 });
-
-            self.instances.extend_from_slice(&[
-                1.0, 0.0, 0.0, 0.0,
-                0.0, 1.0, 0.0, 0.0,
-                0.0, 0.0, 1.0, 0.0,
-                0.0, 0.0, 0.0, 1.0,
-            ]);
-            self.instance_mesh.push(ent_idx);
-
-            for (ti, tri) in el.mesh.triangles.iter().enumerate() {
-                let a = el.mesh.positions[tri[0] as usize];
-                let b = el.mesh.positions[tri[1] as usize];
-                let c = el.mesh.positions[tri[2] as usize];
-                let ux = b.x - a.x;
-                let uy = b.y - a.y;
-                let uz = b.z - a.z;
-                let vx = c.x - a.x;
-                let vy = c.y - a.y;
-                let vz = c.z - a.z;
-                let nx = uy * vz - uz * vy;
-                let ny = uz * vx - ux * vz;
-                let nz = ux * vy - uy * vx;
-                let len = (nx * nx + ny * ny + nz * nz).sqrt();
-                let n = if len > 1e-30 && len.is_finite() {
-                    [(nx / len) as f32, (ny / len) as f32, (nz / len) as f32]
-                } else {
-                    [0.0, 0.0, 1.0]
-                };
-
-                let base = (self.positions.len() / 3) as u32;
-                for p in [a, b, c] {
-                    self.positions.extend_from_slice(&[p.x as f32, p.y as f32, p.z as f32]);
-                    self.normals.extend_from_slice(&n);
-                }
-                self.indices.extend_from_slice(&[base, base + 1, base + 2]);
-                self.triangle_entity.push(ent_idx);
-                let raw_mat = el.mesh.material_ids.get(ti).copied().unwrap_or(0);
-                self.triangle_material.push(if raw_mat < n_mats { raw_mat } else { 0 });
+            let level = element_level(doc, el.id).map(|lid| self.name_of(lid));
+            let meta = EntityMeta {
+                discipline: kind_discipline(&el.kind).name().to_string(),
+                kind: el.kind.clone(),
+                level,
+            };
+            let mat_ids: Vec<u32> = (0..el.mesh.triangles.len())
+                .map(|ti| {
+                    let raw = el.mesh.material_ids.get(ti).copied().unwrap_or(0);
+                    if raw < n_mats { raw } else { 0 }
+                })
+                .collect();
+            scene.set_mesh_with_materials(
+                el.id,
+                &el.mesh.positions,
+                &el.mesh.triangles,
+                &mat_ids,
+                meta,
+            );
+            if extra_flags != 0 {
+                scene.set_entity_flags(el.id, extra_flags);
             }
         }
+
+        scene.flush();
+        self.scene = scene;
     }
 }
 
@@ -1006,22 +1084,15 @@ mod tests {
     }
 
     #[test]
-    fn materials_twelve_float_packing_and_entity_flags() {
+    fn materials_twelve_float_packing_canonical_instancing_and_entity_flags() {
         let mut model = Model {
             session: Session::new(),
             names: HashMap::new(),
             generation: 0,
             visibility: VisibilityMask::default(),
-            positions: Vec::new(),
-            normals: Vec::new(),
-            indices: Vec::new(),
-            triangle_entity: Vec::new(),
-            triangle_material: Vec::new(),
-            materials: Vec::new(),
-            entity_names: Vec::new(),
-            entity_flags: Vec::new(),
-            instances: Vec::new(),
-            instance_mesh: Vec::new(),
+            active_phase: None,
+            active_option: None,
+            scene: RenderScene::new(),
             infer_scene: None,
         };
         let ops_json = r##"{
@@ -1032,16 +1103,18 @@ mod tests {
                 {"op": "create", "id": "M_GRASS", "kind": "Material", "props": {"name": "lawn", "base_color": "#4f7d32", "roughness": 0.95, "texture": "grass", "texture_scale": 2.5}},
                 {"op": "create", "id": "WT", "kind": "WallType", "props": {"layer_thickness": [0.2], "layer_material": [{"ref": "M_BRICK"}], "layer_role": ["cladding"]}},
                 {"op": "create", "id": "W1", "kind": "Wall", "props": {"level": {"ref": "L0"}, "x1": 0, "y1": 0, "x2": 3, "y2": 0, "height": 2.8, "type": {"ref": "WT"}}},
+                {"op": "create", "id": "W2", "kind": "Wall", "props": {"level": {"ref": "L0"}, "x1": 0, "y1": 5, "x2": 3, "y2": 5, "height": 2.8, "type": {"ref": "WT"}}},
                 {"op": "create", "id": "S1", "kind": "Site", "props": {"ground_elevation": 0.0, "earth_depth": 0.0, "terrain_vertices": [-10,-10,0, 10,-10,0, 10,10,0, -10,10,0], "terrain_triangles": [0,1,2,0,2,3], "material": {"ref": "M_GRASS"}}}
             ]
         }"##;
         let (doc_ops, names) = ops::validate_and_prepare(model.session.document(), ops_json).unwrap();
         model.commit(doc_ops, names, false);
 
-        assert_eq!(model.materials.len() % 12, 0);
+        let mats = model.scene.materials();
+        assert_eq!(mats.len() % 12, 0);
         let mut found_brick = false;
         let mut found_grass = false;
-        for chunk in model.materials.chunks_exact(12) {
+        for chunk in mats.chunks_exact(12) {
             assert_eq!(chunk[10], 0.0);
             assert_eq!(chunk[11], 0.0);
             if chunk[8] == 1.0 {
@@ -1055,12 +1128,19 @@ mod tests {
         }
         assert!(found_brick && found_grass, "expected brick(1, 0.85) and grass(6, 2.5) in 12-float table");
 
-        assert_eq!(model.entity_flags.len(), model.entity_names.len());
-        for (name, flag) in model.entity_names.iter().zip(&model.entity_flags) {
+        // Congruent walls W1 and W2 share one canonical family mesh!
+        assert_eq!(model.scene.instance_mesh().len(), 3);
+        assert_eq!(model.scene.instance_entity().len(), 3);
+        assert_eq!(model.scene.family_count(), 2, "W1 and W2 should deduplicate into one family");
+
+        let flags = model.scene.entity_flags();
+        assert_eq!(flags.len(), 3);
+        for (idx, &flag) in flags.iter().enumerate() {
+            let name = model.name_of(model.scene.entity_id(idx as u32));
             if name == "S1" {
-                assert_eq!(*flag & 1, 1);
+                assert_eq!(flag & 1, 1);
             } else {
-                assert_eq!(*flag & 1, 0);
+                assert_eq!(flag & 1, 0);
             }
         }
     }

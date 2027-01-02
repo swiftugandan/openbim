@@ -9,6 +9,7 @@ import type {
   SunState,
   Vec3,
   Viewport,
+  ViewportOptions,
   VisibilityMask,
 } from "../types";
 import {
@@ -19,57 +20,112 @@ import {
   capColorForStyle,
   computeCameraBasis,
   computeLightViewProj,
-  computeSceneBounds,
-  computeTerrainFade,
   computeViewProj,
   cssToCanvasPixel,
   defaultCamera,
   defaultSun,
-  hasTransmissiveMaterial,
-  isPointInsideBox,
+  extractFrustumPlanes,
   normalizeSectionBox,
   styleToCode,
   sunDirection,
 } from "./math";
-import { WGSL_SHADER } from "./shaders";
+import {
+  type CanonicalSceneData,
+  INSTANCE_STRIDE_BYTES,
+  type SpatialChunk,
+  extractCanonicalScene,
+  selectVisibleChunks,
+} from "./scene_data";
+import { BIM_SHADERS } from "./shaders";
+import { solarPositionIso } from "./solar";
+import { type ViewportGizmos, mountViewportGizmos } from "./gizmos";
 
-const UNIFORM_BYTES = 288; // 2 * mat4 (128) + 10 * vec4 (160)
 const SHADOW_SIZE = 2048;
-const READBACK_BYTES_PER_ROW = 256;
 const REFINE_DELAY_MS = 100;
+const FRAME_UNIFORM_BYTES = 480;
+const COMPOSITE_UNIFORM_BYTES = 240;
 
-interface ModelWithFlags extends BimModel {
-  entityFlags?(): Uint32Array;
+interface FamilyGpuEntry {
+  readonly familyId: number;
+  readonly posBuf: GPUBuffer;
+  readonly normBuf: GPUBuffer;
+  readonly matBuf: GPUBuffer;
+  readonly instBuf: GPUBuffer;
+  readonly opaqueVertexCount: number;
+  readonly transparentVertexCount: number;
+  readonly instanceCount: number;
 }
 
-function alignBytesPerRow(width: number): number {
-  return Math.ceil((width * 4) / 256) * 256;
-}
-
-function createStorageBuffer(device: GPUDevice, view: Float32Array | Uint32Array, label: string): GPUBuffer {
-  const size = Math.max(16, Math.ceil(view.byteLength / 4) * 4);
-  const buffer = device.createBuffer({
-    label,
-    size,
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-  });
-  if (view.byteLength > 0) {
-    // Zero-copy upload straight from the WebAssembly linear-memory view.
-    device.queue.writeBuffer(buffer, 0, view.buffer as ArrayBuffer, view.byteOffset, view.byteLength);
+function makeBuffer(device: GPUDevice, data: ArrayBufferView, usage: GPUBufferUsageFlags, label: string): GPUBuffer {
+  const size = Math.max(16, Math.ceil(data.byteLength / 4) * 4);
+  const buf = device.createBuffer({ label, size, usage: usage | GPUBufferUsage.COPY_DST });
+  if (data.byteLength > 0) {
+    device.queue.writeBuffer(buf, 0, data.buffer as ArrayBuffer, data.byteOffset, data.byteLength);
   }
-  return buffer;
+  return buf;
 }
+
+function computeViewMatrix(camera: CameraState, out: Float32Array): void {
+  const { eye, target } = camera;
+  let fx = target[0] - eye[0];
+  let fy = target[1] - eye[1];
+  let fz = target[2] - eye[2];
+  const dist = Math.hypot(fx, fy, fz);
+  if (dist > 1e-12) {
+    fx /= dist;
+    fy /= dist;
+    fz /= dist;
+  } else {
+    fx = 0;
+    fy = 1;
+    fz = 0;
+  }
+  const useYUp = Math.abs(fz) > 0.9999;
+  const upx = 0, upy = useYUp ? 1 : 0, upz = useYUp ? 0 : 1;
+  let rx = fy * upz - fz * upy;
+  let ry = fz * upx - fx * upz;
+  let rz = fx * upy - fy * upx;
+  const rLen = Math.hypot(rx, ry, rz) || 1;
+  rx /= rLen;
+  ry /= rLen;
+  rz /= rLen;
+  const ux = ry * fz - rz * fy;
+  const uy = rz * fx - rx * fz;
+  const uz = rx * fy - ry * fx;
+  const tx = -(rx * eye[0] + ry * eye[1] + rz * eye[2]);
+  const ty = -(ux * eye[0] + uy * eye[1] + uz * eye[2]);
+  const tz = fx * eye[0] + fy * eye[1] + fz * eye[2];
+  out[0] = rx; out[1] = ux; out[2] = -fx; out[3] = 0;
+  out[4] = ry; out[5] = uy; out[6] = -fy; out[7] = 0;
+  out[8] = rz; out[9] = uz; out[10] = -fz; out[11] = 0;
+  out[12] = tx; out[13] = ty; out[14] = tz; out[15] = 1;
+}
+
+const VERTEX_BUFFER_LAYOUTS: GPUVertexBufferLayout[] = [
+  { arrayStride: 12, stepMode: "vertex", attributes: [{ shaderLocation: 0, offset: 0, format: "float32x3" }] },
+  { arrayStride: 12, stepMode: "vertex", attributes: [{ shaderLocation: 1, offset: 0, format: "float32x3" }] },
+  { arrayStride: 4, stepMode: "vertex", attributes: [{ shaderLocation: 2, offset: 0, format: "uint32" }] },
+  {
+    arrayStride: INSTANCE_STRIDE_BYTES,
+    stepMode: "instance",
+    attributes: [
+      { shaderLocation: 3, offset: 0, format: "float32x4" },
+      { shaderLocation: 4, offset: 16, format: "float32x4" },
+      { shaderLocation: 5, offset: 32, format: "float32x4" },
+      { shaderLocation: 6, offset: 48, format: "float32x4" },
+      { shaderLocation: 7, offset: 64, format: "uint32" },
+      { shaderLocation: 8, offset: 68, format: "uint32" },
+    ],
+  },
+];
 
 export async function createWebGPUViewport(
   canvas: HTMLCanvasElement,
   model: BimModel,
   adapter: GPUAdapter,
   useOffscreenPresent = false,
+  opts?: ViewportOptions,
 ): Promise<Viewport> {
-  // On software SwiftShader adapters in headless Chrome, swapchain presentation through
-  // canvas.getContext("webgpu") destroys the Dawn device even on an empty clear pass.
-  // Rendering to an offscreen rgba8unorm texture and blitting to Canvas2D runs the exact
-  // same WebGPU shaders, buffers, stencil caps, and pick pass without triggering that crash.
   let gpuCtx: GPUCanvasContext | null = null;
   let ctx2d: CanvasRenderingContext2D | null = null;
   if (useOffscreenPresent) {
@@ -84,6 +140,9 @@ export async function createWebGPUViewport(
     }
   }
 
+  const chunkSize = opts?.lod?.chunkSize ?? 24;
+  const maxInstancesPerFrame = opts?.lod?.maxInstancesPerFrame ?? 250_000;
+
   const device = await adapter.requestDevice();
   const format: GPUTextureFormat = useOffscreenPresent
     ? "rgba8unorm"
@@ -92,834 +151,583 @@ export async function createWebGPUViewport(
     gpuCtx.configure({ device, format, alphaMode: "opaque" });
   }
 
-  const shaderModule = device.createShaderModule({ label: "openbim-wgsl", code: WGSL_SHADER });
+  // Single-source WGSL modules directly from crates/bim-shaders.
+  const pbrMod = device.createShaderModule({ label: "bim-pbr", code: BIM_SHADERS.modules.pbr.wgsl });
+  const pickMod = device.createShaderModule({ label: "bim-pick", code: BIM_SHADERS.modules.pick.wgsl });
+  const shadowMod = device.createShaderModule({ label: "bim-shadow", code: BIM_SHADERS.modules.shadow.wgsl });
+  const skyMod = device.createShaderModule({ label: "bim-sky", code: BIM_SHADERS.modules.sky.wgsl });
 
-  // Interactive / shadow / sky / pick bind group layout (without shadowMap to avoid attachment conflict).
-  const shadowBindGroupLayout = device.createBindGroupLayout({
-    label: "openbim-shadow-bgl",
-    entries: [
-      { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
-      { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
-      { binding: 2, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
-      { binding: 3, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
-      { binding: 4, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
-      { binding: 5, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
-      { binding: 6, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
-      { binding: 9, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
-    ],
+  const frameUbo = device.createBuffer({
+    label: "frame-ubo",
+    size: FRAME_UNIFORM_BYTES,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
-  const shadowPipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [shadowBindGroupLayout] });
-
-  // Main presentation bind group layout (includes shadowMap + comparison sampler).
-  const mainBindGroupLayout = device.createBindGroupLayout({
-    label: "openbim-main-bgl",
-    entries: [
-      { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
-      { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
-      { binding: 2, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
-      { binding: 3, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
-      { binding: 4, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
-      { binding: 5, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
-      { binding: 6, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
-      { binding: 7, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "depth" } },
-      { binding: 8, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "comparison" } },
-      { binding: 9, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
-    ],
+  const compUbo = device.createBuffer({
+    label: "composite-ubo",
+    size: COMPOSITE_UNIFORM_BYTES,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
-  const mainPipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [mainBindGroupLayout] });
-
-  const [skyPipeline, interactivePipeline, pickPipeline] = await Promise.all([
-    device.createRenderPipelineAsync({
-      label: "sky",
-      layout: shadowPipelineLayout,
-      vertex: { module: shaderModule, entryPoint: "vs_sky" },
-      fragment: { module: shaderModule, entryPoint: "fs_sky", targets: [{ format }] },
-      primitive: { topology: "triangle-list", cullMode: "none" },
-      depthStencil: {
-        format: "depth24plus-stencil8",
-        depthWriteEnabled: false,
-        depthCompare: "always",
-        stencilFront: { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "keep" },
-        stencilBack: { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "keep" },
-        stencilReadMask: 0x00,
-        stencilWriteMask: 0x00,
-      },
-    }),
-    device.createRenderPipelineAsync({
-      label: "interactive",
-      layout: shadowPipelineLayout,
-      vertex: { module: shaderModule, entryPoint: "vs_main" },
-      fragment: { module: shaderModule, entryPoint: "fs_interactive", targets: [{ format }] },
-      primitive: { topology: "triangle-list", cullMode: "back", frontFace: "ccw" },
-      depthStencil: { format: "depth24plus-stencil8", depthWriteEnabled: true, depthCompare: "less" },
-    }),
-    device.createRenderPipelineAsync({
-      label: "pick",
-      layout: shadowPipelineLayout,
-      vertex: { module: shaderModule, entryPoint: "vs_main" },
-      fragment: { module: shaderModule, entryPoint: "fs_pick", targets: [{ format: "rgba8unorm" }] },
-      primitive: { topology: "triangle-list", cullMode: "none", frontFace: "ccw" },
-      depthStencil: { format: "depth24plus", depthWriteEnabled: true, depthCompare: "less" },
-    }),
-  ]);
-
-  let shadowPipeline: GPURenderPipeline | null = null;
-  let shadedPipeline: GPURenderPipeline | null = null;
-  let glassPipeline: GPURenderPipeline | null = null;
-  let boxDepthPipeline: GPURenderPipeline | null = null;
-  let stencilCountPipeline: GPURenderPipeline | null = null;
-  let boxCapPipeline: GPURenderPipeline | null = null;
-
-  function getShadowPipeline(): GPURenderPipeline {
-    if (!shadowPipeline) {
-      shadowPipeline = device.createRenderPipeline({
-        label: "shadow",
-        layout: shadowPipelineLayout,
-        vertex: { module: shaderModule, entryPoint: "vs_shadow" },
-        fragment: { module: shaderModule, entryPoint: "fs_shadow", targets: [] },
-        primitive: { topology: "triangle-list", cullMode: "none", frontFace: "ccw" },
-        depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less" },
-      });
-    }
-    return shadowPipeline;
-  }
-
-  function getShadedPipeline(): GPURenderPipeline {
-    if (!shadedPipeline) {
-      shadedPipeline = device.createRenderPipeline({
-        label: "shaded",
-        layout: mainPipelineLayout,
-        vertex: { module: shaderModule, entryPoint: "vs_main" },
-        fragment: { module: shaderModule, entryPoint: "fs_shaded", targets: [{ format }] },
-        primitive: { topology: "triangle-list", cullMode: "back", frontFace: "ccw" },
-        depthStencil: { format: "depth24plus-stencil8", depthWriteEnabled: true, depthCompare: "less" },
-      });
-    }
-    return shadedPipeline;
-  }
-
-  function getGlassPipeline(): GPURenderPipeline {
-    if (!glassPipeline) {
-      glassPipeline = device.createRenderPipeline({
-        label: "glass",
-        layout: mainPipelineLayout,
-        vertex: { module: shaderModule, entryPoint: "vs_main" },
-        fragment: {
-          module: shaderModule,
-          entryPoint: "fs_shaded",
-          targets: [
-            {
-              format,
-              blend: {
-                color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
-                alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
-              },
-            },
-          ],
-        },
-        primitive: { topology: "triangle-list", cullMode: "none", frontFace: "ccw" },
-        depthStencil: { format: "depth24plus-stencil8", depthWriteEnabled: false, depthCompare: "less" },
-      });
-    }
-    return glassPipeline;
-  }
-
-  function getBoxPipelines(): { depth: GPURenderPipeline; stencil: GPURenderPipeline; cap: GPURenderPipeline } {
-    if (!boxDepthPipeline) {
-      boxDepthPipeline = device.createRenderPipeline({
-        label: "box-depth",
-        layout: shadowPipelineLayout,
-        vertex: { module: shaderModule, entryPoint: "vs_box" },
-        fragment: { module: shaderModule, entryPoint: "fs_empty", targets: [{ format, writeMask: 0 }] },
-        primitive: { topology: "triangle-list", cullMode: "back", frontFace: "ccw" },
-        depthStencil: { format: "depth24plus-stencil8", depthWriteEnabled: true, depthCompare: "always" },
-      });
-      stencilCountPipeline = device.createRenderPipeline({
-        label: "stencil-count",
-        layout: shadowPipelineLayout,
-        vertex: { module: shaderModule, entryPoint: "vs_main" },
-        fragment: { module: shaderModule, entryPoint: "fs_empty", targets: [{ format, writeMask: 0 }] },
-        primitive: { topology: "triangle-list", cullMode: "none", frontFace: "ccw" },
-        depthStencil: {
-          format: "depth24plus-stencil8",
-          depthWriteEnabled: false,
-          depthCompare: "less",
-          stencilFront: { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "increment-wrap" },
-          stencilBack: { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "decrement-wrap" },
-          stencilReadMask: 0xff,
-          stencilWriteMask: 0xff,
-        },
-      });
-      boxCapPipeline = device.createRenderPipeline({
-        label: "box-cap",
-        layout: shadowPipelineLayout,
-        vertex: { module: shaderModule, entryPoint: "vs_box" },
-        fragment: { module: shaderModule, entryPoint: "fs_box", targets: [{ format }] },
-        primitive: { topology: "triangle-list", cullMode: "back", frontFace: "ccw" },
-        depthStencil: {
-          format: "depth24plus-stencil8",
-          depthWriteEnabled: true,
-          depthCompare: "always",
-          stencilFront: { compare: "not-equal", failOp: "keep", depthFailOp: "keep", passOp: "keep" },
-          stencilBack: { compare: "not-equal", failOp: "keep", depthFailOp: "keep", passOp: "keep" },
-          stencilReadMask: 0xff,
-          stencilWriteMask: 0x00,
-        },
-      });
-    }
-    return { depth: boxDepthPipeline, stencil: stencilCountPipeline!, cap: boxCapPipeline! };
-  }
 
   const shadowTex = device.createTexture({
-    label: "openbim-shadow-map",
+    label: "shadow-depth",
     size: [SHADOW_SIZE, SHADOW_SIZE],
     format: "depth32float",
     usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
   });
-  const shadowTexView = shadowTex.createView();
+  const shadowView = shadowTex.createView();
   const shadowSampler = device.createSampler({
-    label: "openbim-shadow-sampler",
     compare: "less-equal",
     magFilter: "linear",
     minFilter: "linear",
   });
 
-  const opaqueUniformBuffer = device.createBuffer({
-    label: "openbim-uniforms-opaque",
-    size: UNIFORM_BYTES,
-    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  const pbrBgl = device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+      { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "unfilterable-float" } },
+      { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "depth" } },
+      { binding: 3, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "comparison" } },
+    ],
   });
-  const glassUniformBuffer = device.createBuffer({
-    label: "openbim-uniforms-glass",
-    size: UNIFORM_BYTES,
-    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  const shadowBgl = device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+    ],
   });
-  const uniformData = new Float32Array(UNIFORM_BYTES / 4);
-  const viewProjView = uniformData.subarray(0, 16);
-  const lightViewProjView = uniformData.subarray(16, 32);
+  const skyBgl = device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+      { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+    ],
+  });
 
-  const pickReadbackBuffer = device.createBuffer({
-    label: "openbim-pick-readback",
-    size: READBACK_BYTES_PER_ROW,
-    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+  const [opaquePipeline, glassPipeline, pickPipeline, shadowPipeline, skyPipeline] = await Promise.all([
+    device.createRenderPipelineAsync({
+      label: "pbr-opaque",
+      layout: device.createPipelineLayout({ bindGroupLayouts: [pbrBgl] }),
+      vertex: { module: pbrMod, entryPoint: "vs_main", buffers: VERTEX_BUFFER_LAYOUTS },
+      fragment: { module: pbrMod, entryPoint: "fs_color_only", targets: [{ format }] },
+      primitive: { topology: "triangle-list", cullMode: "none" },
+      depthStencil: { format: "depth24plus-stencil8", depthWriteEnabled: true, depthCompare: "less" },
+    }),
+    device.createRenderPipelineAsync({
+      label: "pbr-glass",
+      layout: device.createPipelineLayout({ bindGroupLayouts: [pbrBgl] }),
+      vertex: { module: pbrMod, entryPoint: "vs_main", buffers: VERTEX_BUFFER_LAYOUTS },
+      fragment: {
+        module: pbrMod,
+        entryPoint: "fs_glass",
+        targets: [
+          {
+            format,
+            blend: {
+              color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
+              alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+            },
+          },
+        ],
+      },
+      primitive: { topology: "triangle-list", cullMode: "none" },
+      depthStencil: { format: "depth24plus-stencil8", depthWriteEnabled: false, depthCompare: "less" },
+    }),
+    device.createRenderPipelineAsync({
+      label: "pick",
+      layout: device.createPipelineLayout({ bindGroupLayouts: [shadowBgl] }),
+      vertex: { module: pickMod, entryPoint: "vs_pick", buffers: VERTEX_BUFFER_LAYOUTS },
+      fragment: { module: pickMod, entryPoint: "fs_pick", targets: [{ format: "rgba8uint" }] },
+      primitive: { topology: "triangle-list", cullMode: "none" },
+      depthStencil: { format: "depth24plus", depthWriteEnabled: true, depthCompare: "less" },
+    }),
+    device.createRenderPipelineAsync({
+      label: "shadow",
+      layout: device.createPipelineLayout({ bindGroupLayouts: [shadowBgl] }),
+      vertex: { module: shadowMod, entryPoint: "vs_shadow", buffers: VERTEX_BUFFER_LAYOUTS },
+      fragment: { module: shadowMod, entryPoint: "fs_shadow", targets: [] },
+      primitive: { topology: "triangle-list", cullMode: "none" },
+      depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less" },
+    }),
+    device.createRenderPipelineAsync({
+      label: "sky",
+      layout: device.createPipelineLayout({ bindGroupLayouts: [skyBgl] }),
+      vertex: { module: skyMod, entryPoint: "vs_full" },
+      fragment: { module: skyMod, entryPoint: "fs_sky", targets: [{ format }] },
+      primitive: { topology: "triangle-list", cullMode: "none" },
+      depthStencil: { format: "depth24plus-stencil8", depthWriteEnabled: false, depthCompare: "always" },
+    }),
+  ]);
+
+  const shadowBindGroup = device.createBindGroup({
+    layout: shadowBgl,
+    entries: [{ binding: 0, resource: { buffer: frameUbo } }],
   });
 
-  let posBuf: GPUBuffer | null = null;
-  let normBuf: GPUBuffer | null = null;
-  let idxBuf: GPUBuffer | null = null;
-  let triBuf: GPUBuffer | null = null;
-  let triMatBuf: GPUBuffer | null = null;
-  let matBuf: GPUBuffer | null = null;
-  let entFlagsBuf: GPUBuffer | null = null;
-  let shadowBindGroup: GPUBindGroup | null = null;
-  let opaqueBindGroup: GPUBindGroup | null = null;
-  let glassBindGroup: GPUBindGroup | null = null;
-  let drawVertexCount = 0;
-  let matCount = 1;
-  let hasTriMat = 0;
+  let materialsTex: GPUTexture | null = null;
+  let pbrBindGroup: GPUBindGroup | null = null;
+  let depthTex: GPUTexture | null = null;
+  let skyDimsTex: GPUTexture | null = null;
+  let skyBindGroup: GPUBindGroup | null = null;
+  let targetW = 0;
+  let targetH = 0;
+
+  let families: FamilyGpuEntry[] = [];
+  let allChunks: SpatialChunk[] = [];
+  let sceneBounds: SceneBounds = {
+    minX: -5, minY: -5, minZ: 0, maxX: 5, maxY: 5, maxZ: 5, cx: 0, cy: 0, cz: 2.5, radius: 10,
+  };
   let hasSiteTerrain = false;
   let terrainFade: readonly [number, number, number, number] = [0, 0, 0, 0];
-  let sceneHasGlass = false;
-  let uploadedGeneration = -1;
-  let sceneBounds: SceneBounds = computeSceneBounds(new Float32Array(0));
+  let hasTransmissive = false;
 
-  let dsTex: GPUTexture | null = null;
-  let dsW = 0;
-  let dsH = 0;
-
-  let presentTex: GPUTexture | null = null;
-  let presentReadback: GPUBuffer | null = null;
-  let presentBytesPerRow = 0;
-  let presentPixels: Uint8ClampedArray<ArrayBuffer> | null = null;
-  let presentW = 0;
-  let presentH = 0;
-
-  let pickTex: GPUTexture | null = null;
-  let pickDepthTex: GPUTexture | null = null;
-  let pickW = 0;
-  let pickH = 0;
-
+  const timer = new FrameTimer();
   let camera: CameraState = defaultCamera();
+  let sectionBox: SectionBox | null = null;
+  let quality: QualityMode = "interactive";
+  let effectiveTier: QualityMode = "interactive";
   let sun: SunState = defaultSun();
   let style: RenderStyle = "realistic";
-  let requestedQuality: QualityMode = "presentation";
-  let effectiveQuality: QualityMode = "interactive";
-  let sectionBox: SectionBox | null = null;
-  const timer = new FrameTimer();
-  let dirty = true;
-  let rafId = 0;
-  let refineTimer: ReturnType<typeof setTimeout> | null = null;
-  let presenting = false;
+  let lastGeneration = -1;
+  let shadowDirty = true;
+  let renderPending = false;
   let disposed = false;
-  let pickChain: Promise<unknown> = Promise.resolve();
+  let refineTimer: ReturnType<typeof setTimeout> | null = null;
+  let gizmos: ViewportGizmos | null = null;
 
-  function destroyGeometryBuffers(): void {
-    posBuf?.destroy();
-    normBuf?.destroy();
-    idxBuf?.destroy();
-    triBuf?.destroy();
-    triMatBuf?.destroy();
-    matBuf?.destroy();
-    entFlagsBuf?.destroy();
-    posBuf = normBuf = idxBuf = triBuf = triMatBuf = matBuf = entFlagsBuf = null;
-    shadowBindGroup = opaqueBindGroup = glassBindGroup = null;
+  const frameData = new Float32Array(FRAME_UNIFORM_BYTES / 4);
+  const compData = new Float32Array(COMPOSITE_UNIFORM_BYTES / 4);
+  const viewProj = new Float32Array(16);
+  const viewMat = new Float32Array(16);
+  const lightViewProj = new Float32Array(16);
+  const frustumPlanes = new Float32Array(24);
+  const frustumPlanesGl = new Float32Array(24);
+
+  function freeFamilies(): void {
+    for (const f of families) {
+      f.posBuf.destroy();
+      f.normBuf.destroy();
+      f.matBuf.destroy();
+      f.instBuf.destroy();
+    }
+    families = [];
+    allChunks = [];
   }
 
-  function uploadGeometry(): void {
-    destroyGeometryBuffers();
-    // Re-fetch every view fresh from wasm memory on generation bump (never retain stale views).
-    const positions = model.positions();
-    const normals = model.normals();
-    const indices = model.indices();
-    const triEntity = model.triangleEntity();
-    const triMaterial = model.triangleMaterial?.();
-    const rawMats = model.materials?.();
-    const rawFlags = (model as ModelWithFlags).entityFlags?.();
-    const mats = rawMats && rawMats.length >= MATERIAL_STRIDE ? rawMats : DEFAULT_MATERIAL_DATA;
+  function uploadScene(data: CanonicalSceneData): void {
+    freeFamilies();
+    materialsTex?.destroy();
 
-    matCount = Math.max(1, Math.floor(mats.length / MATERIAL_STRIDE));
-    sceneHasGlass = hasTransmissiveMaterial(mats);
-    hasTriMat = triMaterial && triMaterial.length > 0 ? 1 : 0;
-    const tf = computeTerrainFade(positions, indices, triEntity, rawFlags);
-    hasSiteTerrain = tf.hasSite;
-    terrainFade = tf.fade;
-    sceneBounds = computeSceneBounds(positions);
-
-    posBuf = createStorageBuffer(device, positions, "positions");
-    normBuf = createStorageBuffer(device, normals, "normals");
-    idxBuf = createStorageBuffer(device, indices, "indices");
-    triBuf = createStorageBuffer(device, triEntity, "triEntity");
-    triMatBuf = createStorageBuffer(
-      device,
-      triMaterial && triMaterial.length > 0 ? triMaterial : new Uint32Array(1),
-      "triMaterial",
+    const matSrc = data.materials.length >= MATERIAL_STRIDE ? data.materials : DEFAULT_MATERIAL_DATA;
+    const matCount = Math.max(1, Math.floor(matSrc.length / MATERIAL_STRIDE));
+    const texData = new Float32Array(matCount * 3 * 4);
+    for (let m = 0; m < matCount; m++) {
+      const s = m * MATERIAL_STRIDE;
+      const d = m * 12;
+      for (let k = 0; k < 12; k++) {
+        texData[d + k] = matSrc[s + k] ?? 0;
+      }
+    }
+    materialsTex = device.createTexture({
+      label: "materials-tex",
+      size: [3, matCount],
+      format: "rgba32float",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    device.queue.writeTexture(
+      { texture: materialsTex },
+      texData,
+      { bytesPerRow: 3 * 16 },
+      [3, matCount],
     );
-    matBuf = createStorageBuffer(device, mats, "materials");
-    entFlagsBuf = createStorageBuffer(
-      device,
-      rawFlags && rawFlags.length > 0 ? rawFlags : new Uint32Array(1),
-      "entityFlags",
-    );
-
-    shadowBindGroup = device.createBindGroup({
-      layout: shadowBindGroupLayout,
+    pbrBindGroup = device.createBindGroup({
+      layout: pbrBgl,
       entries: [
-        { binding: 0, resource: { buffer: opaqueUniformBuffer } },
-        { binding: 1, resource: { buffer: posBuf } },
-        { binding: 2, resource: { buffer: normBuf } },
-        { binding: 3, resource: { buffer: idxBuf } },
-        { binding: 4, resource: { buffer: triBuf } },
-        { binding: 5, resource: { buffer: triMatBuf } },
-        { binding: 6, resource: { buffer: matBuf } },
-        { binding: 9, resource: { buffer: entFlagsBuf } },
+        { binding: 0, resource: { buffer: frameUbo } },
+        { binding: 1, resource: materialsTex.createView() },
+        { binding: 2, resource: shadowView },
+        { binding: 3, resource: shadowSampler },
       ],
     });
 
-    opaqueBindGroup = device.createBindGroup({
-      layout: mainBindGroupLayout,
-      entries: [
-        { binding: 0, resource: { buffer: opaqueUniformBuffer } },
-        { binding: 1, resource: { buffer: posBuf } },
-        { binding: 2, resource: { buffer: normBuf } },
-        { binding: 3, resource: { buffer: idxBuf } },
-        { binding: 4, resource: { buffer: triBuf } },
-        { binding: 5, resource: { buffer: triMatBuf } },
-        { binding: 6, resource: { buffer: matBuf } },
-        { binding: 7, resource: shadowTexView },
-        { binding: 8, resource: shadowSampler },
-        { binding: 9, resource: { buffer: entFlagsBuf } },
-      ],
-    });
+    sceneBounds = data.bounds;
+    hasSiteTerrain = data.hasSiteTerrain;
+    terrainFade = data.terrainFade;
+    hasTransmissive = data.hasTransmissive;
 
-    glassBindGroup = device.createBindGroup({
-      layout: mainBindGroupLayout,
-      entries: [
-        { binding: 0, resource: { buffer: glassUniformBuffer } },
-        { binding: 1, resource: { buffer: posBuf } },
-        { binding: 2, resource: { buffer: normBuf } },
-        { binding: 3, resource: { buffer: idxBuf } },
-        { binding: 4, resource: { buffer: triBuf } },
-        { binding: 5, resource: { buffer: triMatBuf } },
-        { binding: 6, resource: { buffer: matBuf } },
-        { binding: 7, resource: shadowTexView },
-        { binding: 8, resource: shadowSampler },
-        { binding: 9, resource: { buffer: entFlagsBuf } },
-      ],
-    });
-
-    drawVertexCount = Math.min(triEntity.length * 3, indices.length);
-    uploadedGeneration = model.generation();
+    const nextFams: FamilyGpuEntry[] = [];
+    const nextChunks: SpatialChunk[] = [];
+    for (const fData of data.families) {
+      const fam = fData.family;
+      if (fam.vertexCount === 0 || fData.instanceCount === 0) continue;
+      nextFams.push({
+        familyId: fam.familyId,
+        posBuf: makeBuffer(device, fam.positions, GPUBufferUsage.VERTEX, `fam-${fam.familyId}-pos`),
+        normBuf: makeBuffer(device, fam.normals, GPUBufferUsage.VERTEX, `fam-${fam.familyId}-norm`),
+        matBuf: makeBuffer(device, fam.matIds, GPUBufferUsage.VERTEX, `fam-${fam.familyId}-mat`),
+        instBuf: makeBuffer(device, new Uint8Array(fData.instanceData), GPUBufferUsage.VERTEX, `fam-${fam.familyId}-inst`),
+        opaqueVertexCount: fam.opaqueVertexCount,
+        transparentVertexCount: fam.transparentVertexCount,
+        instanceCount: fData.instanceCount,
+      });
+      for (const ch of fData.chunks) nextChunks.push(ch);
+    }
+    families = nextFams;
+    allChunks = nextChunks;
+    lastGeneration = model.generation();
+    shadowDirty = true;
+    gizmos?.sync();
   }
 
-  function ensureDepthStencil(w: number, h: number): GPUTexture {
-    if (dsTex && dsW === w && dsH === h) return dsTex;
-    dsTex?.destroy();
-    dsW = w;
-    dsH = h;
-    dsTex = device.createTexture({
+  function ensureSizeTargets(w: number, h: number): void {
+    if (targetW === w && targetH === h && depthTex && skyDimsTex && skyBindGroup) return;
+    targetW = w;
+    targetH = h;
+    depthTex?.destroy();
+    skyDimsTex?.destroy();
+    depthTex = device.createTexture({
+      label: "main-depth",
       size: [w, h],
       format: "depth24plus-stencil8",
       usage: GPUTextureUsage.RENDER_ATTACHMENT,
     });
-    return dsTex;
-  }
-
-  function ensurePresentTargets(w: number, h: number): {
-    texture: GPUTexture;
-    readback: GPUBuffer;
-    bytesPerRow: number;
-    pixels: Uint8ClampedArray<ArrayBuffer>;
-  } {
-    if (presentTex && presentReadback && presentPixels && presentW === w && presentH === h) {
-      return {
-        texture: presentTex,
-        readback: presentReadback,
-        bytesPerRow: presentBytesPerRow,
-        pixels: presentPixels,
-      };
-    }
-    presentTex?.destroy();
-    presentReadback?.destroy();
-    presentW = w;
-    presentH = h;
-    presentBytesPerRow = alignBytesPerRow(w);
-    presentTex = device.createTexture({
+    skyDimsTex = device.createTexture({
+      label: "sky-dims",
       size: [w, h],
       format: "rgba8unorm",
-      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+      usage: GPUTextureUsage.TEXTURE_BINDING,
     });
-    presentReadback = device.createBuffer({
-      size: presentBytesPerRow * h,
-      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    skyBindGroup = device.createBindGroup({
+      layout: skyBgl,
+      entries: [
+        { binding: 0, resource: { buffer: compUbo } },
+        { binding: 1, resource: skyDimsTex.createView() },
+      ],
     });
-    presentPixels = new Uint8ClampedArray(new ArrayBuffer(w * h * 4));
-    return {
-      texture: presentTex,
-      readback: presentReadback,
-      bytesPerRow: presentBytesPerRow,
-      pixels: presentPixels,
-    };
   }
 
-  function ensurePickTargets(w: number, h: number): { color: GPUTexture; depth: GPUTexture } {
-    if (pickTex && pickDepthTex && pickW === w && pickH === h) {
-      return { color: pickTex, depth: pickDepthTex };
+  function syncUniforms(w: number, h: number, tier: QualityMode): void {
+    const sDir = sunDirection(sun.azimuthDeg, sun.elevationDeg);
+    computeViewProj(camera, w, h, true, viewProj);
+    computeViewProj(camera, w, h, false, frustumPlanesGl);
+    extractFrustumPlanes(frustumPlanesGl, frustumPlanes);
+    computeViewMatrix(camera, viewMat);
+    computeLightViewProj(sceneBounds, sDir, true, lightViewProj);
+
+    frameData.fill(0);
+    frameData.set(viewProj, 0);
+    frameData.set(viewMat, 16);
+    frameData.set(lightViewProj, 32);
+    frameData[48] = camera.eye[0];
+    frameData[49] = camera.eye[1];
+    frameData[50] = camera.eye[2];
+    frameData[51] = 1;
+    frameData[52] = sDir[0];
+    frameData[53] = sDir[1];
+    frameData[54] = sDir[2];
+    frameData[55] = tier === "presentation" ? 1 : 0;
+    if (sectionBox) {
+      frameData[56] = sectionBox.min[0];
+      frameData[57] = sectionBox.min[1];
+      frameData[58] = sectionBox.min[2];
+      frameData[59] = 1;
+      frameData[60] = sectionBox.max[0];
+      frameData[61] = sectionBox.max[1];
+      frameData[62] = sectionBox.max[2];
+      frameData[63] = 1;
     }
-    pickTex?.destroy();
-    pickDepthTex?.destroy();
-    pickW = w;
-    pickH = h;
-    pickTex = device.createTexture({
-      size: [w, h],
-      format: "rgba8unorm",
-      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
-    });
-    pickDepthTex = device.createTexture({
-      size: [w, h],
-      format: "depth24plus",
-      usage: GPUTextureUsage.RENDER_ATTACHMENT,
-    });
-    return { color: pickTex, depth: pickDepthTex };
-  }
-
-  function writeUniforms(w: number, h: number, useShadows: boolean): void {
-    computeViewProj(camera, w, h, true, viewProjView);
-    const sd = sunDirection(sun.azimuthDeg, sun.elevationDeg);
-    computeLightViewProj(sceneBounds, sd, true, lightViewProjView);
-    const basis = computeCameraBasis(camera, w, h);
     const cap = capColorForStyle(style);
+    frameData[68] = cap[0];
+    frameData[69] = cap[1];
+    frameData[70] = cap[2];
+    frameData[71] = cap[3];
+    frameData[72] = BG_COLOR[0];
+    frameData[73] = BG_COLOR[1];
+    frameData[74] = BG_COLOR[2];
+    frameData[75] = BG_COLOR[3];
+    frameData[76] = styleToCode(style);
+    frameData[77] = tier === "presentation" ? 1 : 0;
+    frameData[78] = 1 / SHADOW_SIZE;
+    frameData[79] = hasSiteTerrain ? 1 : 0;
+    frameData[80] = terrainFade[0];
+    frameData[81] = terrainFade[1];
+    frameData[82] = terrainFade[2];
+    frameData[83] = terrainFade[3];
+    device.queue.writeBuffer(frameUbo, 0, frameData);
 
-    if (sectionBox !== null) {
-      uniformData[32] = sectionBox.min[0];
-      uniformData[33] = sectionBox.min[1];
-      uniformData[34] = sectionBox.min[2];
-      uniformData[35] = 1.0;
-      uniformData[36] = sectionBox.max[0];
-      uniformData[37] = sectionBox.max[1];
-      uniformData[38] = sectionBox.max[2];
-      uniformData[39] = matCount;
-    } else {
-      uniformData[32] = 0;
-      uniformData[33] = 0;
-      uniformData[34] = 0;
-      uniformData[35] = 0;
-      uniformData[36] = 0;
-      uniformData[37] = 0;
-      uniformData[38] = 0;
-      uniformData[39] = matCount;
-    }
-    uniformData[40] = cap[0];
-    uniformData[41] = cap[1];
-    uniformData[42] = cap[2];
-    uniformData[43] = cap[3];
-
-    uniformData[44] = camera.eye[0];
-    uniformData[45] = camera.eye[1];
-    uniformData[46] = camera.eye[2];
-    uniformData[47] = sceneHasGlass ? 1.0 : 0.0; // opaque passMode
-
-    uniformData[48] = sd[0];
-    uniformData[49] = sd[1];
-    uniformData[50] = sd[2];
-    uniformData[51] = useShadows ? 1.0 : 0.0;
-
-    uniformData[52] = styleToCode(style);
-    uniformData[53] = effectiveQuality === "presentation" ? 1.0 : 0.0;
-    uniformData[54] = hasTriMat;
-    uniformData[55] = hasSiteTerrain ? 1.0 : 0.0;
-
-    uniformData[56] = basis.fwd[0];
-    uniformData[57] = basis.fwd[1];
-    uniformData[58] = basis.fwd[2];
-    uniformData[59] = basis.tanHalfFov;
-
-    uniformData[60] = basis.right[0];
-    uniformData[61] = basis.right[1];
-    uniformData[62] = basis.right[2];
-    uniformData[63] = basis.aspect;
-
-    uniformData[64] = basis.up[0];
-    uniformData[65] = basis.up[1];
-    uniformData[66] = basis.up[2];
-    uniformData[67] = 0;
-
-    uniformData[68] = terrainFade[0];
-    uniformData[69] = terrainFade[1];
-    uniformData[70] = terrainFade[2];
-    uniformData[71] = terrainFade[3];
-
-    device.queue.writeBuffer(opaqueUniformBuffer, 0, uniformData.buffer as ArrayBuffer, uniformData.byteOffset, UNIFORM_BYTES);
-
-    if (sceneHasGlass) {
-      uniformData[47] = 2.0; // glass passMode
-      device.queue.writeBuffer(glassUniformBuffer, 0, uniformData.buffer as ArrayBuffer, uniformData.byteOffset, UNIFORM_BYTES);
-    }
-  }
-
-  function encodeScene(
-    encoder: GPUCommandEncoder,
-    colorView: GPUTextureView,
-    dsView: GPUTextureView,
-    useShadows: boolean,
-  ): void {
-    const clearValue = { r: BG_COLOR[0], g: BG_COLOR[1], b: BG_COLOR[2], a: BG_COLOR[3] };
-    if (drawVertexCount === 0 || !opaqueBindGroup || !shadowBindGroup) {
-      const pass = encoder.beginRenderPass({
-        colorAttachments: [{ view: colorView, clearValue, loadOp: "clear", storeOp: "store" }],
-        depthStencilAttachment: {
-          view: dsView,
-          depthClearValue: 1.0,
-          depthLoadOp: "clear",
-          depthStoreOp: "discard",
-          stencilClearValue: 0,
-          stencilLoadOp: "clear",
-          stencilStoreOp: "discard",
-        },
-      });
-      if (shadowBindGroup) {
-        pass.setBindGroup(0, shadowBindGroup);
-        pass.setPipeline(skyPipeline);
-        pass.draw(3);
-      }
-      pass.end();
-      return;
-    }
-
-    if (useShadows) {
-      const shadowPass = encoder.beginRenderPass({
-        colorAttachments: [],
-        depthStencilAttachment: {
-          view: shadowTexView,
-          depthClearValue: 1.0,
-          depthLoadOp: "clear",
-          depthStoreOp: "store",
-        },
-      });
-      shadowPass.setBindGroup(0, shadowBindGroup);
-      shadowPass.setPipeline(getShadowPipeline());
-      shadowPass.draw(drawVertexCount);
-      shadowPass.end();
-    }
-
-    const activeBindGroup = useShadows ? opaqueBindGroup : shadowBindGroup;
-    const activeOpaquePipeline = useShadows ? getShadedPipeline() : interactivePipeline;
-
-    if (sectionBox !== null && !isPointInsideBox(camera.eye, sectionBox)) {
-      const box = getBoxPipelines();
-      const stencilPass = encoder.beginRenderPass({
-        colorAttachments: [{ view: colorView, clearValue, loadOp: "clear", storeOp: "store" }],
-        depthStencilAttachment: {
-          view: dsView,
-          depthClearValue: 1.0,
-          depthLoadOp: "clear",
-          depthStoreOp: "store",
-          stencilClearValue: 0,
-          stencilLoadOp: "clear",
-          stencilStoreOp: "store",
-        },
-      });
-      stencilPass.setBindGroup(0, shadowBindGroup);
-      stencilPass.setPipeline(box.depth);
-      stencilPass.draw(36);
-      stencilPass.setPipeline(box.stencil);
-      stencilPass.draw(drawVertexCount);
-      stencilPass.end();
-
-      const mainPass = encoder.beginRenderPass({
-        colorAttachments: [{ view: colorView, loadOp: "load", storeOp: "store" }],
-        depthStencilAttachment: {
-          view: dsView,
-          depthClearValue: 1.0,
-          depthLoadOp: "clear",
-          depthStoreOp: "discard",
-          stencilLoadOp: "load",
-          stencilStoreOp: "discard",
-        },
-      });
-      mainPass.setBindGroup(0, shadowBindGroup);
-      mainPass.setPipeline(skyPipeline);
-      mainPass.draw(3);
-      mainPass.setStencilReference(0);
-      mainPass.setPipeline(box.cap);
-      mainPass.draw(36);
-      mainPass.setBindGroup(0, activeBindGroup);
-      mainPass.setPipeline(activeOpaquePipeline);
-      mainPass.draw(drawVertexCount);
-      if (sceneHasGlass && glassBindGroup) {
-        mainPass.setBindGroup(0, glassBindGroup);
-        mainPass.setPipeline(getGlassPipeline());
-        mainPass.draw(drawVertexCount);
-      }
-      mainPass.end();
-      return;
-    }
-
-    const pass = encoder.beginRenderPass({
-      colorAttachments: [{ view: colorView, clearValue, loadOp: "clear", storeOp: "store" }],
-      depthStencilAttachment: {
-        view: dsView,
-        depthClearValue: 1.0,
-        depthLoadOp: "clear",
-        depthStoreOp: "discard",
-        stencilClearValue: 0,
-        stencilLoadOp: "clear",
-        stencilStoreOp: "discard",
-      },
-    });
-    pass.setBindGroup(0, shadowBindGroup);
-    pass.setPipeline(skyPipeline);
-    pass.draw(3);
-    pass.setBindGroup(0, activeBindGroup);
-    pass.setPipeline(activeOpaquePipeline);
-    pass.draw(drawVertexCount);
-    if (sceneHasGlass && glassBindGroup) {
-      pass.setBindGroup(0, glassBindGroup);
-      pass.setPipeline(getGlassPipeline());
-      pass.draw(drawVertexCount);
-    }
-    pass.end();
+    const basis = computeCameraBasis(camera, w, h);
+    compData.fill(0);
+    compData[32] = basis.fwd[0];
+    compData[33] = basis.fwd[1];
+    compData[34] = basis.fwd[2];
+    compData[35] = basis.tanHalfFov;
+    compData[36] = basis.right[0];
+    compData[37] = basis.right[1];
+    compData[38] = basis.right[2];
+    compData[39] = basis.aspect;
+    compData[40] = basis.up[0];
+    compData[41] = basis.up[1];
+    compData[42] = basis.up[2];
+    compData[53] = styleToCode(style);
+    compData[54] = tier === "presentation" ? 1 : 0;
+    compData[55] = hasSiteTerrain ? 1 : 0;
+    compData[56] = sDir[0];
+    compData[57] = sDir[1];
+    compData[58] = sDir[2];
+    device.queue.writeBuffer(compUbo, 0, compData);
   }
 
   function renderFrame(): void {
     if (disposed) return;
-    if (useOffscreenPresent && presenting) {
-      return;
+    if (model.generation() !== lastGeneration) {
+      uploadScene(extractCanonicalScene(model, chunkSize));
     }
-
     const t0 = performance.now();
-    dirty = false;
+    const w = Math.max(1, canvas.width);
+    const h = Math.max(1, canvas.height);
+    ensureSizeTargets(w, h);
+    syncUniforms(w, h, effectiveTier);
 
-    if (model.generation() !== uploadedGeneration) {
-      uploadGeometry();
-    }
-
-    const w = canvas.width;
-    const h = canvas.height;
-    if (w <= 0 || h <= 0) return;
-
-    const useShadows = effectiveQuality === "presentation" && drawVertexCount > 0;
-    const dsView = ensureDepthStencil(w, h).createView();
-    writeUniforms(w, h, useShadows);
-
-    if (gpuCtx) {
-      const colorView = gpuCtx.getCurrentTexture().createView();
-      const encoder = device.createCommandEncoder();
-      encodeScene(encoder, colorView, dsView, useShadows);
-      device.queue.submit([encoder.finish()]);
-      timer.record(performance.now() - t0);
-      return;
-    }
-
-    presenting = true;
-    const target = ensurePresentTargets(w, h);
     const encoder = device.createCommandEncoder();
-    encodeScene(encoder, target.texture.createView(), dsView, useShadows);
-    encoder.copyTextureToBuffer(
-      { texture: target.texture },
-      { buffer: target.readback, bytesPerRow: target.bytesPerRow },
-      { width: w, height: h },
-    );
-    device.queue.submit([encoder.finish()]);
-
-    const rowBytes = w * 4;
-    void target.readback
-      .mapAsync(GPUMapMode.READ)
-      .then(() => {
-        if (disposed) return;
-        const mapped = new Uint8Array(target.readback.getMappedRange());
-        for (let y = 0; y < h; y++) {
-          const srcStart = y * target.bytesPerRow;
-          target.pixels.set(mapped.subarray(srcStart, srcStart + rowBytes), y * rowBytes);
-        }
-        target.readback.unmap();
-        ctx2d!.putImageData(new ImageData(target.pixels, w, h), 0, 0);
-        timer.record(performance.now() - t0);
-      })
-      .catch(() => {
-        // Ignore cancellation if disposed while mapping.
-      })
-      .finally(() => {
-        presenting = false;
-        if (dirty && !disposed) {
-          scheduleRender();
-        }
+    if (effectiveTier === "presentation" && shadowDirty) {
+      const sp = encoder.beginRenderPass({
+        colorAttachments: [],
+        depthStencilAttachment: {
+          view: shadowView,
+          depthClearValue: 1,
+          depthLoadOp: "clear",
+          depthStoreOp: "store",
+        },
       });
-  }
-
-  function scheduleRender(): void {
-    dirty = true;
-    if (rafId !== 0 || disposed) return;
-    rafId = requestAnimationFrame(() => {
-      rafId = 0;
-      if (dirty && !disposed) {
-        renderFrame();
+      sp.setPipeline(shadowPipeline);
+      sp.setBindGroup(0, shadowBindGroup);
+      for (const f of families) {
+        if (f.opaqueVertexCount === 0) continue;
+        sp.setVertexBuffer(0, f.posBuf);
+        sp.setVertexBuffer(1, f.normBuf);
+        sp.setVertexBuffer(2, f.matBuf);
+        sp.setVertexBuffer(3, f.instBuf);
+        sp.draw(f.opaqueVertexCount, f.instanceCount, 0, 0);
       }
-    });
-  }
-
-  function clearRefineTimer(): void {
-    if (refineTimer !== null) {
-      clearTimeout(refineTimer);
-      refineTimer = null;
+      sp.end();
+      shadowDirty = false;
     }
-  }
 
-  function scheduleRefine(): void {
-    if (requestedQuality !== "presentation") return;
-    effectiveQuality = "interactive";
-    clearRefineTimer();
-    refineTimer = setTimeout(() => {
-      refineTimer = null;
-      if (!disposed && requestedQuality === "presentation") {
-        effectiveQuality = "presentation";
-        scheduleRender();
-      }
-    }, REFINE_DELAY_MS);
-  }
+    const visibleChunks = selectVisibleChunks(allChunks, frustumPlanes, camera.eye, maxInstancesPerFrame);
+    const famMap = new Map<number, FamilyGpuEntry>();
+    for (const f of families) famMap.set(f.familyId, f);
 
-  async function doPick(x: number, y: number): Promise<string | null> {
-    if (disposed) return null;
-    if (model.generation() !== uploadedGeneration) {
-      uploadGeometry();
-    }
-    const w = canvas.width;
-    const h = canvas.height;
-    const coords = cssToCanvasPixel(canvas, x, y, false);
-    if (!coords || drawVertexCount === 0 || !shadowBindGroup) return null;
+    const offTex = useOffscreenPresent
+      ? device.createTexture({
+          size: [w, h],
+          format,
+          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+        })
+      : null;
+    const colorView = offTex ? offTex.createView() : gpuCtx!.getCurrentTexture().createView();
 
-    const targets = ensurePickTargets(w, h);
-    writeUniforms(w, h, false);
-
-    const encoder = device.createCommandEncoder();
     const pass = encoder.beginRenderPass({
       colorAttachments: [
         {
-          view: targets.color.createView(),
-          clearValue: { r: 0, g: 0, b: 0, a: 0 },
+          view: colorView,
+          clearValue: { r: BG_COLOR[0], g: BG_COLOR[1], b: BG_COLOR[2], a: 1 },
           loadOp: "clear",
           storeOp: "store",
         },
       ],
       depthStencilAttachment: {
-        view: targets.depth.createView(),
-        depthClearValue: 1.0,
+        view: depthTex!.createView(),
+        depthClearValue: 1,
         depthLoadOp: "clear",
-        depthStoreOp: "discard",
+        depthStoreOp: "store",
+        stencilClearValue: 0,
+        stencilLoadOp: "clear",
+        stencilStoreOp: "store",
       },
     });
-    pass.setBindGroup(0, shadowBindGroup);
-    pass.setPipeline(pickPipeline);
-    pass.draw(drawVertexCount);
+
+    pass.setPipeline(skyPipeline);
+    pass.setBindGroup(0, skyBindGroup!);
+    pass.draw(3, 1, 0, 0);
+
+    if (pbrBindGroup) {
+      pass.setPipeline(opaquePipeline);
+      pass.setBindGroup(0, pbrBindGroup);
+      for (const ch of visibleChunks) {
+        const f = famMap.get(ch.familyId);
+        if (!f || f.opaqueVertexCount === 0) continue;
+        pass.setVertexBuffer(0, f.posBuf);
+        pass.setVertexBuffer(1, f.normBuf);
+        pass.setVertexBuffer(2, f.matBuf);
+        pass.setVertexBuffer(3, f.instBuf);
+        pass.draw(f.opaqueVertexCount, ch.count, 0, ch.start);
+      }
+
+      if (hasTransmissive) {
+        pass.setPipeline(glassPipeline);
+        pass.setBindGroup(0, pbrBindGroup);
+        for (const ch of visibleChunks) {
+          const f = famMap.get(ch.familyId);
+          if (!f || f.transparentVertexCount === 0) continue;
+          pass.setVertexBuffer(0, f.posBuf);
+          pass.setVertexBuffer(1, f.normBuf);
+          pass.setVertexBuffer(2, f.matBuf);
+          pass.setVertexBuffer(3, f.instBuf);
+          pass.draw(f.transparentVertexCount, ch.count, f.opaqueVertexCount, ch.start);
+        }
+      }
+    }
     pass.end();
-
-    encoder.copyTextureToBuffer(
-      { texture: targets.color, origin: { x: coords[0], y: coords[1] } },
-      { buffer: pickReadbackBuffer, bytesPerRow: READBACK_BYTES_PER_ROW },
-      { width: 1, height: 1 },
-    );
     device.queue.submit([encoder.finish()]);
-
-    await pickReadbackBuffer.mapAsync(GPUMapMode.READ);
-    const bytes = new Uint8Array(pickReadbackBuffer.getMappedRange(0, 4));
-    const id = (bytes[0] ?? 0) | ((bytes[1] ?? 0) << 8) | ((bytes[2] ?? 0) << 16);
-    pickReadbackBuffer.unmap();
-
-    if (id === 0) return null;
-    return model.entityName(id - 1) || null;
+    offTex?.destroy();
+    timer.record(performance.now() - t0);
+    gizmos?.sync();
   }
 
-  uploadGeometry();
-  scheduleRender();
-  scheduleRefine();
+  function scheduleRender(): void {
+    if (disposed || renderPending) return;
+    renderPending = true;
+    const run = (): void => {
+      renderPending = false;
+      renderFrame();
+    };
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(run);
+    else setTimeout(run, 0);
+  }
 
-  return {
+  function scheduleRefine(): void {
+    if (refineTimer !== null) {
+      clearTimeout(refineTimer);
+      refineTimer = null;
+    }
+    if (quality === "presentation") {
+      effectiveTier = "interactive";
+      refineTimer = setTimeout(() => {
+        refineTimer = null;
+        if (!disposed && quality === "presentation") {
+          effectiveTier = "presentation";
+          renderFrame();
+        }
+      }, REFINE_DELAY_MS);
+    }
+  }
+
+  uploadScene(extractCanonicalScene(model, chunkSize));
+  renderFrame();
+
+  const api: Viewport = {
     backend: "webgpu",
     setCamera(eye: Vec3, target: Vec3, fovY: number): void {
-      camera = {
-        eye: [eye[0], eye[1], eye[2]],
-        target: [target[0], target[1], target[2]],
-        fovY,
-      };
+      camera = { eye: [eye[0], eye[1], eye[2]], target: [target[0], target[1], target[2]], fovY };
       scheduleRefine();
       scheduleRender();
     },
     setSectionBox(min: Vec3, max: Vec3 | null): void {
       sectionBox = normalizeSectionBox(min, max);
+      shadowDirty = true;
+      gizmos?.sync();
       scheduleRender();
     },
     setQuality(mode: QualityMode): void {
-      clearRefineTimer();
-      requestedQuality = mode;
-      effectiveQuality = mode;
+      quality = mode;
+      effectiveTier = mode;
+      shadowDirty = true;
       scheduleRender();
     },
     setSun(azimuthDeg: number, elevationDeg: number): void {
       sun = { azimuthDeg, elevationDeg };
+      shadowDirty = true;
       scheduleRender();
+    },
+    setDateTime(iso: string): void {
+      if (typeof model.solarPosition === "function") {
+        const parsed = JSON.parse(model.solarPosition(iso)) as { azimuthDeg: number; elevationDeg: number };
+        sun = { azimuthDeg: parsed.azimuthDeg, elevationDeg: parsed.elevationDeg };
+      } else {
+        const angles = solarPositionIso(iso, 0, 0, 0);
+        sun = { azimuthDeg: angles.azimuthModelDeg, elevationDeg: angles.elevationDeg };
+      }
+      shadowDirty = true;
+      scheduleRender();
+    },
+    setPhase(phaseId: string | null, optionId: string | null): void {
+      if (typeof model.setPhase === "function") {
+        model.setPhase(phaseId, optionId);
+      }
+      uploadScene(extractCanonicalScene(model, chunkSize));
+      renderFrame();
     },
     setStyle(nextStyle: RenderStyle): void {
       style = nextStyle;
       scheduleRender();
     },
     setVisibility(mask: VisibilityMask): void {
-      if (disposed) return;
-      model.setVisibility?.(JSON.stringify(mask));
-      if (model.generation() !== uploadedGeneration) {
-        uploadGeometry();
+      if (typeof model.setVisibility === "function") {
+        model.setVisibility(JSON.stringify(mask));
       }
-      scheduleRender();
+      uploadScene(extractCanonicalScene(model, chunkSize));
+      renderFrame();
     },
-    pick(x: number, y: number): Promise<string | null> {
-      const next = pickChain.then(() => doPick(x, y));
-      pickChain = next.catch(() => undefined);
-      return next;
+    async pick(x: number, y: number): Promise<string | null> {
+      if (disposed) return null;
+      if (model.generation() !== lastGeneration) {
+        uploadScene(extractCanonicalScene(model, chunkSize));
+      }
+      const w = Math.max(1, canvas.width);
+      const h = Math.max(1, canvas.height);
+      const px = cssToCanvasPixel(canvas, x, y, false);
+      if (!px) return null;
+      syncUniforms(w, h, effectiveTier);
+
+      const pTex = device.createTexture({
+        size: [w, h],
+        format: "rgba8uint",
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+      });
+      const pDepth = device.createTexture({
+        size: [w, h],
+        format: "depth24plus",
+        usage: GPUTextureUsage.RENDER_ATTACHMENT,
+      });
+      const readBuf = device.createBuffer({
+        size: 256,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      });
+      const enc = device.createCommandEncoder();
+      const pass = enc.beginRenderPass({
+        colorAttachments: [
+          { view: pTex.createView(), clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: "clear", storeOp: "store" },
+        ],
+        depthStencilAttachment: { view: pDepth.createView(), depthClearValue: 1, depthLoadOp: "clear", depthStoreOp: "store" },
+      });
+      pass.setPipeline(pickPipeline);
+      pass.setBindGroup(0, shadowBindGroup);
+      for (const f of families) {
+        const vc = f.opaqueVertexCount + f.transparentVertexCount;
+        if (vc === 0) continue;
+        pass.setVertexBuffer(0, f.posBuf);
+        pass.setVertexBuffer(1, f.normBuf);
+        pass.setVertexBuffer(2, f.matBuf);
+        pass.setVertexBuffer(3, f.instBuf);
+        pass.draw(vc, f.instanceCount, 0, 0);
+      }
+      pass.end();
+      enc.copyTextureToBuffer(
+        { texture: pTex, origin: { x: px[0], y: px[1] } },
+        { buffer: readBuf, bytesPerRow: 256 },
+        { width: 1, height: 1 },
+      );
+      device.queue.submit([enc.finish()]);
+      await readBuf.mapAsync(GPUMapMode.READ);
+      const data = new Uint8Array(readBuf.getMappedRange(0, 4));
+      const idVal = data[0]! | (data[1]! << 8) | (data[2]! << 16);
+      readBuf.unmap();
+      readBuf.destroy();
+      pTex.destroy();
+      pDepth.destroy();
+      if (idVal === 0) return null;
+      return model.entityName(idVal - 1) || null;
     },
     refresh(): void {
-      if (disposed) return;
-      if (model.generation() !== uploadedGeneration) {
-        uploadGeometry();
-      }
-      scheduleRender();
+      uploadScene(extractCanonicalScene(model, chunkSize));
+      renderFrame();
     },
     frameStats(): FrameStats {
       return timer.stats();
@@ -927,22 +735,28 @@ export async function createWebGPUViewport(
     dispose(): void {
       if (disposed) return;
       disposed = true;
-      clearRefineTimer();
-      if (rafId !== 0) {
-        cancelAnimationFrame(rafId);
-        rafId = 0;
-      }
-      destroyGeometryBuffers();
+      if (refineTimer !== null) clearTimeout(refineTimer);
+      gizmos?.dispose();
+      freeFamilies();
+      materialsTex?.destroy();
+      depthTex?.destroy();
+      skyDimsTex?.destroy();
       shadowTex.destroy();
-      dsTex?.destroy();
-      presentTex?.destroy();
-      presentReadback?.destroy();
-      pickTex?.destroy();
-      pickDepthTex?.destroy();
-      opaqueUniformBuffer.destroy();
-      glassUniformBuffer.destroy();
-      pickReadbackBuffer.destroy();
+      frameUbo.destroy();
+      compUbo.destroy();
       device.destroy();
     },
   };
+
+  if (opts?.gizmos !== false) {
+    gizmos = mountViewportGizmos(canvas, {
+      getCamera: () => camera,
+      getBounds: () => sceneBounds,
+      getSectionBox: () => sectionBox,
+      setCamera: (eye, target, fovY) => api.setCamera(eye, target, fovY),
+      setSectionBox: (min, max) => api.setSectionBox(min, max),
+    });
+  }
+
+  return api;
 }

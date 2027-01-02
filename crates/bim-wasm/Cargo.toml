@@ -18,6 +18,7 @@ bim-ifc = { path = "../standards/ifc", default-features = false }
 bim-mep = { path = "../engines/mep", default-features = false }
 bim-model = { path = "../bim-model", default-features = false }
 bim-plugin = { path = "../bim-plugin", default-features = false }
+bim-render = { path = "../bim-render", default-features = false }
 bim-schema = { path = "../bim-schema" }
 bim-sketch = { path = "../bim-sketch" }
 bim-struct = { path = "../engines/structural", features = ["engine"] }
