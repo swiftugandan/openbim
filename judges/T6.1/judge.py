@@ -48,7 +48,7 @@ def project(name, entities):
         return d
     path = os.path.join(TMP, f"{name}.json")
     with open(path, "w") as f:
-        json.dump({"schema": 2, "ops": ops}, f)
+        json.dump({"schema": 3, "ops": ops}, f)
     p = run(["apply", d, path])
     if p.returncode != 0:
         fail(f"bim apply {name} exited {p.returncode}: {p.stderr}")
@@ -58,7 +58,7 @@ def project(name, entities):
 def apply_ops(d, ops, tag):
     path = os.path.join(TMP, f"{tag}.json")
     with open(path, "w") as f:
-        json.dump({"schema": 2, "ops": ops}, f)
+        json.dump({"schema": 3, "ops": ops}, f)
     p = run(["apply", d, path])
     if p.returncode != 0:
         fail(f"bim apply {tag} exited {p.returncode}: {p.stderr}")

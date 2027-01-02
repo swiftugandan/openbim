@@ -1,4 +1,4 @@
-{"schema": 2, "ops": [
+{"schema": 3, "ops": [
   {"op": "delete", "id": "N1"},
   {"op": "delete", "id": "W2"},
   {"op": "set", "id": "W3", "key": "y1", "value": 0.5},

@@ -12,7 +12,7 @@ const check = (cond, m) => { if (!cond) fail(m); };
 
 const ref = (id) => ({ ref: id });
 const OPS = JSON.stringify({
-  schema: 2,
+  schema: 3,
   ops: [
     { op: "create", id: "L0", kind: "Level", props: { elevation: 0 } },
     { op: "create", id: "L1", kind: "Level", props: { elevation: 3 } },

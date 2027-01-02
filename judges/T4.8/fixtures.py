@@ -36,7 +36,7 @@ def model(name, ops, trade, key, field):
     d = os.path.join(TMP, name)
     bim("init", d)
     f = os.path.join(TMP, name + ".ops.json")
-    json.dump({"schema": 2, "ops": ops}, open(f, "w"))
+    json.dump({"schema": 3, "ops": ops}, open(f, "w"))
     bim("apply", d, f)
     out = bim("solve", d, "--trade", trade, "--json")
     try:

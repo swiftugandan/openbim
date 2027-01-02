@@ -105,7 +105,7 @@ class Doc:
         return (rise - 0.0) / length
 
     def write(self, path):
-        json.dump({"schema": 2, "ops": self.ops}, open(path, "w"), indent=1)
+        json.dump({"schema": 3, "ops": self.ops}, open(path, "w"), indent=1)
 
 
 def corridor_width(inner_width):

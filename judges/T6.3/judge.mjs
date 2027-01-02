@@ -62,7 +62,7 @@ function applied(ops) {
   const c = path.join(tmp, `copy${copyN++}`);
   fs.cpSync(dir, c, { recursive: true });
   const f = path.join(tmp, `ops${copyN}.json`);
-  fs.writeFileSync(f, JSON.stringify({ schema: 2, ops }));
+  fs.writeFileSync(f, JSON.stringify({ schema: 3, ops }));
   cli(["apply", c, f]);
   return c;
 }
@@ -214,7 +214,7 @@ try {
   const txC = [{ op: "set", id: "W3", key: "height", value: 2.6 }];
   const repC = await propose(txC);
   const ext = path.join(tmp, "ext.json");
-  fs.writeFileSync(ext, JSON.stringify({ schema: 2, ops: [{ op: "set", id: "W4", key: "height", value: 2.65 }] }));
+  fs.writeFileSync(ext, JSON.stringify({ schema: 3, ops: [{ op: "set", id: "W4", key: "height", value: 2.65 }] }));
   cli(["apply", dir, ext]);
   const hExt = hash(dir);
   await callErr("commit_transaction", { tx: repC.tx }, "commit after an intervening `bim apply` (stale)");

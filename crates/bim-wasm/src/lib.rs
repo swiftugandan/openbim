@@ -603,7 +603,7 @@ impl Model {
             }
         }
         let doc = serde_json::json!({
-            "schema": 2,
+            "schema": 3,
             "ops": out_ops,
         });
         serde_json::to_string(&doc).map_err(|e| js_err(format!("JSON serialization failed: {e}")))

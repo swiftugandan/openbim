@@ -227,7 +227,7 @@ mod tests {
         let d = dir.to_str().unwrap();
         assert_eq!(run(&["init", d]).0, 0);
         let ops = tmp.path().join("m.ops.json");
-        fs::write(&ops, r#"{"schema":2,"ops":[
+        fs::write(&ops, r#"{"schema":3,"ops":[
           {"op":"create","id":"L1","kind":"Level","props":{"elevation":0}},
           {"op":"create","id":"MA","kind":"Material","props":{"name":"a"}},
           {"op":"create","id":"MB","kind":"Material","props":{"name":"b"}},

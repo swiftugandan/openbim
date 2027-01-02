@@ -181,7 +181,7 @@ def build():
         need(out == pid, f"bim catalog use {pid} printed {out!r}")
     ids, ops = fixture()
     ops_path = os.path.join(TMP, "ops.json")
-    json.dump({"schema": 2, "ops": ops}, open(ops_path, "w"))
+    json.dump({"schema": 3, "ops": ops}, open(ops_path, "w"))
     run(["apply", d, ops_path])
     ifc = os.path.join(TMP, "out.ifc")
     run(["export", d, "--format", "ifc", "--out", ifc])

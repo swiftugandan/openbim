@@ -1,4 +1,4 @@
-{"schema": 2, "ops": [
+{"schema": 3, "ops": [
   {"op": "create", "id": "L1", "kind": "Level", "props": {"elevation": 0.0}},
   {"op": "create", "id": "L2", "kind": "Level", "props": {"elevation": 3.0}},
   {"op": "create", "id": "MAT_brick", "kind": "Material", "props": {"name": "brick", "conductivity": 0.7}},

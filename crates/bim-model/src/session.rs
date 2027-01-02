@@ -18,18 +18,18 @@ use crate::material::MaterialTable;
 use crate::query::{
     extension_geometries, DimensionsForInput, ElementIdsInput, ElementSolid, EntitySet,
     ExtensionGeometries, GlobalKindInput, IsDefinitionShapeInput, KindOnLevelInput, OpeningsOfInput,
-    Record, RoofPlanesOfInput, SlabOpeningsOfInput, SolidIdsInput, StairFlightsOfInput,
+    Record, RoofOpeningsOfInput, RoofPlanesOfInput, SlabOpeningsOfInput, SolidIdsInput, StairFlightsOfInput,
     StairLandingsOfInput, WallJoinsOfInput, WallLayers, DRAWN_KINDS, ELEMENT_KINDS,
 };
 use crate::{entity_name, Element, Model, WallJoins};
 
-const GLOBAL_KINDS: [&str; 4] = ["Site", "Grid", "Scene", "Level"];
+const GLOBAL_KINDS: [&str; 5] = ["Site", "Grid", "Scene", "Level", "SectionMarker"];
 
 /// What one [`Session::apply`] or [`Session::set_kinds`] recomputed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RecomputeStats {
     /// The `_name` (else id) of every entity whose solid query re-executed (walls, slabs, columns,
-    /// beams, curtain walls, stairs, ramps, shapes, extension elements, openings), each once, in
+    /// beams, curtain walls, stairs, ramps, shapes, extension elements, openings, chimneys), each once, in
     /// name order.
     pub solids: Vec<String>,
     /// Every registered view whose drawing re-executed, each once, in registration order.
@@ -44,6 +44,7 @@ struct EntityMeta {
     levels: Vec<EntityId>,
     opening_host: Option<EntityId>,
     slab_opening_host: Option<EntityId>,
+    roof_opening_host: Option<EntityId>,
     roof_plane_roof: Option<EntityId>,
     flight_stair: Option<EntityId>,
     landing_stair: Option<EntityId>,
@@ -59,6 +60,15 @@ impl EntityMeta {
                 if let Some(Value::Ref(l)) = e.props.get("level") {
                     levels.push(*l);
                 }
+            }
+            "Chimney" => {
+                for key in ["level", "top"] {
+                    if let Some(Value::Ref(l)) = e.props.get(key) {
+                        levels.push(*l);
+                    }
+                }
+                levels.sort();
+                levels.dedup();
             }
             "Stair" => {
                 for key in ["base", "top"] {
@@ -77,6 +87,7 @@ impl EntityMeta {
         };
         let opening_host = if e.kind == "Opening" { host } else { None };
         let slab_opening_host = if e.kind == "SlabOpening" { host } else { None };
+        let roof_opening_host = if e.kind == "RoofOpening" { host } else { None };
         let roof_plane_roof = if e.kind == "RoofPlane" {
             match e.props.get("roof") {
                 Some(Value::Ref(r)) => Some(*r),
@@ -113,6 +124,7 @@ impl EntityMeta {
             levels,
             opening_host,
             slab_opening_host,
+            roof_opening_host,
             roof_plane_roof,
             flight_stair,
             landing_stair,
@@ -459,6 +471,7 @@ pub struct Session {
     by_kind_level: HashMap<(String, EntityId), BTreeSet<(String, EntityId)>>,
     openings: HashMap<EntityId, BTreeSet<(String, EntityId)>>,
     slab_openings: HashMap<EntityId, BTreeSet<(String, EntityId)>>,
+    roof_openings: HashMap<EntityId, BTreeSet<(String, EntityId)>>,
     roof_planes: HashMap<EntityId, BTreeSet<(String, EntityId)>>,
     stair_flights: HashMap<EntityId, BTreeSet<(String, EntityId)>>,
     stair_landings: HashMap<EntityId, BTreeSet<(String, EntityId)>>,
@@ -506,6 +519,7 @@ impl Session {
             by_kind_level: HashMap::new(),
             openings: HashMap::new(),
             slab_openings: HashMap::new(),
+            roof_openings: HashMap::new(),
             roof_planes: HashMap::new(),
             stair_flights: HashMap::new(),
             stair_landings: HashMap::new(),
@@ -644,6 +658,7 @@ impl Session {
         }
         let mut dirty_openings: HashSet<EntityId> = HashSet::new();
         let mut dirty_slab_openings: HashSet<EntityId> = HashSet::new();
+        let mut dirty_roof_openings: HashSet<EntityId> = HashSet::new();
         let mut dirty_roof_planes: HashSet<EntityId> = HashSet::new();
         let mut dirty_stair_flights: HashSet<EntityId> = HashSet::new();
         let mut dirty_stair_landings: HashSet<EntityId> = HashSet::new();
@@ -702,6 +717,15 @@ impl Session {
                         }
                     }
                     dirty_slab_openings.insert(h);
+                }
+                if let Some(h) = old.roof_opening_host {
+                    if let Some(set) = self.roof_openings.get_mut(&h) {
+                        set.remove(&(old.name.clone(), id));
+                        if set.is_empty() {
+                            self.roof_openings.remove(&h);
+                        }
+                    }
+                    dirty_roof_openings.insert(h);
                 }
                 if let Some(r) = old.roof_plane_roof {
                     if let Some(set) = self.roof_planes.get_mut(&r) {
@@ -771,6 +795,10 @@ impl Session {
                     self.slab_openings.entry(h).or_default().insert((new.name.clone(), id));
                     dirty_slab_openings.insert(h);
                 }
+                if let Some(h) = new.roof_opening_host {
+                    self.roof_openings.entry(h).or_default().insert((new.name.clone(), id));
+                    dirty_roof_openings.insert(h);
+                }
                 if let Some(r) = new.roof_plane_roof {
                     self.roof_planes.entry(r).or_default().insert((new.name.clone(), id));
                     dirty_roof_planes.insert(r);
@@ -822,6 +850,10 @@ impl Session {
         for h in dirty_slab_openings {
             let v = self.slab_openings.get(&h).map(|s| s.iter().map(|&(_, id)| id).collect());
             self.db.set::<SlabOpeningsOfInput>(&h, v);
+        }
+        for h in dirty_roof_openings {
+            let v = self.roof_openings.get(&h).map(|s| s.iter().map(|&(_, id)| id).collect());
+            self.db.set::<RoofOpeningsOfInput>(&h, v);
         }
         for r in dirty_roof_planes {
             let v = self.roof_planes.get(&r).map(|s| s.iter().map(|&(_, id)| id).collect());

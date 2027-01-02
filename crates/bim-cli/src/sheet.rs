@@ -223,7 +223,7 @@ mod tests {
         let ops = tmp.path().join("ops.json");
         fs::write(
             &ops,
-            r#"{"schema":2,"ops":[
+            r#"{"schema":3,"ops":[
               {"op":"create","id":"L0","kind":"Level","props":{"elevation":0}},
               {"op":"create","id":"MC","kind":"Material","props":{"name":"concrete"}},
               {"op":"create","id":"MI","kind":"Material","props":{"name":"insulation"}},

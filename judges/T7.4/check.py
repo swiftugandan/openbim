@@ -83,7 +83,7 @@ ops = [
 proj = os.path.join(TMP, "p")
 must(["init", proj])
 with open(os.path.join(TMP, "ops.json"), "w") as fh:
-    json.dump({"schema": 2, "ops": ops}, fh)
+    json.dump({"schema": 3, "ops": ops}, fh)
 must(["apply", proj, os.path.join(TMP, "ops.json")])
 
 TITLE = {"project": "Judge Hall T74", "drawing": "Plan and south elevation", "number": "A-174"}

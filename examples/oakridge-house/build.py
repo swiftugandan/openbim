@@ -648,7 +648,7 @@ def main() -> None:
     # Apply all model ops
     ops = build_ops()
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
-        json.dump({"schema": 2, "ops": ops}, tf, indent=2)
+        json.dump({"schema": 3, "ops": ops}, tf, indent=2)
         ops_path = tf.name
     try:
         run_bim(bim, ["apply", str(HERE), ops_path])

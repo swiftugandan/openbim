@@ -109,7 +109,7 @@ def fixture(out):
         ("C1", "Column", {"x": 2.0, "y": 2.0, "base": R("L0"), "top": R("L1"), "section_b": 0.3, "section_h": 0.3,
                           "material": R("M1")}),
     ]
-    json.dump({"schema": 2, "ops": [{"op": "create", "id": ids.get(n, n), "kind": k, "props": p} for n, k, p in ops]},
+    json.dump({"schema": 3, "ops": [{"op": "create", "id": ids.get(n, n), "kind": k, "props": p} for n, k, p in ops]},
               open(f"{out}/ops.json", "w"), indent=1)
     U = lambda: str(uuid.UUID(int=rng.getrandbits(128), version=4))  # noqa: E731
     G = {n: ifc_guid(ids[n]) for n in names}

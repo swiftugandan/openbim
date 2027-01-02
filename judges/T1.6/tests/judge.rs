@@ -61,8 +61,8 @@ fn sorted(mut v: Vec<EntityId>) -> Vec<EntityId> {
 }
 
 #[test]
-fn schema_version_is_two() {
-    assert_eq!(Document::SCHEMA_VERSION as u64, 2);
+fn schema_version_is_three() {
+    assert_eq!(Document::SCHEMA_VERSION as u64, 3);
 }
 
 #[test]

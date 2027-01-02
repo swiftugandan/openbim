@@ -81,8 +81,8 @@ def check_entity(d, ident, kind, props):
     got = e["props"]
     if not same_value(got.get("_name"), ident):
         fail(f"show {ident}: reserved prop _name is {got.get('_name')!r}, want {ident!r}")
-    if not same_value(got.get("_schema"), 2):
-        fail(f"show {ident}: reserved prop _schema is {got.get('_schema')!r}, want 2")
+    if not same_value(got.get("_schema"), 3):
+        fail(f"show {ident}: reserved prop _schema is {got.get('_schema')!r}, want 3")
     user = {k: v for k, v in got.items() if not k.startswith("_")}
     if not same_value(user, props):
         fail(f"show {ident}: props {user!r}, want {props!r}")
@@ -94,7 +94,7 @@ A, B, C = tmp / "A", tmp / "B", tmp / "C"
 for d in (A, B, C):
     ok("init", d)
 
-ops = {"schema": 2, "ops": [
+ops = {"schema": 3, "ops": [
     {"op": "create", "id": "L1", "kind": "Level", "props": {"elevation": 0}},
     {"op": "create", "id": "MAT_brick", "kind": "Material", "props": {"name": "brick"}},
     {"op": "create", "id": "MAT_mineral_wool", "kind": "Material", "props": {"name": "mineral wool"}},
@@ -130,7 +130,7 @@ expect_code(0, "validate", A)
 # The same model through the T1.5 line format (seeds only) hashes like its JSON twin.
 write(tmp / "b.ops", "create L1 Level\nset L1 elevation num 3.25\n\ncreate w Wall\nset w host ref L1\nset w name text north\n")
 ok("apply", B, tmp / "b.ops")
-ok("apply", C, write(tmp / "c.json", {"schema": 2, "ops": [
+ok("apply", C, write(tmp / "c.json", {"schema": 3, "ops": [
     {"op": "create", "id": "w", "kind": "Wall", "props": {"name": "north"}},
     {"op": "create", "id": "L1", "kind": "Level", "props": {"elevation": 1}},
     {"op": "set", "id": "w", "key": "host", "value": {"ref": "L1"}},
@@ -146,19 +146,20 @@ expect_code(0, "diff", B, C)
 # Atomicity: any invalid op, or an invalid file, rejects the whole file with exit 2.
 before = ok("hash", A).strip()
 bad_files = {
-    "set on missing id": {"schema": 2, "ops": [
+    "set on missing id": {"schema": 3, "ops": [
         {"op": "create", "id": "fresh", "kind": "Level", "props": {"elevation": 1}},
         {"op": "set", "id": "L1", "key": "elevation", "value": 9},
         {"op": "set", "id": "ghost", "key": "x", "value": 1}]},
-    "create of an existing id": {"schema": 2, "ops": [
+    "create of an existing id": {"schema": 3, "ops": [
         {"op": "create", "id": "fresh", "kind": "Level"}, {"op": "create", "id": "L1", "kind": "Level"}]},
-    "delete of a missing id": {"schema": 2, "ops": [{"op": "create", "id": "fresh", "kind": "Level"}, {"op": "delete", "id": "ghost"}]},
-    "unknown op": {"schema": 2, "ops": [{"op": "create", "id": "fresh", "kind": "Level"}, {"op": "rename", "id": "L1"}]},
-    "null value": {"schema": 2, "ops": [{"op": "create", "id": "fresh", "kind": "Level"}, {"op": "set", "id": "L1", "key": "x", "value": None}]},
-    "user write to a reserved prop": {"schema": 2, "ops": [{"op": "create", "id": "fresh", "kind": "Level"}, {"op": "set", "id": "L1", "key": "_name", "value": "evil"}]},
+    "delete of a missing id": {"schema": 3, "ops": [{"op": "create", "id": "fresh", "kind": "Level"}, {"op": "delete", "id": "ghost"}]},
+    "unknown op": {"schema": 3, "ops": [{"op": "create", "id": "fresh", "kind": "Level"}, {"op": "rename", "id": "L1"}]},
+    "null value": {"schema": 3, "ops": [{"op": "create", "id": "fresh", "kind": "Level"}, {"op": "set", "id": "L1", "key": "x", "value": None}]},
+    "user write to a reserved prop": {"schema": 3, "ops": [{"op": "create", "id": "fresh", "kind": "Level"}, {"op": "set", "id": "L1", "key": "_name", "value": "evil"}]},
     "unsupported schema version (v1, no legacy reads)": {"schema": 1, "ops": [{"op": "create", "id": "fresh", "kind": "Level"}]},
-    "unsupported schema version (future)": {"schema": 3, "ops": [{"op": "create", "id": "fresh", "kind": "Level"}]},
-    "malformed JSON": '{"schema": 2, "ops": [{"op": "create", "id": "fresh", "kind": "Level"},',
+    "unsupported schema version (v2, no legacy reads)": {"schema": 2, "ops": [{"op": "create", "id": "fresh", "kind": "Level"}]},
+    "unsupported schema version (future)": {"schema": 4, "ops": [{"op": "create", "id": "fresh", "kind": "Level"}]},
+    "malformed JSON": '{"schema": 3, "ops": [{"op": "create", "id": "fresh", "kind": "Level"},',
 }
 for why, content in bad_files.items():
     expect_code(2, "apply", A, write(tmp / "bad.json", content))
@@ -169,6 +170,6 @@ for why, content in bad_files.items():
 check_entity(A, "L1", "Level", {"elevation": 3.25, "label": "ground"})
 
 # Deleting the wall leaves the door's host dangling (T1.5 validate semantics on JSON-built docs).
-ok("apply", A, write(tmp / "del.json", {"schema": 2, "ops": [{"op": "delete", "id": ULID}]}))
+ok("apply", A, write(tmp / "del.json", {"schema": 3, "ops": [{"op": "delete", "id": ULID}]}))
 expect_code(1, "validate", A)
 print("T1.6 CLI checks passed")

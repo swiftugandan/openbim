@@ -88,7 +88,7 @@ def fixture(out):
         ("SP1", "Space", {"level": R("L0"), "x": 4.0, "y": 3.0, "name": "Living", "use": "office"}),
     ]
     ops = [{"op": "create", "id": ids[n], "kind": k, "props": p} for n, k, p in ents]
-    json.dump({"schema": 2, "ops": ops}, open(f"{out}/ops.json", "w"), indent=1)
+    json.dump({"schema": 3, "ops": ops}, open(f"{out}/ops.json", "w"), indent=1)
     # Same document, different order: creates without refs first, then refs set afterwards.
     perm = []
     for n, k, p in reversed(ents):
@@ -96,8 +96,8 @@ def fixture(out):
     for n, k, p in ents[::2] + ents[1::2]:
         for key, val in sorted(p.items(), reverse=True):
             perm.append({"op": "set", "id": ids[n], "key": key, "value": val})
-    json.dump({"schema": 2, "ops": perm}, open(f"{out}/ops-permuted.json", "w"), indent=1)
-    json.dump({"schema": 2, "ops": [{"op": "set", "id": ids["W3"], "key": "height", "value": 2.2}]},
+    json.dump({"schema": 3, "ops": perm}, open(f"{out}/ops-permuted.json", "w"), indent=1)
+    json.dump({"schema": 3, "ops": [{"op": "set", "id": ids["W3"], "key": "height", "value": 2.2}]},
               open(f"{out}/edit.json", "w"))
 
     def slab_closed(boundary, holes, t):

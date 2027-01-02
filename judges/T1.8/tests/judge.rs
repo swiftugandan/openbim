@@ -10,12 +10,12 @@ use std::path::{Path, PathBuf};
 
 /// Every kind of the spec/schema.md "Entity kinds" table (including the direct-modelling kinds it
 /// delegates to spec/sketch.md and the kernel-materialized ConflictDiagnostic), sorted.
-const CORE: [&str; 42] = [
-    "AreaLoad", "Beam", "Circuit", "Column", "ComponentDefinition", "ComponentInstance", "ConflictDiagnostic",
+const CORE: [&str; 45] = [
+    "AreaLoad", "Beam", "Chimney", "Circuit", "Column", "ComponentDefinition", "ComponentInstance", "ConflictDiagnostic",
     "Constraint", "CurtainWall", "Dimension", "Foundation", "Furniture", "Grid", "Guide", "Issue", "Level", "LineLoad",
     "LoadCombination", "Material", "MepSystem", "Opening", "Point", "PointLoad", "Port", "Product", "Railing", "Ramp",
-    "Roof", "RoofPlane", "Scene", "Segment", "Shape", "Site", "Slab", "SlabOpening", "Space", "Stair", "StairFlight",
-    "StairLanding", "Support", "Wall", "WallType",
+    "Roof", "RoofOpening", "RoofPlane", "Scene", "SectionMarker", "Segment", "Shape", "Site", "Slab", "SlabOpening",
+    "Space", "Stair", "StairFlight", "StairLanding", "Support", "Wall", "WallType",
 ];
 
 /// The spec/schema.md example package, verbatim.

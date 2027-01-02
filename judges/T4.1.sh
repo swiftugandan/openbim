@@ -44,7 +44,7 @@ wall() { # wall <id> <y> <height>
 A="$tmp/A"
 run 30 "$bim" init "$A"; expect_rc 0 "bim init"
 cat > "$tmp/a.json" <<JSON
-{"schema": 2, "ops": [
+{"schema": 3, "ops": [
   {"op":"create","id":"L1","kind":"Level","props":{"elevation":0}},
   {"op":"create","id":"MAT_concrete","kind":"Material","props":{"name":"concrete","conductivity":1.6}},
   {"op":"create","id":"WT","kind":"WallType","props":{"layer_thickness":[0.2],"layer_material":[{"ref":"MAT_concrete"}]}},
@@ -82,7 +82,7 @@ port=$(head -1 "$tmp/port"); [ -n "$port" ] || fail "judge TCP listener did not 
 echo "top secret" > "$tmp/secret.txt"
 P="$tmp/P"
 run 30 "$bim" init "$P"; expect_rc 0 "bim init (probe)"
-printf '{"schema":2,"ops":[{"op":"create","id":"I1","kind":"Issue","props":{"title":"%s","status":"%s","entities":[]}}]}' \
+printf '{"schema":3,"ops":[{"op":"create","id":"I1","kind":"Issue","props":{"title":"%s","status":"%s","entities":[]}}]}' \
   "$tmp/secret.txt" "$port" > "$tmp/p.json"
 run 30 "$bim" apply "$P" "$tmp/p.json"; expect_rc 0 "bim apply (probe)"
 cd "$tmp/cwd"

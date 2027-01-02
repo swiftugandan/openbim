@@ -32,7 +32,7 @@ function project(name, ops) {
   const d = path.join(tmp, name);
   bim(["init", d]);
   const f = path.join(tmp, `${name}.json`);
-  fs.writeFileSync(f, JSON.stringify({ schema: 2, ops }));
+  fs.writeFileSync(f, JSON.stringify({ schema: 3, ops }));
   bim(["apply", d, f]);
   return d;
 }
@@ -118,7 +118,7 @@ try {
   catch (e) { fail(`cannot import pkg-node: ${e.message}`); }
   const Model = wasm.Model ?? wasm.default?.Model;
   check(typeof Model?.fromOps === "function", "pkg-node does not export Model.fromOps");
-  const wm = Model.fromOps(JSON.stringify({ schema: 2, ops: [...FIX, ISSUE] }));
+  const wm = Model.fromOps(JSON.stringify({ schema: 3, ops: [...FIX, ISSUE] }));
   check(typeof wm.validate === "function" && typeof wm.issues === "function", "wasm Model lacks validate(standard) / issues()");
   const vkey = (v) => `${v.rule}|${v.entity}`;
   const sortV = (vs) => [...vs].sort((a, b) => (vkey(a) < vkey(b) ? -1 : vkey(a) > vkey(b) ? 1 : 0));

@@ -415,7 +415,7 @@ fn json_ops_build_entities_that_show_reports_with_reserved_props() {
     let file = s.write(
         "a.json",
         format!(
-            r#"{{"schema": 2, "ops": [
+            r#"{{"schema": 3, "ops": [
               {{"op": "create", "id": "L1", "kind": "Level", "props": {{"elevation": 0}}}},
               {{"op": "create", "id": "{ULID}", "kind": "Wall", "props": {{
                  "level": {{"ref": "L1"}}, "x2": 5.5, "y2": -1e-3, "big": 1e300, "third": 0.30000000000000004,
@@ -430,12 +430,12 @@ fn json_ops_build_entities_that_show_reports_with_reserved_props() {
     bim(&[&"apply", &dir, &file]).expect(0);
     assert_eq!(
         show(&dir, "L1"),
-        r#"{"id":"L1","kind":"Level","props":{"_name":"L1","_schema":2.0,"elevation":3.25}}"#
+        r#"{"id":"L1","kind":"Level","props":{"_name":"L1","_schema":3.0,"elevation":3.25}}"#
     );
     assert_eq!(
         show(&dir, ULID),
         format!(
-            r#"{{"id":"{ULID}","kind":"Wall","props":{{"_name":"{ULID}","_schema":2.0,"big":1e300,"level":{{"ref":"L1"}},"name":"north wall, façade \"q\"","off":false,"on":true,"tags":[{{"ref":"L1"}},"a",[1.0,false],[]],"third":0.30000000000000004,"x2":5.5,"y2":-0.001}}}}"#
+            r#"{{"id":"{ULID}","kind":"Wall","props":{{"_name":"{ULID}","_schema":3.0,"big":1e300,"level":{{"ref":"L1"}},"name":"north wall, façade \"q\"","off":false,"on":true,"tags":[{{"ref":"L1"}},"a",[1.0,false],[]],"third":0.30000000000000004,"x2":5.5,"y2":-0.001}}}}"#
         )
     );
     // `--json` may come anywhere; unknown and deleted ids exit 2 with nothing on stdout.
@@ -448,7 +448,7 @@ fn json_ops_build_entities_that_show_reports_with_reserved_props() {
     bim(&[&"show", &dir, &"L1", &"extra", &"--json"]).rejected();
     // Line-format creates carry the reserved props too, and the journal replays all of it.
     bim(&[&"apply", &dir, &s.write("b.ops", "create w Wall\nset w host ref L1\n")]).expect(0);
-    assert_eq!(show(&dir, "w"), r#"{"id":"w","kind":"Wall","props":{"_name":"w","_schema":2.0,"host":{"ref":"L1"}}}"#);
+    assert_eq!(show(&dir, "w"), r#"{"id":"w","kind":"Wall","props":{"_name":"w","_schema":3.0,"host":{"ref":"L1"}}}"#);
     let copy = s.project("q", "");
     bim(&[&"apply", &copy, &dir.join("doc.oplog")]).expect(0);
     assert_eq!(hash(&copy), hash(&dir), "the journal is itself a valid ops file");
@@ -462,7 +462,7 @@ fn json_and_line_ops_for_the_same_model_hash_alike() {
     let json = s.project("json", "");
     let file = s.write(
         "c.json",
-        r#"{"schema": 2, "ops": [{"op": "create", "id": "w", "kind": "Wall"},
+        r#"{"schema": 3, "ops": [{"op": "create", "id": "w", "kind": "Wall"},
             {"op": "create", "id": "L1", "kind": "Level", "props": {"elevation": 1}},
             {"op": "set", "id": "w", "key": "host", "value": {"ref": "L1"}},
             {"op": "set", "id": "L1", "key": "elevation", "value": 3.25}]}"#,
@@ -479,18 +479,18 @@ fn invalid_json_ops_files_change_nothing_and_exit_2() {
     let before = (journal(&dir), hash(&dir));
     let first = r#"{"op": "create", "id": "fresh", "kind": "Level"}"#;
     let cases = [
-        ("set on a missing id", format!(r#"{{"schema": 2, "ops": [{first}, {{"op": "set", "id": "ghost", "key": "x", "value": 1}}]}}"#), "ops[1]: entity `ghost` not found"),
-        ("create of an existing id", format!(r#"{{"schema": 2, "ops": [{first}, {{"op": "create", "id": "wall", "kind": "Wall"}}]}}"#), "ops[1]: entity `wall` already exists"),
-        ("unknown op", format!(r#"{{"schema": 2, "ops": [{first}, {{"op": "rename", "id": "wall"}}]}}"#), "unknown op `rename`"),
-        ("null value", format!(r#"{{"schema": 2, "ops": [{first}, {{"op": "set", "id": "wall", "key": "x", "value": null}}]}}"#), "null"),
-        ("reserved set", format!(r#"{{"schema": 2, "ops": [{first}, {{"op": "set", "id": "wall", "key": "_name", "value": "evil"}}]}}"#), "reserved"),
-        ("reserved prop at create", r#"{"schema": 2, "ops": [{"op": "create", "id": "fresh", "kind": "Wall", "props": {"_schema": 2}}]}"#.to_string(), "reserved"),
+        ("set on a missing id", format!(r#"{{"schema": 3, "ops": [{first}, {{"op": "set", "id": "ghost", "key": "x", "value": 1}}]}}"#), "ops[1]: entity `ghost` not found"),
+        ("create of an existing id", format!(r#"{{"schema": 3, "ops": [{first}, {{"op": "create", "id": "wall", "kind": "Wall"}}]}}"#), "ops[1]: entity `wall` already exists"),
+        ("unknown op", format!(r#"{{"schema": 3, "ops": [{first}, {{"op": "rename", "id": "wall"}}]}}"#), "unknown op `rename`"),
+        ("null value", format!(r#"{{"schema": 3, "ops": [{first}, {{"op": "set", "id": "wall", "key": "x", "value": null}}]}}"#), "null"),
+        ("reserved set", format!(r#"{{"schema": 3, "ops": [{first}, {{"op": "set", "id": "wall", "key": "_name", "value": "evil"}}]}}"#), "reserved"),
+        ("reserved prop at create", r#"{"schema": 3, "ops": [{"op": "create", "id": "fresh", "kind": "Wall", "props": {"_schema": 3}}]}"#.to_string(), "reserved"),
         ("schema 1", format!(r#"{{"schema": 1, "ops": [{first}]}}"#), "schema version"),
-        ("malformed", format!(r#"{{"schema": 2, "ops": [{first},"#), "invalid JSON"),
+        ("malformed", format!(r#"{{"schema": 3, "ops": [{first},"#), "invalid JSON"),
     ];
     let latin1 = (
         "not UTF-8",
-        b"{\"schema\": 2, \"ops\": [{\"op\": \"create\", \"id\": \"fresh\", \"kind\": \"caf\xe9\"}]}".to_vec(),
+        b"{\"schema\": 3, \"ops\": [{\"op\": \"create\", \"id\": \"fresh\", \"kind\": \"caf\xe9\"}]}".to_vec(),
         "UTF-8",
     );
     let cases = cases.into_iter().map(|(what, text, message)| (what, text.into_bytes(), message)).chain([latin1]);
@@ -508,7 +508,7 @@ fn values_without_a_word_form_reach_the_journal_as_json_lines() {
     let dir = s.project("p", "");
     let file = s.write(
         "v.json",
-        r#"{"schema": 2, "ops": [{"op": "create", "id": "a b", "kind": "Wall", "props": {"name": "two words", "on": true, "l": [{"ref": "a b"}]}}, {"op": "set", "id": "a b", "key": "h", "value": 3}]}"#,
+        r#"{"schema": 3, "ops": [{"op": "create", "id": "a b", "kind": "Wall", "props": {"name": "two words", "on": true, "l": [{"ref": "a b"}]}}, {"op": "set", "id": "a b", "key": "h", "value": 3}]}"#,
     );
     bim(&[&"apply", &dir, &file]).expect(0);
     assert_eq!(
@@ -523,10 +523,10 @@ fn values_without_a_word_form_reach_the_journal_as_json_lines() {
     );
     assert_eq!(
         show(&dir, "a b"),
-        r#"{"id":"a b","kind":"Wall","props":{"_name":"a b","_schema":2.0,"h":3.0,"l":[{"ref":"a b"}],"name":"two words","on":true}}"#
+        r#"{"id":"a b","kind":"Wall","props":{"_name":"a b","_schema":3.0,"h":3.0,"l":[{"ref":"a b"}],"name":"two words","on":true}}"#
     );
     // A dangling ref inside a List is reported by validate.
-    bim(&[&"apply", &dir, &s.write("d.json", r#"{"schema": 2, "ops": [{"op": "set", "id": "a b", "key": "l", "value": [[{"ref": "gone"}]]}]}"#)]).expect(0);
+    bim(&[&"apply", &dir, &s.write("d.json", r#"{"schema": 3, "ops": [{"op": "set", "id": "a b", "key": "l", "value": [[{"ref": "gone"}]]}]}"#)]).expect(0);
     assert_eq!(bim(&[&"validate", &dir]).expect(1).out, "dangling a b l gone\n");
 }
 
@@ -769,7 +769,7 @@ fn every_core_kind_can_be_created_with_any_props_but_other_kinds_cannot() {
     let dir = s.project("p", "");
     let ops: String = CORE_KINDS.iter().enumerate().map(|(i, kind)| format!("create k{i} {kind}\nset k{i} anything text goes\n")).collect();
     bim(&[&"apply", &dir, &s.write("core.ops", ops)]).expect(0);
-    assert_eq!(show(&dir, "k0"), r#"{"id":"k0","kind":"AreaLoad","props":{"_name":"k0","_schema":2.0,"anything":"goes"}}"#);
+    assert_eq!(show(&dir, "k0"), r#"{"id":"k0","kind":"AreaLoad","props":{"_name":"k0","_schema":3.0,"anything":"goes"}}"#);
     let before = (journal(&dir), hash(&dir));
     let cases = [
         ("line format", "bad.ops", "create ok Level\ncreate b Bogus\n", "bad.ops:2: unknown kind `Bogus`"),
@@ -779,7 +779,7 @@ fn every_core_kind_can_be_created_with_any_props_but_other_kinds_cannot() {
         (
             "JSON ops, with props",
             "bad.json",
-            r#"{"schema": 2, "ops": [{"op": "create", "id": "ok", "kind": "Level"}, {"op": "create", "id": "b", "kind": "Bogus", "props": {"x": 1}}]}"#,
+            r#"{"schema": 3, "ops": [{"op": "create", "id": "ok", "kind": "Level"}, {"op": "create", "id": "b", "kind": "Bogus", "props": {"x": 1}}]}"#,
             "bad.json: ops[1]: unknown kind `Bogus`",
         ),
     ];
@@ -803,7 +803,7 @@ fn extension_kinds_and_props_are_checked_by_apply() {
 
     let ok = s.write(
         "ok.json",
-        r#"{"schema": 2, "ops": [
+        r#"{"schema": 3, "ops": [
             {"op": "create", "id": "S1", "kind": "fire:Sprinkler", "props": {"level": {"ref": "lvl"}, "x": 1.5, "coverage_radius": 2.5}},
             {"op": "create", "id": "Z1", "kind": "fire:Zone", "props": {"name": "north", "active": true, "rooms": [{"ref": "lvl"}, 1, []]}},
             {"op": "set", "id": "Z1", "key": "rooms", "value": []},
@@ -815,7 +815,7 @@ fn extension_kinds_and_props_are_checked_by_apply() {
     bim(&[&"apply", &dir, &s.write("ok.ops", "create S2 fire:Sprinkler\nset S2 x num 3\nset S2 level ref lvl\nset Z1 name text south\n")]).expect(0);
     assert_eq!(
         show(&dir, "S1"),
-        r#"{"id":"S1","kind":"fire:Sprinkler","props":{"_name":"S1","_schema":2.0,"coverage_radius":2.5,"level":{"ref":"lvl"},"x":1.5}}"#
+        r#"{"id":"S1","kind":"fire:Sprinkler","props":{"_name":"S1","_schema":3.0,"coverage_radius":2.5,"level":{"ref":"lvl"},"x":1.5}}"#
     );
     bim(&[&"show", &dir, &"AB", &"--json"]).rejected();
     // Core kinds stay unchecked next to packages.
@@ -843,7 +843,7 @@ fn extension_kinds_and_props_are_checked_by_apply() {
         assert_eq!((journal(&dir), hash(&dir)), before, "{what}");
     }
     let wrong = |what: &str, ops: &str, message: &str| {
-        let run = bim(&[&"apply", &dir, &s.write("bad.json", format!(r#"{{"schema": 2, "ops": [{ops}]}}"#))]).rejected();
+        let run = bim(&[&"apply", &dir, &s.write("bad.json", format!(r#"{{"schema": 3, "ops": [{ops}]}}"#))]).rejected();
         assert!(run.err.contains(message), "{what}: {}", run.err);
         assert_eq!((journal(&dir), hash(&dir)), before, "{what}");
     };
@@ -859,7 +859,7 @@ fn extension_kinds_and_props_are_checked_by_apply() {
         r#"{"op": "create", "id": "H", "kind": "fire:Sprinkler", "props": {"x": 1}}, {"op": "set", "id": "S1", "key": "x", "value": 9}, {"op": "set", "id": "S1", "key": "y", "value": "north"}"#,
         "bad.json: ops[2]: prop `y` of `fire:Sprinkler` must be num, got text",
     );
-    wrong("a reserved prop at create", r#"{"op": "create", "id": "H", "kind": "fire:Zone", "props": {"_schema": 2}}"#, "reserved");
+    wrong("a reserved prop at create", r#"{"op": "create", "id": "H", "kind": "fire:Zone", "props": {"_schema": 3}}"#, "reserved");
     bim(&[&"show", &dir, &"H", &"--json"]).rejected();
     assert!(show(&dir, "S1").contains(r#""x":1.5"#), "a rejected file changed nothing");
 }
@@ -1249,14 +1249,14 @@ fn op_ids_are_content_addressed_by_the_canonical_op_text() {
     let (a, b) = (s.project("a", ""), s.project("b", ""));
     // The same ops, written differently, in two projects: the same ids.
     bim(&[&"apply", &a, &s.write("a.ops", "create  w\tWall\r\n\r\n set w  h num 3\n")]).expect(0);
-    bim(&[&"apply", &b, &s.write("b.json", r#"{"schema":2,"ops":[{"op":"create","id":"w","kind":"Wall","props":{"h":3}}]}"#)]).expect(0);
+    bim(&[&"apply", &b, &s.write("b.json", r#"{"schema":3,"ops":[{"op":"create","id":"w","kind":"Wall","props":{"h":3}}]}"#)]).expect(0);
     commit(&a, "a");
     commit(&b, "b");
     let want = ids(&["create w Wall", "set w h num 3.0"]);
     assert_eq!(log(&a)[0].ops, want);
     assert_eq!(log(&b)[0].ops, want);
     // An op with no word form is hashed in its JSON form.
-    bim(&[&"apply", &a, &s.write("c.json", r#"{"schema":2,"ops":[{"op":"set","id":"w","key":"label","value":"two words"}]}"#)]).expect(0);
+    bim(&[&"apply", &a, &s.write("c.json", r#"{"schema":3,"ops":[{"op":"set","id":"w","key":"label","value":"two words"}]}"#)]).expect(0);
     commit(&a, "c");
     assert_eq!(log(&a)[1].ops, ids(&[r#"{"op":"set","id":"w","key":"label","value":"two words"}"#]));
     // An op applied twice has one id both times: the log lists it twice, the store keeps it once.
@@ -1330,7 +1330,7 @@ fn revision_diffs_name_entities_and_the_keys_that_changed() {
     let same = bim(&[&"diff", &dir, &two, &two, &"--json"]).expect(0);
     assert_eq!(same.out, "{\"added\":[],\"removed\":[],\"changed\":[]}\n");
     // Names with characters JSON must escape.
-    bim(&[&"apply", &dir, &s.write("3.json", r#"{"schema":2,"ops":[{"op":"create","id":"q \"1\"","kind":"Wall","props":{"a b":1}}]}"#)]).expect(0);
+    bim(&[&"apply", &dir, &s.write("3.json", r#"{"schema":3,"ops":[{"op":"create","id":"q \"1\"","kind":"Wall","props":{"a b":1}}]}"#)]).expect(0);
     let three = commit(&dir, "three");
     assert_eq!(rev_diff(&dir, &two, &three, 1).0, ["q \"1\""]);
     // A kind that changed shows as `_kind`.
@@ -1959,7 +1959,7 @@ fn sketch_applies_the_spec_example_atomically_and_exports_it() {
 // ---- MEP circuits, segment solids and `bim clash` (T4.7) ---------------------------------
 
 /// A wall, a pipe through it, a thinner pipe 4 cm off its face, and a circuit.
-const MEP_SCENE: &str = r#"{"schema": 2, "ops": [
+const MEP_SCENE: &str = r#"{"schema": 3, "ops": [
   {"op": "create", "id": "L0", "kind": "Level", "props": {"elevation": 0}},
   {"op": "create", "id": "MA", "kind": "Material", "props": {"name": "a"}},
   {"op": "create", "id": "MB", "kind": "Material", "props": {"name": "b"}},

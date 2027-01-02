@@ -121,7 +121,7 @@ def new_project(name):
 def apply(d, ops, name):
     f = os.path.join(TMP, name + ".ops.json")
     with open(f, "w") as fh:
-        json.dump({"schema": 2, "ops": ops}, fh)
+        json.dump({"schema": 3, "ops": ops}, fh)
     run(["apply", d, f])
 
 

@@ -511,7 +511,7 @@ mod tests {
         std::fs::write(
             &ops_file,
             r#"{
-              "schema": 2,
+              "schema": 3,
               "ops": [
                 {"op": "create", "id": "L1", "kind": "Level", "props": {"elevation": 0.0}},
                 {"op": "create", "id": "L2", "kind": "Level", "props": {"elevation": 3.0}},

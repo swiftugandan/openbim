@@ -672,7 +672,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
 
 ## M15 Schema v3 and core assembly geometry
 
-- [ ] T15.0: `"schema": 3` atomic clean break, `bim-schema` v3 kinds/props & `Session` indices
+- [x] T15.0: `"schema": 3` atomic clean break, `bim-schema` v3 kinds/props & `Session` indices
   - Files: crates/bim-doc/, crates/bim-schema/, crates/bim-store/, crates/bim-model/src/query.rs, crates/bim-model/src/session.rs, crates/bim-sketch/, crates/bim-cli/, crates/bim-mcp/, crates/bim-wasm/, crates/standards/ifc/, packages/bim-wasm/, apps/studio/src/state/, apps/studio/src/sync/protocol.ts, examples/oakridge-house/, judges/
   - Opens: T14.3
   - Verification: bash judges/T15.0.sh

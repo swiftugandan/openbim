@@ -26,7 +26,7 @@
 //! * a file with `openbimEntity` members (an export of `bim`) *rebuilds the document*: one entity
 //!   per member, with the id of its GlobalId, the recorded kind, props and name. Doing `doc →
 //!   ifcJSON → doc` preserves `content_hash` (provenance props excepted, as everywhere) for every
-//!   document whose entities have a `_name` (as every entity `bim` makes) and `_schema` 2. The IFC
+//!   document whose entities have a `_name` (as every entity `bim` makes) and `_schema` 3. The IFC
 //!   content of those files is not read, objects without the member are ignored;
 //! * any other file is IFC content: it is turned into a [`StepFile`] ([`ifcjson_to_step`]) and
 //!   imported like the `.ifc` it stands for, [`import_ifc`], so ifcJSON made by other tools has
@@ -858,9 +858,9 @@ mod tests {
             (s("N"), "Opening", vec![("host", r(&ulid(2))), ("kind", t("window")), ("offset", n(1.0)), ("sill", n(1.0)), ("width", n(1.0)), ("height", n(1.0))]),
             (s("S"), "Slab", vec![("level", r(&ulid(1))), ("boundary", nums(&[0.0, 0.0, 5.0, 0.0, 5.0, 4.0, 0.0, 4.0])), ("thickness", n(0.2))]),
             (s("H"), "SlabOpening", vec![("host", r("S")), ("boundary", nums(&[1.0, 1.0, 2.0, 1.0, 2.0, 2.0, 1.0, 2.0]))]),
-            (s("C"), "Column", vec![("x", n(2.0)), ("y", n(2.0)), ("base", r("L0")), ("top", r(&ulid(1))), ("section_b", n(0.3)), ("section_h", n(0.3)), ("material", r("M"))]),
-            (s("B"), "Beam", vec![("level", r(&ulid(1))), ("x1", n(0.0)), ("y1", n(2.0)), ("x2", n(5.0)), ("y2", n(2.0)), ("section_b", n(0.2)), ("section_h", n(0.4)), ("material", r("M"))]),
-            (s("SP"), "Space", vec![("level", r("L0")), ("x", n(2.0)), ("y", n(2.0)), ("name", t("Hall \"A\" ü 😀")), ("use", t(""))]),
+            (s("C"), "Column", vec![("x", n(3.0)), ("y", n(3.0)), ("base", r("L0")), ("top", r(&ulid(1))), ("section_b", n(0.3)), ("section_h", n(0.3)), ("material", r("M"))]),
+            (s("B"), "Beam", vec![("level", r(&ulid(1))), ("x1", n(0.0)), ("y1", n(3.0)), ("x2", n(5.0)), ("y2", n(3.0)), ("section_b", n(0.2)), ("section_h", n(0.4)), ("material", r("M"))]),
+            (s("SP"), "Space", vec![("level", r("L0")), ("x", n(3.0)), ("y", n(3.0)), ("name", t("Hall \"A\" ü 😀")), ("use", t(""))]),
             // No level: the IFC export has no wall for it. Also a ref to an entity that is not there.
             (ulid(3), "Wall", vec![("x1", n(0.0)), ("y1", n(0.0)), ("x2", n(1.0)), ("y2", n(0.0)), ("type", r("missing"))]),
             (
@@ -885,7 +885,7 @@ mod tests {
             let id = EntityId::parse(name);
             doc.apply(Op::Create { id, kind: kind.to_string() }).unwrap();
             doc.apply(Op::Set { id, key: "_name".into(), value: t(name) }).unwrap();
-            doc.apply(Op::Set { id, key: "_schema".into(), value: n(2.0) }).unwrap();
+            doc.apply(Op::Set { id, key: "_schema".into(), value: n(3.0) }).unwrap();
             for (key, value) in props {
                 doc.apply(Op::Set { id, key: key.to_string(), value: value.clone() }).unwrap();
             }
@@ -899,7 +899,7 @@ mod tests {
         for e in &imported.entities {
             doc.apply(Op::Create { id: e.id, kind: e.kind.clone() }).unwrap();
             doc.apply(Op::Set { id: e.id, key: "_name".into(), value: Value::Text(e.seed.clone()) }).unwrap();
-            doc.apply(Op::Set { id: e.id, key: "_schema".into(), value: n(2.0) }).unwrap();
+            doc.apply(Op::Set { id: e.id, key: "_schema".into(), value: n(3.0) }).unwrap();
             for (key, value) in &e.props {
                 doc.apply(Op::Set { id: e.id, key: key.clone(), value: value.clone() }).unwrap();
             }
@@ -955,7 +955,7 @@ mod tests {
             if let Some(name) = name {
                 doc.apply(Op::Set { id, key: "_name".into(), value: t(name) }).unwrap();
             }
-            doc.apply(Op::Set { id, key: "_schema".into(), value: n(2.0) }).unwrap();
+            doc.apply(Op::Set { id, key: "_schema".into(), value: n(3.0) }).unwrap();
             doc.apply(Op::Set { id, key: "elevation".into(), value: n(k as f64) }).unwrap();
         }
         let back = doc_from(&import_ifcjson(&export_ifcjson_string(&doc).unwrap()).unwrap());
@@ -1247,7 +1247,7 @@ END-ISO-10303-21;
         };
         rejected("", "not valid JSON");
         rejected("[]", "not an ifcJSON file");
-        rejected("{\"schema\":2,\"ops\":[]}", "not an ifcJSON file");
+        rejected("{\"schema\":3,\"ops\":[]}", "not an ifcJSON file");
         rejected("{\"type\":\"ifc\",\"data\":[]}", "not an ifcJSON file");
         rejected("{\"type\":\"ifcJSON\"}", "\"data\" is not a list");
         rejected("{\"type\":\"ifcJSON\",\"data\":{}}", "\"data\" is not a list");
@@ -1302,7 +1302,7 @@ END-ISO-10303-21;
             assert!(e.contains(why), "{payload}: {e}");
         }
         // Reserved props the import itself sets are accepted and not carried.
-        let ok = import_ifcjson(&carrier(json!({"kind": "Level", "props": {"_name": "x", "_schema": 2, "_stamp": 3, "_created_by": 4}}))).unwrap();
+        let ok = import_ifcjson(&carrier(json!({"kind": "Level", "props": {"_name": "x", "_schema": 3, "_stamp": 3, "_created_by": 4}}))).unwrap();
         assert!(ok.entities[0].props.is_empty());
         // A member needs a GlobalId, and two members cannot share one.
         let no_id = json!({"type": "ifcJSON", "data": [{"type": "IfcProxy", EXTENSION_KEY: {"kind": "Level"}}]}).to_string();

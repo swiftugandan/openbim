@@ -1,4 +1,4 @@
-{"schema": 2, "ops": [
+{"schema": 3, "ops": [
   {"op": "create", "id": "L1", "kind": "Level", "props": {"elevation": 0}},
   {"op": "create", "id": "LT", "kind": "Level", "props": {"elevation": 2.6}},
   {"op": "create", "id": "L2", "kind": "Level", "props": {"elevation": 3}},

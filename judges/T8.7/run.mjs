@@ -73,9 +73,9 @@ let code = 0;
 try {
   // The fixture is built with the CLI itself (ops, sketch commands, make_component), then served.
   const proj = C.project("studio", OPS0, [SKETCH1]);
-  C.out(["apply", proj, C.file("ops2", { schema: 2, ops: OPS2 })]);
+  C.out(["apply", proj, C.file("ops2", { schema: 3, ops: OPS2 })]);
   C.out(["sketch", proj, C.file("sk3", { schema: 1, commands: SKETCH3 })]);
-  C.out(["apply", proj, C.file("ops4", { schema: 2, ops: OPS4 })]);
+  C.out(["apply", proj, C.file("ops4", { schema: 3, ops: OPS4 })]);
   const port = await C.syncServe(proj);
   const peer = C.peer(port);
   // Placed geometry: Shapes and ComponentInstances (an instance = its definition's Shape under its transform).

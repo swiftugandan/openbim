@@ -530,7 +530,7 @@ export class StudioStore {
     const model = this.getModel();
     try {
       const raw = model.planSketch(JSON.stringify({ schema: 1, commands }));
-      const planned = JSON.parse(raw) as { schema: 2; ops: DocOp[] };
+      const planned = JSON.parse(raw) as { schema: 3; ops: DocOp[] };
       if (!this.commit(label, planned.ops)) return null;
       const entry = this.history[this.historyIndex];
       return entry ? { historyId: entry.id, historyIndex: this.historyIndex } : null;
@@ -568,7 +568,7 @@ export class StudioStore {
       model.apply(serializeOps(lastEntry.inverseOps));
       rolledBack = true;
       const raw = model.planSketch(JSON.stringify({ schema: 1, commands }));
-      const planned = JSON.parse(raw) as { schema: 2; ops: DocOp[] };
+      const planned = JSON.parse(raw) as { schema: 3; ops: DocOp[] };
 
       const preEntities = new Map<string, Entity>();
       for (const [id, ent] of this.entities) {
@@ -719,7 +719,7 @@ export class StudioStore {
       model.apply(serializeOps(prodOps));
       prodApplied = true;
       const raw = model.planSketch(JSON.stringify({ schema: 1, commands: [paintCmd] }));
-      const planned = JSON.parse(raw) as { schema: 2; ops: DocOp[] };
+      const planned = JSON.parse(raw) as { schema: 3; ops: DocOp[] };
       const forwardOps: DocOp[] = [...prodOps, ...planned.ops];
       const inverseOps = computeInverseOps(this.entities, forwardOps);
 
@@ -1548,7 +1548,7 @@ export class StudioStore {
       entities.push(cloneEntity(entity));
     }
     const payload: PersistedState = {
-      schema: 2,
+      schema: 3,
       baseOps: this.baseOps,
       entities,
       history: this.history,

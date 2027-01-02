@@ -11,7 +11,7 @@ setTimeout(() => fail("timed out after 120 s"), 120_000).unref();
 
 const ref = (id) => ({ ref: id });
 const mk = (id, kind, props) => ({ op: "create", id, kind, props });
-const FIXTURE = { schema: 2, ops: [
+const FIXTURE = { schema: 3, ops: [
   mk("L1", "Level", { elevation: 0 }), mk("L2", "Level", { elevation: 3 }),
   mk("MB", "Material", { name: "brick", base_color: "#a0522d", conductivity: 0.7 }),
   mk("MI", "Material", { name: "ins", base_color: "#e8d26a", conductivity: 0.04 }),
@@ -24,7 +24,7 @@ const FIXTURE = { schema: 2, ops: [
   mk("W2", "Wall", { level: ref("L2"), x1: 0, y1: 0, x2: 6, y2: 0, height: 3, type: ref("WT") }),
   mk("C1", "Column", { x: 3, y: 3, base: ref("L1"), top: ref("L2"), section_b: 0.3, section_h: 0.3, material: ref("MS") }),
 ] };
-const EXTRA = { schema: 2, ops: [mk("W3", "Wall", { level: ref("L1"), x1: 0, y1: 5, x2: 6, y2: 5, height: 3, type: ref("WT") })] };
+const EXTRA = { schema: 3, ops: [mk("W3", "Wall", { level: ref("L1"), x1: 0, y1: 5, x2: 6, y2: 5, height: 3, type: ref("WT") })] };
 const STRIDE = 8; // base RGBA, roughness, metallic, transmission, hatch (spec/web.md)
 
 async function loadPkg(dir, label) {

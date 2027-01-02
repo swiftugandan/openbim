@@ -473,7 +473,7 @@ def run_flat_round_trip(out, bim):
         ("SP2", "Space", {"level": R("L0"), "x": 6.0, "y": 3.0, "name": "Bedroom"}),
     ]
     ops_path = os.path.join(flat_dir, "ops.json")
-    json.dump({"schema": 2, "ops": [{"op": "create", "id": ids[n], "kind": k, "props": p} for n, k, p in ents]}, open(ops_path, "w"))
+    json.dump({"schema": 3, "ops": [{"op": "create", "id": ids[n], "kind": k, "props": p} for n, k, p in ents]}, open(ops_path, "w"))
 
     def run_bim(args, what):
         r = subprocess.run([bim, *args], capture_output=True, text=True, timeout=30)

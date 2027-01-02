@@ -615,13 +615,13 @@ mod tests {
         let tmp = TempDir::new();
         for name in ["ops.json", "OPS.JSON"] {
             let file = tmp.path().join(name);
-            fs::write(&file, r#"{"schema": 2, "ops": [{"op": "create", "id": "a", "kind": "W", "props": {"h": 1}}]}"#)
+            fs::write(&file, r#"{"schema": 3, "ops": [{"op": "create", "id": "a", "kind": "W", "props": {"h": 1}}]}"#)
                 .unwrap();
             assert_eq!(read_ops_file(&file).unwrap().len(), 2, "create + one prop set");
         }
         // The same text under another extension is the line format.
         let file = tmp.path().join("ops.txt");
-        fs::write(&file, r#"{"schema": 2, "ops": []}"#).unwrap();
+        fs::write(&file, r#"{"schema": 3, "ops": []}"#).unwrap();
         assert!(input_error(read_ops_file(&file).map(|_| 0)).contains(":1: missing member `op`"));
     }
 
@@ -631,9 +631,9 @@ mod tests {
         let file = tmp.path().join("r.json");
         for op in [
             r#"{"op": "create", "id": "b", "kind": "W", "props": {"ok": 1, "_name": "x"}}"#,
-            r#"{"op": "set", "id": "a", "key": "_schema", "value": 2}"#,
+            r#"{"op": "set", "id": "a", "key": "_schema", "value": 3}"#,
         ] {
-            fs::write(&file, format!(r#"{{"schema": 2, "ops": [{{"op": "create", "id": "a", "kind": "W"}}, {op}]}}"#)).unwrap();
+            fs::write(&file, format!(r#"{{"schema": 3, "ops": [{{"op": "create", "id": "a", "kind": "W"}}, {op}]}}"#)).unwrap();
             let message = input_error(read_ops_file(&file).map(|_| 0));
             assert!(message.contains(": ops[1]: key `_") && message.contains("is reserved"), "{message}");
         }
@@ -643,7 +643,7 @@ mod tests {
     fn json_errors_name_the_file_and_op() {
         let tmp = TempDir::new();
         let file = tmp.path().join("bad.json");
-        fs::write(&file, r#"{"schema": 2, "ops": [{"op": "delete", "id": "a"}, {"op": "set", "id": "a", "key": "k", "value": null}]}"#).unwrap();
+        fs::write(&file, r#"{"schema": 3, "ops": [{"op": "delete", "id": "a"}, {"op": "set", "id": "a", "key": "k", "value": null}]}"#).unwrap();
         let message = input_error(read_ops_file(&file).map(|_| 0));
         assert!(message.starts_with(&format!("{}: ops[1]: `value`: null", file.display())), "{message}");
     }
@@ -680,7 +680,7 @@ mod tests {
         let ops = p("m.json");
         fs::write(
             &ops,
-            r#"{"schema":2,"ops":[
+            r#"{"schema":3,"ops":[
               {"op":"create","id":"L0","kind":"Level","props":{"elevation":0}},
               {"op":"create","id":"L1","kind":"Level","props":{"elevation":3}},
               {"op":"create","id":"MC","kind":"Material","props":{"name":"C"}},
@@ -722,7 +722,7 @@ mod tests {
         assert_eq!(journal(), after);
         // An id the project holds as another kind is refused.
         let clash = p("clash.json");
-        fs::write(&clash, format!(r#"{{"schema":2,"ops":[{{"op":"create","id":"{}","kind":"Level","props":{{}}}}]}}"#, bim_doc::EntityId::derive("W1").to_ulid_string())).unwrap();
+        fs::write(&clash, format!(r#"{{"schema":3,"ops":[{{"op":"create","id":"{}","kind":"Level","props":{{}}}}]}}"#, bim_doc::EntityId::derive("W1").to_ulid_string())).unwrap();
         let other = p("other");
         assert_eq!(run(&["init", &other]).0, 0);
         assert_eq!(run(&["apply", &other, &clash]).0, 0);
@@ -761,7 +761,7 @@ mod tests {
         fs::write(
             &ops,
             format!(
-                r#"{{"schema":2,"ops":[
+                r#"{{"schema":3,"ops":[
               {{"op":"create","id":"L0","kind":"Level","props":{{"elevation":0}}}},
               {{"op":"create","id":"L1","kind":"Level","props":{{"elevation":3.1}}}},
               {{"op":"create","id":"MB","kind":"Material","props":{{"name":"Brick","conductivity":0.77}}}},
@@ -833,7 +833,7 @@ mod tests {
         let other = p("other");
         assert_eq!(run(&["init", &other]).0, 0);
         let clash = p("clash.json");
-        fs::write(&clash, r#"{"schema":2,"ops":[{"op":"create","id":"W1","kind":"Level","props":{}}]}"#).unwrap();
+        fs::write(&clash, r#"{"schema":3,"ops":[{"op":"create","id":"W1","kind":"Level","props":{}}]}"#).unwrap();
         assert_eq!(run(&["apply", &other, &clash]).0, 0);
         let before = journal(&other);
         let (code, err) = run(&["import", &other, &first]);
@@ -849,7 +849,7 @@ mod tests {
         let ds = d.to_str().unwrap();
         assert_eq!(run(&["init", ds]).0, 0);
         let ops = tmp.path().join("ops.json");
-        fs::write(&ops, r#"{"schema":2,"ops":[{"op":"create","id":"L0","kind":"Level","props":{"elevation":0}},{"op":"create","id":"M1","kind":"Material","props":{"name":"Brick"}}]}"#).unwrap();
+        fs::write(&ops, r#"{"schema":3,"ops":[{"op":"create","id":"L0","kind":"Level","props":{"elevation":0}},{"op":"create","id":"M1","kind":"Material","props":{"name":"Brick"}}]}"#).unwrap();
         assert_eq!(run(&["apply", ds, ops.to_str().unwrap()]).0, 0);
         let args: Vec<OsString> = ["list", ds, "--json"].iter().map(OsString::from).collect();
         let (mut out, mut err) = (Vec::new(), Vec::new());

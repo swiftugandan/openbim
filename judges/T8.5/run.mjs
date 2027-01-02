@@ -28,7 +28,7 @@ function bim(args, { ok = [0], timeout = 60_000 } = {}) {
 }
 function writeJson(name, doc) { const f = path.join(tmp, name); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, JSON.stringify(doc, null, 1)); return f; }
 let opsN = 0;
-function applyOps(dir, ops) { bim(["apply", dir, writeJson(`ops${opsN++}.json`, { schema: 2, ops })]); }
+function applyOps(dir, ops) { bim(["apply", dir, writeJson(`ops${opsN++}.json`, { schema: 3, ops })]); }
 async function syncServe(dir) {
   const p = spawn(BIM, ["sync", "serve", dir, "--port", "0"], { stdio: ["ignore", "pipe", "pipe"] });
   children.push(p);

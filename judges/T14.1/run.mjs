@@ -32,7 +32,7 @@ function runBim(args) {
 
 function writeOps(name, ops) {
   const p = path.join(tmp, name);
-  fs.writeFileSync(p, JSON.stringify({ schema: 2, ops }));
+  fs.writeFileSync(p, JSON.stringify({ schema: 3, ops }));
   return p;
 }
 
@@ -87,7 +87,11 @@ try {
   assert.equal(hashCli, hashBefore, `OneShot CLI sync hash mismatch: ${hashCli} vs ${hashBefore}`);
 
   // 2) Launch two Playwright peers to exercise Live presence + disconnect cleanup
-  browser = await chromium.launch({ headless: true });
+  browser = await chromium.launch({
+    headless: true,
+    executablePath: process.env.CHROME_BIN || ["/usr/bin/google-chrome-stable", "/usr/bin/google-chrome", "/usr/bin/chromium", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"].find((p) => fs.existsSync(p)),
+    args: process.platform === "linux" ? ["--no-sandbox", "--disable-dev-shm-usage"] : [],
+  });
   const ctxA = await browser.newContext();
   const ctxB = await browser.newContext();
   const pageA = await ctxA.newPage();

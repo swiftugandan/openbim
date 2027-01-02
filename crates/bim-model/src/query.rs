@@ -63,6 +63,13 @@ impl Input for SlabOpeningsOfInput {
     type Value = Vec<EntityId>;
 }
 
+/// Input: the RoofOpenings hosted by a Roof or RoofPlane, in name order (maintained incrementally by `Session`).
+pub struct RoofOpeningsOfInput;
+impl Input for RoofOpeningsOfInput {
+    type Key = EntityId;
+    type Value = Vec<EntityId>;
+}
+
 /// Input: the RoofPlanes belonging to a Roof, in name order (maintained incrementally by `Session`).
 pub struct RoofPlanesOfInput;
 impl Input for RoofPlanesOfInput {
@@ -126,7 +133,7 @@ impl Input for KindOnLevelInput {
     type Value = Vec<(String, EntityId)>;
 }
 
-/// Input: `(name, id)` of entities of a global kind (`Site`, `Grid`, `Scene`, `Level`), sorted by name then id.
+/// Input: `(name, id)` of entities of a global kind (`Site`, `Grid`, `Scene`, `Level`, `SectionMarker`), sorted by name then id.
 pub struct GlobalKindInput;
 impl Input for GlobalKindInput {
     type Key = String;
@@ -147,7 +154,7 @@ pub(crate) fn extension_geometries(kinds: &KindRegistry) -> BTreeMap<String, Geo
 }
 
 /// The core kinds compiled to drawable elements (everything [`crate::Model::compile`] lists).
-pub const ELEMENT_KINDS: [&str; 19] = [
+pub const ELEMENT_KINDS: [&str; 20] = [
     "Wall",
     "Slab",
     "Column",
@@ -160,6 +167,7 @@ pub const ELEMENT_KINDS: [&str; 19] = [
     "Ramp",
     "Roof",
     "RoofPlane",
+    "Chimney",
     "Furniture",
     "Foundation",
     "Site",
@@ -171,7 +179,7 @@ pub const ELEMENT_KINDS: [&str; 19] = [
 
 /// The element kinds whose solids are drawn in 2D views: [`ELEMENT_KINDS`] minus `Opening` (an
 /// opening's void is already cut from its host; its own symbology is T11.2's) and `Site`.
-pub const DRAWN_KINDS: [&str; 17] = [
+pub const DRAWN_KINDS: [&str; 18] = [
     "Wall",
     "Slab",
     "Column",
@@ -184,6 +192,7 @@ pub const DRAWN_KINDS: [&str; 17] = [
     "Ramp",
     "Roof",
     "RoofPlane",
+    "Chimney",
     "Furniture",
     "Foundation",
     "Segment",
@@ -200,6 +209,8 @@ pub struct CatalogData {
     pub openings: BTreeMap<EntityId, Vec<EntityId>>,
     /// SlabOpenings by host, in name order.
     pub slab_openings: BTreeMap<EntityId, Vec<EntityId>>,
+    /// RoofOpenings by host (`Roof` or `RoofPlane`), in name order.
+    pub roof_openings: BTreeMap<EntityId, Vec<EntityId>>,
     /// RoofPlanes by parent Roof, in name order.
     pub roof_planes: BTreeMap<EntityId, Vec<EntityId>>,
     /// StairFlights by parent Stair, in name order.
@@ -230,6 +241,7 @@ impl Query for Catalog {
                 match e.kind.as_str() {
                     "Opening" => data.openings.entry(*host).or_default().push(e.id),
                     "SlabOpening" => data.slab_openings.entry(*host).or_default().push(e.id),
+                    "RoofOpening" => data.roof_openings.entry(*host).or_default().push(e.id),
                     _ => {}
                 }
             }
@@ -287,6 +299,16 @@ impl Query for SlabOpeningsOf {
     type Value = Vec<EntityId>;
     fn execute(db: &Db, host: &EntityId) -> Self::Value {
         db.get::<Catalog>(&()).slab_openings.get(host).cloned().unwrap_or_default()
+    }
+}
+
+/// The RoofOpenings hosted by a Roof or RoofPlane, in name order.
+pub struct RoofOpeningsOf;
+impl Query for RoofOpeningsOf {
+    type Key = EntityId;
+    type Value = Vec<EntityId>;
+    fn execute(db: &Db, host: &EntityId) -> Self::Value {
+        db.get::<Catalog>(&()).roof_openings.get(host).cloned().unwrap_or_default()
     }
 }
 

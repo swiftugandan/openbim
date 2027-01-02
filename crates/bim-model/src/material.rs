@@ -21,6 +21,132 @@ use bim_doc::{Entity, EntityId, Value};
 
 use crate::build::{target, Cx};
 
+/// Zero-asset procedural PBR texture family (spec/schema.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u32)]
+pub enum TextureKind {
+    #[default]
+    None = 0,
+    Brick = 1,
+    Slate = 2,
+    Wood = 3,
+    Concrete = 4,
+    Plaster = 5,
+    Grass = 6,
+    Tile = 7,
+}
+
+impl TextureKind {
+    pub const ALL: [&'static str; 8] = ["none", "brick", "slate", "wood", "concrete", "plaster", "grass", "tile"];
+
+    pub fn id(self) -> u32 {
+        self as u32
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TextureKind::None => "none",
+            TextureKind::Brick => "brick",
+            TextureKind::Slate => "slate",
+            TextureKind::Wood => "wood",
+            TextureKind::Concrete => "concrete",
+            TextureKind::Plaster => "plaster",
+            TextureKind::Grass => "grass",
+            TextureKind::Tile => "tile",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<TextureKind> {
+        Some(match s.trim().to_ascii_lowercase().as_str() {
+            "none" | "" => TextureKind::None,
+            "brick" => TextureKind::Brick,
+            "slate" => TextureKind::Slate,
+            "wood" | "timber" => TextureKind::Wood,
+            "concrete" => TextureKind::Concrete,
+            "plaster" | "stucco" | "render" | "gypsum" => TextureKind::Plaster,
+            "grass" | "turf" | "lawn" => TextureKind::Grass,
+            "tile" | "ceramic" | "roof_tile" => TextureKind::Tile,
+            _ => return None,
+        })
+    }
+
+    /// Infer a procedural texture from material `name` and `hatch_pattern` when `texture` is unset.
+    pub fn infer(name: &str, hatch_pattern: &str) -> TextureKind {
+        let lower = name.to_ascii_lowercase();
+        if lower.contains("glass") || lower.contains("glaz") || hatch_pattern == "glass" {
+            return TextureKind::None;
+        }
+        if lower.contains("steel") || lower.contains("alum") || lower.contains("chrome") || lower.contains("metal") || lower.contains("iron") || hatch_pattern == "steel" {
+            return TextureKind::None;
+        }
+        if lower.contains("brick") || hatch_pattern == "brick" {
+            return TextureKind::Brick;
+        }
+        if lower.contains("slate") || lower.contains("shingle") {
+            return TextureKind::Slate;
+        }
+        if lower.contains("grass") || lower.contains("turf") || lower.contains("lawn") {
+            return TextureKind::Grass;
+        }
+        if lower.contains("wood") || lower.contains("timber") || lower.contains("oak") || lower.contains("pine") || lower.contains("cedar") || hatch_pattern == "wood" {
+            return TextureKind::Wood;
+        }
+        if lower.contains("concrete") || lower.contains("screed") || lower.contains("block") || lower.contains("foundation") || hatch_pattern == "concrete" {
+            return TextureKind::Concrete;
+        }
+        if lower.contains("tile") || lower.contains("terracotta") || lower.contains("ceramic") {
+            return TextureKind::Tile;
+        }
+        if lower.contains("plaster") || lower.contains("gypsum") || lower.contains("stucco") || lower.contains("render") || lower.contains("drywall") || lower.contains("paint") || lower.contains("emulsion") {
+            return TextureKind::Plaster;
+        }
+        TextureKind::None
+    }
+
+    /// Sensible repeat scale in metres per UV tile for each procedural texture.
+    pub fn default_scale(self) -> f64 {
+        match self {
+            TextureKind::Brick => 0.85,
+            TextureKind::Slate => 0.90,
+            TextureKind::Wood => 1.20,
+            TextureKind::Concrete => 2.00,
+            TextureKind::Plaster => 1.50,
+            TextureKind::Grass => 2.50,
+            TextureKind::Tile => 0.60,
+            TextureKind::None => 1.00,
+        }
+    }
+}
+
+/// Default join priority ladder from `spec/schema.md`:
+/// steel/concrete `800`, cladding/facing brick `750`, insulation/cavity `700`,
+/// floor slabs `600`, masonry/blockwork core `500`, interior finishes/gypsum `200`, earth `100`.
+pub fn default_join_priority(name: &str, hatch_pattern: &str) -> f64 {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("earth") || lower.contains("soil") || lower.contains("ground") || lower.contains("grass") {
+        return 100.0;
+    }
+    if lower.contains("plaster") || lower.contains("gypsum") || lower.contains("drywall") || lower.contains("finish") || lower.contains("paint") || lower.contains("emulsion") {
+        return 200.0;
+    }
+    if lower.contains("steel") || lower.contains("alum") || lower.contains("concrete") || lower.contains("slab") || hatch_pattern == "steel" || hatch_pattern == "concrete" {
+        if lower.contains("slab") {
+            return 600.0;
+        }
+        return 800.0;
+    }
+    if lower.contains("brick") || lower.contains("cladding") || lower.contains("facing") || hatch_pattern == "brick" {
+        return 750.0;
+    }
+    if lower.contains("insul") || lower.contains("cavity") || lower.contains("wool") || lower.contains("pir") || lower.contains("eps") || hatch_pattern == "insulation" {
+        return 700.0;
+    }
+    if lower.contains("block") || lower.contains("masonry") || lower.contains("stone") || lower.contains("timber") || lower.contains("wood") {
+        return 500.0;
+    }
+    500.0
+}
+
 /// The resolved material of one part.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MaterialDef {
@@ -40,6 +166,16 @@ pub struct MaterialDef {
     pub conductivity: Option<f64>,
     /// Density, kg/m³.
     pub density: Option<f64>,
+    /// Compressive strength, Pa (v3).
+    pub fc: Option<f64>,
+    /// Allowable soil bearing capacity, Pa (v3).
+    pub bearing_capacity: Option<f64>,
+    /// Wall–slab layer join priority `0..1000` (v3).
+    pub join_priority: f64,
+    /// Procedural PBR texture family (v3).
+    pub texture: TextureKind,
+    /// Procedural texture scale in metres per repeat (v3).
+    pub texture_scale: f64,
     /// Drafting hatch (`ansi31`, `brick`, `concrete`, `insulation`, `wood`, `glass`, `steel`, `solid`).
     pub hatch_pattern: String,
     /// Linear RGBA of cut faces in drawings and section caps.
@@ -57,6 +193,11 @@ impl Default for MaterialDef {
             transmission: 0.0,
             conductivity: None,
             density: None,
+            fc: None,
+            bearing_capacity: None,
+            join_priority: 500.0,
+            texture: TextureKind::None,
+            texture_scale: 1.0,
             hatch_pattern: "ansi31".into(),
             cut_color: [0.0, 0.0, 0.0, 1.0],
         }
@@ -80,6 +221,13 @@ fn positive(v: Option<&Value>) -> Option<f64> {
     }
 }
 
+fn strictly_positive(v: Option<&Value>) -> Option<f64> {
+    match v {
+        Some(Value::Num(x)) if x.is_finite() && *x > 0.0 => Some(*x),
+        _ => None,
+    }
+}
+
 impl MaterialDef {
     /// The material a `Material` entity describes; unset props fall back to `fallback`'s (so a
     /// `Material` with only a `name` and `conductivity` still renders like its part's default).
@@ -96,6 +244,30 @@ impl MaterialDef {
             Some(Value::Text(s)) if HATCH_PATTERNS.contains(&s.as_str()) => s.clone(),
             _ => fallback.hatch_pattern.clone(),
         };
+        let join_priority = match p.get("join_priority") {
+            Some(Value::Num(x)) if x.is_finite() => x.clamp(0.0, 1000.0),
+            _ => {
+                if p.get("name").is_some() || p.get("hatch_pattern").is_some() {
+                    default_join_priority(&name, &hatch)
+                } else {
+                    fallback.join_priority
+                }
+            }
+        };
+        let texture = match p.get("texture") {
+            Some(Value::Text(s)) => TextureKind::parse(s).unwrap_or_else(|| TextureKind::infer(&name, &hatch)),
+            _ => {
+                if fallback.texture != TextureKind::None {
+                    let inferred = TextureKind::infer(&name, &hatch);
+                    if inferred != TextureKind::None { inferred } else { fallback.texture }
+                } else {
+                    TextureKind::infer(&name, &hatch)
+                }
+            }
+        };
+        let texture_scale = strictly_positive(p.get("texture_scale")).unwrap_or_else(|| {
+            if texture != TextureKind::None { texture.default_scale() } else { fallback.texture_scale }
+        });
         MaterialDef {
             id: Some(e.id),
             name,
@@ -105,24 +277,47 @@ impl MaterialDef {
             transmission: unit(p.get("transmission")).unwrap_or(0.0),
             conductivity: positive(p.get("conductivity")),
             density: positive(p.get("density")),
+            fc: positive(p.get("fc")),
+            bearing_capacity: positive(p.get("bearing_capacity")),
+            join_priority,
+            texture,
+            texture_scale,
             hatch_pattern: hatch,
             cut_color: p.get("cut_color").and_then(parse_color).unwrap_or(fallback.cut_color),
         }
     }
 
     /// The material a `Product` carries through its optical props (`colour`, `roughness`, `metallic`,
-    /// `transmission`), named after the product; `None` when it has none of them.
+    /// `transmission`, `texture`, `texture_scale`, `hatch_pattern`), named after the product;
+    /// `None` when it has none of them.
     pub fn from_product_optics(p: &Entity, fallback: &MaterialDef) -> Option<MaterialDef> {
         let props = &p.props;
         let colour = props.get("colour").or_else(|| props.get("color")).and_then(parse_color);
         let (r, m, t) = (unit(props.get("roughness")), unit(props.get("metallic")), unit(props.get("transmission")));
-        if colour.is_none() && r.is_none() && m.is_none() && t.is_none() {
+        let tex = match props.get("texture") {
+            Some(Value::Text(s)) => TextureKind::parse(s),
+            _ => None,
+        };
+        let tex_scale = strictly_positive(props.get("texture_scale"));
+        let hatch = match props.get("hatch_pattern") {
+            Some(Value::Text(s)) if HATCH_PATTERNS.contains(&s.as_str()) => Some(s.clone()),
+            _ => None,
+        };
+        if colour.is_none() && r.is_none() && m.is_none() && t.is_none() && tex.is_none() && tex_scale.is_none() && hatch.is_none() {
             return None;
         }
         let name = match props.get("name") {
             Some(Value::Text(s)) => s.clone(),
             _ => crate::entity_name(p),
         };
+        let hatch_pattern = hatch.unwrap_or_else(|| fallback.hatch_pattern.clone());
+        let texture = tex.unwrap_or_else(|| {
+            let inferred = TextureKind::infer(&name, &hatch_pattern);
+            if inferred != TextureKind::None { inferred } else { fallback.texture }
+        });
+        let texture_scale = tex_scale.unwrap_or_else(|| {
+            if texture != TextureKind::None { texture.default_scale() } else { fallback.texture_scale }
+        });
         Some(MaterialDef {
             id: None,
             name,
@@ -130,6 +325,9 @@ impl MaterialDef {
             roughness: r.unwrap_or(fallback.roughness),
             metallic: m.unwrap_or(fallback.metallic),
             transmission: t.unwrap_or(fallback.transmission),
+            texture,
+            texture_scale,
+            hatch_pattern,
             ..fallback.clone()
         })
     }
@@ -150,6 +348,11 @@ impl MaterialDef {
             transmission: self.transmission.to_bits(),
             conductivity: self.conductivity.map(f64::to_bits),
             density: self.density.map(f64::to_bits),
+            fc: self.fc.map(f64::to_bits),
+            bearing_capacity: self.bearing_capacity.map(f64::to_bits),
+            join_priority: self.join_priority.to_bits(),
+            texture: self.texture.id(),
+            texture_scale: self.texture_scale.to_bits(),
             hatch_pattern: self.hatch_pattern.clone(),
             cut_color: self.cut_color.map(f32::to_bits),
         }
@@ -166,6 +369,11 @@ struct MaterialKey {
     transmission: u32,
     conductivity: Option<u64>,
     density: Option<u64>,
+    fc: Option<u64>,
+    bearing_capacity: Option<u64>,
+    join_priority: u64,
+    texture: u32,
+    texture_scale: u64,
     hatch_pattern: String,
     cut_color: [u32; 4],
 }
@@ -339,6 +547,8 @@ const CSS_NAMED: [(&str, u32); 148] = [
 // ------------------------------------------------------------------ built-in defaults
 
 fn def(name: &str, rgb: [f32; 3], roughness: f32, metallic: f32, transmission: f32, hatch: &str) -> MaterialDef {
+    let texture = TextureKind::infer(name, hatch);
+    let texture_scale = if texture != TextureKind::None { texture.default_scale() } else { 1.0 };
     MaterialDef {
         id: None,
         name: format!("builtin:{name}"),
@@ -348,6 +558,11 @@ fn def(name: &str, rgb: [f32; 3], roughness: f32, metallic: f32, transmission: f
         transmission,
         conductivity: None,
         density: None,
+        fc: None,
+        bearing_capacity: None,
+        join_priority: default_join_priority(name, hatch),
+        texture,
+        texture_scale,
         hatch_pattern: hatch.into(),
         cut_color: [0.0, 0.0, 0.0, 1.0],
     }
@@ -371,8 +586,13 @@ pub fn builtin(kind: &str, role: PartRole, service: Option<&str>) -> MaterialDef
     }
     match kind {
         "Wall" => def("masonry", [0.70, 0.66, 0.60], 0.85, 0.0, 0.0, "ansi31"),
+        "Chimney" => def("brick", [0.45, 0.19, 0.12], 0.85, 0.0, 0.0, "brick"),
         "Slab" | "Column" | "Beam" | "Foundation" | "Stair" | "StairFlight" | "StairLanding" | "Ramp" => {
-            def("concrete", [0.50, 0.50, 0.48], 0.85, 0.0, 0.0, "concrete")
+            let mut m = def("concrete", [0.50, 0.50, 0.48], 0.85, 0.0, 0.0, "concrete");
+            if kind == "Slab" {
+                m.join_priority = 600.0;
+            }
+            m
         }
         "Roof" | "RoofPlane" => def("roof_tile", [0.35, 0.12, 0.08], 0.80, 0.0, 0.0, "ansi31"),
         "CurtainWall" => def("aluminium", [0.60, 0.61, 0.63], 0.40, 1.0, 0.0, "steel"),
@@ -386,6 +606,7 @@ pub fn builtin(kind: &str, role: PartRole, service: Option<&str>) -> MaterialDef
             "supply_air" => def("supply_air", [0.00, 0.60, 0.75], 0.45, 0.5, 0.0, "solid"),
             "return_air" => def("return_air", [0.55, 0.25, 0.65], 0.45, 0.5, 0.0, "solid"),
             "heating" => def("heating", [0.90, 0.40, 0.05], 0.40, 0.2, 0.0, "solid"),
+            "electrical" => def("electrical", [0.85, 0.55, 0.05], 0.45, 0.3, 0.0, "solid"),
             _ => def("pipe", [0.55, 0.56, 0.58], 0.40, 0.8, 0.0, "solid"),
         },
         _ => MaterialDef::default(),

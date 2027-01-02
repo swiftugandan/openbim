@@ -64,7 +64,7 @@ export function defaultProjectOps(): DocOp[] {
 }
 
 export function serializeOps(ops: readonly DocOp[]): string {
-  const doc: JsonOpsDoc = { schema: 2, ops };
+  const doc: JsonOpsDoc = { schema: 3, ops };
   return JSON.stringify(doc);
 }
 
