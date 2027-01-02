@@ -845,7 +845,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
 
 ## M22 Exact booleans, 3-stratum `HostInterfaceGraph`, general primitives and federation
 
-- [ ] T22.1: Exact $O((E+I)\log E)$ Bentley–Ottmann 2D booleans & 3-stratum `HostInterfaceGraph`
+- [x] T22.1: Exact $O((E+I)\log E)$ Bentley–Ottmann 2D booleans & 3-stratum `HostInterfaceGraph`
   - Files: crates/bim-geom/, crates/bim-model/src/poly2d.rs, crates/bim-model/src/host_graph.rs, crates/bim-model/src/clash.rs, crates/bim-model/src/query.rs, crates/bim-model/src/lib.rs, judges/T22.1.sh
   - Opens: T21.1
   - Verification: bash judges/T22.1.sh
