@@ -281,6 +281,17 @@ enum PendingGeom {
     },
 }
 
+/// Closed per-layer solid mesh attached lazily for a wall actively intersected by a section box.
+#[derive(Debug, Clone)]
+pub struct WallLayerCap {
+    /// Material index into [`RenderScene::material_uniforms`].
+    pub material_id: u32,
+    /// World-space vertex positions of the closed layer solid.
+    pub positions: Vec<Point3>,
+    /// Outward-oriented triangle indices into `positions`.
+    pub triangles: Vec<[u32; 3]>,
+}
+
 /// CPU scene holding tessellated world buffers, per-triangle material indices, PBR material
 /// uniform table, visibility masking, proper-rigid family instancing buffers, and a BVH over
 /// per-instance world AABBs.
@@ -292,6 +303,9 @@ pub struct RenderScene {
     pending_vis: BTreeSet<u32>,
     visibility: VisibilityFilter,
     materials: Vec<MaterialUniform>,
+    cut_colors: Vec<[f32; 4]>,
+    wall_layer_caps: BTreeMap<EntityId, Vec<WallLayerCap>>,
+    layer_caps_gen: u64,
     point_lights: Vec<[f32; 4]>,
     families: FamilyRegistry,
 
@@ -318,6 +332,9 @@ impl Default for RenderScene {
             pending_vis: BTreeSet::new(),
             visibility: VisibilityFilter::default(),
             materials: vec![MaterialUniform::default()],
+            cut_colors: vec![[0.0, 0.0, 0.0, 1.0]],
+            wall_layer_caps: BTreeMap::new(),
+            layer_caps_gen: 0,
             point_lights: Vec::new(),
             families: FamilyRegistry::default(),
             positions: Vec::new(),
@@ -356,7 +373,9 @@ impl RenderScene {
     }
 
     /// Replaces the scene's PBR material uniform table (keeping `[MaterialUniform::default()]` if
-    /// `materials` is empty so material index `0` is always valid).
+    /// `materials` is empty so material index `0` is always valid) and resets `cut_colors` to the
+    /// unset default `[0.0, 0.0, 0.0, 1.0]`. Call [`RenderScene::set_cut_colors`] afterwards to
+    /// supply explicit `Material.cut_color` overrides.
     pub fn set_materials(&mut self, materials: &[MaterialUniform]) {
         if materials.is_empty() {
             self.materials.clear();
@@ -365,6 +384,78 @@ impl RenderScene {
             self.materials.clear();
             self.materials.extend_from_slice(materials);
         }
+        self.cut_colors.clear();
+        self.cut_colors
+            .resize(self.materials.len(), [0.0, 0.0, 0.0, 1.0]);
+    }
+
+    /// Replaces per-material linear RGBA section-box `cut_color` overrides aligned with
+    /// [`RenderScene::material_uniforms`]. Default `[0.0, 0.0, 0.0, 1.0]` means unset.
+    pub fn set_cut_colors(&mut self, cut_colors: &[[f32; 4]]) {
+        self.cut_colors.clear();
+        self.cut_colors
+            .resize(self.materials.len(), [0.0, 0.0, 0.0, 1.0]);
+        let n = self.cut_colors.len().min(cut_colors.len());
+        self.cut_colors[..n].copy_from_slice(&cut_colors[..n]);
+    }
+
+    /// Returns the linear RGBA `cut_color` override for `mat_id` (default `[0.0, 0.0, 0.0, 1.0]`).
+    pub fn material_cut_color(&self, mat_id: u32) -> [f32; 4] {
+        self.cut_colors
+            .get(mat_id as usize)
+            .copied()
+            .unwrap_or([0.0, 0.0, 0.0, 1.0])
+    }
+
+    /// Attaches lazy closed per-layer solids for wall `id` (used only when actively intersected
+    /// by a section-box plane; never affects interactive instances or unclipped rendering).
+    pub fn set_wall_layer_caps(&mut self, id: EntityId, layers: Vec<WallLayerCap>) {
+        if layers.is_empty() {
+            if self.wall_layer_caps.remove(&id).is_some() {
+                self.layer_caps_gen = self.layer_caps_gen.wrapping_add(1);
+            }
+        } else {
+            self.wall_layer_caps.insert(id, layers);
+            self.layer_caps_gen = self.layer_caps_gen.wrapping_add(1);
+        }
+    }
+
+    /// Removes all attached lazy per-layer wall cap solids.
+    pub fn clear_wall_layer_caps(&mut self) {
+        if !self.wall_layer_caps.is_empty() {
+            self.wall_layer_caps.clear();
+            self.layer_caps_gen = self.layer_caps_gen.wrapping_add(1);
+        }
+    }
+
+    /// Returns true when any lazy per-layer wall cap solids are attached.
+    #[inline]
+    pub fn has_wall_layer_caps(&self) -> bool {
+        !self.wall_layer_caps.is_empty()
+    }
+
+    /// Returns the attached lazy per-layer wall cap solids for `id`, if present.
+    pub fn wall_layer_caps(&self, id: EntityId) -> Option<&[WallLayerCap]> {
+        self.wall_layer_caps.get(&id).map(Vec::as_slice)
+    }
+
+    /// Iterates over wall entity IDs that have lazy per-layer cap solids attached.
+    pub fn wall_layer_cap_ids(&self) -> impl Iterator<Item = &EntityId> {
+        self.wall_layer_caps.keys()
+    }
+
+    /// Monotonic generation counter bumped whenever lazy wall layer caps change.
+    #[inline]
+    pub fn layer_caps_gen(&self) -> u64 {
+        self.layer_caps_gen
+    }
+
+    /// Returns the global instance index associated with `id`, if present.
+    pub fn entity_instance(&self, id: EntityId) -> Option<usize> {
+        self.id_to_index
+            .get(&id)
+            .and_then(|&ei| self.entities.get(ei as usize))
+            .map(|slot| slot.instance)
     }
 
     /// Returns the typed PBR material uniform table (`len() >= 1`).
