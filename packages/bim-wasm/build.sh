@@ -96,6 +96,8 @@ webPkg.type = "module";
 fs.writeFileSync(webPkgPath, `${JSON.stringify(webPkg, null, 2)}\n`);
 EOF
 
-node "$ROOT/packages/bim-wasm/build.mjs"
-"$ROOT/node_modules/.bin/tsc" -p "$ROOT/packages/bim-wasm/tsconfig.json" --emitDeclarationOnly
+if [ -x "$ROOT/node_modules/.bin/tsc" ] && [ -d "$ROOT/node_modules/esbuild" ]; then
+  node "$ROOT/packages/bim-wasm/build.mjs"
+  "$ROOT/node_modules/.bin/tsc" -p "$ROOT/packages/bim-wasm/tsconfig.json" --emitDeclarationOnly
+fi
 

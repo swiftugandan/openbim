@@ -304,7 +304,7 @@ export class Sheet2DController {
     this.lastSheetSignature = sig;
     try {
       const specJson = this.store.buildSheetSpecJson(sheetId);
-      const svg = model.composeSheet(specJson, "svg");
+      const svg = new TextDecoder().decode(model.composeSheet(specJson, "svg"));
       this.sheetView?.dispose();
       this.sheetView = createSheetView(this.svgCanvas, svg);
     } catch {
