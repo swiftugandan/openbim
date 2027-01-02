@@ -376,3 +376,18 @@ fn panic_in_query_cleans_up_claim_and_frame() {
     db.set::<FlakyFlag>(&(), Some(false));
     assert_eq!(*db.get::<Flaky>(&()), 7);
 }
+
+#[test]
+fn node_store_crosses_chunk_boundaries() {
+    let db = Db::new();
+    let count = (CHUNK_SIZE as u32) * 2 + 17;
+    for i in 0..count {
+        db.set::<IdInput>(&i, Some(i as u64));
+    }
+    for i in (0..count).step_by(3) {
+        assert_eq!(db.input::<IdInput>(&i).as_deref(), Some(&(i as u64)));
+    }
+    assert_eq!(db.input::<IdInput>(&0).as_deref(), Some(&0));
+    assert_eq!(db.input::<IdInput>(&(CHUNK_SIZE as u32)).as_deref(), Some(&(CHUNK_SIZE as u64)));
+    assert_eq!(db.input::<IdInput>(&(count - 1)).as_deref(), Some(&((count - 1) as u64)));
+}

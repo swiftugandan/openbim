@@ -377,12 +377,66 @@ impl Drop for FrameGuard {
     }
 }
 
+const CHUNK_BITS: usize = 12;
+const CHUNK_SIZE: usize = 1 << CHUNK_BITS;
+const CHUNK_MASK: usize = CHUNK_SIZE - 1;
+
+/// Fixed-chunk segmented storage for [`Node`]s so growth allocates only one `4096`-node chunk
+/// instead of reallocating and copying the entire node table under the write lock.
+#[derive(Default)]
+struct NodeStore {
+    chunks: Vec<Vec<Node>>,
+    len: usize,
+}
+
+impl NodeStore {
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn get(&self, id: NodeId) -> Option<&Node> {
+        self.chunks
+            .get(id >> CHUNK_BITS)
+            .and_then(|c| c.get(id & CHUNK_MASK))
+    }
+
+    #[inline]
+    fn push(&mut self, node: Node) -> NodeId {
+        let id = self.len;
+        let ci = id >> CHUNK_BITS;
+        if ci == self.chunks.len() {
+            self.chunks.push(Vec::with_capacity(CHUNK_SIZE));
+        }
+        self.chunks[ci].push(node);
+        self.len += 1;
+        id
+    }
+}
+
+impl std::ops::Index<NodeId> for NodeStore {
+    type Output = Node;
+
+    #[inline]
+    fn index(&self, id: NodeId) -> &Self::Output {
+        &self.chunks[id >> CHUNK_BITS][id & CHUNK_MASK]
+    }
+}
+
+impl std::ops::IndexMut<NodeId> for NodeStore {
+    #[inline]
+    fn index_mut(&mut self, id: NodeId) -> &mut Self::Output {
+        &mut self.chunks[id >> CHUNK_BITS][id & CHUNK_MASK]
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     revision: u64,
     /// Per input or query type: its key → node table (`FxMap<K, NodeId>`).
     tables: FxMap<TypeId, Box<dyn Any + Send + Sync>>,
-    nodes: Vec<Node>,
+    nodes: NodeStore,
     dirty_by_type: FxMap<TypeId, Vec<NodeId>>,
     log: Vec<Executed>,
 }
@@ -490,7 +544,7 @@ impl Db {
             .downcast_mut::<FxMap<K, NodeId>>()
             .expect("one key type per table");
         table.insert(key.clone(), id);
-        inner.nodes.push(Node {
+        let pushed = inner.nodes.push(Node {
             kind: make(),
             query_type,
             changed_at: 0,
@@ -500,6 +554,7 @@ impl Db {
             dependents: Dependents::default(),
             value: None,
         });
+        debug_assert_eq!(pushed, id);
         id
     }
 
