@@ -1,0 +1,290 @@
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use bim_mcp::Server;
+use serde_json::{json, Value};
+
+struct TempProject(PathBuf);
+
+impl TempProject {
+    fn new(oplog: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("bim-mcp-ergo-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("doc.oplog"), oplog).unwrap();
+        Self(dir)
+    }
+
+    fn add_extension_package(&self) {
+        let pkg_dir = self.0.join("plugins").join("sensor");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(
+            pkg_dir.join("trade.json"),
+            r#"{"package":"sensor","version":"1.0.0","abi":"openbim:trade@1.0.0","kinds":{"sensor:Node":{"props":{"gain":"num","label":"text"}}}}"#,
+        )
+        .unwrap();
+    }
+}
+
+impl Drop for TempProject {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn send(server: &mut Server, msg: Value) -> Value {
+    let line = serde_json::to_string(&msg).unwrap();
+    server.handle_line(&line).expect("expected response")
+}
+
+fn call_tool(server: &mut Server, name: &str, args: Value) -> Value {
+    let resp = send(
+        server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        }),
+    );
+    assert!(resp.get("error").is_none(), "unexpected JSON-RPC error: {resp}");
+    resp["result"].clone()
+}
+
+#[test]
+fn initialize_instructions_and_schema_resource_expose_full_contract() {
+    let proj = TempProject::new("create L0 Level\nset L0 elevation num 0\n");
+    proj.add_extension_package();
+    let mut server = Server::new(proj.0.clone());
+
+    let init = send(
+        &mut server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "1.0" }
+            }
+        }),
+    );
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("bim://doc/schema"), "instructions={instructions}");
+
+    let list_res = send(&mut server, json!({ "jsonrpc": "2.0", "id": 2, "method": "resources/list" }));
+    let uris: Vec<&str> = list_res["result"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["uri"].as_str().unwrap())
+        .collect();
+    assert!(uris.contains(&"bim://doc/schema"), "uris={uris:?}");
+
+    let schema_res = send(
+        &mut server,
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": { "uri": "bim://doc/schema" } }),
+    );
+    let text = schema_res["result"]["contents"][0]["text"].as_str().unwrap();
+    let schema: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(schema["schema_version"], 4);
+    assert_eq!(schema["core_kinds"].as_array().unwrap().len(), 55);
+    assert_eq!(schema["datalog_relations"].as_array().unwrap().len(), 21);
+    assert!(schema["extension_kinds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|k| k["name"] == "sensor:Node"));
+    for key in [
+        "wall_type_layers",
+        "roof_plane_elevation",
+        "beam_z_offset",
+        "assembly_instance_level",
+        "shape_faces",
+        "datalog_query",
+    ] {
+        assert!(schema["conventions"][key].is_string(), "missing convention `{key}`");
+    }
+}
+
+#[test]
+fn unexpected_tool_arg_and_undeclared_prop_return_actionable_hints() {
+    let proj = TempProject::new("create L0 Level\nset L0 elevation num 0\n");
+    let mut server = Server::new(proj.0.clone());
+
+    let bad_query = call_tool(&mut server, "query", json!({ "datalog": "?- entity(E, \"Wall\")." }));
+    assert_eq!(bad_query["isError"], true);
+    let err_text = bad_query["content"][0]["text"].as_str().unwrap();
+    assert!(
+        err_text.contains("(expected one of: program, query)"),
+        "err_text={err_text}"
+    );
+
+    let bad_extra = call_tool(&mut server, "structural_utilization", json!({ "foo": 1 }));
+    assert_eq!(bad_extra["isError"], true);
+    assert!(
+        bad_extra["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("this tool takes no arguments")
+    );
+
+    let bad_prop = call_tool(
+        &mut server,
+        "propose_transaction",
+        json!({
+            "ops": [
+                { "op": "create", "id": "W1", "kind": "Wall", "props": { "bogus_prop": 1 } }
+            ]
+        }),
+    );
+    assert_eq!(bad_prop["structuredContent"]["valid"], false);
+    let reason = bad_prop["structuredContent"]["reasons"][0].as_str().unwrap();
+    assert!(reason.contains("valid props for `Wall`"), "reason={reason}");
+    assert!(reason.contains("height"), "reason={reason}");
+    assert!(reason.contains("bim://doc/schema"), "reason={reason}");
+
+    let bad_kind = call_tool(
+        &mut server,
+        "propose_transaction",
+        json!({ "ops": [{ "op": "create", "id": "X1", "kind": "NoSuchKind", "props": {} }] }),
+    );
+    assert_eq!(bad_kind["structuredContent"]["valid"], false);
+    assert!(bad_kind["structuredContent"]["reasons"][0]
+        .as_str()
+        .unwrap()
+        .contains("bim://doc/schema"));
+}
+
+#[test]
+fn propose_transaction_emits_wall_type_roof_plane_and_clash_warnings() {
+    let oplog = concat!(
+        "create L0 Level\nset L0 elevation num 0\n",
+        "create L1 Level\nset L1 elevation num 3\n",
+        "create M_BRICK Material\nset M_BRICK name text brick\n",
+        "create M_INSUL Material\nset M_INSUL name text mineral_wool\n",
+        "create M_BLOCK Material\nset M_BLOCK name text blockwork\n",
+        "create M_CONC Material\nset M_CONC name text concrete\nset M_CONC density num 2400\nset M_CONC E num 30000000000\nset M_CONC G num 12500000000\nset M_CONC fy num 400000000\nset M_CONC fc num 30000000\n",
+        "create ROOF_0 Roof\nset ROOF_0 level ref L0\n",
+    );
+    let proj = TempProject::new(oplog);
+    let mut server = Server::new(proj.0.clone());
+
+    // 1. Reversed WallType layer order triggers hint.wall_type.cladding_first
+    let wt_bad = call_tool(
+        &mut server,
+        "propose_transaction",
+        json!({
+            "ops": [{
+                "op": "create", "id": "WT_BAD", "kind": "WallType",
+                "props": {
+                    "layer_thickness": [0.1, 0.1, 0.1],
+                    "layer_material": [{ "ref": "M_BRICK" }, { "ref": "M_INSUL" }, { "ref": "M_BLOCK" }],
+                    "layer_role": ["cladding", "insulation", "core"],
+                }
+            }]
+        }),
+    );
+    assert_eq!(wt_bad["structuredContent"]["valid"], true);
+    let w_codes: Vec<&str> = wt_bad["structuredContent"]["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["code"].as_str().unwrap())
+        .collect();
+    assert!(w_codes.contains(&"hint.wall_type.cladding_first"), "warnings={:?}", wt_bad["structuredContent"]["warnings"]);
+
+    let wt_ok = call_tool(
+        &mut server,
+        "propose_transaction",
+        json!({
+            "ops": [{
+                "op": "create", "id": "WT_OK", "kind": "WallType",
+                "props": {
+                    "layer_thickness": [0.1, 0.1, 0.1],
+                    "layer_material": [{ "ref": "M_BLOCK" }, { "ref": "M_INSUL" }, { "ref": "M_BRICK" }],
+                    "layer_role": ["core", "insulation", "cladding"],
+                }
+            }]
+        }),
+    );
+    assert!(wt_ok["structuredContent"]["warnings"].as_array().unwrap().is_empty());
+
+    // 2. North RoofPlane anchored at ridge edge triggers hint.roof_plane.eave_not_lowest_edge -> edge 2
+    let rp_bad = call_tool(
+        &mut server,
+        "propose_transaction",
+        json!({
+            "ops": [{
+                "op": "create", "id": "RP_NORTH", "kind": "RoofPlane",
+                "props": {
+                    "roof": { "ref": "ROOF_0" },
+                    "boundary": [-0.35, 2.25, 6.35, 2.25, 6.35, 4.85, -0.35, 4.85],
+                    "slope": 0.5,
+                    "angle": -std::f64::consts::FRAC_PI_2,
+                    "thickness": 0.16,
+                    "eave_elevation": 2.8,
+                }
+            }]
+        }),
+    );
+    let rp_warnings = rp_bad["structuredContent"]["warnings"].as_array().unwrap();
+    let eave_warn = rp_warnings
+        .iter()
+        .find(|w| w["code"] == "hint.roof_plane.eave_not_lowest_edge")
+        .unwrap_or_else(|| panic!("expected eave warning, got {rp_warnings:?}"));
+    assert!(eave_warn["message"].as_str().unwrap().contains("anchor_edge: 2"), "eave_warn={eave_warn}");
+
+    // Fixed by starting boundary on north eave (y=4.85) or setting anchor_edge: 2
+    for props in [
+        json!({
+            "roof": { "ref": "ROOF_0" },
+            "boundary": [-0.35, 4.85, 6.35, 4.85, 6.35, 2.25, -0.35, 2.25],
+            "slope": 0.5,
+            "angle": -std::f64::consts::FRAC_PI_2,
+            "thickness": 0.16,
+            "eave_elevation": 2.8,
+        }),
+        json!({
+            "roof": { "ref": "ROOF_0" },
+            "boundary": [-0.35, 2.25, 6.35, 2.25, 6.35, 4.85, -0.35, 4.85],
+            "slope": 0.5,
+            "angle": -std::f64::consts::FRAC_PI_2,
+            "thickness": 0.16,
+            "eave_elevation": 2.8,
+            "anchor_edge": 2,
+        }),
+    ] {
+        let rp_ok = call_tool(
+            &mut server,
+            "propose_transaction",
+            json!({ "ops": [{ "op": "create", "id": "RP_OK", "kind": "RoofPlane", "props": props }] }),
+        );
+        assert!(
+            rp_ok["structuredContent"]["warnings"].as_array().unwrap().is_empty(),
+            "unexpected warnings: {}",
+            rp_ok["structuredContent"]["warnings"]
+        );
+    }
+
+    // 3. Introducing colliding columns emits hint.clash.new_hard
+    let clash_tx = call_tool(
+        &mut server,
+        "propose_transaction",
+        json!({
+            "ops": [
+                { "op": "create", "id": "C1", "kind": "Column", "props": { "x": 0, "y": 0, "base": { "ref": "L0" }, "top": { "ref": "L1" }, "section_b": 0.5, "section_h": 0.5, "material": { "ref": "M_CONC" } } },
+                { "op": "create", "id": "C2", "kind": "Column", "props": { "x": 0.2, "y": 0, "base": { "ref": "L0" }, "top": { "ref": "L1" }, "section_b": 0.5, "section_h": 0.5, "material": { "ref": "M_CONC" } } }
+            ]
+        }),
+    );
+    let clash_warnings = clash_tx["structuredContent"]["warnings"].as_array().unwrap();
+    assert!(
+        clash_warnings.iter().any(|w| w["code"] == "hint.clash.new_hard"),
+        "expected clash warning, got {clash_warnings:?}"
+    );
+}

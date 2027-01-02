@@ -23,7 +23,7 @@ pub fn list_tools() -> Value {
         "tools": [
             {
                 "name": "query",
-                "description": "Evaluate a stratified Datalog program over the project's semantic graph.",
+                "description": "Evaluate a stratified Datalog program over the project's semantic graph. Pass `program: \"\"` for built-in relations (e.g. `{\"program\": \"\", \"query\": \"entity(E, \\\"Wall\\\")\"}`). See `bim://doc/schema` for all 21 relations.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -57,7 +57,7 @@ pub fn list_tools() -> Value {
             },
             {
                 "name": "propose_transaction",
-                "description": "Validate JSON ops without modifying the project and return solver, per-trade metric, clash, violation, and conflict diffs.",
+                "description": "Validate JSON ops without modifying the project and return solver, per-trade metric, clash, violation, conflict, diagnostic diffs, and advisory `warnings` (see `bim://doc/schema` for kinds, props, `WallType` interior→exterior layer order, and `RoofPlane` `anchor_edge`/`eave_elevation` conventions).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -88,7 +88,7 @@ pub fn list_tools() -> Value {
             },
             {
                 "name": "render_view",
-                "description": "Render a 2D drawing view as SVG or a 3D PBR view as PNG.",
+                "description": "Render a 2D drawing view (incl. `detail:...`) as SVG or a 3D PBR view as PNG. Use `\"x,y,z\"` for `eye`/`target`, `\"WxH\"` for `size`; `sun` and `datetime` are mutually exclusive.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -419,7 +419,14 @@ pub(crate) fn expect_object<'a>(args: &'a Value, allowed: &[&str]) -> Result<&'a
     let obj = args.as_object().ok_or_else(|| "tool arguments must be a JSON object".to_string())?;
     for key in obj.keys() {
         if !allowed.contains(&key.as_str()) {
-            return Err(format!("unexpected argument `{key}`"));
+            return if allowed.is_empty() {
+                Err(format!("unexpected argument `{key}` (this tool takes no arguments)"))
+            } else {
+                Err(format!(
+                    "unexpected argument `{key}` (expected one of: {})",
+                    allowed.join(", ")
+                ))
+            };
         }
     }
     Ok(obj)

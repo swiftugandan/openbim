@@ -285,7 +285,7 @@ pub(crate) fn element(cx: &Cx, id: EntityId) -> Option<Built> {
         "Roof" | "RoofPlane" | "Chimney" | "Stair" | "StairFlight" | "StairLanding" | "Railing" => crate::roof_stair::build(cx, &e),
         "Foundation" | "Site" => crate::struct_geom::build(cx, &e),
         "Furniture" => crate::catalog_geom::furniture_built(cx, &e),
-        "Shape" | "ComponentInstance" => crate::shape::shape_element(cx, &e).map(|m| Built::new(&e, Quantities::None, m)),
+        "Shape" | "ComponentInstance" => crate::shape::shape_built(cx, &e),
         other => crate::extension::build_extension_element(cx, &e, other),
     }?;
     finish_materials(cx, &e, &mut built);

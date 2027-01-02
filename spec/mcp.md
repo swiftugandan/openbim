@@ -12,7 +12,7 @@ over stdio, JSON-RPC 2.0, one message per line. It interoperates with the offici
 |---|---|---|
 | `query` | `{"program": "<datalog>", "query": "<atom>"}` | `{"rows": [[…], …]}` one value per query-atom argument in order (ids as their `_name`), sorted, deduplicated; parse error or unstratifiable program is a tool error |
 | `get_entity` | `{"id"}` | as `bim show --json` |
-| `propose_transaction` | `{"ops": [JSON ops]}` | `{"tx", "valid", "solver": {"status", "dof"}, "trades": {"<trade>": {"<metric>": {"before", "after"}}}, "clashes": {"before", "after"}, "violations": {"before", "after", "new": [violation]}, "conflicts": [diagnostic], "diagnostics": {"before", "after", "new": [geometry_diagnostic]}}` — enforces strict core & extension schema checks; document unchanged |
+| `propose_transaction` | `{"ops": [JSON ops]}` | `{"tx", "valid", "solver": {"status", "dof"}, "trades": {"<trade>": {"<metric>": {"before", "after"}}}, "clashes": {"before", "after"}, "violations": {"before", "after", "new": [violation]}, "conflicts": [diagnostic], "diagnostics": {"before", "after", "new": [geometry_diagnostic]}, "warnings": [{"entity", "code", "message"}]}` — enforces strict core & extension schema checks; emits non-blocking authoring hints; document unchanged |
 | `commit_transaction` | `{"tx"}` | `{"hash"}`; error if stale or tx unknown |
 | `render_view` | `{"view", "format": "svg"\|"png", "depth"?, "hidden"?, "auto_dims"?, "discipline"?, "phase"?, "option"?, "eye"?, "target"?, "size"?, "fov"?, "ortho"?, "sun"?, "datetime"?, "style"?, "quality"?, "section_box"?, "hide_kinds"?}` | For `"svg"`: `{"svg": "<svg…>"}` matching `bim export --format svg` (incl. `detail:…`). For `"png"`: `{"png_base64": "<b64>", "width": n, "height": n}` matching `bim render` (unified `bim-shaders` PBR `wgpu` render). |
 | `compose_sheet` | `{"spec": <sheet or {"sheets": [...]} object>, "format": "svg"\|"pdf"\|"dxf"}` | For `"svg"`: `{"svg": "<svg…>"}`; for `"dxf"`: `{"dxf": "<dxf…>"}`; for `"pdf"`: `{"pdf_base64": "<b64>"}` — matches `bim sheet` (1-to-N sheets, two-pass scale resolution, bookmarks, hyperlinked callouts). |
@@ -32,6 +32,7 @@ over stdio, JSON-RPC 2.0, one message per line. It interoperates with the offici
 ## Resources
 
 `bim://doc/hash` (text), `bim://doc/entities` (JSON list of `{"id","kind"}`),
+`bim://doc/schema` (JSON schema v4 kinds, typed props, extension kinds, Datalog relations, and authoring conventions),
 `bim://doc/diagnostics` (JSON from `bim diagnostics --json`),
 `bim://view/{view}.svg` (`image/svg+xml`), `bim://clash/matrix` (same JSON as `bim clash --json`).
 Malformed tool arguments return `isError: true`, never a JSON-RPC error. `bim-mcp` re-reads `<dir>` on every call; commits persist to `<dir>`.
