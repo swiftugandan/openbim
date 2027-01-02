@@ -102,6 +102,30 @@ impl Edb for DocumentEdb<'_, '_> {
             "foundation" => foundations(self.ctx),
             "bears_on" => bears_on(self.ctx),
             "feeds" => feeds(self.ctx)?,
+            "opening_tag" => bim_arch::opening_tags(doc)
+                .into_iter()
+                .map(|(id, tag)| vec![self.name(id), Val::str(&tag)])
+                .collect(),
+            "chimney" => self
+                .ctx
+                .entities()
+                .into_iter()
+                .filter(|(_, e)| e.kind == "Chimney")
+                .map(|(name, _)| vec![Val::str(&name)])
+                .collect(),
+            "section_marker" => self
+                .ctx
+                .entities()
+                .into_iter()
+                .filter(|(_, e)| e.kind == "SectionMarker")
+                .map(|(name, e)| {
+                    let label = match e.props.get("label") {
+                        Some(Value::Text(s)) if !s.is_empty() => s.clone(),
+                        _ => name.clone(),
+                    };
+                    vec![Val::str(&name), Val::str(&label)]
+                })
+                .collect(),
             _ => Vec::new(),
         })
     }

@@ -14,7 +14,7 @@
 use std::collections::{HashMap, HashSet};
 
 use bim_arch::arrangement::{bounded_faces, Segment};
-use bim_arch::rooms::{area, centroid, contains, inner_polygon};
+use bim_arch::rooms::{area, centroid, classify_level_wall_spans, contains, inner_polygon, project_edge_onto_wall, RoomFaceEdge, WallSpan};
 use bim_doc::{Document, Entity, EntityId, Value};
 use bim_model::JOIN_TOL;
 use bim_plugin::EngineContext;
@@ -32,6 +32,8 @@ pub(crate) struct Room {
     pub centroid: [f64; 2],
     /// The distinct Walls carrying its edges, in order of first appearance along the boundary.
     pub walls: Vec<EntityId>,
+    /// Exact projected centreline intervals for each room boundary edge (merged per `(wall, exterior)`).
+    pub wall_spans: Vec<WallSpan>,
 }
 
 /// All rooms in the document together with walls classified as internal partitions.
@@ -43,12 +45,6 @@ pub(crate) struct RoomLayout {
     /// via a probe just outside the opposite wall face). Standalone walls (0 rooms), dangling stubs,
     /// exterior walls, and partly-internal/partly-external walls are excluded.
     pub internal_walls: HashSet<EntityId>,
-}
-
-/// Canonical bit key for an arrangement vertex (normalizing `-0.0` to `+0.0`).
-fn pt_key(p: [f64; 2]) -> [u64; 2] {
-    let bits = |x: f64| if x == 0.0 { 0.0_f64.to_bits() } else { x.to_bits() };
-    [bits(p[0]), bits(p[1])]
 }
 
 /// A finite number prop of `e` (its own, as the arch engine reads it).
@@ -95,14 +91,6 @@ pub(crate) fn layout(ctx: &EngineContext<'_>, ents: &[(String, &Entity)]) -> Roo
         ents.iter().filter(|(_, e)| e.kind == "Level").filter_map(|(_, e)| Some((e.id, own_num(e, "elevation")?))).collect();
     levels.sort_by(|a, b| a.1.total_cmp(&b.1)); // stable: equal elevations stay in name order
 
-    struct RoomEdge {
-        wall: EntityId,
-        half: f64,
-        room: usize,
-        a: [f64; 2],
-        b: [f64; 2],
-    }
-
     let mut out = Vec::new();
     let mut internal_walls = HashSet::new();
     for (level, _) in levels {
@@ -113,8 +101,8 @@ pub(crate) fn layout(ctx: &EngineContext<'_>, ents: &[(String, &Entity)]) -> Roo
             .map(|(i, w)| Segment { owner: i, ..w.segment })
             .collect();
         let level_start = out.len();
-        let mut edges: Vec<RoomEdge> = Vec::new();
-        let mut directed: HashSet<([u64; 2], [u64; 2])> = HashSet::new();
+        let mut edges: Vec<RoomFaceEdge> = Vec::new();
+        let mut boundaries: Vec<Vec<[f64; 2]>> = Vec::new();
         for face in bounded_faces(&segments, JOIN_TOL) {
             let half: Vec<f64> = face.owners.iter().map(|&i| walls[i].half).collect();
             let Some(boundary) = inner_polygon(&face.vertices, &half) else { continue };
@@ -122,14 +110,14 @@ pub(crate) fn layout(ctx: &EngineContext<'_>, ents: &[(String, &Entity)]) -> Roo
             if !(room_area > 0.0 && room_area.is_finite()) {
                 continue;
             }
-            let room_idx = out.len();
+            let local_idx = boundaries.len();
             let n = face.vertices.len();
             for k in 0..n {
                 let a = face.vertices[k];
                 let b = face.vertices[(k + 1) % n];
                 let w = &walls[face.owners[k]];
-                edges.push(RoomEdge { wall: w.id, half: w.half, room: room_idx, a, b });
-                directed.insert((pt_key(a), pt_key(b)));
+                let (start, end) = project_edge_onto_wall(w.segment.a, w.segment.b, a, b).unwrap_or((0.0, 0.0));
+                edges.push(RoomFaceEdge { wall: w.id, half: w.half, room: local_idx, a, b, start, end });
             }
             let mut carriers: Vec<EntityId> = Vec::new();
             for &i in &face.owners {
@@ -137,46 +125,22 @@ pub(crate) fn layout(ctx: &EngineContext<'_>, ents: &[(String, &Entity)]) -> Roo
                     carriers.push(walls[i].id);
                 }
             }
-            out.push(Room { level, centroid: centroid(&boundary), boundary, area: room_area, walls: carriers });
+            boundaries.push(boundary.clone());
+            out.push(Room {
+                level,
+                centroid: centroid(&boundary),
+                boundary,
+                area: room_area,
+                walls: carriers,
+                wall_spans: Vec::new(),
+            });
         }
 
-        let level_rooms = &out[level_start..];
-        let mut wall_state: HashMap<EntityId, bool> = HashMap::new();
-        for edge in edges {
-            let dx = edge.b[0] - edge.a[0];
-            let dy = edge.b[1] - edge.a[1];
-            let len = dx.hypot(dy);
-            if !(len > 0.0) {
-                continue;
-            }
-            let entry = wall_state.entry(edge.wall).or_insert(true);
-            if !*entry {
-                continue;
-            }
-            // Opposite half-edge exists in another valid room on this level.
-            if directed.contains(&(pt_key(edge.b), pt_key(edge.a))) {
-                continue;
-            }
-            // Bounded faces are CCW, so the room lies on the left of a -> b; probe just past the
-            // opposite (right) wall face to catch nested island rooms whose CW outer cycle is dropped.
-            let offset = edge.half + JOIN_TOL;
-            let probe = [
-                (edge.a[0] + edge.b[0]) * 0.5 + (dy / len) * offset,
-                (edge.a[1] + edge.b[1]) * 0.5 - (dx / len) * offset,
-            ];
-            let other_room = level_rooms
-                .iter()
-                .enumerate()
-                .any(|(i, r)| level_start + i != edge.room && contains(&r.boundary, probe));
-            if !other_room {
-                *entry = false;
-            }
+        let (spans_per_room, lvl_internal) = classify_level_wall_spans(boundaries.len(), &boundaries, &edges, JOIN_TOL);
+        for (i, spans) in spans_per_room.into_iter().enumerate() {
+            out[level_start + i].wall_spans = spans;
         }
-        for (wall_id, all_shared) in wall_state {
-            if all_shared {
-                internal_walls.insert(wall_id);
-            }
-        }
+        internal_walls.extend(lvl_internal);
     }
     RoomLayout { rooms: out, internal_walls }
 }
