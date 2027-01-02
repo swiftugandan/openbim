@@ -13,11 +13,14 @@ import type {
 } from "../types";
 import {
   BG_COLOR,
-  CAP_COLOR,
   DEFAULT_MATERIAL_DATA,
   FrameTimer,
+  MATERIAL_STRIDE,
+  capColorForStyle,
+  computeCameraBasis,
   computeLightViewProj,
   computeSceneBounds,
+  computeTerrainFade,
   computeViewProj,
   cssToCanvasPixel,
   defaultCamera,
@@ -38,16 +41,22 @@ import {
   GLSL_FRAG_PICK,
   GLSL_FRAG_SHADED,
   GLSL_FRAG_SHADOW,
+  GLSL_FRAG_SKY,
   GLSL_VERT_BOX,
   GLSL_VERT_FAST,
   GLSL_VERT_FAST_SHADED,
   GLSL_VERT_INDEXED,
   GLSL_VERT_INSTANCED,
   GLSL_VERT_INSTANCED_SHADED,
+  GLSL_VERT_SKY,
 } from "./shaders";
 
-const SHADOW_SIZE = 1024;
-const REFINE_DELAY_MS = 150;
+const SHADOW_SIZE = 2048;
+const REFINE_DELAY_MS = 100;
+
+interface ModelWithFlags extends BimModel {
+  entityFlags?(): Uint32Array;
+}
 
 interface ModelProgram {
   program: WebGLProgram;
@@ -77,6 +86,20 @@ interface ModelProgram {
   lightViewProj: WebGLUniformLocation | null;
   shadowMap: WebGLUniformLocation | null;
   shadowEnabled: WebGLUniformLocation | null;
+  invShadowSize: WebGLUniformLocation | null;
+  hasSiteTerrain: WebGLUniformLocation | null;
+  terrainFade: WebGLUniformLocation | null;
+  entityFlags: WebGLUniformLocation | null;
+  entFlagsWidth: WebGLUniformLocation | null;
+}
+
+interface SkyProgram {
+  program: WebGLProgram;
+  camFwd: WebGLUniformLocation | null;
+  camRight: WebGLUniformLocation | null;
+  camUp: WebGLUniformLocation | null;
+  style: WebGLUniformLocation | null;
+  hasSiteTerrain: WebGLUniformLocation | null;
 }
 
 interface BoxProgram {
@@ -152,6 +175,23 @@ function createModelProgram(gl: WebGL2RenderingContext, vertSrc: string, fragSrc
     lightViewProj: gl.getUniformLocation(program, "u_lightViewProj"),
     shadowMap: gl.getUniformLocation(program, "u_shadowMap"),
     shadowEnabled: gl.getUniformLocation(program, "u_shadowEnabled"),
+    invShadowSize: gl.getUniformLocation(program, "u_invShadowSize"),
+    hasSiteTerrain: gl.getUniformLocation(program, "u_hasSiteTerrain"),
+    terrainFade: gl.getUniformLocation(program, "u_terrainFade"),
+    entityFlags: gl.getUniformLocation(program, "u_entityFlags"),
+    entFlagsWidth: gl.getUniformLocation(program, "u_entFlagsWidth"),
+  };
+}
+
+function createSkyProgram(gl: WebGL2RenderingContext): SkyProgram {
+  const program = linkProgram(gl, GLSL_VERT_SKY, GLSL_FRAG_SKY);
+  return {
+    program,
+    camFwd: gl.getUniformLocation(program, "u_camFwd"),
+    camRight: gl.getUniformLocation(program, "u_camRight"),
+    camUp: gl.getUniformLocation(program, "u_camUp"),
+    style: gl.getUniformLocation(program, "u_style"),
+    hasSiteTerrain: gl.getUniformLocation(program, "u_hasSiteTerrain"),
   };
 }
 
@@ -289,6 +329,7 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
   const instStencil = createModelProgram(gl, GLSL_VERT_INSTANCED_SHADED, GLSL_FRAG_EMPTY);
   const instPick = createModelProgram(gl, GLSL_VERT_INSTANCED, GLSL_FRAG_PICK);
 
+  const skyProg = createSkyProgram(gl);
   const boxProg = createBoxProgram(gl);
 
   const posBuf = mustCreateBuffer(gl);
@@ -297,10 +338,12 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
   const triBuf = mustCreateBuffer(gl);
   const triMatBuf = mustCreateBuffer(gl);
   const matBuf = mustCreateBuffer(gl);
+  const entFlagsBuf = mustCreateBuffer(gl);
 
   const triTex = mustCreateTexture(gl);
   const triMatTex = mustCreateTexture(gl);
   const matTex = mustCreateTexture(gl);
+  const entFlagsTex = mustCreateTexture(gl);
   const posTex = mustCreateTexture(gl);
   const normTex = mustCreateTexture(gl);
   const idxTex = mustCreateTexture(gl);
@@ -317,7 +360,7 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
 
   const emptyVao = mustCreateVao(gl);
 
-  // Offscreen shadow depth framebuffer (1024x1024 DEPTH_COMPONENT24).
+  // Offscreen shadow depth framebuffer (2048x2048 DEPTH_COMPONENT24).
   const shadowFbo = gl.createFramebuffer();
   if (!shadowFbo) throw new Error("failed to create WebGL2 shadow framebuffer");
   const shadowTex = mustCreateTexture(gl);
@@ -353,6 +396,9 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
   let hasTriMat = 0;
   let matWidth = 1;
   let matCount = 1;
+  let entFlagsWidth = 1;
+  let hasSiteTerrain = false;
+  let terrainFade: readonly [number, number, number, number] = [0, 0, 0, 0];
   let sceneHasGlass = false;
   let posWidth = 1;
   let normWidth = 1;
@@ -415,12 +461,20 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
   }
 
   function uploadMaterials(rawMats: Float32Array | undefined): void {
-    const mats = rawMats && rawMats.length >= 8 ? rawMats : DEFAULT_MATERIAL_DATA;
-    matCount = Math.max(1, Math.floor(mats.length / 8));
+    const mats = rawMats && rawMats.length >= MATERIAL_STRIDE ? rawMats : DEFAULT_MATERIAL_DATA;
+    matCount = Math.max(1, Math.floor(mats.length / MATERIAL_STRIDE));
     sceneHasGlass = hasTransmissiveMaterial(mats);
     gl!.bindBuffer(gl!.PIXEL_UNPACK_BUFFER, matBuf);
     gl!.bufferData(gl!.PIXEL_UNPACK_BUFFER, mats, gl!.STATIC_DRAW);
     matWidth = populateTextureFromPbo(gl!, matTex, matBuf, mats.length, false, maxTexSize);
+    gl!.bindBuffer(gl!.PIXEL_UNPACK_BUFFER, null);
+  }
+
+  function uploadEntityFlags(rawFlags: Uint32Array | undefined): void {
+    const flags = rawFlags && rawFlags.length > 0 ? rawFlags : new Uint32Array(1);
+    gl!.bindBuffer(gl!.PIXEL_UNPACK_BUFFER, entFlagsBuf);
+    gl!.bufferData(gl!.PIXEL_UNPACK_BUFFER, flags, gl!.STATIC_DRAW);
+    entFlagsWidth = populateTextureFromPbo(gl!, entFlagsTex, entFlagsBuf, flags.length, true, maxTexSize);
     gl!.bindBuffer(gl!.PIXEL_UNPACK_BUFFER, null);
   }
 
@@ -433,9 +487,14 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
     const triEntity = model.triangleEntity();
     const triMaterial = model.triangleMaterial?.();
     const rawMats = model.materials?.();
+    const rawFlags = (model as ModelWithFlags).entityFlags?.();
 
     gl!.bindVertexArray(null);
     uploadMaterials(rawMats);
+    uploadEntityFlags(rawFlags);
+    const tf = computeTerrainFade(positions, indices, triEntity, rawFlags);
+    hasSiteTerrain = tf.hasSite;
+    terrainFade = tf.fade;
     sceneBounds = computeSceneBounds(positions);
 
     drawVertexCount = Math.min(triEntity.length * 3, indices.length);
@@ -592,6 +651,12 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
       gl!.uniform1i(prog.matWidth, matWidth);
       gl!.uniform1i(prog.matCount, matCount);
     }
+    if (prog.entityFlags !== null) {
+      gl!.activeTexture(gl!.TEXTURE7);
+      gl!.bindTexture(gl!.TEXTURE_2D, entFlagsTex);
+      gl!.uniform1i(prog.entityFlags, 7);
+      gl!.uniform1i(prog.entFlagsWidth, entFlagsWidth);
+    }
     if (prog.eyePos !== null) {
       gl!.uniform3f(prog.eyePos, camera.eye[0], camera.eye[1], camera.eye[2]);
     }
@@ -613,10 +678,37 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
     }
     if (prog.shadowMap !== null) {
       gl!.activeTexture(gl!.TEXTURE6);
-      gl!.bindTexture(gl!.TEXTURE_2D, shadowEnabled ? shadowTex : null);
+      gl!.bindTexture(gl!.TEXTURE_2D, shadowTex);
       gl!.uniform1i(prog.shadowMap, 6);
       gl!.uniform1i(prog.shadowEnabled, shadowEnabled ? 1 : 0);
     }
+    if (prog.invShadowSize !== null) {
+      gl!.uniform1f(prog.invShadowSize, 1.0 / SHADOW_SIZE);
+    }
+    if (prog.hasSiteTerrain !== null) {
+      gl!.uniform1i(prog.hasSiteTerrain, hasSiteTerrain ? 1 : 0);
+    }
+    if (prog.terrainFade !== null) {
+      gl!.uniform4f(prog.terrainFade, terrainFade[0], terrainFade[1], terrainFade[2], terrainFade[3]);
+    }
+  }
+
+  function drawSkyPass(w: number, h: number): void {
+    const basis = computeCameraBasis(camera, w, h);
+    gl!.disable(gl!.DEPTH_TEST);
+    gl!.depthMask(false);
+    gl!.disable(gl!.STENCIL_TEST);
+    gl!.disable(gl!.BLEND);
+    gl!.disable(gl!.CULL_FACE);
+    gl!.useProgram(skyProg.program);
+    gl!.uniform4f(skyProg.camFwd, basis.fwd[0], basis.fwd[1], basis.fwd[2], basis.tanHalfFov);
+    gl!.uniform4f(skyProg.camRight, basis.right[0], basis.right[1], basis.right[2], basis.aspect);
+    gl!.uniform4f(skyProg.camUp, basis.up[0], basis.up[1], basis.up[2], 0.0);
+    gl!.uniform1i(skyProg.style, styleToCode(style));
+    gl!.uniform1i(skyProg.hasSiteTerrain, hasSiteTerrain ? 1 : 0);
+    gl!.bindVertexArray(emptyVao);
+    gl!.drawArrays(gl!.TRIANGLES, 0, 3);
+    gl!.depthMask(true);
   }
 
   function drawInstanced(
@@ -695,11 +787,12 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
   }
 
   function bindBoxProgram(box: SectionBox): void {
+    const cap = capColorForStyle(style);
     gl!.useProgram(boxProg.program);
     gl!.uniformMatrix4fv(boxProg.viewProj, false, viewProj);
     gl!.uniform3f(boxProg.boxMin, box.min[0], box.min[1], box.min[2]);
     gl!.uniform3f(boxProg.boxMax, box.max[0], box.max[1], box.max[2]);
-    gl!.uniform4f(boxProg.capColor, CAP_COLOR[0], CAP_COLOR[1], CAP_COLOR[2], CAP_COLOR[3]);
+    gl!.uniform4f(boxProg.capColor, cap[0], cap[1], cap[2], cap[3]);
     gl!.bindVertexArray(emptyVao);
   }
 
@@ -778,6 +871,9 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
     gl!.clearDepth(1.0);
     gl!.clearStencil(0);
     gl!.clear(gl!.COLOR_BUFFER_BIT | gl!.DEPTH_BUFFER_BIT | gl!.STENCIL_BUFFER_BIT);
+
+    // Fullscreen horizon-to-zenith sky dome gradient.
+    drawSkyPass(w, h);
 
     if (drawVertexCount > 0) {
       computeViewProj(camera, w, h, false, viewProj);
@@ -872,8 +968,22 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
     }
   }
 
+  function scheduleRefine(): void {
+    if (requestedQuality !== "presentation") return;
+    effectiveQuality = "interactive";
+    clearRefineTimer();
+    refineTimer = setTimeout(() => {
+      refineTimer = null;
+      if (!disposed && requestedQuality === "presentation") {
+        effectiveQuality = "presentation";
+        scheduleRender();
+      }
+    }, REFINE_DELAY_MS);
+  }
+
   uploadGeometry();
   scheduleRender();
+  scheduleRefine();
 
   return {
     backend: "webgl2",
@@ -883,17 +993,7 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
         target: [target[0], target[1], target[2]],
         fovY,
       };
-      if (requestedQuality === "presentation") {
-        effectiveQuality = "interactive";
-        clearRefineTimer();
-        refineTimer = setTimeout(() => {
-          refineTimer = null;
-          if (!disposed && requestedQuality === "presentation") {
-            effectiveQuality = "presentation";
-            scheduleRender();
-          }
-        }, REFINE_DELAY_MS);
-      }
+      scheduleRefine();
       scheduleRender();
     },
     setSectionBox(min: Vec3, max: Vec3 | null): void {
@@ -989,9 +1089,11 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
       gl.deleteBuffer(triBuf);
       gl.deleteBuffer(triMatBuf);
       gl.deleteBuffer(matBuf);
+      gl.deleteBuffer(entFlagsBuf);
       gl.deleteTexture(triTex);
       gl.deleteTexture(triMatTex);
       gl.deleteTexture(matTex);
+      gl.deleteTexture(entFlagsTex);
       gl.deleteTexture(posTex);
       gl.deleteTexture(normTex);
       gl.deleteTexture(idxTex);
@@ -1006,7 +1108,7 @@ export function createWebGL2Viewport(canvas: HTMLCanvasElement, model: BimModel)
         fastShaded, fastShadow, fastStencil, fastPick,
         idxShaded, idxShadow, idxStencil, idxPick,
         instShaded, instShadow, instStencil, instPick,
-        boxProg,
+        skyProg, boxProg,
       ]) {
         gl.deleteProgram(p.program);
       }

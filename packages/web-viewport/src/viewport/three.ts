@@ -1,5 +1,6 @@
 import type * as ThreeNS from "three";
 import type { BimModel } from "../types";
+import { MATERIAL_STRIDE } from "./math";
 
 /**
  * Mounts the model into a Three.js Group whose BufferAttributes and index wrap the
@@ -24,12 +25,12 @@ export function mountThree(model: BimModel, THREE: typeof ThreeNS): ThreeNS.Grou
 
   const matTable = model.materials?.();
   const triMat = model.triangleMaterial?.();
-  const matCount = matTable ? Math.floor(matTable.length / 8) : 0;
+  const matCount = matTable ? Math.floor(matTable.length / MATERIAL_STRIDE) : 0;
 
   if (matCount > 0 && matTable && triMat && triMat.length > 0) {
     const materials: ThreeNS.Material[] = [];
     for (let m = 0; m < matCount; m++) {
-      const base = m * 8;
+      const base = m * MATERIAL_STRIDE;
       const r = matTable[base] ?? 0.65;
       const g = matTable[base + 1] ?? 0.68;
       const b = matTable[base + 2] ?? 0.72;

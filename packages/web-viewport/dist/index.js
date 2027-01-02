@@ -1,7 +1,114 @@
 // src/viewport/math.ts
 var BG_COLOR = [0.92, 0.94, 0.97, 1];
-var CAP_COLOR = [0.82, 0.36, 0.24, 1];
-var DEFAULT_MATERIAL_DATA = new Float32Array([0.65, 0.68, 0.72, 1, 0.78, 0.05, 0, 0]);
+var CAP_COLOR = [0.38, 0.4, 0.43, 1];
+var MATERIAL_STRIDE = 12;
+var DEFAULT_MATERIAL_DATA = new Float32Array([
+  0.65,
+  0.68,
+  0.72,
+  1,
+  0.78,
+  0.05,
+  0,
+  0,
+  0,
+  1,
+  0,
+  0
+]);
+function capColorForStyle(style) {
+  if (style === "clay") return [0.5, 0.46, 0.42, 1];
+  if (style === "technical") return [0.22, 0.25, 0.3, 1];
+  return CAP_COLOR;
+}
+function computeCameraBasis(camera, width, height) {
+  const { eye, target, fovY } = camera;
+  let fx = target[0] - eye[0];
+  let fy = target[1] - eye[1];
+  let fz = target[2] - eye[2];
+  const dist = Math.hypot(fx, fy, fz);
+  if (dist > 1e-12) {
+    fx /= dist;
+    fy /= dist;
+    fz /= dist;
+  } else {
+    fx = 0;
+    fy = 1;
+    fz = 0;
+  }
+  const useYUp = Math.abs(fz) > 0.9999;
+  const upx = 0;
+  const upy = useYUp ? 1 : 0;
+  const upz = useYUp ? 0 : 1;
+  let rx = fy * upz - fz * upy;
+  let ry = fz * upx - fx * upz;
+  let rz = fx * upy - fy * upx;
+  const rLen = Math.hypot(rx, ry, rz) || 1;
+  rx /= rLen;
+  ry /= rLen;
+  rz /= rLen;
+  const ux = ry * fz - rz * fy;
+  const uy = rz * fx - rx * fz;
+  const uz = rx * fy - ry * fx;
+  const aspect = height > 0 ? width / height : 1;
+  const clampedFov = Math.max(1e-4, Math.min(Math.PI - 1e-4, fovY));
+  const tanHalfFov = Math.tan(clampedFov * 0.5);
+  return {
+    fwd: [fx, fy, fz],
+    right: [rx, ry, rz],
+    up: [ux, uy, uz],
+    tanHalfFov,
+    aspect
+  };
+}
+function computeTerrainFade(positions, indices, triEntity, entityFlags) {
+  if (!entityFlags || entityFlags.length === 0 || triEntity.length === 0 || indices.length < 3) {
+    return { hasSite: false, fade: [0, 0, 0, 0] };
+  }
+  let anySite = false;
+  for (let i = 0; i < entityFlags.length; i++) {
+    if (((entityFlags[i] ?? 0) & 1) !== 0) {
+      anySite = true;
+      break;
+    }
+  }
+  if (!anySite) {
+    return { hasSite: false, fade: [0, 0, 0, 0] };
+  }
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let found = false;
+  const triCount = Math.min(triEntity.length, Math.floor(indices.length / 3));
+  for (let t = 0; t < triCount; t++) {
+    const ent = triEntity[t] ?? 0;
+    if (((entityFlags[ent] ?? 0) & 1) === 0) continue;
+    found = true;
+    const base = t * 3;
+    for (let k = 0; k < 3; k++) {
+      const vBase = (indices[base + k] ?? 0) * 3;
+      const x = positions[vBase] ?? 0;
+      const y = positions[vBase + 1] ?? 0;
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (x > maxX) maxX = x;
+      if (y > maxY) maxY = y;
+    }
+  }
+  if (!found) {
+    return { hasSite: false, fade: [0, 0, 0, 0] };
+  }
+  const cx = 0.5 * (minX + maxX);
+  const cy = 0.5 * (minY + maxY);
+  const hx = 0.5 * (maxX - minX);
+  const hy = 0.5 * (maxY - minY);
+  const minHalf = Math.min(hx, hy);
+  if (minHalf >= 2) {
+    return { hasSite: true, fade: [cx, cy, minHalf * 0.62, minHalf * 0.99] };
+  }
+  return { hasSite: true, fade: [0, 0, 0, 0] };
+}
 function defaultCamera() {
   return {
     eye: [10, -10, 8],
@@ -95,7 +202,7 @@ function computeLightViewProj(bounds, sunDir, zeroToOne, out) {
   return out;
 }
 function hasTransmissiveMaterial(materials) {
-  for (let i = 0; i + 7 < materials.length; i += 8) {
+  for (let i = 0; i + (MATERIAL_STRIDE - 1) < materials.length; i += MATERIAL_STRIDE) {
     if ((materials[i + 6] ?? 0) > 0.05 || (materials[i + 3] ?? 1) < 0.98) {
       return true;
     }
@@ -586,6 +693,59 @@ var CUBE_VERTS = [
 ];
 var glslCubeList = CUBE_VERTS.map(([x, y, z]) => `vec3(${x}.0, ${y}.0, ${z}.0)`).join(",\n  ");
 var wgslCubeList = CUBE_VERTS.map(([x, y, z]) => `vec3<f32>(${x}.0, ${y}.0, ${z}.0)`).join(",\n  ");
+var GLSL_VERT_SKY = `#version 300 es
+precision highp float;
+
+out vec2 v_ndc;
+
+void main() {
+  float x = float((gl_VertexID << 1) & 2) * 2.0 - 1.0;
+  float y = float(gl_VertexID & 2) * 2.0 - 1.0;
+  v_ndc = vec2(x, y);
+  gl_Position = vec4(x, y, 0.0, 1.0);
+}
+`;
+var GLSL_FRAG_SKY = `#version 300 es
+precision highp float;
+precision highp int;
+
+in vec2 v_ndc;
+
+uniform vec4 u_camFwd;   // xyz = forward, w = tan(fovY / 2)
+uniform vec4 u_camRight; // xyz = right, w = aspect
+uniform vec4 u_camUp;    // xyz = up
+uniform int u_style;
+uniform int u_hasSiteTerrain;
+
+out vec4 fragColor;
+
+vec3 skyColorSrgbDir(vec3 dir, float hasSite) {
+  vec3 horizon = vec3(0.86, 0.90, 0.95);
+  vec3 zenith = vec3(0.50, 0.68, 0.88);
+  vec3 ground = vec3(0.68, 0.71, 0.75);
+  if (dir.z >= 0.0) {
+    return mix(horizon, zenith, pow(max(clamp(dir.z, 0.0, 1.0), 1e-6), 0.7));
+  }
+  if (hasSite > 0.5) {
+    return horizon * 0.98;
+  }
+  return mix(horizon * 0.96, ground, clamp(-dir.z * 2.2, 0.0, 1.0));
+}
+
+void main() {
+  vec3 dir = normalize(
+    u_camFwd.xyz
+    + u_camRight.xyz * (v_ndc.x * u_camRight.w * u_camFwd.w)
+    + u_camUp.xyz * (v_ndc.y * u_camFwd.w)
+  );
+  if (u_style >= 2) {
+    vec3 tech = mix(vec3(0.94, 0.95, 0.97), vec3(0.88, 0.91, 0.95), clamp(dir.z * 0.5 + 0.5, 0.0, 1.0));
+    fragColor = vec4(tech, 1.0);
+    return;
+  }
+  fragColor = vec4(skyColorSrgbDir(dir, float(u_hasSiteTerrain)), 1.0);
+}
+`;
 var GLSL_VERT_FAST = `#version 300 es
 precision highp float;
 precision highp int;
@@ -623,6 +783,9 @@ layout(location = 0) in vec3 a_position;
 layout(location = 1) in vec3 a_normal;
 
 uniform mat4 u_viewProj;
+uniform usampler2D u_triEntity;
+uniform int u_triWidth;
+uniform int u_hasSiteTerrain;
 uniform usampler2D u_triMat;
 uniform int u_triMatWidth;
 uniform int u_hasTriMat;
@@ -633,9 +796,14 @@ flat out uint v_entity;
 flat out uint v_mat;
 
 void main() {
-  v_entity = 0u;
+  uint triIdx = uint(gl_VertexID) / 3u;
+  if (u_hasSiteTerrain != 0) {
+    uint ew = uint(max(u_triWidth, 1));
+    v_entity = texelFetch(u_triEntity, ivec2(int(triIdx % ew), int(triIdx / ew)), 0).r + 1u;
+  } else {
+    v_entity = 0u;
+  }
   if (u_hasTriMat != 0) {
-    uint triIdx = uint(gl_VertexID) / 3u;
     uint w = uint(max(u_triMatWidth, 1));
     v_mat = texelFetch(u_triMat, ivec2(int(triIdx % w), int(triIdx / w)), 0).r;
   } else {
@@ -679,6 +847,7 @@ precision highp int;
 layout(location = 0) in vec3 a_position;
 layout(location = 1) in vec3 a_normal;
 layout(location = 2) in vec3 a_offset;
+layout(location = 3) in uint a_entity;
 layout(location = 4) in uint a_mat;
 
 uniform mat4 u_viewProj;
@@ -692,7 +861,7 @@ void main() {
   vec3 pos = a_position + a_offset;
   v_worldPos = pos;
   v_normal = a_normal;
-  v_entity = 0u;
+  v_entity = a_entity;
   v_mat = a_mat;
   gl_Position = u_viewProj * vec4(pos, 1.0);
 }
@@ -757,6 +926,7 @@ var GLSL_FRAG_SHADED = `#version 300 es
 precision highp float;
 precision highp int;
 precision highp sampler2D;
+precision highp usampler2D;
 
 in vec3 v_worldPos;
 in vec3 v_normal;
@@ -768,28 +938,280 @@ uniform vec3 u_boxMin;
 uniform vec3 u_boxMax;
 uniform vec3 u_eyePos;
 uniform vec3 u_sunDir;
-uniform int u_style;         // 0 = realistic, 1 = clay, 2 = technical
-uniform int u_quality;       // 0 = interactive, 1 = presentation
-uniform int u_passMode;      // 0 = all, 1 = opaque only, 2 = glass only
+uniform int u_style;          // 0 = realistic, 1 = clay, 2 = technical
+uniform int u_quality;        // 0 = interactive, 1 = presentation
+uniform int u_passMode;       // 0 = all, 1 = opaque only, 2 = glass only
 uniform sampler2D u_materials;
 uniform int u_matWidth;
 uniform int u_matCount;
 uniform mat4 u_lightViewProj;
 uniform sampler2D u_shadowMap;
 uniform int u_shadowEnabled;
+uniform float u_invShadowSize;
+uniform int u_hasSiteTerrain;
+uniform vec4 u_terrainFade;   // xy = site center, z = inner radius, w = outer radius
+uniform usampler2D u_entityFlags;
+uniform int u_entFlagsWidth;
 
 out vec4 fragColor;
+
+const float PI = 3.14159265359;
 
 float fetchMat(uint idx) {
   uint w = uint(max(u_matWidth, 1));
   return texelFetch(u_materials, ivec2(int(idx % w), int(idx / w)), 0).r;
 }
 
+float hash12(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+
+vec2 hash22(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.xx + p3.yz) * p3.zy);
+}
+
+float valueNoise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 s = f * f * (3.0 - 2.0 * f);
+  float a = hash12(i);
+  float b = hash12(i + vec2(1.0, 0.0));
+  float c = hash12(i + vec2(0.0, 1.0));
+  float d = hash12(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, s.x), mix(c, d, s.x), s.y);
+}
+
+float fbm3(vec2 pIn) {
+  vec2 p = pIn;
+  float v = 0.0;
+  float a = 0.5;
+  for (int i = 0; i < 3; i++) {
+    v += a * valueNoise(p);
+    p = p * 2.03 + vec2(17.1, 31.7);
+    a *= 0.5;
+  }
+  return v;
+}
+
+struct ProcSample {
+  vec3 albedo;
+  float roughness;
+  float height;
+};
+
+ProcSample evalProcedural2d(vec2 uv, uint texId, vec3 baseCol, float baseRough) {
+  if (texId == 1u) {
+    vec2 grid = vec2(4.0, 11.0);
+    float rowF = floor(uv.y * grid.y);
+    float stagger = (fract(rowF * 0.5) > 0.25) ? 0.5 : 0.0;
+    vec2 bp = vec2(uv.x * grid.x + stagger, uv.y * grid.y);
+    vec2 bid = floor(bp);
+    vec2 cell = fract(bp);
+    vec2 rnd = hash22(bid);
+    float jitter = (valueNoise(uv * 36.0) - 0.5) * 0.012;
+    float edgeU = min(cell.x, 1.0 - cell.x) + jitter * 0.45;
+    float edgeV = min(cell.y, 1.0 - cell.y) + jitter;
+    float mortarU = 1.0 - smoothstep(0.022, 0.036, edgeU);
+    float mortarV = 1.0 - smoothstep(0.065, 0.092, edgeV);
+    float mortar = clamp(max(mortarU, mortarV), 0.0, 1.0);
+    float grain = fbm3(uv * 22.0 + rnd * 5.7);
+    float val = 0.78 + 0.38 * rnd.x;
+    float warm = (rnd.y - 0.5) * 0.18;
+    vec3 brickMul = val * vec3(1.0 + warm, 1.0 - warm * 0.35, 1.0 - warm * 0.65) * (0.88 + 0.24 * grain);
+    vec3 brickCol = baseCol * brickMul;
+    vec3 mortarCol = vec3(0.42, 0.40, 0.36) * (0.86 + 0.28 * fbm3(uv * 16.0));
+    return ProcSample(
+      mix(brickCol, mortarCol, mortar),
+      mix(clamp(baseRough - 0.04 + (rnd.x - 0.5) * 0.10, 0.45, 0.96), 0.96, mortar),
+      (1.0 - mortar) * (0.82 + 0.18 * grain)
+    );
+  }
+  if (texId == 2u) {
+    vec2 grid = vec2(3.0, 5.0);
+    float rowF = floor(uv.y * grid.y);
+    float stagger = (fract(rowF * 0.5) > 0.25) ? 0.5 : 0.0;
+    vec2 sp = vec2(uv.x * grid.x + stagger, uv.y * grid.y);
+    vec2 sid = floor(sp);
+    vec2 cell = fract(sp);
+    vec2 rnd = hash22(sid);
+    float seamU = 1.0 - smoothstep(0.012, 0.026, min(cell.x, 1.0 - cell.x));
+    float seamV = 1.0 - smoothstep(0.020, 0.055, cell.y);
+    float seam = clamp(max(seamU, seamV), 0.0, 1.0);
+    float cleave = fbm3(vec2(uv.x * 9.0, uv.y * 38.0) + rnd * 11.3);
+    float val = 0.72 + 0.52 * rnd.x;
+    vec3 tint = vec3(0.96 + rnd.y * 0.08, 0.97 + rnd.y * 0.04, 1.00 + rnd.y * 0.10);
+    vec3 col = baseCol * val * tint * (0.84 + 0.30 * cleave) * (1.0 - seam * 0.50);
+    float h = (0.28 + 0.62 * (1.0 - cell.y) + 0.10 * cleave) * (1.0 - seam * 0.85);
+    return ProcSample(
+      col,
+      clamp(baseRough + (rnd.x - 0.5) * 0.24 + (cleave - 0.5) * 0.12 + seam * 0.22, 0.30, 0.96),
+      h
+    );
+  }
+  if (texId == 3u) {
+    float planks = 6.0;
+    float py = uv.y * planks;
+    float rowF = floor(py);
+    float cellY = fract(py);
+    float buttShift = hash12(vec2(rowF, 3.7)) * 3.0;
+    float px = uv.x * 0.5 + buttShift;
+    float colF = floor(px);
+    float cellX = fract(px);
+    vec2 rnd = hash22(vec2(colF, rowF));
+    float seamY = 1.0 - smoothstep(0.018, 0.042, min(cellY, 1.0 - cellY));
+    float seamX = 1.0 - smoothstep(0.004, 0.010, min(cellX, 1.0 - cellX));
+    float seam = clamp(max(seamY, seamX), 0.0, 1.0);
+    float g = fbm3(vec2(uv.x * 3.2, uv.y * 44.0) + rnd * 19.3);
+    float rings = 0.5 + 0.5 * sin(py * 6.2 + g * 5.2 + rnd.y * 6.28318);
+    float fiber = valueNoise(vec2(uv.x * 6.0, uv.y * 120.0) + rnd * 7.1);
+    float grain = 0.55 * rings + 0.45 * fiber;
+    float delta = grain - 0.5;
+    float tone = 0.78 + 0.32 * rnd.x;
+    vec3 warmShift = vec3(1.0 + delta * 0.24, 1.0 + delta * 0.07, 1.0 - delta * 0.18);
+    return ProcSample(
+      baseCol * tone * warmShift * (1.0 - seam * 0.52),
+      clamp(baseRough + delta * 0.20 + (rnd.y - 0.5) * 0.10 + seam * 0.24, 0.25, 0.96),
+      (0.76 + 0.24 * grain) * (1.0 - seam * 0.90)
+    );
+  }
+  if (texId == 4u) {
+    float macroN = fbm3(uv * 2.1);
+    float speckle = valueNoise(uv * 36.0) * 0.62 + valueNoise(uv * 88.0) * 0.38;
+    float formU = 1.0 - smoothstep(0.004, 0.011, min(fract(uv.x), 1.0 - fract(uv.x)));
+    float formV = 1.0 - smoothstep(0.005, 0.014, min(fract(uv.y * 2.0), 1.0 - fract(uv.y * 2.0)));
+    float joint = clamp(max(formU, formV), 0.0, 1.0);
+    float shade = (0.80 + 0.34 * macroN) * (0.90 + 0.20 * speckle) * (1.0 - joint * 0.16);
+    return ProcSample(
+      baseCol * shade,
+      clamp(baseRough + (macroN - 0.5) * 0.16 + (speckle - 0.5) * 0.12, 0.55, 0.98),
+      0.55 * macroN + 0.35 * speckle + 0.10 - joint * 0.30
+    );
+  }
+  if (texId == 5u) {
+    float trowel = fbm3(uv * 3.0);
+    float micro = valueNoise(uv * 44.0);
+    float shade = 0.93 + 0.08 * trowel + 0.05 * micro;
+    return ProcSample(
+      baseCol * shade,
+      clamp(baseRough + (micro - 0.5) * 0.08, 0.72, 0.98),
+      0.45 * trowel + 0.55 * micro
+    );
+  }
+  if (texId == 6u) {
+    float turfPatch = fbm3(uv * 2.4);
+    float clump = fbm3(uv * 11.0 + vec2(5.2, 1.3));
+    float blade = valueNoise(uv * 56.0);
+    vec3 bot = vec3(0.76 + turfPatch * 0.46, 0.84 + clump * 0.38, 0.66 + turfPatch * 0.24);
+    float micro = 0.80 + 0.38 * blade;
+    return ProcSample(
+      baseCol * bot * micro,
+      clamp(0.86 + (1.0 - clump) * 0.12, 0.80, 0.99),
+      0.35 * clump + 0.65 * blade
+    );
+  }
+  // 7: Ceramic/terracotta tile grid with crisp grout lines.
+  vec2 grid = vec2(2.0, 2.0);
+  vec2 tp = uv * grid;
+  vec2 tid = floor(tp);
+  vec2 cell = fract(tp);
+  vec2 rnd = hash22(tid);
+  float edge = min(min(cell.x, 1.0 - cell.x), min(cell.y, 1.0 - cell.y));
+  float grout = 1.0 - smoothstep(0.022, 0.036, edge);
+  float pillow = smoothstep(0.022, 0.09, edge);
+  float glz = valueNoise(uv * 14.0 + rnd * 9.1);
+  vec3 tileCol = baseCol * (0.86 + 0.28 * rnd.x) * (0.93 + 0.14 * glz)
+    * vec3(1.0 + (rnd.y - 0.5) * 0.07, 1.0, 1.0 - (rnd.y - 0.5) * 0.07);
+  vec3 groutCol = vec3(0.44, 0.43, 0.41) * (0.90 + 0.20 * valueNoise(uv * 32.0));
+  return ProcSample(
+    mix(tileCol, groutCol, grout),
+    mix(clamp(baseRough - 0.14 + (rnd.x - 0.5) * 0.08, 0.18, 0.90), 0.94, grout),
+    (0.75 + 0.25 * pillow) * (1.0 - grout)
+  );
+}
+
+struct TriplanarSample {
+  vec3 albedo;
+  float roughness;
+  vec3 normal;
+};
+
+TriplanarSample sampleTriplanar(
+  vec3 worldPos,
+  vec3 n,
+  uint texId,
+  float texScale,
+  vec3 baseCol,
+  float baseRough,
+  float camDist,
+  bool withBump
+) {
+  float scale = max(texScale, 0.05);
+  vec3 an = max(abs(n), vec3(1e-5));
+  vec3 p4 = (an * an) * (an * an);
+  vec3 w = p4 / max(p4.x + p4.y + p4.z, 1e-5);
+  float eps = 0.008;
+  float bumpGain = 1.10;
+  if (texId == 1u) bumpGain = 1.45;
+  else if (texId == 2u) bumpGain = 1.15;
+  else if (texId == 3u) bumpGain = 0.85;
+  else if (texId == 4u) bumpGain = 0.75;
+  else if (texId == 5u) bumpGain = 0.32;
+  else if (texId == 6u) bumpGain = 0.95;
+
+  float detailFade = 1.0 - smoothstep(18.0, 58.0, camDist);
+  int tapCount = withBump ? 3 : 1;
+
+  vec3 accCol = vec3(0.0);
+  float accRough = 0.0;
+  vec3 accPert = vec3(0.0);
+
+  for (int axis = 0; axis < 3; axis++) {
+    float wa = (axis == 0) ? w.x : ((axis == 1) ? w.y : w.z);
+    if (wa <= 0.01) continue;
+    vec2 uv = (axis == 0)
+      ? vec2(worldPos.y, worldPos.z) / scale
+      : ((axis == 1) ? vec2(worldPos.x, worldPos.z) / scale : vec2(worldPos.x, worldPos.y) / scale);
+    vec3 aCol = vec3(0.0);
+    float aRough = 0.0;
+    float h0 = 0.0;
+    float hx = 0.0;
+    float hy = 0.0;
+    for (int tap = 0; tap < 3; tap++) {
+      if (tap >= tapCount) break;
+      vec2 tuv = uv + ((tap == 1) ? vec2(eps, 0.0) : ((tap == 2) ? vec2(0.0, eps) : vec2(0.0)));
+      ProcSample s = evalProcedural2d(tuv, texId, baseCol, baseRough);
+      if (tap == 0) {
+        aCol = s.albedo;
+        aRough = s.roughness;
+        h0 = s.height;
+      } else if (tap == 1) {
+        hx = s.height - h0;
+      } else {
+        hy = s.height - h0;
+      }
+    }
+    accCol += aCol * wa;
+    accRough += aRough * wa;
+    if (withBump) {
+      if (axis == 0) accPert += vec3(0.0, -hx, -hy) * wa;
+      else if (axis == 1) accPert += vec3(-hx, 0.0, -hy) * wa;
+      else accPert += vec3(-hx, -hy, 0.0) * wa;
+    }
+  }
+
+  vec3 nPert = withBump ? normalize(n + accPert * (bumpGain * detailFade)) : n;
+  return TriplanarSample(clamp(accCol, 0.0, 1.0), clamp(accRough, 0.05, 1.0), nPert);
+}
+
 float distributionGGX(float ndh, float rough) {
-  float a = rough * rough;
+  float a = max(rough * rough, 0.002);
   float a2 = a * a;
-  float d = (ndh * ndh) * (a2 - 1.0) + 1.0;
-  return a2 / max(3.14159265 * d * d, 1e-5);
+  float d = ndh * ndh * (a2 - 1.0) + 1.0;
+  return a2 / max(PI * d * d, 1e-6);
 }
 
 float geometrySchlickGGX(float ndx, float rough) {
@@ -803,27 +1225,65 @@ float geometrySmith(float ndv, float ndl, float rough) {
 }
 
 vec3 fresnelSchlick(float cosTheta, vec3 f0) {
-  return f0 + (1.0 - f0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+  float t = clamp(1.0 - cosTheta, 0.0, 1.0);
+  float t2 = t * t;
+  return f0 + (1.0 - f0) * (t2 * t2 * t);
 }
 
-float sampleShadowPcf(vec3 worldPos, vec3 n, float ndl) {
-  if (u_shadowEnabled == 0 || ndl <= 0.0) return 1.0;
-  vec4 lp = u_lightViewProj * vec4(worldPos + n * 0.04, 1.0);
-  vec3 ndc = lp.xyz / max(lp.w, 1e-5);
+vec3 sampleSkyLinear(vec3 dir) {
+  vec3 horizon = vec3(0.72, 0.78, 0.86);
+  vec3 zenith = vec3(0.24, 0.44, 0.76);
+  vec3 ground = vec3(0.28, 0.27, 0.25);
+  if (dir.z >= 0.0) {
+    return mix(horizon, zenith, pow(max(clamp(dir.z, 0.0, 1.0), 1e-6), 0.65));
+  }
+  return mix(horizon * 0.75, ground, clamp(-dir.z * 2.5, 0.0, 1.0));
+}
+
+vec3 skyColorSrgbDir(vec3 dir, float hasSite) {
+  vec3 horizon = vec3(0.86, 0.90, 0.95);
+  vec3 zenith = vec3(0.50, 0.68, 0.88);
+  vec3 ground = vec3(0.68, 0.71, 0.75);
+  if (dir.z >= 0.0) {
+    return mix(horizon, zenith, pow(max(clamp(dir.z, 0.0, 1.0), 1e-6), 0.7));
+  }
+  if (hasSite > 0.5) {
+    return horizon * 0.98;
+  }
+  return mix(horizon * 0.96, ground, clamp(-dir.z * 2.2, 0.0, 1.0));
+}
+
+float sampleShadowPcf(vec3 worldPos, vec3 nGeom, float ndlGeom) {
+  if (u_shadowEnabled == 0 || ndlGeom <= 0.0) return 1.0;
+  float offset = max(0.025, 0.05 * (1.0 - ndlGeom));
+  vec4 lp = u_lightViewProj * vec4(worldPos + nGeom * offset, 1.0);
+  if (abs(lp.w) < 1e-6) return 1.0;
+  vec3 ndc = lp.xyz / lp.w;
   vec3 uv = ndc * 0.5 + 0.5;
   if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || uv.z < 0.0 || uv.z > 1.0) {
     return 1.0;
   }
-  float bias = max(0.0018 * (1.0 - ndl), 0.0006);
-  float texel = 1.0 / 1024.0;
+  float texel = u_invShadowSize > 0.0 ? u_invShadowSize : (1.0 / 2048.0);
   float lit = 0.0;
   for (int dy = -1; dy <= 1; dy++) {
     for (int dx = -1; dx <= 1; dx++) {
       float depth = texture(u_shadowMap, uv.xy + vec2(float(dx), float(dy)) * texel).r;
-      lit += (uv.z - bias <= depth) ? 1.0 : 0.0;
+      lit += (uv.z - 0.0012 <= depth) ? 1.0 : 0.0;
     }
   }
-  return mix(0.32, 1.0, lit / 9.0);
+  return lit / 9.0;
+}
+
+vec3 linearToSrgb(vec3 c) {
+  vec3 x = clamp(c, 0.0, 1.0);
+  vec3 lo = x * 12.92;
+  vec3 hi = 1.055 * pow(max(x, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055;
+  return mix(hi, lo, vec3(lessThanEqual(x, vec3(0.0031308))));
+}
+
+vec3 acesFilmic(vec3 xIn) {
+  vec3 x = max(xIn, 0.0);
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
 }
 
 void main() {
@@ -834,7 +1294,7 @@ void main() {
   }
 
   uint mIdx = u_matCount > 0 ? min(v_mat, uint(u_matCount - 1)) : 0u;
-  uint mBase = mIdx * 8u;
+  uint mBase = mIdx * 12u;
   vec4 baseCol = vec4(
     fetchMat(mBase),
     fetchMat(mBase + 1u),
@@ -844,81 +1304,139 @@ void main() {
   float roughness = clamp(fetchMat(mBase + 4u), 0.05, 1.0);
   float metallic = clamp(fetchMat(mBase + 5u), 0.0, 1.0);
   float transmission = clamp(fetchMat(mBase + 6u), 0.0, 1.0);
+  float texIdF = fetchMat(mBase + 8u);
+  float texScale = fetchMat(mBase + 9u);
 
   bool isGlass = (transmission > 0.05 || baseCol.a < 0.98);
   if (u_passMode == 1 && isGlass) discard;
   if (u_passMode == 2 && !isGlass) discard;
 
   float nLen = length(v_normal);
-  vec3 n = nLen > 1e-6 ? v_normal / nLen : vec3(0.0, 0.0, 1.0);
-  if (!gl_FrontFacing) n = -n;
+  vec3 nGeom = nLen > 1e-6 ? v_normal / nLen : vec3(0.0, 0.0, 1.0);
+  if (!gl_FrontFacing) nGeom = -nGeom;
 
-  vec3 albedo = baseCol.rgb;
-  if (u_style == 1) {
-    // Clay: uniform warm matte architectural clay.
-    albedo = isGlass ? vec3(0.75, 0.77, 0.79) : vec3(0.76, 0.74, 0.71);
-    roughness = 0.88;
-    metallic = 0.0;
-  } else if (u_style == 2) {
-    // Technical: crisp light drafting surface with dark ink creases.
-    albedo = isGlass ? vec3(0.86, 0.92, 0.96) : vec3(0.94, 0.95, 0.96);
-    roughness = 0.95;
-    metallic = 0.0;
+  vec3 camVec = u_eyePos - v_worldPos;
+  float camDist = length(camVec);
+  vec3 v = camVec / max(camDist, 1e-5);
+  vec3 sunDir = normalize(u_sunDir);
+
+  if (isGlass) {
+    float ndvG = max(dot(nGeom, v), 0.001);
+    vec3 hG = normalize(sunDir + v);
+    float fG = 0.04 + 0.96 * pow(max(1.0 - ndvG, 1e-6), 5.0);
+    vec3 reflSky = sampleSkyLinear(reflect(-v, nGeom));
+    float specG = distributionGGX(max(dot(nGeom, hG), 0.0), clamp(roughness, 0.04, 0.6)) * 0.25;
+    vec3 colG = mix(baseCol.rgb * 0.85, reflSky, 0.35 + fG * 0.55) + vec3(1.0, 0.98, 0.94) * specG;
+    float alphaG = clamp((1.0 - transmission * 0.82) * baseCol.a + fG * 0.18, 0.10, 0.92);
+    if (u_style == 1) {
+      colG = vec3(0.72, 0.74, 0.76);
+      alphaG = 0.30;
+    } else if (u_style >= 2) {
+      colG = vec3(0.68, 0.82, 0.92);
+      alphaG = 0.24;
+    }
+    fragColor = vec4(linearToSrgb(acesFilmic(colG)), alphaG);
+    return;
   }
 
-  vec3 v = normalize(u_eyePos - v_worldPos);
+  vec3 albedo = baseCol.rgb;
+  vec3 n = nGeom;
+  // Procedural textures strictly disabled in Clay and Technical render styles.
+  uint rawTexId = (u_style == 0) ? uint(max(texIdF + 0.5, 0.0)) : 0u;
+
+  if (u_style == 1) {
+    albedo = vec3(0.68, 0.65, 0.61);
+    roughness = 0.90;
+    metallic = 0.0;
+  } else if (u_style >= 2) {
+    albedo = vec3(0.88, 0.90, 0.93);
+    roughness = 0.95;
+    metallic = 0.0;
+  } else if (rawTexId >= 1u && rawTexId <= 7u) {
+    TriplanarSample s = sampleTriplanar(v_worldPos, nGeom, rawTexId, texScale, albedo, roughness, camDist, u_quality == 1);
+    albedo = s.albedo;
+    roughness = s.roughness;
+    n = s.normal;
+  }
+
   float ndv = max(dot(n, v), 0.001);
+  vec3 fillDir = normalize(vec3(-sunDir.x, -sunDir.y, max(0.35, sunDir.z * 0.85)));
   vec3 f0 = mix(vec3(0.04), albedo, metallic);
 
-  vec3 sunDir = normalize(u_sunDir);
-  vec3 fillDir = normalize(vec3(-sunDir.x, -sunDir.y, max(0.35, sunDir.z * 0.85)));
-
+  // Key sun light (Cook-Torrance BRDF + 3\xD73 PCF soft shadows in presentation tier).
   float ndlSun = max(dot(n, sunDir), 0.0);
+  float ndlGeom = max(dot(nGeom, sunDir), 0.0);
   vec3 hSun = normalize(sunDir + v);
   float dSun = distributionGGX(max(dot(n, hSun), 0.0), roughness);
   float gSun = geometrySmith(ndv, ndlSun, roughness);
   vec3 fSun = fresnelSchlick(max(dot(hSun, v), 0.0), f0);
   vec3 specSun = (dSun * gSun * fSun) / max(4.0 * ndv * max(ndlSun, 0.001), 1e-4);
   vec3 kdSun = (vec3(1.0) - fSun) * (1.0 - metallic);
-  float shadow = sampleShadowPcf(v_worldPos, n, ndlSun);
-  vec3 sunRad = vec3(1.18, 1.14, 1.07);
+  vec3 sunRad = vec3(1.28, 1.22, 1.12);
+  float shadow = ndlGeom > 0.0 ? sampleShadowPcf(v_worldPos, nGeom, ndlGeom) : 1.0;
   vec3 loSun = (kdSun * albedo + specSun * 0.35) * sunRad * ndlSun * shadow;
 
+  // Soft cool sky-bounce fill opposite the sun.
   float ndlFill = max(dot(n, fillDir), 0.0);
-  vec3 fillRad = vec3(0.28, 0.31, 0.36);
-  vec3 loFill = albedo * (1.0 - 0.5 * metallic) * fillRad * ndlFill;
+  vec3 hFill = normalize(fillDir + v);
+  float dFill = distributionGGX(max(dot(n, hFill), 0.0), roughness);
+  float gFill = geometrySmith(ndv, ndlFill, roughness);
+  vec3 fFill = fresnelSchlick(max(dot(hFill, v), 0.0), f0);
+  vec3 specFill = (dFill * gFill * fFill) / max(4.0 * ndv * max(ndlFill, 0.001), 1e-4);
+  vec3 kdFill = (vec3(1.0) - fFill) * (1.0 - metallic);
+  vec3 fillRad = vec3(0.30, 0.34, 0.42);
+  vec3 loFill = (kdFill * albedo + specFill * 0.22) * fillRad * ndlFill;
 
-  vec3 skyCol = vec3(0.64, 0.70, 0.78);
-  vec3 gndCol = vec3(0.36, 0.34, 0.32);
-  vec3 hemi = mix(gndCol, skyCol, n.z * 0.5 + 0.5);
-  vec3 ambient = hemi * albedo * (1.0 - 0.45 * metallic) * 0.54;
+  // Balanced sky-to-ground indirect hemisphere bounce + environment reflection for metals.
+  float hemiT = clamp(0.5 * n.z + 0.5, 0.0, 1.0);
+  vec3 hemiLight = mix(vec3(0.26, 0.24, 0.20), vec3(0.44, 0.49, 0.58), hemiT);
+  vec3 fEnv = fresnelSchlick(ndv, f0);
+  vec3 kdEnv = (vec3(1.0) - fEnv) * (1.0 - metallic);
+  vec3 reflDir = reflect(-v, n);
+  vec3 envCol = sampleSkyLinear(reflDir);
+  float reflWeight = 1.0 - roughness * 0.65;
+  vec3 ambient = kdEnv * albedo * hemiLight + fEnv * mix(envCol, albedo * 0.95, metallic * 0.55) * reflWeight * 0.65;
 
-  // Metallic sky reflection approximation so high-metallic materials stay distinct.
-  vec3 refl = reflect(-v, n);
-  vec3 envRefl = mix(vec3(0.35, 0.37, 0.40), vec3(0.75, 0.82, 0.92), clamp(refl.z * 0.5 + 0.5, 0.0, 1.0));
-  vec3 specAmb = envRefl * f0 * (1.0 - roughness * 0.7) * 0.45;
+  vec3 color = ambient + loSun + loFill;
+  vec3 srgb = linearToSrgb(acesFilmic(color));
+  if (u_style >= 2) {
+    float flatL = clamp(0.76 + 0.14 * ndlSun + 0.08 * hemiT, 0.72, 1.0);
+    srgb = linearToSrgb(acesFilmic(vec3(0.88, 0.90, 0.93) * flatL));
+  }
 
-  vec3 color = ambient + loSun + loFill + specAmb;
-
-  if (u_style == 2 || u_quality == 1) {
-    float edge = clamp(length(dFdx(n)) + length(dFdy(n)), 0.0, 1.0);
-    if (u_style == 2) {
-      color = mix(color, vec3(0.10, 0.12, 0.16), smoothstep(0.12, 0.40, edge));
+  // Crease edge accent (presentation) or crisp dark ink lines (technical), on geometric normal.
+  if (u_style >= 2 || u_quality == 1) {
+    float edge = clamp(length(dFdx(nGeom)) + length(dFdy(nGeom)), 0.0, 1.0);
+    if (u_style >= 2) {
+      srgb = mix(srgb, vec3(0.09, 0.11, 0.15), smoothstep(0.12, 0.40, edge));
     } else {
-      color *= (1.0 - 0.14 * smoothstep(0.25, 0.65, edge));
+      srgb *= (1.0 - 0.14 * smoothstep(0.25, 0.65, edge));
     }
   }
 
-  color = clamp(color, 0.0, 1.0);
-
-  if (isGlass) {
-    float fresnel = 0.04 + 0.96 * pow(1.0 - ndv, 5.0);
-    float alpha = clamp((1.0 - transmission) * baseCol.a + fresnel * 0.38 + 0.12, 0.18, 0.92);
-    vec3 glassRgb = mix(color, vec3(0.90, 0.95, 1.0), fresnel * 0.50);
-    fragColor = vec4(glassRgb, alpha);
-  } else {
-    fragColor = vec4(color, 1.0);
+  // Smooth radial terrain horizon fade blending distant Site edges into the sky horizon.
+  if (
+    u_hasSiteTerrain != 0 &&
+    u_terrainFade.w > u_terrainFade.z &&
+    nGeom.z > 0.35 &&
+    u_clipEnabled == 0 &&
+    u_style < 2 &&
+    v_entity > 0u
+  ) {
+    uint efIdx = v_entity - 1u;
+    uint efW = uint(max(u_entFlagsWidth, 1));
+    uint eFlags = texelFetch(u_entityFlags, ivec2(int(efIdx % efW), int(efIdx / efW)), 0).r;
+    if ((eFlags & 1u) != 0u) {
+      float r = length(v_worldPos.xy - u_terrainFade.xy);
+      float fade = smoothstep(u_terrainFade.z, u_terrainFade.w, r);
+      if (fade > 0.0) {
+        vec3 skySrgb = skyColorSrgbDir(-v, 1.0);
+        srgb = mix(srgb, skySrgb, fade);
+      }
+    }
   }
+
+  fragColor = vec4(srgb, 1.0);
 }
 `;
 var GLSL_FRAG_SHADOW = `#version 300 es
@@ -950,7 +1468,7 @@ void main() {
     }
   }
   uint mIdx = u_matCount > 0 ? min(v_mat, uint(u_matCount - 1)) : 0u;
-  uint mBase = mIdx * 8u;
+  uint mBase = mIdx * 12u;
   float alpha = fetchMat(mBase + 3u);
   float transmission = fetchMat(mBase + 6u);
   if (transmission > 0.05 || alpha < 0.98) {
@@ -1022,12 +1540,16 @@ var WGSL_SHADER = `
 struct Uniforms {
   viewProj: mat4x4<f32>,
   lightViewProj: mat4x4<f32>,
-  boxMin: vec4<f32>,     // xyz = min, w = clipEnabled (0/1)
-  boxMax: vec4<f32>,     // xyz = max, w = matCount
+  boxMin: vec4<f32>,       // xyz = min, w = clipEnabled (0/1)
+  boxMax: vec4<f32>,       // xyz = max, w = matCount
   capColor: vec4<f32>,
-  eyePos: vec4<f32>,     // xyz = camera eye, w = passMode (0 all, 1 opaque, 2 glass)
-  sunDir: vec4<f32>,     // xyz = unit sun dir, w = shadowEnabled (0/1)
-  params: vec4<f32>,     // x = style (0/1/2), y = quality (0/1), z = hasTriMat (0/1), w = 0
+  eyePos: vec4<f32>,       // xyz = camera eye, w = passMode (0 all, 1 opaque, 2 glass)
+  sunDir: vec4<f32>,       // xyz = unit sun dir, w = shadowEnabled (0/1)
+  params: vec4<f32>,       // x = style (0/1/2), y = quality (0/1), z = hasTriMat (0/1), w = hasSiteTerrain (0/1)
+  camFwd: vec4<f32>,       // xyz = forward, w = tan(fovY / 2)
+  camRight: vec4<f32>,     // xyz = right, w = aspect
+  camUp: vec4<f32>,        // xyz = up, w = 0
+  terrainFade: vec4<f32>,  // xy = site center, z = inner radius, w = outer radius
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -1039,6 +1561,7 @@ struct Uniforms {
 @group(0) @binding(6) var<storage, read> materials: array<vec4<f32>>;
 @group(0) @binding(7) var shadowMap: texture_depth_2d;
 @group(0) @binding(8) var shadowSampler: sampler_comparison;
+@group(0) @binding(9) var<storage, read> entityFlags: array<u32>;
 
 struct VsOut {
   @builtin(position) clipPos: vec4<f32>,
@@ -1047,6 +1570,21 @@ struct VsOut {
   @location(2) @interpolate(flat) entity: u32,
   @location(3) @interpolate(flat) matId: u32,
 };
+
+struct SkyVsOut {
+  @builtin(position) clipPos: vec4<f32>,
+  @location(0) ndc: vec2<f32>,
+};
+
+@vertex
+fn vs_sky(@builtin(vertex_index) vid: u32) -> SkyVsOut {
+  let x = f32((vid << 1u) & 2u) * 2.0 - 1.0;
+  let y = f32(vid & 2u) * 2.0 - 1.0;
+  var out: SkyVsOut;
+  out.clipPos = vec4<f32>(x, y, 0.0, 1.0);
+  out.ndc = vec2<f32>(x, y);
+  return out;
+}
 
 @vertex
 fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
@@ -1080,11 +1618,288 @@ fn vs_shadow(@builtin(vertex_index) vid: u32) -> VsOut {
   return out;
 }
 
+const PI: f32 = 3.14159265359;
+
+fn hash12(p: vec2<f32>) -> f32 {
+  var p3 = fract(vec3<f32>(p.xyx) * 0.1031);
+  p3 = p3 + dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+
+fn hash22(p: vec2<f32>) -> vec2<f32> {
+  var p3 = fract(vec3<f32>(p.xyx) * vec3<f32>(0.1031, 0.1030, 0.0973));
+  p3 = p3 + dot(p3, p3.yzx + 33.33);
+  return fract((p3.xx + p3.yz) * p3.zy);
+}
+
+fn value_noise(p: vec2<f32>) -> f32 {
+  let i = floor(p);
+  let f = fract(p);
+  let s = f * f * (3.0 - 2.0 * f);
+  let a = hash12(i);
+  let b = hash12(i + vec2<f32>(1.0, 0.0));
+  let c = hash12(i + vec2<f32>(0.0, 1.0));
+  let d = hash12(i + vec2<f32>(1.0, 1.0));
+  return mix(mix(a, b, s.x), mix(c, d, s.x), s.y);
+}
+
+fn fbm3(p_in: vec2<f32>) -> f32 {
+  var p = p_in;
+  var v = 0.0;
+  var a = 0.5;
+  for (var i: i32 = 0; i < 3; i = i + 1) {
+    v = v + a * value_noise(p);
+    p = p * 2.03 + vec2<f32>(17.1, 31.7);
+    a = a * 0.5;
+  }
+  return v;
+}
+
+struct ProcSample {
+  albedo: vec3<f32>,
+  roughness: f32,
+  height: f32,
+};
+
+fn eval_procedural_2d(uv: vec2<f32>, tex_id: u32, base_col: vec3<f32>, base_rough: f32) -> ProcSample {
+  if (tex_id == 1u) {
+    let grid = vec2<f32>(4.0, 11.0);
+    let row_f = floor(uv.y * grid.y);
+    let stagger = select(0.0, 0.5, fract(row_f * 0.5) > 0.25);
+    let bp = vec2<f32>(uv.x * grid.x + stagger, uv.y * grid.y);
+    let bid = floor(bp);
+    let cell = fract(bp);
+    let rnd = hash22(bid);
+    let jitter = (value_noise(uv * 36.0) - 0.5) * 0.012;
+    let edge_u = min(cell.x, 1.0 - cell.x) + jitter * 0.45;
+    let edge_v = min(cell.y, 1.0 - cell.y) + jitter;
+    let mortar_u = 1.0 - smoothstep(0.022, 0.036, edge_u);
+    let mortar_v = 1.0 - smoothstep(0.065, 0.092, edge_v);
+    let mortar = clamp(max(mortar_u, mortar_v), 0.0, 1.0);
+    let grain = fbm3(uv * 22.0 + rnd * 5.7);
+    let val = 0.78 + 0.38 * rnd.x;
+    let warm = (rnd.y - 0.5) * 0.18;
+    let brick_mul = val * vec3<f32>(1.0 + warm, 1.0 - warm * 0.35, 1.0 - warm * 0.65) * (0.88 + 0.24 * grain);
+    let brick_col = base_col * brick_mul;
+    let mortar_col = vec3<f32>(0.42, 0.40, 0.36) * (0.86 + 0.28 * fbm3(uv * 16.0));
+    return ProcSample(
+      mix(brick_col, mortar_col, mortar),
+      mix(clamp(base_rough - 0.04 + (rnd.x - 0.5) * 0.10, 0.45, 0.96), 0.96, mortar),
+      (1.0 - mortar) * (0.82 + 0.18 * grain),
+    );
+  }
+  if (tex_id == 2u) {
+    let grid = vec2<f32>(3.0, 5.0);
+    let row_f = floor(uv.y * grid.y);
+    let stagger = select(0.0, 0.5, fract(row_f * 0.5) > 0.25);
+    let sp = vec2<f32>(uv.x * grid.x + stagger, uv.y * grid.y);
+    let sid = floor(sp);
+    let cell = fract(sp);
+    let rnd = hash22(sid);
+    let seam_u = 1.0 - smoothstep(0.012, 0.026, min(cell.x, 1.0 - cell.x));
+    let seam_v = 1.0 - smoothstep(0.020, 0.055, cell.y);
+    let seam = clamp(max(seam_u, seam_v), 0.0, 1.0);
+    let cleave = fbm3(vec2<f32>(uv.x * 9.0, uv.y * 38.0) + rnd * 11.3);
+    let val = 0.72 + 0.52 * rnd.x;
+    let tint = vec3<f32>(0.96 + rnd.y * 0.08, 0.97 + rnd.y * 0.04, 1.00 + rnd.y * 0.10);
+    let col = base_col * val * tint * (0.84 + 0.30 * cleave) * (1.0 - seam * 0.50);
+    let h = (0.28 + 0.62 * (1.0 - cell.y) + 0.10 * cleave) * (1.0 - seam * 0.85);
+    return ProcSample(
+      col,
+      clamp(base_rough + (rnd.x - 0.5) * 0.24 + (cleave - 0.5) * 0.12 + seam * 0.22, 0.30, 0.96),
+      h,
+    );
+  }
+  if (tex_id == 3u) {
+    let planks = 6.0;
+    let py = uv.y * planks;
+    let row_f = floor(py);
+    let cell_y = fract(py);
+    let butt_shift = hash12(vec2<f32>(row_f, 3.7)) * 3.0;
+    let px = uv.x * 0.5 + butt_shift;
+    let col_f = floor(px);
+    let cell_x = fract(px);
+    let rnd = hash22(vec2<f32>(col_f, row_f));
+    let seam_y = 1.0 - smoothstep(0.018, 0.042, min(cell_y, 1.0 - cell_y));
+    let seam_x = 1.0 - smoothstep(0.004, 0.010, min(cell_x, 1.0 - cell_x));
+    let seam = clamp(max(seam_y, seam_x), 0.0, 1.0);
+    let g = fbm3(vec2<f32>(uv.x * 3.2, uv.y * 44.0) + rnd * 19.3);
+    let rings = 0.5 + 0.5 * sin(py * 6.2 + g * 5.2 + rnd.y * 6.28318);
+    let fiber = value_noise(vec2<f32>(uv.x * 6.0, uv.y * 120.0) + rnd * 7.1);
+    let grain = 0.55 * rings + 0.45 * fiber;
+    let delta = grain - 0.5;
+    let tone = 0.78 + 0.32 * rnd.x;
+    let warm_shift = vec3<f32>(1.0 + delta * 0.24, 1.0 + delta * 0.07, 1.0 - delta * 0.18);
+    return ProcSample(
+      base_col * tone * warm_shift * (1.0 - seam * 0.52),
+      clamp(base_rough + delta * 0.20 + (rnd.y - 0.5) * 0.10 + seam * 0.24, 0.25, 0.96),
+      (0.76 + 0.24 * grain) * (1.0 - seam * 0.90),
+    );
+  }
+  if (tex_id == 4u) {
+    let macro_n = fbm3(uv * 2.1);
+    let speckle = value_noise(uv * 36.0) * 0.62 + value_noise(uv * 88.0) * 0.38;
+    let form_u = 1.0 - smoothstep(0.004, 0.011, min(fract(uv.x), 1.0 - fract(uv.x)));
+    let form_v = 1.0 - smoothstep(0.005, 0.014, min(fract(uv.y * 2.0), 1.0 - fract(uv.y * 2.0)));
+    let joint = clamp(max(form_u, form_v), 0.0, 1.0);
+    let shade = (0.80 + 0.34 * macro_n) * (0.90 + 0.20 * speckle) * (1.0 - joint * 0.16);
+    return ProcSample(
+      base_col * shade,
+      clamp(base_rough + (macro_n - 0.5) * 0.16 + (speckle - 0.5) * 0.12, 0.55, 0.98),
+      0.55 * macro_n + 0.35 * speckle + 0.10 - joint * 0.30,
+    );
+  }
+  if (tex_id == 5u) {
+    let trowel = fbm3(uv * 3.0);
+    let micro = value_noise(uv * 44.0);
+    let shade = 0.93 + 0.08 * trowel + 0.05 * micro;
+    return ProcSample(
+      base_col * shade,
+      clamp(base_rough + (micro - 0.5) * 0.08, 0.72, 0.98),
+      0.45 * trowel + 0.55 * micro,
+    );
+  }
+  if (tex_id == 6u) {
+    let turf_patch = fbm3(uv * 2.4);
+    let clump = fbm3(uv * 11.0 + vec2<f32>(5.2, 1.3));
+    let blade = value_noise(uv * 56.0);
+    let bot = vec3<f32>(0.76 + turf_patch * 0.46, 0.84 + clump * 0.38, 0.66 + turf_patch * 0.24);
+    let micro = 0.80 + 0.38 * blade;
+    return ProcSample(
+      base_col * bot * micro,
+      clamp(0.86 + (1.0 - clump) * 0.12, 0.80, 0.99),
+      0.35 * clump + 0.65 * blade,
+    );
+  }
+  let grid = vec2<f32>(2.0, 2.0);
+  let tp = uv * grid;
+  let tid = floor(tp);
+  let cell = fract(tp);
+  let rnd = hash22(tid);
+  let edge = min(min(cell.x, 1.0 - cell.x), min(cell.y, 1.0 - cell.y));
+  let grout = 1.0 - smoothstep(0.022, 0.036, edge);
+  let pillow = smoothstep(0.022, 0.09, edge);
+  let glz = value_noise(uv * 14.0 + rnd * 9.1);
+  let tile_col = base_col * (0.86 + 0.28 * rnd.x) * (0.93 + 0.14 * glz)
+    * vec3<f32>(1.0 + (rnd.y - 0.5) * 0.07, 1.0, 1.0 - (rnd.y - 0.5) * 0.07);
+  let grout_col = vec3<f32>(0.44, 0.43, 0.41) * (0.90 + 0.20 * value_noise(uv * 32.0));
+  return ProcSample(
+    mix(tile_col, grout_col, grout),
+    mix(clamp(base_rough - 0.14 + (rnd.x - 0.5) * 0.08, 0.18, 0.90), 0.94, grout),
+    (0.75 + 0.25 * pillow) * (1.0 - grout),
+  );
+}
+
+struct TriplanarSample {
+  albedo: vec3<f32>,
+  roughness: f32,
+  normal: vec3<f32>,
+};
+
+fn sample_triplanar(
+  world_pos: vec3<f32>,
+  n: vec3<f32>,
+  tex_id: u32,
+  tex_scale: f32,
+  base_col: vec3<f32>,
+  base_rough: f32,
+  cam_dist: f32,
+  with_bump: bool,
+) -> TriplanarSample {
+  let scale = max(tex_scale, 0.05);
+  let an = max(abs(n), vec3<f32>(1e-5));
+  let p4 = (an * an) * (an * an);
+  let w = p4 / max(p4.x + p4.y + p4.z, 1e-5);
+  let eps = 0.008;
+  let bump_gain = select(
+    select(
+      select(
+        select(
+          select(
+            select(1.10, 0.95, tex_id == 6u),
+            0.32,
+            tex_id == 5u,
+          ),
+          0.75,
+          tex_id == 4u,
+        ),
+        0.85,
+        tex_id == 3u,
+      ),
+      1.15,
+      tex_id == 2u,
+    ),
+    1.45,
+    tex_id == 1u,
+  );
+  let detail_fade = 1.0 - smoothstep(18.0, 58.0, cam_dist);
+  let tap_count = select(1u, 3u, with_bump);
+
+  var acc_col = vec3<f32>(0.0);
+  var acc_rough = 0.0;
+  var acc_pert = vec3<f32>(0.0);
+
+  for (var axis: u32 = 0u; axis < 3u; axis = axis + 1u) {
+    var wa = w.x;
+    var uv = vec2<f32>(world_pos.y, world_pos.z) / scale;
+    if (axis == 1u) {
+      wa = w.y;
+      uv = vec2<f32>(world_pos.x, world_pos.z) / scale;
+    } else if (axis == 2u) {
+      wa = w.z;
+      uv = vec2<f32>(world_pos.x, world_pos.y) / scale;
+    }
+    if (wa <= 0.01) {
+      continue;
+    }
+    var a_col = vec3<f32>(0.0);
+    var a_rough = 0.0;
+    var h0 = 0.0;
+    var hx = 0.0;
+    var hy = 0.0;
+    for (var tap: u32 = 0u; tap < 3u; tap = tap + 1u) {
+      if (tap >= tap_count) {
+        break;
+      }
+      var tuv = uv;
+      if (tap == 1u) {
+        tuv = uv + vec2<f32>(eps, 0.0);
+      } else if (tap == 2u) {
+        tuv = uv + vec2<f32>(0.0, eps);
+      }
+      let s = eval_procedural_2d(tuv, tex_id, base_col, base_rough);
+      if (tap == 0u) {
+        a_col = s.albedo;
+        a_rough = s.roughness;
+        h0 = s.height;
+      } else if (tap == 1u) {
+        hx = s.height - h0;
+      } else {
+        hy = s.height - h0;
+      }
+    }
+    acc_col = acc_col + a_col * wa;
+    acc_rough = acc_rough + a_rough * wa;
+    if (with_bump) {
+      if (axis == 0u) {
+        acc_pert = acc_pert + vec3<f32>(0.0, -hx, -hy) * wa;
+      } else if (axis == 1u) {
+        acc_pert = acc_pert + vec3<f32>(-hx, 0.0, -hy) * wa;
+      } else {
+        acc_pert = acc_pert + vec3<f32>(-hx, -hy, 0.0) * wa;
+      }
+    }
+  }
+
+  let n_pert = select(n, normalize(n + acc_pert * (bump_gain * detail_fade)), with_bump);
+  return TriplanarSample(clamp(acc_col, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(acc_rough, 0.05, 1.0), n_pert);
+}
+
 fn distribution_ggx(ndh: f32, rough: f32) -> f32 {
-  let a = rough * rough;
+  let a = max(rough * rough, 0.002);
   let a2 = a * a;
-  let d = (ndh * ndh) * (a2 - 1.0) + 1.0;
-  return a2 / max(3.14159265 * d * d, 1e-5);
+  let d = ndh * ndh * (a2 - 1.0) + 1.0;
+  return a2 / max(PI * d * d, 1e-6);
 }
 
 fn geometry_schlick_ggx(ndx: f32, rough: f32) -> f32 {
@@ -1097,18 +1912,54 @@ fn geometry_smith(ndv: f32, ndl: f32, rough: f32) -> f32 {
   return geometry_schlick_ggx(ndv, rough) * geometry_schlick_ggx(ndl, rough);
 }
 
-fn fresnel_schlick(cosTheta: f32, f0: vec3<f32>) -> vec3<f32> {
-  return f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
+  let t = clamp(1.0 - cos_theta, 0.0, 1.0);
+  let t2 = t * t;
+  return f0 + (vec3<f32>(1.0) - f0) * (t2 * t2 * t);
 }
 
-fn sample_shadow_pcf(worldPos: vec3<f32>, n: vec3<f32>, ndl: f32) -> f32 {
-  let lp = u.lightViewProj * vec4<f32>(worldPos + n * 0.04, 1.0);
-  let ndc = lp.xyz / max(lp.w, 1e-5);
+fn sample_sky_linear(dir: vec3<f32>) -> vec3<f32> {
+  let horizon = vec3<f32>(0.72, 0.78, 0.86);
+  let zenith = vec3<f32>(0.24, 0.44, 0.76);
+  let ground = vec3<f32>(0.28, 0.27, 0.25);
+  if (dir.z >= 0.0) {
+    return mix(horizon, zenith, pow(max(clamp(dir.z, 0.0, 1.0), 1e-6), 0.65));
+  }
+  return mix(horizon * 0.75, ground, clamp(-dir.z * 2.5, 0.0, 1.0));
+}
+
+fn sky_color_srgb_dir(dir: vec3<f32>, has_site: f32) -> vec3<f32> {
+  let horizon = vec3<f32>(0.86, 0.90, 0.95);
+  let zenith = vec3<f32>(0.50, 0.68, 0.88);
+  let ground = vec3<f32>(0.68, 0.71, 0.75);
+  if (dir.z >= 0.0) {
+    return mix(horizon, zenith, pow(max(clamp(dir.z, 0.0, 1.0), 1e-6), 0.7));
+  }
+  if (has_site > 0.5) {
+    return horizon * 0.98;
+  }
+  return mix(horizon * 0.96, ground, clamp(-dir.z * 2.2, 0.0, 1.0));
+}
+
+fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+  let x = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+  let lo = x * 12.92;
+  let hi = 1.055 * pow(max(x, vec3<f32>(1e-6)), vec3<f32>(1.0 / 2.4)) - 0.055;
+  return select(hi, lo, x <= vec3<f32>(0.0031308));
+}
+
+fn aces_filmic(x_in: vec3<f32>) -> vec3<f32> {
+  let x = max(x_in, vec3<f32>(0.0));
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn sample_shadow_pcf(worldPos: vec3<f32>, nGeom: vec3<f32>, ndlGeom: f32) -> f32 {
+  let offset = max(0.025, 0.05 * (1.0 - ndlGeom));
+  let lp = u.lightViewProj * vec4<f32>(worldPos + nGeom * offset, 1.0);
+  let ndc = lp.xyz / max(abs(lp.w), 1e-6);
   let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-  let z = ndc.z;
-  let bias = max(0.0018 * (1.0 - ndl), 0.0006);
-  let cmpZ = clamp(z - bias, 0.0, 1.0);
-  let texel = 1.0 / 1024.0;
+  let cmpZ = clamp(ndc.z - 0.0012, 0.0, 1.0);
+  let texel = 1.0 / 2048.0;
   var lit = 0.0;
   for (var dy = -1; dy <= 1; dy = dy + 1) {
     for (var dx = -1; dx <= 1; dx = dx + 1) {
@@ -1116,9 +1967,152 @@ fn sample_shadow_pcf(worldPos: vec3<f32>, n: vec3<f32>, ndl: f32) -> f32 {
       lit = lit + textureSampleCompare(shadowMap, shadowSampler, clamp(uv + off, vec2<f32>(0.0), vec2<f32>(1.0)), cmpZ);
     }
   }
-  let inBounds = uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0 && z >= 0.0 && z <= 1.0;
-  let useShadow = u.sunDir.w > 0.5 && ndl > 0.0 && inBounds;
-  return select(1.0, mix(0.32, 1.0, lit / 9.0), useShadow);
+  let inBounds = uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0 && ndc.z >= 0.0 && ndc.z <= 1.0;
+  let useShadow = u.sunDir.w > 0.5 && ndlGeom > 0.0 && inBounds;
+  return select(1.0, lit / 9.0, useShadow);
+}
+
+fn eval_glass(worldPos: vec3<f32>, nGeom: vec3<f32>, baseCol: vec4<f32>, rawRough: f32, transmission: f32) -> vec4<f32> {
+  let v = normalize(u.eyePos.xyz - worldPos);
+  let ndv = max(dot(nGeom, v), 0.001);
+  let sunDir = normalize(u.sunDir.xyz);
+  let h = normalize(sunDir + v);
+  let roughness = clamp(rawRough, 0.04, 0.6);
+  let f = 0.04 + 0.96 * pow(max(1.0 - ndv, 1e-6), 5.0);
+  let reflSky = sample_sky_linear(reflect(-v, nGeom));
+  let spec = distribution_ggx(max(dot(nGeom, h), 0.0), roughness) * 0.25;
+  var col = mix(baseCol.rgb * 0.85, reflSky, 0.35 + f * 0.55) + vec3<f32>(1.0, 0.98, 0.94) * spec;
+  var alpha = clamp((1.0 - transmission * 0.82) * baseCol.a + f * 0.18, 0.10, 0.92);
+  let style = u.params.x;
+  if (style > 0.5 && style < 1.5) {
+    col = vec3<f32>(0.72, 0.74, 0.76);
+    alpha = 0.30;
+  } else if (style >= 1.5) {
+    col = vec3<f32>(0.68, 0.82, 0.92);
+    alpha = 0.24;
+  }
+  return vec4<f32>(linear_to_srgb(aces_filmic(col)), alpha);
+}
+
+fn eval_pbr_srgb(
+  worldPos: vec3<f32>,
+  nGeom: vec3<f32>,
+  baseCol: vec4<f32>,
+  pbr: vec4<f32>,
+  tex: vec4<f32>,
+  entity: u32,
+  shadow: f32,
+  applyEdges: bool,
+  edge: f32,
+) -> vec3<f32> {
+  let style = u.params.x;
+  let camVec = u.eyePos.xyz - worldPos;
+  let camDist = length(camVec);
+  let v = camVec / max(camDist, 1e-5);
+  let sunDir = normalize(u.sunDir.xyz);
+
+  var albedo = baseCol.rgb;
+  var roughness = clamp(pbr.x, 0.05, 1.0);
+  var metallic = clamp(pbr.y, 0.0, 1.0);
+  var n = nGeom;
+  let rawTexId = select(0u, u32(max(tex.x + 0.5, 0.0)), style < 0.5);
+
+  if (style > 0.5 && style < 1.5) {
+    albedo = vec3<f32>(0.68, 0.65, 0.61);
+    roughness = 0.90;
+    metallic = 0.0;
+  } else if (style >= 1.5) {
+    albedo = vec3<f32>(0.88, 0.90, 0.93);
+    roughness = 0.95;
+    metallic = 0.0;
+  } else if (rawTexId >= 1u && rawTexId <= 7u) {
+    let s = sample_triplanar(worldPos, nGeom, rawTexId, tex.y, albedo, roughness, camDist, applyEdges);
+    albedo = s.albedo;
+    roughness = s.roughness;
+    n = s.normal;
+  }
+
+  let ndv = max(dot(n, v), 0.001);
+  let fillDir = normalize(vec3<f32>(-sunDir.x, -sunDir.y, max(0.35, sunDir.z * 0.85)));
+  let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+
+  let ndlSun = max(dot(n, sunDir), 0.0);
+  let hSun = normalize(sunDir + v);
+  let dSun = distribution_ggx(max(dot(n, hSun), 0.0), roughness);
+  let gSun = geometry_smith(ndv, ndlSun, roughness);
+  let fSun = fresnel_schlick(max(dot(hSun, v), 0.0), f0);
+  let specSun = (dSun * gSun * fSun) / max(4.0 * ndv * max(ndlSun, 0.001), 1e-4);
+  let kdSun = (vec3<f32>(1.0) - fSun) * (1.0 - metallic);
+  let sunRad = vec3<f32>(1.28, 1.22, 1.12);
+  let loSun = (kdSun * albedo + specSun * 0.35) * sunRad * ndlSun * shadow;
+
+  let ndlFill = max(dot(n, fillDir), 0.0);
+  let hFill = normalize(fillDir + v);
+  let dFill = distribution_ggx(max(dot(n, hFill), 0.0), roughness);
+  let gFill = geometry_smith(ndv, ndlFill, roughness);
+  let fFill = fresnel_schlick(max(dot(hFill, v), 0.0), f0);
+  let specFill = (dFill * gFill * fFill) / max(4.0 * ndv * max(ndlFill, 0.001), 1e-4);
+  let kdFill = (vec3<f32>(1.0) - fFill) * (1.0 - metallic);
+  let fillRad = vec3<f32>(0.30, 0.34, 0.42);
+  let loFill = (kdFill * albedo + specFill * 0.22) * fillRad * ndlFill;
+
+  let hemiT = clamp(0.5 * n.z + 0.5, 0.0, 1.0);
+  let hemiLight = mix(vec3<f32>(0.26, 0.24, 0.20), vec3<f32>(0.44, 0.49, 0.58), hemiT);
+  let fEnv = fresnel_schlick(ndv, f0);
+  let kdEnv = (vec3<f32>(1.0) - fEnv) * (1.0 - metallic);
+  let reflDir = reflect(-v, n);
+  let envCol = sample_sky_linear(reflDir);
+  let reflWeight = 1.0 - roughness * 0.65;
+  let ambient = kdEnv * albedo * hemiLight + fEnv * mix(envCol, albedo * 0.95, metallic * 0.55) * reflWeight * 0.65;
+
+  let color = ambient + loSun + loFill;
+  var srgb = linear_to_srgb(aces_filmic(color));
+  if (style >= 1.5) {
+    let flatL = clamp(0.76 + 0.14 * ndlSun + 0.08 * hemiT, 0.72, 1.0);
+    srgb = linear_to_srgb(aces_filmic(vec3<f32>(0.88, 0.90, 0.93) * flatL));
+  }
+
+  if (applyEdges) {
+    if (style >= 1.5) {
+      srgb = mix(srgb, vec3<f32>(0.09, 0.11, 0.15), smoothstep(0.12, 0.40, edge));
+    } else if (u.params.y > 0.5) {
+      srgb = srgb * (1.0 - 0.14 * smoothstep(0.25, 0.65, edge));
+    }
+  }
+
+  if (
+    u.params.w > 0.5 &&
+    u.terrainFade.w > u.terrainFade.z &&
+    nGeom.z > 0.35 &&
+    u.boxMin.w < 0.5 &&
+    style < 1.5 &&
+    entity > 0u
+  ) {
+    let efIdx = entity - 1u;
+    if (efIdx < arrayLength(&entityFlags) && (entityFlags[efIdx] & 1u) != 0u) {
+      let r = length(worldPos.xy - u.terrainFade.xy);
+      let fade = smoothstep(u.terrainFade.z, u.terrainFade.w, r);
+      if (fade > 0.0) {
+        let skySrgb = sky_color_srgb_dir(-v, 1.0);
+        srgb = mix(srgb, skySrgb, fade);
+      }
+    }
+  }
+  return srgb;
+}
+
+@fragment
+fn fs_sky(in: SkyVsOut) -> @location(0) vec4<f32> {
+  let dir = normalize(
+    u.camFwd.xyz
+    + u.camRight.xyz * (in.ndc.x * u.camRight.w * u.camFwd.w)
+    + u.camUp.xyz * (in.ndc.y * u.camFwd.w)
+  );
+  if (u.params.x >= 1.5) {
+    let tech = mix(vec3<f32>(0.94, 0.95, 0.97), vec3<f32>(0.88, 0.91, 0.95), clamp(dir.z * 0.5 + 0.5, 0.0, 1.0));
+    return vec4<f32>(tech, 1.0);
+  }
+  return vec4<f32>(sky_color_srgb_dir(dir, u.params.w), 1.0);
 }
 
 @fragment
@@ -1130,10 +2124,9 @@ fn fs_interactive(in: VsOut, @builtin(front_facing) isFront: bool) -> @location(
   }
   let maxMat = max(u32(u.boxMax.w), 1u) - 1u;
   let mIdx = min(in.matId, maxMat);
-  let baseCol = materials[mIdx * 2u];
-  let pbr = materials[mIdx * 2u + 1u];
-  let roughness = clamp(pbr.x, 0.05, 1.0);
-  let metallic = clamp(pbr.y, 0.0, 1.0);
+  let baseCol = materials[mIdx * 3u];
+  let pbr = materials[mIdx * 3u + 1u];
+  let tex = materials[mIdx * 3u + 2u];
   let transmission = clamp(pbr.z, 0.0, 1.0);
 
   let isGlass = transmission > 0.05 || baseCol.a < 0.98;
@@ -1146,50 +2139,31 @@ fn fs_interactive(in: VsOut, @builtin(front_facing) isFront: bool) -> @location(
   }
 
   let nLen = length(in.normal);
-  var n = select(vec3<f32>(0.0, 0.0, 1.0), in.normal / nLen, nLen > 1e-6);
+  var nGeom = select(vec3<f32>(0.0, 0.0, 1.0), in.normal / nLen, nLen > 1e-6);
   if (!isFront) {
-    n = -n;
+    nGeom = -nGeom;
   }
-  let style = u.params.x;
-  var albedo = baseCol.rgb;
-  if (style > 0.5 && style < 1.5) {
-    albedo = select(vec3<f32>(0.76, 0.74, 0.71), vec3<f32>(0.75, 0.77, 0.79), isGlass);
-  } else if (style >= 1.5) {
-    albedo = select(vec3<f32>(0.94, 0.95, 0.96), vec3<f32>(0.86, 0.92, 0.96), isGlass);
-  }
-  let sunDir = normalize(u.sunDir.xyz);
-  let fillDir = normalize(vec3<f32>(-sunDir.x, -sunDir.y, max(0.35, sunDir.z * 0.85)));
-  let ndlSun = max(dot(n, sunDir), 0.0);
-  let ndlFill = max(dot(n, fillDir), 0.0);
-  let hemi = mix(vec3<f32>(0.36, 0.34, 0.32), vec3<f32>(0.64, 0.70, 0.78), n.z * 0.5 + 0.5);
-  let v = normalize(u.eyePos.xyz - in.worldPos);
-  let ndv = max(dot(n, v), 0.001);
-  let specPow = mix(64.0, 4.0, roughness);
-  let h = normalize(sunDir + v);
-  let spec = pow(max(dot(n, h), 0.0), specPow) * mix(0.15, 0.85, metallic);
-  let color = clamp(albedo * (hemi * 0.54 + vec3<f32>(1.1, 1.06, 1.0) * ndlSun * (1.0 - 0.3 * metallic) + vec3<f32>(0.28, 0.31, 0.36) * ndlFill) + vec3<f32>(spec), vec3<f32>(0.0), vec3<f32>(1.0));
   if (isGlass) {
-    let fresnel = 0.04 + 0.96 * pow(1.0 - ndv, 5.0);
-    let alpha = clamp((1.0 - transmission) * baseCol.a + fresnel * 0.38 + 0.12, 0.18, 0.92);
-    return vec4<f32>(mix(color, vec3<f32>(0.90, 0.95, 1.0), fresnel * 0.50), alpha);
+    return eval_glass(in.worldPos, nGeom, baseCol, pbr.x, transmission);
   }
-  return vec4<f32>(color, 1.0);
+  let srgb = eval_pbr_srgb(in.worldPos, nGeom, baseCol, pbr, tex, in.entity, 1.0, false, 0.0);
+  return vec4<f32>(srgb, 1.0);
 }
 
 @fragment
 fn fs_shaded(in: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) vec4<f32> {
   // Compute derivatives and shadow sampling in uniform control flow before any discard.
   let nLen = length(in.normal);
-  var n = select(vec3<f32>(0.0, 0.0, 1.0), in.normal / nLen, nLen > 1e-6);
+  var nGeom = select(vec3<f32>(0.0, 0.0, 1.0), in.normal / nLen, nLen > 1e-6);
   if (!isFront) {
-    n = -n;
+    nGeom = -nGeom;
   }
-  let edge = clamp(length(dpdx(n)) + length(dpdy(n)), 0.0, 1.0);
+  let edge = clamp(length(dpdx(nGeom)) + length(dpdy(nGeom)), 0.0, 1.0);
   let sunDir = normalize(u.sunDir.xyz);
-  let ndlSun = max(dot(n, sunDir), 0.0);
+  let ndlGeom = max(dot(nGeom, sunDir), 0.0);
   var shadow = 1.0;
   if (u.sunDir.w > 0.5) {
-    shadow = sample_shadow_pcf(in.worldPos, n, ndlSun);
+    shadow = sample_shadow_pcf(in.worldPos, nGeom, ndlGeom);
   }
 
   if (u.boxMin.w > 0.5) {
@@ -1200,10 +2174,9 @@ fn fs_shaded(in: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) ve
 
   let maxMat = max(u32(u.boxMax.w), 1u) - 1u;
   let mIdx = min(in.matId, maxMat);
-  let baseCol = materials[mIdx * 2u];
-  let pbr = materials[mIdx * 2u + 1u];
-  var roughness = clamp(pbr.x, 0.05, 1.0);
-  var metallic = clamp(pbr.y, 0.0, 1.0);
+  let baseCol = materials[mIdx * 3u];
+  let pbr = materials[mIdx * 3u + 1u];
+  let tex = materials[mIdx * 3u + 2u];
   let transmission = clamp(pbr.z, 0.0, 1.0);
 
   let isGlass = transmission > 0.05 || baseCol.a < 0.98;
@@ -1215,62 +2188,11 @@ fn fs_shaded(in: VsOut, @builtin(front_facing) isFront: bool) -> @location(0) ve
     discard;
   }
 
-  let style = u.params.x;
-  let quality = u.params.y;
-  var albedo = baseCol.rgb;
-  if (style > 0.5 && style < 1.5) {
-    albedo = select(vec3<f32>(0.76, 0.74, 0.71), vec3<f32>(0.75, 0.77, 0.79), isGlass);
-    roughness = 0.88;
-    metallic = 0.0;
-  } else if (style >= 1.5) {
-    albedo = select(vec3<f32>(0.94, 0.95, 0.96), vec3<f32>(0.86, 0.92, 0.96), isGlass);
-    roughness = 0.95;
-    metallic = 0.0;
-  }
-
-  let v = normalize(u.eyePos.xyz - in.worldPos);
-  let ndv = max(dot(n, v), 0.001);
-  let f0 = mix(vec3<f32>(0.04), albedo, metallic);
-
-  let fillDir = normalize(vec3<f32>(-sunDir.x, -sunDir.y, max(0.35, sunDir.z * 0.85)));
-
-  let hSun = normalize(sunDir + v);
-  let dSun = distribution_ggx(max(dot(n, hSun), 0.0), roughness);
-  let gSun = geometry_smith(ndv, ndlSun, roughness);
-  let fSun = fresnel_schlick(max(dot(hSun, v), 0.0), f0);
-  let specSun = (dSun * gSun * fSun) / max(4.0 * ndv * max(ndlSun, 0.001), 1e-4);
-  let kdSun = (vec3<f32>(1.0) - fSun) * (1.0 - metallic);
-  let sunRad = vec3<f32>(1.18, 1.14, 1.07);
-  let loSun = (kdSun * albedo + specSun * 0.35) * sunRad * ndlSun * shadow;
-
-  let ndlFill = max(dot(n, fillDir), 0.0);
-  let fillRad = vec3<f32>(0.28, 0.31, 0.36);
-  let loFill = albedo * (1.0 - 0.5 * metallic) * fillRad * ndlFill;
-
-  let skyCol = vec3<f32>(0.64, 0.70, 0.78);
-  let gndCol = vec3<f32>(0.36, 0.34, 0.32);
-  let hemi = mix(gndCol, skyCol, n.z * 0.5 + 0.5);
-  let ambient = hemi * albedo * (1.0 - 0.45 * metallic) * 0.54;
-
-  let refl = reflect(-v, n);
-  let envRefl = mix(vec3<f32>(0.35, 0.37, 0.40), vec3<f32>(0.75, 0.82, 0.92), clamp(refl.z * 0.5 + 0.5, 0.0, 1.0));
-  let specAmb = envRefl * f0 * (1.0 - roughness * 0.7) * 0.45;
-
-  var color = ambient + loSun + loFill + specAmb;
-  if (style >= 1.5) {
-    color = mix(color, vec3<f32>(0.10, 0.12, 0.16), smoothstep(0.12, 0.40, edge));
-  } else if (quality > 0.5) {
-    color = color * (1.0 - 0.14 * smoothstep(0.25, 0.65, edge));
-  }
-  color = clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
-
   if (isGlass) {
-    let fresnel = 0.04 + 0.96 * pow(1.0 - ndv, 5.0);
-    let alpha = clamp((1.0 - transmission) * baseCol.a + fresnel * 0.38 + 0.12, 0.18, 0.92);
-    let glassRgb = mix(color, vec3<f32>(0.90, 0.95, 1.0), fresnel * 0.50);
-    return vec4<f32>(glassRgb, alpha);
+    return eval_glass(in.worldPos, nGeom, baseCol, pbr.x, transmission);
   }
-  return vec4<f32>(color, 1.0);
+  let srgb = eval_pbr_srgb(in.worldPos, nGeom, baseCol, pbr, tex, in.entity, shadow, true, edge);
+  return vec4<f32>(srgb, 1.0);
 }
 
 @fragment
@@ -1282,8 +2204,8 @@ fn fs_shadow(in: VsOut) {
   }
   let maxMat = max(u32(u.boxMax.w), 1u) - 1u;
   let mIdx = min(in.matId, maxMat);
-  let baseCol = materials[mIdx * 2u];
-  let pbr = materials[mIdx * 2u + 1u];
+  let baseCol = materials[mIdx * 3u];
+  let pbr = materials[mIdx * 3u + 1u];
   if (pbr.z > 0.05 || baseCol.a < 0.98) {
     discard;
   }
@@ -1324,8 +2246,8 @@ fn fs_box() -> @location(0) vec4<f32> {
 `;
 
 // src/viewport/webgl2.ts
-var SHADOW_SIZE = 1024;
-var REFINE_DELAY_MS = 150;
+var SHADOW_SIZE = 2048;
+var REFINE_DELAY_MS = 100;
 function compileShader(gl, type, source) {
   const shader = gl.createShader(type);
   if (!shader) throw new Error("failed to create WebGL2 shader");
@@ -1388,7 +2310,23 @@ function createModelProgram(gl, vertSrc, fragSrc) {
     matCount: gl.getUniformLocation(program, "u_matCount"),
     lightViewProj: gl.getUniformLocation(program, "u_lightViewProj"),
     shadowMap: gl.getUniformLocation(program, "u_shadowMap"),
-    shadowEnabled: gl.getUniformLocation(program, "u_shadowEnabled")
+    shadowEnabled: gl.getUniformLocation(program, "u_shadowEnabled"),
+    invShadowSize: gl.getUniformLocation(program, "u_invShadowSize"),
+    hasSiteTerrain: gl.getUniformLocation(program, "u_hasSiteTerrain"),
+    terrainFade: gl.getUniformLocation(program, "u_terrainFade"),
+    entityFlags: gl.getUniformLocation(program, "u_entityFlags"),
+    entFlagsWidth: gl.getUniformLocation(program, "u_entFlagsWidth")
+  };
+}
+function createSkyProgram(gl) {
+  const program = linkProgram(gl, GLSL_VERT_SKY, GLSL_FRAG_SKY);
+  return {
+    program,
+    camFwd: gl.getUniformLocation(program, "u_camFwd"),
+    camRight: gl.getUniformLocation(program, "u_camRight"),
+    camUp: gl.getUniformLocation(program, "u_camUp"),
+    style: gl.getUniformLocation(program, "u_style"),
+    hasSiteTerrain: gl.getUniformLocation(program, "u_hasSiteTerrain")
   };
 }
 function createBoxProgram(gl) {
@@ -1477,6 +2415,7 @@ function createWebGL2Viewport(canvas, model) {
   const instShadow = createModelProgram(gl, GLSL_VERT_INSTANCED_SHADED, GLSL_FRAG_SHADOW);
   const instStencil = createModelProgram(gl, GLSL_VERT_INSTANCED_SHADED, GLSL_FRAG_EMPTY);
   const instPick = createModelProgram(gl, GLSL_VERT_INSTANCED, GLSL_FRAG_PICK);
+  const skyProg = createSkyProgram(gl);
   const boxProg = createBoxProgram(gl);
   const posBuf = mustCreateBuffer(gl);
   const normBuf = mustCreateBuffer(gl);
@@ -1484,9 +2423,11 @@ function createWebGL2Viewport(canvas, model) {
   const triBuf = mustCreateBuffer(gl);
   const triMatBuf = mustCreateBuffer(gl);
   const matBuf = mustCreateBuffer(gl);
+  const entFlagsBuf = mustCreateBuffer(gl);
   const triTex = mustCreateTexture(gl);
   const triMatTex = mustCreateTexture(gl);
   const matTex = mustCreateTexture(gl);
+  const entFlagsTex = mustCreateTexture(gl);
   const posTex = mustCreateTexture(gl);
   const normTex = mustCreateTexture(gl);
   const idxTex = mustCreateTexture(gl);
@@ -1532,6 +2473,9 @@ function createWebGL2Viewport(canvas, model) {
   let hasTriMat = 0;
   let matWidth = 1;
   let matCount = 1;
+  let entFlagsWidth = 1;
+  let hasSiteTerrain = false;
+  let terrainFade = [0, 0, 0, 0];
   let sceneHasGlass = false;
   let posWidth = 1;
   let normWidth = 1;
@@ -1587,12 +2531,19 @@ function createWebGL2Viewport(canvas, model) {
     }
   }
   function uploadMaterials(rawMats) {
-    const mats = rawMats && rawMats.length >= 8 ? rawMats : DEFAULT_MATERIAL_DATA;
-    matCount = Math.max(1, Math.floor(mats.length / 8));
+    const mats = rawMats && rawMats.length >= MATERIAL_STRIDE ? rawMats : DEFAULT_MATERIAL_DATA;
+    matCount = Math.max(1, Math.floor(mats.length / MATERIAL_STRIDE));
     sceneHasGlass = hasTransmissiveMaterial(mats);
     gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, matBuf);
     gl.bufferData(gl.PIXEL_UNPACK_BUFFER, mats, gl.STATIC_DRAW);
     matWidth = populateTextureFromPbo(gl, matTex, matBuf, mats.length, false, maxTexSize);
+    gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
+  }
+  function uploadEntityFlags(rawFlags) {
+    const flags = rawFlags && rawFlags.length > 0 ? rawFlags : new Uint32Array(1);
+    gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, entFlagsBuf);
+    gl.bufferData(gl.PIXEL_UNPACK_BUFFER, flags, gl.STATIC_DRAW);
+    entFlagsWidth = populateTextureFromPbo(gl, entFlagsTex, entFlagsBuf, flags.length, true, maxTexSize);
     gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
   }
   function uploadGeometry() {
@@ -1603,8 +2554,13 @@ function createWebGL2Viewport(canvas, model) {
     const triEntity = model.triangleEntity();
     const triMaterial = model.triangleMaterial?.();
     const rawMats = model.materials?.();
+    const rawFlags = model.entityFlags?.();
     gl.bindVertexArray(null);
     uploadMaterials(rawMats);
+    uploadEntityFlags(rawFlags);
+    const tf = computeTerrainFade(positions, indices, triEntity, rawFlags);
+    hasSiteTerrain = tf.hasSite;
+    terrainFade = tf.fade;
     sceneBounds = computeSceneBounds(positions);
     drawVertexCount = Math.min(triEntity.length * 3, indices.length);
     const protos = buildInstancedPrototypes(positions, normals, indices, triEntity, triMaterial);
@@ -1729,6 +2685,12 @@ function createWebGL2Viewport(canvas, model) {
       gl.uniform1i(prog.matWidth, matWidth);
       gl.uniform1i(prog.matCount, matCount);
     }
+    if (prog.entityFlags !== null) {
+      gl.activeTexture(gl.TEXTURE7);
+      gl.bindTexture(gl.TEXTURE_2D, entFlagsTex);
+      gl.uniform1i(prog.entityFlags, 7);
+      gl.uniform1i(prog.entFlagsWidth, entFlagsWidth);
+    }
     if (prog.eyePos !== null) {
       gl.uniform3f(prog.eyePos, camera.eye[0], camera.eye[1], camera.eye[2]);
     }
@@ -1750,10 +2712,36 @@ function createWebGL2Viewport(canvas, model) {
     }
     if (prog.shadowMap !== null) {
       gl.activeTexture(gl.TEXTURE6);
-      gl.bindTexture(gl.TEXTURE_2D, shadowEnabled ? shadowTex : null);
+      gl.bindTexture(gl.TEXTURE_2D, shadowTex);
       gl.uniform1i(prog.shadowMap, 6);
       gl.uniform1i(prog.shadowEnabled, shadowEnabled ? 1 : 0);
     }
+    if (prog.invShadowSize !== null) {
+      gl.uniform1f(prog.invShadowSize, 1 / SHADOW_SIZE);
+    }
+    if (prog.hasSiteTerrain !== null) {
+      gl.uniform1i(prog.hasSiteTerrain, hasSiteTerrain ? 1 : 0);
+    }
+    if (prog.terrainFade !== null) {
+      gl.uniform4f(prog.terrainFade, terrainFade[0], terrainFade[1], terrainFade[2], terrainFade[3]);
+    }
+  }
+  function drawSkyPass(w, h) {
+    const basis = computeCameraBasis(camera, w, h);
+    gl.disable(gl.DEPTH_TEST);
+    gl.depthMask(false);
+    gl.disable(gl.STENCIL_TEST);
+    gl.disable(gl.BLEND);
+    gl.disable(gl.CULL_FACE);
+    gl.useProgram(skyProg.program);
+    gl.uniform4f(skyProg.camFwd, basis.fwd[0], basis.fwd[1], basis.fwd[2], basis.tanHalfFov);
+    gl.uniform4f(skyProg.camRight, basis.right[0], basis.right[1], basis.right[2], basis.aspect);
+    gl.uniform4f(skyProg.camUp, basis.up[0], basis.up[1], basis.up[2], 0);
+    gl.uniform1i(skyProg.style, styleToCode(style));
+    gl.uniform1i(skyProg.hasSiteTerrain, hasSiteTerrain ? 1 : 0);
+    gl.bindVertexArray(emptyVao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.depthMask(true);
   }
   function drawInstanced(prog, vpMatrix, clipEnabled, passMode, shadowEnabled, frustumCull) {
     const protos = gpuPrototypes;
@@ -1806,11 +2794,12 @@ function createWebGL2Viewport(canvas, model) {
     }
   }
   function bindBoxProgram(box) {
+    const cap = capColorForStyle(style);
     gl.useProgram(boxProg.program);
     gl.uniformMatrix4fv(boxProg.viewProj, false, viewProj);
     gl.uniform3f(boxProg.boxMin, box.min[0], box.min[1], box.min[2]);
     gl.uniform3f(boxProg.boxMax, box.max[0], box.max[1], box.max[2]);
-    gl.uniform4f(boxProg.capColor, CAP_COLOR[0], CAP_COLOR[1], CAP_COLOR[2], CAP_COLOR[3]);
+    gl.uniform4f(boxProg.capColor, cap[0], cap[1], cap[2], cap[3]);
     gl.bindVertexArray(emptyVao);
   }
   function drawScenePass(prog, vpMatrix, clipEnabled, passMode, shadowEnabled, frustumCull = true) {
@@ -1869,6 +2858,7 @@ function createWebGL2Viewport(canvas, model) {
     gl.clearDepth(1);
     gl.clearStencil(0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
+    drawSkyPass(w, h);
     if (drawVertexCount > 0) {
       computeViewProj(camera, w, h, false, viewProj);
       if (gpuPrototypes !== null) {
@@ -1948,8 +2938,21 @@ function createWebGL2Viewport(canvas, model) {
       refineTimer = null;
     }
   }
+  function scheduleRefine() {
+    if (requestedQuality !== "presentation") return;
+    effectiveQuality = "interactive";
+    clearRefineTimer();
+    refineTimer = setTimeout(() => {
+      refineTimer = null;
+      if (!disposed && requestedQuality === "presentation") {
+        effectiveQuality = "presentation";
+        scheduleRender();
+      }
+    }, REFINE_DELAY_MS);
+  }
   uploadGeometry();
   scheduleRender();
+  scheduleRefine();
   return {
     backend: "webgl2",
     setCamera(eye, target, fovY) {
@@ -1958,17 +2961,7 @@ function createWebGL2Viewport(canvas, model) {
         target: [target[0], target[1], target[2]],
         fovY
       };
-      if (requestedQuality === "presentation") {
-        effectiveQuality = "interactive";
-        clearRefineTimer();
-        refineTimer = setTimeout(() => {
-          refineTimer = null;
-          if (!disposed && requestedQuality === "presentation") {
-            effectiveQuality = "presentation";
-            scheduleRender();
-          }
-        }, REFINE_DELAY_MS);
-      }
+      scheduleRefine();
       scheduleRender();
     },
     setSectionBox(min, max) {
@@ -2059,9 +3052,11 @@ function createWebGL2Viewport(canvas, model) {
       gl.deleteBuffer(triBuf);
       gl.deleteBuffer(triMatBuf);
       gl.deleteBuffer(matBuf);
+      gl.deleteBuffer(entFlagsBuf);
       gl.deleteTexture(triTex);
       gl.deleteTexture(triMatTex);
       gl.deleteTexture(matTex);
+      gl.deleteTexture(entFlagsTex);
       gl.deleteTexture(posTex);
       gl.deleteTexture(normTex);
       gl.deleteTexture(idxTex);
@@ -2085,6 +3080,7 @@ function createWebGL2Viewport(canvas, model) {
         instShadow,
         instStencil,
         instPick,
+        skyProg,
         boxProg
       ]) {
         gl.deleteProgram(p.program);
@@ -2094,10 +3090,10 @@ function createWebGL2Viewport(canvas, model) {
 }
 
 // src/viewport/webgpu.ts
-var UNIFORM_BYTES = 224;
-var SHADOW_SIZE2 = 1024;
+var UNIFORM_BYTES = 288;
+var SHADOW_SIZE2 = 2048;
 var READBACK_BYTES_PER_ROW = 256;
-var REFINE_DELAY_MS2 = 150;
+var REFINE_DELAY_MS2 = 100;
 function alignBytesPerRow(width) {
   return Math.ceil(width * 4 / 256) * 256;
 }
@@ -2142,7 +3138,8 @@ async function createWebGPUViewport(canvas, model, adapter, useOffscreenPresent 
       { binding: 3, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
       { binding: 4, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
       { binding: 5, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
-      { binding: 6, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } }
+      { binding: 6, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
+      { binding: 9, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } }
     ]
   });
   const shadowPipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [shadowBindGroupLayout] });
@@ -2157,11 +3154,28 @@ async function createWebGPUViewport(canvas, model, adapter, useOffscreenPresent 
       { binding: 5, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
       { binding: 6, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
       { binding: 7, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "depth" } },
-      { binding: 8, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "comparison" } }
+      { binding: 8, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "comparison" } },
+      { binding: 9, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } }
     ]
   });
   const mainPipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [mainBindGroupLayout] });
-  const [interactivePipeline, pickPipeline] = await Promise.all([
+  const [skyPipeline, interactivePipeline, pickPipeline] = await Promise.all([
+    device.createRenderPipelineAsync({
+      label: "sky",
+      layout: shadowPipelineLayout,
+      vertex: { module: shaderModule, entryPoint: "vs_sky" },
+      fragment: { module: shaderModule, entryPoint: "fs_sky", targets: [{ format }] },
+      primitive: { topology: "triangle-list", cullMode: "none" },
+      depthStencil: {
+        format: "depth24plus-stencil8",
+        depthWriteEnabled: false,
+        depthCompare: "always",
+        stencilFront: { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "keep" },
+        stencilBack: { compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "keep" },
+        stencilReadMask: 0,
+        stencilWriteMask: 0
+      }
+    }),
     device.createRenderPipelineAsync({
       label: "interactive",
       layout: shadowPipelineLayout,
@@ -2318,12 +3332,15 @@ async function createWebGPUViewport(canvas, model, adapter, useOffscreenPresent 
   let triBuf = null;
   let triMatBuf = null;
   let matBuf = null;
+  let entFlagsBuf = null;
   let shadowBindGroup = null;
   let opaqueBindGroup = null;
   let glassBindGroup = null;
   let drawVertexCount = 0;
   let matCount = 1;
   let hasTriMat = 0;
+  let hasSiteTerrain = false;
+  let terrainFade = [0, 0, 0, 0];
   let sceneHasGlass = false;
   let uploadedGeneration = -1;
   let sceneBounds = computeSceneBounds(new Float32Array(0));
@@ -2360,7 +3377,8 @@ async function createWebGPUViewport(canvas, model, adapter, useOffscreenPresent 
     triBuf?.destroy();
     triMatBuf?.destroy();
     matBuf?.destroy();
-    posBuf = normBuf = idxBuf = triBuf = triMatBuf = matBuf = null;
+    entFlagsBuf?.destroy();
+    posBuf = normBuf = idxBuf = triBuf = triMatBuf = matBuf = entFlagsBuf = null;
     shadowBindGroup = opaqueBindGroup = glassBindGroup = null;
   }
   function uploadGeometry() {
@@ -2371,10 +3389,14 @@ async function createWebGPUViewport(canvas, model, adapter, useOffscreenPresent 
     const triEntity = model.triangleEntity();
     const triMaterial = model.triangleMaterial?.();
     const rawMats = model.materials?.();
-    const mats = rawMats && rawMats.length >= 8 ? rawMats : DEFAULT_MATERIAL_DATA;
-    matCount = Math.max(1, Math.floor(mats.length / 8));
+    const rawFlags = model.entityFlags?.();
+    const mats = rawMats && rawMats.length >= MATERIAL_STRIDE ? rawMats : DEFAULT_MATERIAL_DATA;
+    matCount = Math.max(1, Math.floor(mats.length / MATERIAL_STRIDE));
     sceneHasGlass = hasTransmissiveMaterial(mats);
     hasTriMat = triMaterial && triMaterial.length > 0 ? 1 : 0;
+    const tf = computeTerrainFade(positions, indices, triEntity, rawFlags);
+    hasSiteTerrain = tf.hasSite;
+    terrainFade = tf.fade;
     sceneBounds = computeSceneBounds(positions);
     posBuf = createStorageBuffer(device, positions, "positions");
     normBuf = createStorageBuffer(device, normals, "normals");
@@ -2386,6 +3408,11 @@ async function createWebGPUViewport(canvas, model, adapter, useOffscreenPresent 
       "triMaterial"
     );
     matBuf = createStorageBuffer(device, mats, "materials");
+    entFlagsBuf = createStorageBuffer(
+      device,
+      rawFlags && rawFlags.length > 0 ? rawFlags : new Uint32Array(1),
+      "entityFlags"
+    );
     shadowBindGroup = device.createBindGroup({
       layout: shadowBindGroupLayout,
       entries: [
@@ -2395,7 +3422,8 @@ async function createWebGPUViewport(canvas, model, adapter, useOffscreenPresent 
         { binding: 3, resource: { buffer: idxBuf } },
         { binding: 4, resource: { buffer: triBuf } },
         { binding: 5, resource: { buffer: triMatBuf } },
-        { binding: 6, resource: { buffer: matBuf } }
+        { binding: 6, resource: { buffer: matBuf } },
+        { binding: 9, resource: { buffer: entFlagsBuf } }
       ]
     });
     opaqueBindGroup = device.createBindGroup({
@@ -2409,7 +3437,8 @@ async function createWebGPUViewport(canvas, model, adapter, useOffscreenPresent 
         { binding: 5, resource: { buffer: triMatBuf } },
         { binding: 6, resource: { buffer: matBuf } },
         { binding: 7, resource: shadowTexView },
-        { binding: 8, resource: shadowSampler }
+        { binding: 8, resource: shadowSampler },
+        { binding: 9, resource: { buffer: entFlagsBuf } }
       ]
     });
     glassBindGroup = device.createBindGroup({
@@ -2423,7 +3452,8 @@ async function createWebGPUViewport(canvas, model, adapter, useOffscreenPresent 
         { binding: 5, resource: { buffer: triMatBuf } },
         { binding: 6, resource: { buffer: matBuf } },
         { binding: 7, resource: shadowTexView },
-        { binding: 8, resource: shadowSampler }
+        { binding: 8, resource: shadowSampler },
+        { binding: 9, resource: { buffer: entFlagsBuf } }
       ]
     });
     drawVertexCount = Math.min(triEntity.length * 3, indices.length);
@@ -2496,6 +3526,8 @@ async function createWebGPUViewport(canvas, model, adapter, useOffscreenPresent 
     computeViewProj(camera, w, h, true, viewProjView);
     const sd = sunDirection(sun.azimuthDeg, sun.elevationDeg);
     computeLightViewProj(sceneBounds, sd, true, lightViewProjView);
+    const basis = computeCameraBasis(camera, w, h);
+    const cap = capColorForStyle(style);
     if (sectionBox !== null) {
       uniformData[32] = sectionBox.min[0];
       uniformData[33] = sectionBox.min[1];
@@ -2515,10 +3547,10 @@ async function createWebGPUViewport(canvas, model, adapter, useOffscreenPresent 
       uniformData[38] = 0;
       uniformData[39] = matCount;
     }
-    uniformData[40] = CAP_COLOR[0];
-    uniformData[41] = CAP_COLOR[1];
-    uniformData[42] = CAP_COLOR[2];
-    uniformData[43] = CAP_COLOR[3];
+    uniformData[40] = cap[0];
+    uniformData[41] = cap[1];
+    uniformData[42] = cap[2];
+    uniformData[43] = cap[3];
     uniformData[44] = camera.eye[0];
     uniformData[45] = camera.eye[1];
     uniformData[46] = camera.eye[2];
@@ -2530,7 +3562,23 @@ async function createWebGPUViewport(canvas, model, adapter, useOffscreenPresent 
     uniformData[52] = styleToCode(style);
     uniformData[53] = effectiveQuality === "presentation" ? 1 : 0;
     uniformData[54] = hasTriMat;
-    uniformData[55] = 0;
+    uniformData[55] = hasSiteTerrain ? 1 : 0;
+    uniformData[56] = basis.fwd[0];
+    uniformData[57] = basis.fwd[1];
+    uniformData[58] = basis.fwd[2];
+    uniformData[59] = basis.tanHalfFov;
+    uniformData[60] = basis.right[0];
+    uniformData[61] = basis.right[1];
+    uniformData[62] = basis.right[2];
+    uniformData[63] = basis.aspect;
+    uniformData[64] = basis.up[0];
+    uniformData[65] = basis.up[1];
+    uniformData[66] = basis.up[2];
+    uniformData[67] = 0;
+    uniformData[68] = terrainFade[0];
+    uniformData[69] = terrainFade[1];
+    uniformData[70] = terrainFade[2];
+    uniformData[71] = terrainFade[3];
     device.queue.writeBuffer(opaqueUniformBuffer, 0, uniformData.buffer, uniformData.byteOffset, UNIFORM_BYTES);
     if (sceneHasGlass) {
       uniformData[47] = 2;
@@ -2552,6 +3600,11 @@ async function createWebGPUViewport(canvas, model, adapter, useOffscreenPresent 
           stencilStoreOp: "discard"
         }
       });
+      if (shadowBindGroup) {
+        pass2.setBindGroup(0, shadowBindGroup);
+        pass2.setPipeline(skyPipeline);
+        pass2.draw(3);
+      }
       pass2.end();
       return;
     }
@@ -2604,6 +3657,8 @@ async function createWebGPUViewport(canvas, model, adapter, useOffscreenPresent 
         }
       });
       mainPass.setBindGroup(0, shadowBindGroup);
+      mainPass.setPipeline(skyPipeline);
+      mainPass.draw(3);
       mainPass.setStencilReference(0);
       mainPass.setPipeline(box.cap);
       mainPass.draw(36);
@@ -2630,6 +3685,9 @@ async function createWebGPUViewport(canvas, model, adapter, useOffscreenPresent 
         stencilStoreOp: "discard"
       }
     });
+    pass.setBindGroup(0, shadowBindGroup);
+    pass.setPipeline(skyPipeline);
+    pass.draw(3);
     pass.setBindGroup(0, activeBindGroup);
     pass.setPipeline(activeOpaquePipeline);
     pass.draw(drawVertexCount);
@@ -2709,6 +3767,18 @@ async function createWebGPUViewport(canvas, model, adapter, useOffscreenPresent 
       refineTimer = null;
     }
   }
+  function scheduleRefine() {
+    if (requestedQuality !== "presentation") return;
+    effectiveQuality = "interactive";
+    clearRefineTimer();
+    refineTimer = setTimeout(() => {
+      refineTimer = null;
+      if (!disposed && requestedQuality === "presentation") {
+        effectiveQuality = "presentation";
+        scheduleRender();
+      }
+    }, REFINE_DELAY_MS2);
+  }
   async function doPick(x, y) {
     if (disposed) return null;
     if (model.generation() !== uploadedGeneration) {
@@ -2756,6 +3826,7 @@ async function createWebGPUViewport(canvas, model, adapter, useOffscreenPresent 
   }
   uploadGeometry();
   scheduleRender();
+  scheduleRefine();
   return {
     backend: "webgpu",
     setCamera(eye, target, fovY) {
@@ -2764,17 +3835,7 @@ async function createWebGPUViewport(canvas, model, adapter, useOffscreenPresent 
         target: [target[0], target[1], target[2]],
         fovY
       };
-      if (requestedQuality === "presentation") {
-        effectiveQuality = "interactive";
-        clearRefineTimer();
-        refineTimer = setTimeout(() => {
-          refineTimer = null;
-          if (!disposed && requestedQuality === "presentation") {
-            effectiveQuality = "presentation";
-            scheduleRender();
-          }
-        }, REFINE_DELAY_MS2);
-      }
+      scheduleRefine();
       scheduleRender();
     },
     setSectionBox(min, max) {
@@ -2856,11 +3917,11 @@ function mountThree(model, THREE) {
   geometry.setIndex(new THREE.BufferAttribute(indices, 1));
   const matTable = model.materials?.();
   const triMat = model.triangleMaterial?.();
-  const matCount = matTable ? Math.floor(matTable.length / 8) : 0;
+  const matCount = matTable ? Math.floor(matTable.length / MATERIAL_STRIDE) : 0;
   if (matCount > 0 && matTable && triMat && triMat.length > 0) {
     const materials = [];
     for (let m = 0; m < matCount; m++) {
-      const base = m * 8;
+      const base = m * MATERIAL_STRIDE;
       const r = matTable[base] ?? 0.65;
       const g = matTable[base + 1] ?? 0.68;
       const b = matTable[base + 2] ?? 0.72;

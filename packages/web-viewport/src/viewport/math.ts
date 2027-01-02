@@ -1,10 +1,148 @@
 import type { CameraState, FrameStats, RenderStyle, SceneBounds, SectionBox, SunState, Vec3 } from "../types";
 
 export const BG_COLOR: readonly [number, number, number, number] = [0.92, 0.94, 0.97, 1.0];
-export const CAP_COLOR: readonly [number, number, number, number] = [0.82, 0.36, 0.24, 1.0];
+/** Neutral architectural slate-grey cap color (no forced terracotta on neutral cut solids). */
+export const CAP_COLOR: readonly [number, number, number, number] = [0.38, 0.40, 0.43, 1.0];
 
-/** Fallback 8-float packed PBR material: [r, g, b, a, roughness, metallic, transmission, hatch]. */
-export const DEFAULT_MATERIAL_DATA = new Float32Array([0.65, 0.68, 0.72, 1.0, 0.78, 0.05, 0.0, 0.0]);
+/** Number of f32 scalars per packed material entry (3 × vec4<f32>, 48 B, spec/web.md). */
+export const MATERIAL_STRIDE = 12;
+
+/**
+ * Fallback 12-float packed PBR material:
+ * [r, g, b, a, roughness, metallic, transmission, hatch, texture_id, texture_scale, 0, 0].
+ */
+export const DEFAULT_MATERIAL_DATA = new Float32Array([
+  0.65, 0.68, 0.72, 1.0,
+  0.78, 0.05, 0.0, 0.0,
+  0.0, 1.0, 0.0, 0.0,
+]);
+
+/** Style-aware section-box cap tint matching native wgpu neutral fallbacks without forcing terracotta. */
+export function capColorForStyle(style: RenderStyle): readonly [number, number, number, number] {
+  if (style === "clay") return [0.50, 0.46, 0.42, 1.0];
+  if (style === "technical") return [0.22, 0.25, 0.30, 1.0];
+  return CAP_COLOR;
+}
+
+export interface CameraBasis {
+  readonly fwd: [number, number, number];
+  readonly right: [number, number, number];
+  readonly up: [number, number, number];
+  readonly tanHalfFov: number;
+  readonly aspect: number;
+}
+
+/** Computes orthonormal world-space camera basis vectors matching `computeViewProj` (up = +z). */
+export function computeCameraBasis(camera: CameraState, width: number, height: number): CameraBasis {
+  const { eye, target, fovY } = camera;
+  let fx = target[0] - eye[0];
+  let fy = target[1] - eye[1];
+  let fz = target[2] - eye[2];
+  const dist = Math.hypot(fx, fy, fz);
+  if (dist > 1e-12) {
+    fx /= dist;
+    fy /= dist;
+    fz /= dist;
+  } else {
+    fx = 0;
+    fy = 1;
+    fz = 0;
+  }
+
+  const useYUp = Math.abs(fz) > 0.9999;
+  const upx = 0;
+  const upy = useYUp ? 1 : 0;
+  const upz = useYUp ? 0 : 1;
+
+  let rx = fy * upz - fz * upy;
+  let ry = fz * upx - fx * upz;
+  let rz = fx * upy - fy * upx;
+  const rLen = Math.hypot(rx, ry, rz) || 1;
+  rx /= rLen;
+  ry /= rLen;
+  rz /= rLen;
+
+  const ux = ry * fz - rz * fy;
+  const uy = rz * fx - rx * fz;
+  const uz = rx * fy - ry * fx;
+
+  const aspect = height > 0 ? width / height : 1;
+  const clampedFov = Math.max(1e-4, Math.min(Math.PI - 1e-4, fovY));
+  const tanHalfFov = Math.tan(clampedFov * 0.5);
+
+  return {
+    fwd: [fx, fy, fz],
+    right: [rx, ry, rz],
+    up: [ux, uy, uz],
+    tanHalfFov,
+    aspect,
+  };
+}
+
+export interface TerrainFadeInfo {
+  readonly hasSite: boolean;
+  /** [centerX, centerY, innerRadius, outerRadius] (outer <= inner disables fade). */
+  readonly fade: readonly [number, number, number, number];
+}
+
+/**
+ * Computes radial Site terrain horizon fade parameters matching `crates/bim-render/src/gpu.rs`
+ * from entity flag bit 0 (`Site`).
+ */
+export function computeTerrainFade(
+  positions: Float32Array,
+  indices: Uint32Array,
+  triEntity: Uint32Array,
+  entityFlags: Uint32Array | undefined,
+): TerrainFadeInfo {
+  if (!entityFlags || entityFlags.length === 0 || triEntity.length === 0 || indices.length < 3) {
+    return { hasSite: false, fade: [0, 0, 0, 0] };
+  }
+  let anySite = false;
+  for (let i = 0; i < entityFlags.length; i++) {
+    if (((entityFlags[i] ?? 0) & 1) !== 0) {
+      anySite = true;
+      break;
+    }
+  }
+  if (!anySite) {
+    return { hasSite: false, fade: [0, 0, 0, 0] };
+  }
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let found = false;
+  const triCount = Math.min(triEntity.length, Math.floor(indices.length / 3));
+  for (let t = 0; t < triCount; t++) {
+    const ent = triEntity[t] ?? 0;
+    if (((entityFlags[ent] ?? 0) & 1) === 0) continue;
+    found = true;
+    const base = t * 3;
+    for (let k = 0; k < 3; k++) {
+      const vBase = (indices[base + k] ?? 0) * 3;
+      const x = positions[vBase] ?? 0;
+      const y = positions[vBase + 1] ?? 0;
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (x > maxX) maxX = x;
+      if (y > maxY) maxY = y;
+    }
+  }
+  if (!found) {
+    return { hasSite: false, fade: [0, 0, 0, 0] };
+  }
+  const cx = 0.5 * (minX + maxX);
+  const cy = 0.5 * (minY + maxY);
+  const hx = 0.5 * (maxX - minX);
+  const hy = 0.5 * (maxY - minY);
+  const minHalf = Math.min(hx, hy);
+  if (minHalf >= 2.0) {
+    return { hasSite: true, fade: [cx, cy, minHalf * 0.62, minHalf * 0.99] };
+  }
+  return { hasSite: true, fade: [0, 0, 0, 0] };
+}
 
 export function defaultCamera(): CameraState {
   return {
@@ -128,9 +266,9 @@ export function computeLightViewProj(
   return out;
 }
 
-/** Returns true if any material in the packed 8-float PBR table has transmission > 0.05 or alpha < 0.98. */
+/** Returns true if any material in the packed 12-float PBR table has transmission > 0.05 or alpha < 0.98. */
 export function hasTransmissiveMaterial(materials: Float32Array): boolean {
-  for (let i = 0; i + 7 < materials.length; i += 8) {
+  for (let i = 0; i + (MATERIAL_STRIDE - 1) < materials.length; i += MATERIAL_STRIDE) {
     if ((materials[i + 6] ?? 0) > 0.05 || (materials[i + 3] ?? 1) < 0.98) {
       return true;
     }
