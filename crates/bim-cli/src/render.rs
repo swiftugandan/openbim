@@ -201,13 +201,7 @@ pub(crate) fn render(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliEr
     let mat_uniforms: Vec<MaterialUniform> = model
         .materials
         .iter()
-        .map(|m| MaterialUniform {
-            base_color: m.base_color,
-            roughness: m.roughness,
-            metallic: m.metallic,
-            transmission: m.transmission,
-            hatch: hatch_pattern_id(&m.hatch_pattern) as f32,
-        })
+        .map(material_uniform_from_def)
         .collect();
 
     let mut scene = RenderScene::new();
@@ -218,8 +212,10 @@ pub(crate) fn render(args: &[OsString], out: &mut dyn Write) -> Result<u8, CliEr
         hide_levels: BTreeSet::new(),
     };
     if !vis_filter.is_empty() {
-        scene.set_visibility(vis_filter);
+        scene.set_visibility(vis_filter.clone());
     }
+    let lights = extract_luminaire_lights(&project.doc, &model, &vis_filter, &project);
+    scene.set_point_lights(&lights);
     for el in &model.elements {
         if el.mesh.triangles.is_empty() {
             continue;
@@ -373,13 +369,7 @@ pub fn render_png(project: &Project, params: PngRenderParams) -> Result<(Vec<u8>
     let mat_uniforms: Vec<MaterialUniform> = model
         .materials
         .iter()
-        .map(|m| MaterialUniform {
-            base_color: m.base_color,
-            roughness: m.roughness,
-            metallic: m.metallic,
-            transmission: m.transmission,
-            hatch: hatch_pattern_id(&m.hatch_pattern) as f32,
-        })
+        .map(material_uniform_from_def)
         .collect();
 
     let mut scene = RenderScene::new();
@@ -390,8 +380,10 @@ pub fn render_png(project: &Project, params: PngRenderParams) -> Result<(Vec<u8>
         hide_levels: BTreeSet::new(),
     };
     if !vis_filter.is_empty() {
-        scene.set_visibility(vis_filter);
+        scene.set_visibility(vis_filter.clone());
     }
+    let lights = extract_luminaire_lights(&project.doc, &model, &vis_filter, project);
+    scene.set_point_lights(&lights);
     for el in &model.elements {
         if el.mesh.triangles.is_empty() {
             continue;
@@ -436,6 +428,118 @@ pub fn render_png(project: &Project, params: PngRenderParams) -> Result<(Vec<u8>
     let png = encode_rgb_png(rendered.width, rendered.height, &rendered.color_rgb)
         .map_err(|e| e.to_string())?;
     Ok((png, rendered.width, rendered.height))
+}
+
+fn material_uniform_from_def(m: &bim_model::material::MaterialDef) -> MaterialUniform {
+    let texture_scale = if m.texture_scale.is_finite() && m.texture_scale > 0.0 {
+        m.texture_scale as f32
+    } else {
+        1.0
+    };
+    MaterialUniform {
+        base_color: m.base_color,
+        roughness: m.roughness,
+        metallic: m.metallic,
+        transmission: m.transmission,
+        hatch: hatch_pattern_id(&m.hatch_pattern) as f32,
+        texture_id: m.texture.id() as f32,
+        texture_scale,
+        _pad: [0.0, 0.0],
+    }
+}
+
+fn is_luminaire_entity(doc: &Document, id: EntityId) -> bool {
+    let Some(ent) = doc.get(id) else {
+        return false;
+    };
+    if ent.kind != "Furniture" && ent.kind != "Product" {
+        return false;
+    }
+    let check_entity = |e: &bim_doc::Entity| {
+        if let Some(Value::Text(tpl)) = e.props.get("geometry_template") {
+            if tpl.eq_ignore_ascii_case("luminaire") {
+                return true;
+            }
+        }
+        if let Some(Value::Text(cat)) = e.props.get("category") {
+            let c = cat.to_ascii_lowercase();
+            if c == "lighting" || c.contains("luminaire") {
+                return true;
+            }
+        }
+        for key in ["sku", "name", "_name"] {
+            if let Some(Value::Text(s)) = e.props.get(key) {
+                let lower = s.to_ascii_lowercase();
+                if lower.contains("luminaire") || lower.contains("pendant") {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    if check_entity(ent) {
+        return true;
+    }
+    if let Some(Value::Ref(pid)) = ent.props.get("product") {
+        if let Some(prod) = doc.get(*pid) {
+            return check_entity(prod);
+        }
+    }
+    false
+}
+
+fn extract_luminaire_lights(
+    doc: &Document,
+    model: &Model,
+    vis_filter: &VisibilityFilter,
+    project: &Project,
+) -> Vec<[f32; 4]> {
+    let mut lights = Vec::new();
+    for el in &model.elements {
+        if el.mesh.positions.is_empty() || !is_luminaire_entity(doc, el.id) {
+            continue;
+        }
+        let level_id = element_level(doc, el.id);
+        let meta = EntityMeta {
+            discipline: kind_discipline(&el.kind).name().to_string(),
+            kind: el.kind.clone(),
+            level: level_id.map(|lid| project.name(lid)),
+        };
+        if !vis_filter.is_visible(&meta) {
+            continue;
+        }
+        let mut min_p = [f64::INFINITY; 3];
+        let mut max_p = [f64::NEG_INFINITY; 3];
+        for p in &el.mesh.positions {
+            min_p[0] = min_p[0].min(p.x);
+            min_p[1] = min_p[1].min(p.y);
+            min_p[2] = min_p[2].min(p.z);
+            max_p[0] = max_p[0].max(p.x);
+            max_p[1] = max_p[1].max(p.y);
+            max_p[2] = max_p[2].max(p.z);
+        }
+        if !min_p[0].is_finite() {
+            continue;
+        }
+        let level_z = level_id
+            .and_then(|lid| doc.get(lid))
+            .and_then(|le| match le.props.get("elevation") {
+                Some(Value::Num(z)) if z.is_finite() => Some(*z),
+                _ => None,
+            })
+            .unwrap_or(min_p[2]);
+        let cx = 0.5 * (min_p[0] + max_p[0]);
+        let cy = 0.5 * (min_p[1] + max_p[1]);
+        // Place ceiling/pendant fills slightly below the diffuser so walls, floors, and ceiling
+        // undersides all receive smooth warm light; place low floor/table lamps slightly above.
+        let cz = if min_p[2] >= level_z + 0.5 {
+            min_p[2] - 0.06
+        } else {
+            max_p[2] + 0.06
+        };
+        lights.push([cx as f32, cy as f32, cz as f32, 1.0]);
+    }
+    lights
 }
 
 fn element_level(doc: &Document, id: EntityId) -> Option<EntityId> {

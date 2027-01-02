@@ -206,6 +206,8 @@ struct MeshVertex {
     mat_id: u32,
 }
 
+const MAX_POINT_LIGHTS: usize = 8;
+
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
 struct InstanceData {
@@ -214,7 +216,9 @@ struct InstanceData {
     col2: [f32; 4],
     col3: [f32; 4],
     id_val: u32,
-    _pad: [u32; 3],
+    /// Bit 0 = belongs to a `Site` terrain entity (enables radial horizon fade).
+    inst_flags: u32,
+    _pad: [u32; 2],
 }
 
 #[repr(C)]
@@ -223,6 +227,8 @@ struct GpuMaterial {
     base_color: [f32; 4],
     /// x = roughness, y = metallic, z = transmission, w = hatch
     pbr: [f32; 4],
+    /// x = texture_id, y = texture_scale, z = 0.0, w = 0.0
+    tex: [f32; 4],
 }
 
 impl From<MaterialUniform> for GpuMaterial {
@@ -230,6 +236,7 @@ impl From<MaterialUniform> for GpuMaterial {
         Self {
             base_color: m.base_color,
             pbr: [m.roughness, m.metallic, m.transmission, m.hatch],
+            tex: [m.texture_id, m.texture_scale, 0.0, 0.0],
         }
     }
 }
@@ -250,6 +257,12 @@ struct FrameUniforms {
     /// x = style (0 realistic, 1 clay, 2 technical), y = quality (0 interactive, 1 presentation),
     /// z = inv_shadow_size, w = has_site_terrain (0/1)
     mode: [f32; 4],
+    /// xy = site center XY, z = fade inner radius, w = fade outer radius (0 = disabled)
+    terrain_fade: [f32; 4],
+    /// x = active luminaire point light count (0..=MAX_POINT_LIGHTS), yzw = reserved
+    light_info: [f32; 4],
+    /// World-space luminaire fill lights: xyz = position, w = intensity
+    point_lights: [[f32; 4]; MAX_POINT_LIGHTS],
 }
 
 #[repr(C)]
@@ -280,11 +293,15 @@ struct FrameUniforms {
     cap_color: vec4<f32>,
     bg_color: vec4<f32>,
     mode: vec4<f32>,
+    terrain_fade: vec4<f32>,
+    light_info: vec4<f32>,
+    point_lights: array<vec4<f32>, 8>,
 };
 
 struct GpuMaterial {
     base_color: vec4<f32>,
     pbr: vec4<f32>, // x = roughness, y = metallic, z = transmission, w = hatch
+    tex: vec4<f32>, // x = texture_id, y = texture_scale, z = 0, w = 0
 };
 
 @group(0) @binding(0)
@@ -305,6 +322,7 @@ struct VsIn {
     @location(5) c2: vec4<f32>,
     @location(6) c3: vec4<f32>,
     @location(7) id_val: u32,
+    @location(8) inst_flags: u32,
 };
 
 struct VsOut {
@@ -314,6 +332,7 @@ struct VsOut {
     @location(2) view_n: vec3<f32>,
     @location(3) @interpolate(flat) id_val: u32,
     @location(4) @interpolate(flat) mat_id: u32,
+    @location(5) @interpolate(flat) inst_flags: u32,
 };
 
 @vertex
@@ -329,6 +348,7 @@ fn vs_main(in: VsIn) -> VsOut {
     out.view_n = vn;
     out.id_val = in.id_val;
     out.mat_id = in.mat_id;
+    out.inst_flags = in.inst_flags;
     return out;
 }
 
@@ -398,6 +418,267 @@ fn clip_section_box(wp: vec3<f32>) {
     }
 }
 
+fn hash12(p: vec2<f32>) -> f32 {
+    var p3 = fract(vec3<f32>(p.xyx) * 0.1031);
+    p3 = p3 + dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+fn hash22(p: vec2<f32>) -> vec2<f32> {
+    var p3 = fract(vec3<f32>(p.xyx) * vec3<f32>(0.1031, 0.1030, 0.0973));
+    p3 = p3 + dot(p3, p3.yzx + 33.33);
+    return fract((p3.xx + p3.yz) * p3.zy);
+}
+
+fn value_noise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let s = f * f * (3.0 - 2.0 * f);
+    let a = hash12(i);
+    let b = hash12(i + vec2<f32>(1.0, 0.0));
+    let c = hash12(i + vec2<f32>(0.0, 1.0));
+    let d = hash12(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, s.x), mix(c, d, s.x), s.y);
+}
+
+fn fbm3(p_in: vec2<f32>) -> f32 {
+    var p = p_in;
+    var v = 0.0;
+    var a = 0.5;
+    for (var i: i32 = 0; i < 3; i = i + 1) {
+        v = v + a * value_noise(p);
+        p = p * 2.03 + vec2<f32>(17.1, 31.7);
+        a = a * 0.5;
+    }
+    return v;
+}
+
+struct ProcSample {
+    albedo: vec3<f32>,
+    roughness: f32,
+    height: f32,
+};
+
+fn eval_procedural_2d(
+    uv: vec2<f32>,
+    tex_id: u32,
+    base_col: vec3<f32>,
+    base_rough: f32,
+) -> ProcSample {
+    if (tex_id == 1u) {
+        // 1: Running-bond brick (4 x 11 courses per 0.85m tile ≈ 215x65mm + 10mm mortar).
+        let grid = vec2<f32>(4.0, 11.0);
+        let row_f = floor(uv.y * grid.y);
+        let stagger = select(0.0, 0.5, fract(row_f * 0.5) > 0.25);
+        let bp = vec2<f32>(uv.x * grid.x + stagger, uv.y * grid.y);
+        let bid = floor(bp);
+        let cell = fract(bp);
+        let rnd = hash22(bid);
+        let jitter = (value_noise(uv * 36.0) - 0.5) * 0.012;
+        let edge_u = min(cell.x, 1.0 - cell.x) + jitter * 0.45;
+        let edge_v = min(cell.y, 1.0 - cell.y) + jitter;
+        let mortar_u = 1.0 - smoothstep(0.022, 0.036, edge_u);
+        let mortar_v = 1.0 - smoothstep(0.065, 0.092, edge_v);
+        let mortar = clamp(max(mortar_u, mortar_v), 0.0, 1.0);
+        let grain = fbm3(uv * 22.0 + rnd * 5.7);
+        let val = 0.78 + 0.38 * rnd.x;
+        let warm = (rnd.y - 0.5) * 0.18;
+        let brick_mul = val * vec3<f32>(1.0 + warm, 1.0 - warm * 0.35, 1.0 - warm * 0.65) * (0.88 + 0.24 * grain);
+        let brick_col = base_col * brick_mul;
+        let mortar_col = vec3<f32>(0.42, 0.40, 0.36) * (0.86 + 0.28 * fbm3(uv * 16.0));
+        return ProcSample(
+            mix(brick_col, mortar_col, mortar),
+            mix(clamp(base_rough - 0.04 + (rnd.x - 0.5) * 0.10, 0.45, 0.96), 0.96, mortar),
+            (1.0 - mortar) * (0.82 + 0.18 * grain),
+        );
+    }
+    if (tex_id == 2u) {
+        // 2: Overlapping coursed roof slates with riven cleavage striations & edge lap bump.
+        let grid = vec2<f32>(3.0, 5.0);
+        let row_f = floor(uv.y * grid.y);
+        let stagger = select(0.0, 0.5, fract(row_f * 0.5) > 0.25);
+        let sp = vec2<f32>(uv.x * grid.x + stagger, uv.y * grid.y);
+        let sid = floor(sp);
+        let cell = fract(sp);
+        let rnd = hash22(sid);
+        let seam_u = 1.0 - smoothstep(0.012, 0.026, min(cell.x, 1.0 - cell.x));
+        let seam_v = 1.0 - smoothstep(0.020, 0.055, cell.y);
+        let seam = clamp(max(seam_u, seam_v), 0.0, 1.0);
+        let cleave = fbm3(vec2<f32>(uv.x * 9.0, uv.y * 38.0) + rnd * 11.3);
+        let val = 0.72 + 0.52 * rnd.x;
+        let tint = vec3<f32>(0.96 + rnd.y * 0.08, 0.97 + rnd.y * 0.04, 1.00 + rnd.y * 0.10);
+        let col = base_col * val * tint * (0.84 + 0.30 * cleave) * (1.0 - seam * 0.50);
+        let h = (0.28 + 0.62 * (1.0 - cell.y) + 0.10 * cleave) * (1.0 - seam * 0.85);
+        return ProcSample(
+            col,
+            clamp(base_rough + (rnd.x - 0.5) * 0.24 + (cleave - 0.5) * 0.12 + seam * 0.22, 0.30, 0.96),
+            h,
+        );
+    }
+    if (tex_id == 3u) {
+        // 3: Timber planks with elongated directional grain fibers and warm tonal variation.
+        let planks = 6.0;
+        let py = uv.y * planks;
+        let row_f = floor(py);
+        let cell_y = fract(py);
+        let butt_shift = hash12(vec2<f32>(row_f, 3.7)) * 3.0;
+        let px = uv.x * 0.5 + butt_shift;
+        let col_f = floor(px);
+        let cell_x = fract(px);
+        let rnd = hash22(vec2<f32>(col_f, row_f));
+        let seam_y = 1.0 - smoothstep(0.018, 0.042, min(cell_y, 1.0 - cell_y));
+        let seam_x = 1.0 - smoothstep(0.004, 0.010, min(cell_x, 1.0 - cell_x));
+        let seam = clamp(max(seam_y, seam_x), 0.0, 1.0);
+        let g = fbm3(vec2<f32>(uv.x * 3.2, uv.y * 44.0) + rnd * 19.3);
+        let rings = 0.5 + 0.5 * sin(py * 6.2 + g * 5.2 + rnd.y * 6.28318);
+        let fiber = value_noise(vec2<f32>(uv.x * 6.0, uv.y * 120.0) + rnd * 7.1);
+        let grain = 0.55 * rings + 0.45 * fiber;
+        let delta = grain - 0.5;
+        let tone = 0.78 + 0.32 * rnd.x;
+        let warm_shift = vec3<f32>(1.0 + delta * 0.24, 1.0 + delta * 0.07, 1.0 - delta * 0.18);
+        return ProcSample(
+            base_col * tone * warm_shift * (1.0 - seam * 0.52),
+            clamp(base_rough + delta * 0.20 + (rnd.y - 0.5) * 0.10 + seam * 0.24, 0.25, 0.96),
+            (0.76 + 0.24 * grain) * (1.0 - seam * 0.90),
+        );
+    }
+    if (tex_id == 4u) {
+        // 4: Cast concrete with mottled multi-octave formwork noise, joints & aggregate speckle.
+        let macro_n = fbm3(uv * 2.1);
+        let speckle = value_noise(uv * 36.0) * 0.62 + value_noise(uv * 88.0) * 0.38;
+        let form_u = 1.0 - smoothstep(0.004, 0.011, min(fract(uv.x), 1.0 - fract(uv.x)));
+        let form_v = 1.0 - smoothstep(0.005, 0.014, min(fract(uv.y * 2.0), 1.0 - fract(uv.y * 2.0)));
+        let joint = clamp(max(form_u, form_v), 0.0, 1.0);
+        let shade = (0.80 + 0.34 * macro_n) * (0.90 + 0.20 * speckle) * (1.0 - joint * 0.16);
+        return ProcSample(
+            base_col * shade,
+            clamp(base_rough + (macro_n - 0.5) * 0.16 + (speckle - 0.5) * 0.12, 0.55, 0.98),
+            0.55 * macro_n + 0.35 * speckle + 0.10 - joint * 0.30,
+        );
+    }
+    if (tex_id == 5u) {
+        // 5: Fine subtle stucco/plaster trowel micro-grain.
+        let trowel = fbm3(uv * 3.0);
+        let micro = value_noise(uv * 44.0);
+        let shade = 0.93 + 0.08 * trowel + 0.05 * micro;
+        return ProcSample(
+            base_col * shade,
+            clamp(base_rough + (micro - 0.5) * 0.08, 0.72, 0.98),
+            0.45 * trowel + 0.55 * micro,
+        );
+    }
+    if (tex_id == 6u) {
+        // 6: Organic turf grass dapple and fine blade variation.
+        let turf_patch = fbm3(uv * 2.4);
+        let clump = fbm3(uv * 11.0 + vec2<f32>(5.2, 1.3));
+        let blade = value_noise(uv * 56.0);
+        let bot = vec3<f32>(0.76 + turf_patch * 0.46, 0.84 + clump * 0.38, 0.66 + turf_patch * 0.24);
+        let micro = 0.80 + 0.38 * blade;
+        return ProcSample(
+            base_col * bot * micro,
+            clamp(0.86 + (1.0 - clump) * 0.12, 0.80, 0.99),
+            0.35 * clump + 0.65 * blade,
+        );
+    }
+    // 7: Regular ceramic/terracotta tile grid with crisp grout lines.
+    let grid = vec2<f32>(2.0, 2.0);
+    let tp = uv * grid;
+    let tid = floor(tp);
+    let cell = fract(tp);
+    let rnd = hash22(tid);
+    let edge = min(min(cell.x, 1.0 - cell.x), min(cell.y, 1.0 - cell.y));
+    let grout = 1.0 - smoothstep(0.022, 0.036, edge);
+    let pillow = smoothstep(0.022, 0.09, edge);
+    let glz = value_noise(uv * 14.0 + rnd * 9.1);
+    let tile_col = base_col * (0.86 + 0.28 * rnd.x) * (0.93 + 0.14 * glz)
+        * vec3<f32>(1.0 + (rnd.y - 0.5) * 0.07, 1.0, 1.0 - (rnd.y - 0.5) * 0.07);
+    let grout_col = vec3<f32>(0.44, 0.43, 0.41) * (0.90 + 0.20 * value_noise(uv * 32.0));
+    return ProcSample(
+        mix(tile_col, grout_col, grout),
+        mix(clamp(base_rough - 0.14 + (rnd.x - 0.5) * 0.08, 0.18, 0.90), 0.94, grout),
+        (0.75 + 0.25 * pillow) * (1.0 - grout),
+    );
+}
+
+struct TriplanarSample {
+    albedo: vec3<f32>,
+    roughness: f32,
+    normal: vec3<f32>,
+};
+
+fn sample_triplanar(
+    world_pos: vec3<f32>,
+    n: vec3<f32>,
+    tex_id: u32,
+    tex_scale: f32,
+    base_col: vec3<f32>,
+    base_rough: f32,
+    cam_dist: f32,
+) -> TriplanarSample {
+    let scale = max(tex_scale, 0.05);
+    let an = max(abs(n), vec3<f32>(1e-5));
+    let p4 = (an * an) * (an * an); // pow(abs(n), 4.0)
+    let w = p4 / max(p4.x + p4.y + p4.z, 1e-5);
+    let eps = 0.008;
+    let bump_gain = select(
+        select(
+            select(
+                select(
+                    select(
+                        select(1.10, 0.95, tex_id == 6u),
+                        0.32,
+                        tex_id == 5u,
+                    ),
+                    0.75,
+                    tex_id == 4u,
+                ),
+                0.85,
+                tex_id == 3u,
+            ),
+            1.15,
+            tex_id == 2u,
+        ),
+        1.45,
+        tex_id == 1u,
+    );
+    let detail_fade = 1.0 - smoothstep(18.0, 58.0, cam_dist);
+
+    var acc_col = vec3<f32>(0.0);
+    var acc_rough = 0.0;
+    var acc_pert = vec3<f32>(0.0);
+
+    if (w.x > 0.01) {
+        let uv = vec2<f32>(world_pos.y, world_pos.z) / scale;
+        let s0 = eval_procedural_2d(uv, tex_id, base_col, base_rough);
+        let sx = eval_procedural_2d(uv + vec2<f32>(eps, 0.0), tex_id, base_col, base_rough).height - s0.height;
+        let sy = eval_procedural_2d(uv + vec2<f32>(0.0, eps), tex_id, base_col, base_rough).height - s0.height;
+        acc_col = acc_col + s0.albedo * w.x;
+        acc_rough = acc_rough + s0.roughness * w.x;
+        acc_pert = acc_pert + vec3<f32>(0.0, -sx, -sy) * w.x;
+    }
+    if (w.y > 0.01) {
+        let uv = vec2<f32>(world_pos.x, world_pos.z) / scale;
+        let s0 = eval_procedural_2d(uv, tex_id, base_col, base_rough);
+        let sx = eval_procedural_2d(uv + vec2<f32>(eps, 0.0), tex_id, base_col, base_rough).height - s0.height;
+        let sy = eval_procedural_2d(uv + vec2<f32>(0.0, eps), tex_id, base_col, base_rough).height - s0.height;
+        acc_col = acc_col + s0.albedo * w.y;
+        acc_rough = acc_rough + s0.roughness * w.y;
+        acc_pert = acc_pert + vec3<f32>(-sx, 0.0, -sy) * w.y;
+    }
+    if (w.z > 0.01) {
+        let uv = vec2<f32>(world_pos.x, world_pos.y) / scale;
+        let s0 = eval_procedural_2d(uv, tex_id, base_col, base_rough);
+        let sx = eval_procedural_2d(uv + vec2<f32>(eps, 0.0), tex_id, base_col, base_rough).height - s0.height;
+        let sy = eval_procedural_2d(uv + vec2<f32>(0.0, eps), tex_id, base_col, base_rough).height - s0.height;
+        acc_col = acc_col + s0.albedo * w.z;
+        acc_rough = acc_rough + s0.roughness * w.z;
+        acc_pert = acc_pert + vec3<f32>(-sx, -sy, 0.0) * w.z;
+    }
+
+    let n_pert = normalize(n + acc_pert * (bump_gain * detail_fade));
+    return TriplanarSample(clamp(acc_col, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(acc_rough, 0.05, 1.0), n_pert);
+}
+
 fn distribution_ggx(ndh: f32, roughness: f32) -> f32 {
     let a = max(roughness * roughness, 0.002);
     let a2 = a * a;
@@ -429,6 +710,19 @@ fn sample_sky_linear(dir: vec3<f32>) -> vec3<f32> {
         return mix(horizon, zenith, pow(clamp(dir.z, 0.0, 1.0), 0.65));
     }
     return mix(horizon * 0.75, ground, clamp(-dir.z * 2.5, 0.0, 1.0));
+}
+
+fn sky_color_srgb_dir(dir: vec3<f32>, has_site: f32) -> vec3<f32> {
+    let horizon = vec3<f32>(0.86, 0.90, 0.95);
+    let zenith = vec3<f32>(0.50, 0.68, 0.88);
+    let ground = vec3<f32>(0.68, 0.71, 0.75);
+    if (dir.z >= 0.0) {
+        return mix(horizon, zenith, pow(clamp(dir.z, 0.0, 1.0), 0.7));
+    }
+    if (has_site > 0.5) {
+        return horizon * 0.98;
+    }
+    return mix(horizon * 0.96, ground, clamp(-dir.z * 2.2, 0.0, 1.0));
 }
 
 fn sample_shadow_pcf(world_pos: vec3<f32>, n: vec3<f32>, ndl: f32) -> f32 {
@@ -463,12 +757,9 @@ fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     return select(hi, lo, x <= vec3<f32>(0.0031308));
 }
 
-fn soft_tonemap(c: vec3<f32>) -> vec3<f32> {
-    // Gentle shoulder above 0.85 preserves faithful midtone material hues while preventing clipping.
-    let knee = vec3<f32>(0.85);
-    let over = max(c - knee, vec3<f32>(0.0));
-    let compressed = knee + over / (vec3<f32>(1.0) + over * 2.5);
-    return clamp(select(compressed, c, c <= knee), vec3<f32>(0.0), vec3<f32>(1.0));
+fn aces_filmic(x_in: vec3<f32>) -> vec3<f32> {
+    let x = max(x_in, vec3<f32>(0.0));
+    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn get_material(mat_id: u32) -> GpuMaterial {
@@ -477,12 +768,21 @@ fn get_material(mat_id: u32) -> GpuMaterial {
     return materials[idx];
 }
 
-fn eval_pbr_rgb(world_pos: vec3<f32>, n_in: vec3<f32>, mat_id: u32) -> vec3<f32> {
+fn eval_pbr_rgb(world_pos: vec3<f32>, n_in: vec3<f32>, mat_id: u32, inst_flags: u32) -> vec3<f32> {
     let mat = get_material(mat_id);
     let style = u.mode.x;
+    let is_presentation = u.mode.y > 0.5;
+    let n_geom = normalize(n_in);
+    let cam_vec = u.cam_pos.xyz - world_pos;
+    let cam_dist = length(cam_vec);
+    let v = cam_vec / max(cam_dist, 1e-5);
+
     var albedo = mat.base_color.rgb;
     var roughness = clamp(mat.pbr.x, 0.05, 1.0);
     var metallic = clamp(mat.pbr.y, 0.0, 1.0);
+    var n = n_geom;
+    // Procedural textures strictly disabled in Clay and Technical render styles.
+    let raw_tex_id = select(0u, u32(max(mat.tex.x + 0.5, 0.0)), style < 0.5);
 
     if (style > 0.5 && style < 1.5) {
         // Clay: uniform warm neutral matte architectural clay.
@@ -494,29 +794,32 @@ fn eval_pbr_rgb(world_pos: vec3<f32>, n_in: vec3<f32>, mat_id: u32) -> vec3<f32>
         albedo = vec3<f32>(0.88, 0.90, 0.93);
         roughness = 0.95;
         metallic = 0.0;
+    } else if (raw_tex_id >= 1u && raw_tex_id <= 7u) {
+        let s = sample_triplanar(world_pos, n_geom, raw_tex_id, mat.tex.y, albedo, roughness, cam_dist);
+        albedo = s.albedo;
+        roughness = s.roughness;
+        n = s.normal;
     }
 
-    let n = normalize(n_in);
-    let v = normalize(u.cam_pos.xyz - world_pos);
     let ndv = max(dot(n, v), 0.001);
     let sun_dir = normalize(u.sun_dir.xyz);
     let fill_dir = normalize(vec3<f32>(-sun_dir.x, -sun_dir.y, max(0.35, sun_dir.z * 0.85)));
-
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
 
     // Key sun light (Cook-Torrance BRDF + PCF shadows in presentation tier).
     let ndl_sun = max(dot(n, sun_dir), 0.0);
+    let ndl_geom = max(dot(n_geom, sun_dir), 0.0);
     let h_sun = normalize(sun_dir + v);
     let d_sun = distribution_ggx(max(dot(n, h_sun), 0.0), roughness);
     let g_sun = geometry_smith(ndv, ndl_sun, roughness);
     let f_sun = fresnel_schlick(max(dot(h_sun, v), 0.0), f0);
     let spec_sun = (d_sun * g_sun * f_sun) / max(4.0 * ndv * max(ndl_sun, 0.001), 1e-4);
     let kd_sun = (vec3<f32>(1.0) - f_sun) * (1.0 - metallic);
-    let sun_radiance = vec3<f32>(1.38, 1.33, 1.24);
-    let shadow = select(1.0, sample_shadow_pcf(world_pos, n, ndl_sun), ndl_sun > 0.0);
+    let sun_radiance = vec3<f32>(1.28, 1.22, 1.12);
+    let shadow = select(1.0, sample_shadow_pcf(world_pos, n_geom, ndl_geom), ndl_geom > 0.0);
     let lo_sun = (kd_sun * albedo + spec_sun * 0.35) * sun_radiance * ndl_sun * shadow;
 
-    // Soft cool fill light opposite the sun so shadowed facades retain clear form and color.
+    // Soft cool sky-bounce fill opposite the sun so shadowed facades retain clear form and hue.
     let ndl_fill = max(dot(n, fill_dir), 0.0);
     let h_fill = normalize(fill_dir + v);
     let d_fill = distribution_ggx(max(dot(n, h_fill), 0.0), roughness);
@@ -524,26 +827,69 @@ fn eval_pbr_rgb(world_pos: vec3<f32>, n_in: vec3<f32>, mat_id: u32) -> vec3<f32>
     let f_fill = fresnel_schlick(max(dot(h_fill, v), 0.0), f0);
     let spec_fill = (d_fill * g_fill * f_fill) / max(4.0 * ndv * max(ndl_fill, 0.001), 1e-4);
     let kd_fill = (vec3<f32>(1.0) - f_fill) * (1.0 - metallic);
-    let fill_radiance = vec3<f32>(0.42, 0.46, 0.54);
-    let lo_fill = (kd_fill * albedo + spec_fill * 0.25) * fill_radiance * ndl_fill;
+    let fill_radiance = vec3<f32>(0.30, 0.34, 0.42);
+    let lo_fill = (kd_fill * albedo + spec_fill * 0.22) * fill_radiance * ndl_fill;
 
-    // Hemisphere sky/ground ambient + environment specular reflection for metals.
+    // Subtle warm interior fill lights extracted from luminaire fixtures (presentation + realistic).
+    var lo_lights = vec3<f32>(0.0);
+    let lcount = u32(max(u.light_info.x, 0.0));
+    if (is_presentation && style < 0.5 && lcount > 0u) {
+        for (var li: u32 = 0u; li < lcount; li = li + 1u) {
+            let lp = u.point_lights[li];
+            let to_l = lp.xyz - world_pos;
+            let dist2 = dot(to_l, to_l);
+            let range = 8.0;
+            if (dist2 < range * range) {
+                let dist = sqrt(max(dist2, 1e-4));
+                let ldir = to_l / dist;
+                let ndl_l = max(dot(n, ldir), 0.0);
+                if (ndl_l > 0.0) {
+                    let dr = dist / range;
+                    let dr2 = dr * dr;
+                    let win = clamp(1.0 - dr2 * dr2, 0.0, 1.0);
+                    let atten = (win * win) / (0.65 + 0.35 * dist2);
+                    let h_l = normalize(ldir + v);
+                    let d_l = distribution_ggx(max(dot(n, h_l), 0.0), roughness);
+                    let g_l = geometry_smith(ndv, ndl_l, roughness);
+                    let f_l = fresnel_schlick(max(dot(h_l, v), 0.0), f0);
+                    let spec_l = (d_l * g_l * f_l) / max(4.0 * ndv * max(ndl_l, 0.001), 1e-4);
+                    let kd_l = (vec3<f32>(1.0) - f_l) * (1.0 - metallic);
+                    let lum_rad = vec3<f32>(1.0, 0.84, 0.64) * (1.15 * lp.w * atten);
+                    lo_lights = lo_lights + (kd_l * albedo + spec_l * 0.20) * lum_rad * ndl_l;
+                }
+            }
+        }
+    }
+
+    // Balanced sky-to-ground indirect hemisphere bounce + environment reflection for metals.
     let hemi_t = clamp(0.5 * n.z + 0.5, 0.0, 1.0);
-    let hemi_light = mix(vec3<f32>(0.24, 0.22, 0.20), vec3<f32>(0.42, 0.46, 0.54), hemi_t);
+    let hemi_light = mix(vec3<f32>(0.26, 0.24, 0.20), vec3<f32>(0.44, 0.49, 0.58), hemi_t);
     let f_env = fresnel_schlick(ndv, f0);
     let kd_env = (vec3<f32>(1.0) - f_env) * (1.0 - metallic);
     let refl_dir = reflect(-v, n);
     let env_col = sample_sky_linear(refl_dir);
-    let refl_weight = (1.0 - roughness * 0.65);
+    let refl_weight = 1.0 - roughness * 0.65;
     let ambient = kd_env * albedo * hemi_light + f_env * mix(env_col, albedo * 0.95, metallic * 0.55) * refl_weight * 0.65;
 
-    var color = ambient + lo_sun + lo_fill;
+    var color = ambient + lo_sun + lo_fill + lo_lights;
+    var srgb = linear_to_srgb(aces_filmic(color));
     if (style >= 1.5) {
-        // Slightly flatter high-key lighting for technical drafting style.
+        // Flatter high-key lighting for technical drafting style.
         let flat_l = clamp(0.76 + 0.14 * ndl_sun + 0.08 * hemi_t, 0.72, 1.0);
-        color = vec3<f32>(0.88, 0.90, 0.93) * flat_l;
+        srgb = linear_to_srgb(aces_filmic(vec3<f32>(0.88, 0.90, 0.93) * flat_l));
     }
-    return linear_to_srgb(soft_tonemap(color));
+
+    // Smooth radial terrain horizon fade blending distant Site edges into the sky horizon.
+    if ((inst_flags & 1u) != 0u && u.terrain_fade.w > u.terrain_fade.z && n_geom.z > 0.35 && u.box_min.w < 0.5 && style < 1.5) {
+        let r = length(world_pos.xy - u.terrain_fade.xy);
+        let fade = smoothstep(u.terrain_fade.z, u.terrain_fade.w, r);
+        if (fade > 0.0) {
+            let view_dir = -v;
+            let sky_srgb = sky_color_srgb_dir(view_dir, u.mode.w);
+            srgb = mix(srgb, sky_srgb, fade);
+        }
+    }
+    return srgb;
 }
 
 struct MrtOut {
@@ -555,7 +901,7 @@ struct MrtOut {
 @fragment
 fn fs_geom_mrt(in: VsOut) -> MrtOut {
     clip_section_box(in.world_pos);
-    let rgb = eval_pbr_rgb(in.world_pos, in.world_n, in.mat_id);
+    let rgb = eval_pbr_rgb(in.world_pos, in.world_n, in.mat_id, in.inst_flags);
     let id = in.id_val;
     var out: MrtOut;
     out.color = vec4<f32>(rgb, 1.0);
@@ -567,7 +913,7 @@ fn fs_geom_mrt(in: VsOut) -> MrtOut {
 @fragment
 fn fs_color_only(in: VsOut) -> @location(0) vec4<f32> {
     clip_section_box(in.world_pos);
-    let rgb = eval_pbr_rgb(in.world_pos, in.world_n, in.mat_id);
+    let rgb = eval_pbr_rgb(in.world_pos, in.world_n, in.mat_id, in.inst_flags);
     return vec4<f32>(rgb, 1.0);
 }
 
@@ -610,7 +956,7 @@ fn fs_glass(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<
         col = vec3<f32>(0.68, 0.82, 0.92);
         alpha = 0.24;
     }
-    return vec4<f32>(linear_to_srgb(soft_tonemap(col)), alpha);
+    return vec4<f32>(linear_to_srgb(aces_filmic(col)), alpha);
 }
 
 struct CapVsOut {
@@ -1115,6 +1461,11 @@ impl GpuRenderer {
                     shader_location: 7,
                     format: wgpu::VertexFormat::Uint32,
                 },
+                wgpu::VertexAttribute {
+                    offset: 68,
+                    shader_location: 8,
+                    format: wgpu::VertexFormat::Uint32,
+                },
             ],
         };
         let cap_vbl = wgpu::VertexBufferLayout {
@@ -1616,7 +1967,8 @@ impl GpuRenderer {
                 col2: [m[8], m[9], m[10], m[11]],
                 col3: [m[12], m[13], m[14], m[15]],
                 id_val: (inst as u32) + 1,
-                _pad: [0; 3],
+                inst_flags: if scene.is_site_instance(inst) { 1 } else { 0 },
+                _pad: [0; 2],
             };
             if new_mesh == old_mesh {
                 let gm = &mut gpu.meshes[old_mesh as usize];
@@ -1779,6 +2131,51 @@ impl GpuRenderer {
         });
         coalesce_cluster_ranges(&gpu.clusters, &mut vis_clusters, &mut gpu.visible_ranges);
 
+        // Compute radial Site terrain horizon fade parameters from visible Site instances.
+        let mut site_bounds = Aabb::EMPTY;
+        if opts.has_site_terrain {
+            let inst_bounds = scene.instance_bounds();
+            for (inst, b) in inst_bounds.iter().enumerate() {
+                if !b.is_empty() && scene.is_site_instance(inst) {
+                    site_bounds = site_bounds.union(b);
+                }
+            }
+        }
+        let terrain_fade = if !site_bounds.is_empty() {
+            let cx = 0.5 * (site_bounds.min[0] + site_bounds.max[0]);
+            let cy = 0.5 * (site_bounds.min[1] + site_bounds.max[1]);
+            let hx = 0.5 * (site_bounds.max[0] - site_bounds.min[0]);
+            let hy = 0.5 * (site_bounds.max[1] - site_bounds.min[1]);
+            let min_half = hx.min(hy);
+            if min_half >= 2.0 {
+                [cx as f32, cy as f32, (min_half * 0.62) as f32, (min_half * 0.99) as f32]
+            } else {
+                [0.0; 4]
+            }
+        } else {
+            [0.0; 4]
+        };
+
+        // Select up to MAX_POINT_LIGHTS luminaire fill lights closest to camera target.
+        let mut sorted_lights: Vec<(f64, [f32; 4])> = scene
+            .point_lights()
+            .iter()
+            .copied()
+            .filter(|l| l[3] > 0.0 && l[0].is_finite() && l[1].is_finite() && l[2].is_finite())
+            .map(|l| {
+                let dx = l[0] as f64 - opts.camera.target[0];
+                let dy = l[1] as f64 - opts.camera.target[1];
+                let dz = l[2] as f64 - opts.camera.target[2];
+                (dx * dx + dy * dy + dz * dz, l)
+            })
+            .collect();
+        sorted_lights.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut point_lights = [[0.0f32; 4]; MAX_POINT_LIGHTS];
+        let light_count = sorted_lights.len().min(MAX_POINT_LIGHTS);
+        for (i, &(_, lp)) in sorted_lights.iter().take(light_count).enumerate() {
+            point_lights[i] = lp;
+        }
+
         // Prepare section-box cap planes and per-material uniform records.
         let align = self.uniform_align;
         let base_uniform = FrameUniforms {
@@ -1803,6 +2200,9 @@ impl GpuRenderer {
             cap_color: [CAP_ACCENT_SRGB[0], CAP_ACCENT_SRGB[1], CAP_ACCENT_SRGB[2], 0.0],
             bg_color: BG_COLOR,
             mode: [style_id, quality_id, 1.0 / (SHADOW_SIZE as f32), has_site_f],
+            terrain_fade,
+            light_info: [light_count as f32, 0.0, 0.0, 0.0],
+            point_lights,
         };
 
         let mats = scene.material_uniforms();
@@ -2866,7 +3266,8 @@ impl GpuScene {
                         col2: [m[8], m[9], m[10], m[11]],
                         col3: [m[12], m[13], m[14], m[15]],
                         id_val: inst_u32 + 1,
-                        _pad: [0; 3],
+                        inst_flags: if scene.is_site_instance(inst) { 1 } else { 0 },
+                        _pad: [0; 2],
                     });
                     cb = cb.union(&inst_bounds[inst]);
                     self.inst_loc[inst] = (mesh_id as u32, slot, ci);

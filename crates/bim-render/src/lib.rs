@@ -47,8 +47,8 @@ pub fn hatch_pattern_id(name: &str) -> u32 {
         .unwrap_or(0) as u32
 }
 
-/// Packed GPU/WASM PBR material record (`8` `f32`s = `32` bytes: `base_color` linear RGBA,
-/// `roughness`, `metallic`, `transmission`, `hatch` pattern index).
+/// Packed GPU/WASM PBR material record (`12` `f32`s = `48` bytes, `3 × vec4<f32>`):
+/// `[r, g, b, a, roughness, metallic, transmission, hatch, texture_id, texture_scale, 0.0, 0.0]`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct MaterialUniform {
@@ -57,11 +57,17 @@ pub struct MaterialUniform {
     pub metallic: f32,
     pub transmission: f32,
     pub hatch: f32,
+    /// Procedural PBR texture family ID (`0`=none, `1`=brick, `2`=slate, `3`=wood, `4`=concrete,
+    /// `5`=plaster, `6`=grass, `7`=tile).
+    pub texture_id: f32,
+    /// World-space procedural texture repeat scale in metres per tile (`> 0`, default `1.0`).
+    pub texture_scale: f32,
+    pub _pad: [f32; 2],
 }
 
 impl MaterialUniform {
     /// Number of `f32` scalars per packed material entry (`spec/web.md`).
-    pub const STRIDE: usize = 8;
+    pub const STRIDE: usize = 12;
 
     /// Whether triangles using this material belong to the transmissive/alpha pass.
     #[inline]
@@ -78,6 +84,9 @@ impl Default for MaterialUniform {
             metallic: 0.0,
             transmission: 0.0,
             hatch: 0.0,
+            texture_id: 0.0,
+            texture_scale: 1.0,
+            _pad: [0.0, 0.0],
         }
     }
 }
@@ -283,6 +292,7 @@ pub struct RenderScene {
     pending_vis: BTreeSet<u32>,
     visibility: VisibilityFilter,
     materials: Vec<MaterialUniform>,
+    point_lights: Vec<[f32; 4]>,
     families: FamilyRegistry,
 
     positions: Vec<f32>,
@@ -308,6 +318,7 @@ impl Default for RenderScene {
             pending_vis: BTreeSet::new(),
             visibility: VisibilityFilter::default(),
             materials: vec![MaterialUniform::default()],
+            point_lights: Vec::new(),
             families: FamilyRegistry::default(),
             positions: Vec::new(),
             normals: Vec::new(),
@@ -361,10 +372,22 @@ impl RenderScene {
         &self.materials
     }
 
-    /// Returns the packed PBR material float slice (`8` floats per material: `base_color` RGBA,
-    /// `roughness`, `metallic`, `transmission`, `hatch`).
+    /// Returns the packed PBR material float slice (`12` floats per material: `base_color` RGBA,
+    /// `roughness`, `metallic`, `transmission`, `hatch`, `texture_id`, `texture_scale`, `0`, `0`).
     pub fn materials(&self) -> &[f32] {
         bytemuck::cast_slice(&self.materials)
+    }
+
+    /// Replaces the scene's warm interior fill point lights (`[x, y, z, intensity]`), used in
+    /// `RenderQuality::Presentation` (sorted by distance to camera target and capped on the GPU).
+    pub fn set_point_lights(&mut self, lights: &[[f32; 4]]) {
+        self.point_lights.clear();
+        self.point_lights.extend_from_slice(lights);
+    }
+
+    /// Returns the scene's interior fill point lights (`[x, y, z, intensity]`).
+    pub fn point_lights(&self) -> &[[f32; 4]] {
+        &self.point_lights
     }
 
     /// Updates the active visibility filter, staging minimal buffer updates for any entity whose
@@ -812,6 +835,14 @@ impl RenderScene {
         self.instance_bounds
             .get(inst)
             .is_some_and(|b| !b.is_empty())
+    }
+
+    /// Whether instance `inst` belongs to a `Site` terrain entity.
+    pub fn is_site_instance(&self, inst: usize) -> bool {
+        self.instance_entity
+            .get(inst)
+            .and_then(|&ei| self.entities.get(ei as usize))
+            .is_some_and(|slot| slot.meta.kind == "Site")
     }
 
     /// Canonical local-space vertex positions (`xyz` triples) for family `mesh`.
@@ -1275,6 +1306,9 @@ mod tests {
                 metallic: 0.0,
                 transmission: 0.0,
                 hatch: hatch_pattern_id("brick") as f32,
+                texture_id: 1.0,
+                texture_scale: 0.85,
+                _pad: [0.0, 0.0],
             },
             MaterialUniform {
                 base_color: [0.6, 0.8, 1.0, 1.0],
@@ -1282,6 +1316,9 @@ mod tests {
                 metallic: 0.0,
                 transmission: 0.75,
                 hatch: hatch_pattern_id("glass") as f32,
+                texture_id: 0.0,
+                texture_scale: 1.0,
+                _pad: [0.0, 0.0],
             },
             MaterialUniform {
                 base_color: [0.5, 0.55, 0.6, 1.0],
@@ -1289,10 +1326,21 @@ mod tests {
                 metallic: 1.0,
                 transmission: 0.0,
                 hatch: hatch_pattern_id("steel") as f32,
+                texture_id: 0.0,
+                texture_scale: 1.0,
+                _pad: [0.0, 0.0],
             },
         ];
         sc.set_materials(&mats);
+        assert_eq!(MaterialUniform::STRIDE, 12);
+        assert_eq!(std::mem::size_of::<MaterialUniform>(), 48);
         assert_eq!(sc.materials().len(), 4 * MaterialUniform::STRIDE);
+        assert_eq!(sc.materials()[12 + 8], 1.0);
+        assert_eq!(sc.materials()[12 + 9], 0.85);
+        assert_eq!(sc.materials()[12 + 10], 0.0);
+        assert_eq!(sc.materials()[12 + 11], 0.0);
+        sc.set_point_lights(&[[1.0, 2.0, 2.5, 1.0]]);
+        assert_eq!(sc.point_lights(), &[[1.0, 2.0, 2.5, 1.0]]);
 
         let b0 = make_box(1.0, 0.2, 1.5, 0.0, 0.0, 0.0, 0.0);
         let b1 = make_box(1.0, 0.2, 1.5, 4.0, 0.0, 0.0, std::f64::consts::FRAC_PI_2);
