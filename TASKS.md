@@ -781,7 +781,7 @@ The loop's gate also reruns every earlier `[x]` task's Verification, so regressi
   - Spec: Add `composeSheet(specJson, format)`, `exportModel(format)`, and `routeSystem(systemId, optsJson?)` (calling the pure `wasm32`-compatible router in `crates/engines/mep/src/route.rs`) to `bim-wasm` matching CLI outputs (`"schema": 3` and 12-float `materials()` already landed in `T15.0` and `T18.3`). Replace Studio's `Plan | Sheet` toggle with `view-2d-picker` (`Plan: <level>`, `Elevation: N/S/E/W`, `Section: <marker>`, `Sheet: <id>`) and add `export-menu` triggering client-side downloads for `SVG`, `PDF`, `DXF`, `IFC4`, and `GLB`.
   - Details: `judges/T19.1.sh` verifies zero-copy WASM views, parity of `composeSheet`/`exportModel`/`routeSystem` against CLI, switching between Plan/Elevation/Section/Sheet in Playwright, and valid downloaded `SVG`/`PDF`/`DXF`/`IFC`/`GLB` payloads.
 
-- [ ] T19.2: Studio tabbed resizable dock, `SchedulesPanel` fix, MEP authoring/routing tools & `tool-paint` parity
+- [x] T19.2: Studio tabbed resizable dock, `SchedulesPanel` fix, MEP authoring/routing tools & `tool-paint` parity
   - Files: apps/studio/, judges/T8.2.sh, judges/T8.3.sh, judges/T8.7.sh, judges/T14.2.sh, judges/T19.2.sh
   - Opens: T16.1, T16.2, T16.3, T19.1
   - Needs: .oracles/node/node_modules/playwright-core, .oracles/node/node_modules/@axe-core/playwright
