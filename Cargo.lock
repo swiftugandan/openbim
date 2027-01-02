@@ -329,6 +329,7 @@ version = "0.1.0"
 dependencies = [
  "bim-doc",
  "bim-geom",
+ "bim-shaders",
  "bim-spatial",
  "bytemuck",
  "png",
@@ -341,6 +342,13 @@ name = "bim-schema"
 version = "0.1.0"
 dependencies = [
  "bim-doc",
+]
+
+[[package]]
+name = "bim-shaders"
+version = "0.1.0"
+dependencies = [
+ "naga",
 ]
 
 [[package]]

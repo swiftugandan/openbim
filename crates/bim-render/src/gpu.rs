@@ -278,960 +278,10 @@ struct CompositeUniforms {
     ssao_params: [f32; 4],
     /// x = is_ortho, y = style (0/1/2), z = quality (0/1), w = has_site_terrain
     flags: [f32; 4],
+    /// xyz = unit vector toward sun, w = 0
+    sun_dir: [f32; 4],
 }
 
-const GEOM_SHADER: &str = r#"
-struct FrameUniforms {
-    view_proj: mat4x4<f32>,
-    view: mat4x4<f32>,
-    shadow_view_proj: mat4x4<f32>,
-    cam_pos: vec4<f32>,
-    sun_dir: vec4<f32>,
-    box_min: vec4<f32>,
-    box_max: vec4<f32>,
-    clip_plane: vec4<f32>,
-    cap_color: vec4<f32>,
-    bg_color: vec4<f32>,
-    mode: vec4<f32>,
-    terrain_fade: vec4<f32>,
-    light_info: vec4<f32>,
-    point_lights: array<vec4<f32>, 8>,
-};
-
-struct GpuMaterial {
-    base_color: vec4<f32>,
-    pbr: vec4<f32>, // x = roughness, y = metallic, z = transmission, w = hatch
-    tex: vec4<f32>, // x = texture_id, y = texture_scale, z = 0, w = 0
-};
-
-@group(0) @binding(0)
-var<uniform> u: FrameUniforms;
-@group(0) @binding(1)
-var<storage, read> materials: array<GpuMaterial>;
-@group(0) @binding(2)
-var shadow_tex: texture_depth_2d;
-@group(0) @binding(3)
-var shadow_sampler: sampler_comparison;
-
-struct VsIn {
-    @location(0) pos: vec3<f32>,
-    @location(1) norm: vec3<f32>,
-    @location(2) mat_id: u32,
-    @location(3) c0: vec4<f32>,
-    @location(4) c1: vec4<f32>,
-    @location(5) c2: vec4<f32>,
-    @location(6) c3: vec4<f32>,
-    @location(7) id_val: u32,
-    @location(8) inst_flags: u32,
-};
-
-struct VsOut {
-    @builtin(position) clip_pos: vec4<f32>,
-    @location(0) world_pos: vec3<f32>,
-    @location(1) world_n: vec3<f32>,
-    @location(2) view_n: vec3<f32>,
-    @location(3) @interpolate(flat) id_val: u32,
-    @location(4) @interpolate(flat) mat_id: u32,
-    @location(5) @interpolate(flat) inst_flags: u32,
-};
-
-@vertex
-fn vs_main(in: VsIn) -> VsOut {
-    let model = mat4x4<f32>(in.c0, in.c1, in.c2, in.c3);
-    let wp = model * vec4<f32>(in.pos, 1.0);
-    let wn = normalize((model * vec4<f32>(in.norm, 0.0)).xyz);
-    let vn = normalize((u.view * vec4<f32>(wn, 0.0)).xyz);
-    var out: VsOut;
-    out.clip_pos = u.view_proj * wp;
-    out.world_pos = wp.xyz;
-    out.world_n = wn;
-    out.view_n = vn;
-    out.id_val = in.id_val;
-    out.mat_id = in.mat_id;
-    out.inst_flags = in.inst_flags;
-    return out;
-}
-
-struct ShadowVsIn {
-    @location(0) pos: vec3<f32>,
-    @location(3) c0: vec4<f32>,
-    @location(4) c1: vec4<f32>,
-    @location(5) c2: vec4<f32>,
-    @location(6) c3: vec4<f32>,
-};
-
-struct ShadowVsOut {
-    @builtin(position) clip_pos: vec4<f32>,
-    @location(0) world_pos: vec3<f32>,
-};
-
-@vertex
-fn vs_shadow(in: ShadowVsIn) -> ShadowVsOut {
-    let model = mat4x4<f32>(in.c0, in.c1, in.c2, in.c3);
-    let wp = model * vec4<f32>(in.pos, 1.0);
-    var out: ShadowVsOut;
-    out.clip_pos = u.shadow_view_proj * wp;
-    out.world_pos = wp.xyz;
-    return out;
-}
-
-@fragment
-fn fs_shadow(in: ShadowVsOut) {
-    if (u.box_min.w > 0.5) {
-        let eps = 1e-5;
-        if (in.world_pos.x < u.box_min.x - eps || in.world_pos.x > u.box_max.x + eps ||
-            in.world_pos.y < u.box_min.y - eps || in.world_pos.y > u.box_max.y + eps ||
-            in.world_pos.z < u.box_min.z - eps || in.world_pos.z > u.box_max.z + eps) {
-            discard;
-        }
-    }
-}
-
-@vertex
-fn vs_stencil(in: ShadowVsIn) -> ShadowVsOut {
-    let model = mat4x4<f32>(in.c0, in.c1, in.c2, in.c3);
-    let wp = model * vec4<f32>(in.pos, 1.0);
-    var out: ShadowVsOut;
-    out.clip_pos = u.view_proj * wp;
-    out.world_pos = wp.xyz;
-    return out;
-}
-
-@fragment
-fn fs_stencil(in: ShadowVsOut) {
-    let dist = dot(in.world_pos, u.clip_plane.xyz) - u.clip_plane.w;
-    if (dist > 1e-5) {
-        discard;
-    }
-}
-
-const PI: f32 = 3.14159265359;
-
-fn clip_section_box(wp: vec3<f32>) {
-    if (u.box_min.w > 0.5) {
-        let eps = 1e-5;
-        if (wp.x < u.box_min.x - eps || wp.x > u.box_max.x + eps ||
-            wp.y < u.box_min.y - eps || wp.y > u.box_max.y + eps ||
-            wp.z < u.box_min.z - eps || wp.z > u.box_max.z + eps) {
-            discard;
-        }
-    }
-}
-
-fn hash12(p: vec2<f32>) -> f32 {
-    var p3 = fract(vec3<f32>(p.xyx) * 0.1031);
-    p3 = p3 + dot(p3, p3.yzx + 33.33);
-    return fract((p3.x + p3.y) * p3.z);
-}
-
-fn hash22(p: vec2<f32>) -> vec2<f32> {
-    var p3 = fract(vec3<f32>(p.xyx) * vec3<f32>(0.1031, 0.1030, 0.0973));
-    p3 = p3 + dot(p3, p3.yzx + 33.33);
-    return fract((p3.xx + p3.yz) * p3.zy);
-}
-
-fn value_noise(p: vec2<f32>) -> f32 {
-    let i = floor(p);
-    let f = fract(p);
-    let s = f * f * (3.0 - 2.0 * f);
-    let a = hash12(i);
-    let b = hash12(i + vec2<f32>(1.0, 0.0));
-    let c = hash12(i + vec2<f32>(0.0, 1.0));
-    let d = hash12(i + vec2<f32>(1.0, 1.0));
-    return mix(mix(a, b, s.x), mix(c, d, s.x), s.y);
-}
-
-fn fbm3(p_in: vec2<f32>) -> f32 {
-    var p = p_in;
-    var v = 0.0;
-    var a = 0.5;
-    for (var i: i32 = 0; i < 3; i = i + 1) {
-        v = v + a * value_noise(p);
-        p = p * 2.03 + vec2<f32>(17.1, 31.7);
-        a = a * 0.5;
-    }
-    return v;
-}
-
-struct ProcSample {
-    albedo: vec3<f32>,
-    roughness: f32,
-    height: f32,
-};
-
-fn eval_procedural_2d(
-    uv: vec2<f32>,
-    tex_id: u32,
-    base_col: vec3<f32>,
-    base_rough: f32,
-) -> ProcSample {
-    if (tex_id == 1u) {
-        // 1: Running-bond brick (4 x 11 courses per 0.85m tile ≈ 215x65mm + 10mm mortar).
-        let grid = vec2<f32>(4.0, 11.0);
-        let row_f = floor(uv.y * grid.y);
-        let stagger = select(0.0, 0.5, fract(row_f * 0.5) > 0.25);
-        let bp = vec2<f32>(uv.x * grid.x + stagger, uv.y * grid.y);
-        let bid = floor(bp);
-        let cell = fract(bp);
-        let rnd = hash22(bid);
-        let jitter = (value_noise(uv * 36.0) - 0.5) * 0.012;
-        let edge_u = min(cell.x, 1.0 - cell.x) + jitter * 0.45;
-        let edge_v = min(cell.y, 1.0 - cell.y) + jitter;
-        let mortar_u = 1.0 - smoothstep(0.022, 0.036, edge_u);
-        let mortar_v = 1.0 - smoothstep(0.065, 0.092, edge_v);
-        let mortar = clamp(max(mortar_u, mortar_v), 0.0, 1.0);
-        let grain = fbm3(uv * 22.0 + rnd * 5.7);
-        let val = 0.78 + 0.38 * rnd.x;
-        let warm = (rnd.y - 0.5) * 0.18;
-        let brick_mul = val * vec3<f32>(1.0 + warm, 1.0 - warm * 0.35, 1.0 - warm * 0.65) * (0.88 + 0.24 * grain);
-        let brick_col = base_col * brick_mul;
-        let mortar_col = vec3<f32>(0.42, 0.40, 0.36) * (0.86 + 0.28 * fbm3(uv * 16.0));
-        return ProcSample(
-            mix(brick_col, mortar_col, mortar),
-            mix(clamp(base_rough - 0.04 + (rnd.x - 0.5) * 0.10, 0.45, 0.96), 0.96, mortar),
-            (1.0 - mortar) * (0.82 + 0.18 * grain),
-        );
-    }
-    if (tex_id == 2u) {
-        // 2: Overlapping coursed roof slates with riven cleavage striations & edge lap bump.
-        let grid = vec2<f32>(3.0, 5.0);
-        let row_f = floor(uv.y * grid.y);
-        let stagger = select(0.0, 0.5, fract(row_f * 0.5) > 0.25);
-        let sp = vec2<f32>(uv.x * grid.x + stagger, uv.y * grid.y);
-        let sid = floor(sp);
-        let cell = fract(sp);
-        let rnd = hash22(sid);
-        let seam_u = 1.0 - smoothstep(0.012, 0.026, min(cell.x, 1.0 - cell.x));
-        let seam_v = 1.0 - smoothstep(0.020, 0.055, cell.y);
-        let seam = clamp(max(seam_u, seam_v), 0.0, 1.0);
-        let cleave = fbm3(vec2<f32>(uv.x * 9.0, uv.y * 38.0) + rnd * 11.3);
-        let val = 0.72 + 0.52 * rnd.x;
-        let tint = vec3<f32>(0.96 + rnd.y * 0.08, 0.97 + rnd.y * 0.04, 1.00 + rnd.y * 0.10);
-        let col = base_col * val * tint * (0.84 + 0.30 * cleave) * (1.0 - seam * 0.50);
-        let h = (0.28 + 0.62 * (1.0 - cell.y) + 0.10 * cleave) * (1.0 - seam * 0.85);
-        return ProcSample(
-            col,
-            clamp(base_rough + (rnd.x - 0.5) * 0.24 + (cleave - 0.5) * 0.12 + seam * 0.22, 0.30, 0.96),
-            h,
-        );
-    }
-    if (tex_id == 3u) {
-        // 3: Timber planks with elongated directional grain fibers and warm tonal variation.
-        let planks = 6.0;
-        let py = uv.y * planks;
-        let row_f = floor(py);
-        let cell_y = fract(py);
-        let butt_shift = hash12(vec2<f32>(row_f, 3.7)) * 3.0;
-        let px = uv.x * 0.5 + butt_shift;
-        let col_f = floor(px);
-        let cell_x = fract(px);
-        let rnd = hash22(vec2<f32>(col_f, row_f));
-        let seam_y = 1.0 - smoothstep(0.018, 0.042, min(cell_y, 1.0 - cell_y));
-        let seam_x = 1.0 - smoothstep(0.004, 0.010, min(cell_x, 1.0 - cell_x));
-        let seam = clamp(max(seam_y, seam_x), 0.0, 1.0);
-        let g = fbm3(vec2<f32>(uv.x * 3.2, uv.y * 44.0) + rnd * 19.3);
-        let rings = 0.5 + 0.5 * sin(py * 6.2 + g * 5.2 + rnd.y * 6.28318);
-        let fiber = value_noise(vec2<f32>(uv.x * 6.0, uv.y * 120.0) + rnd * 7.1);
-        let grain = 0.55 * rings + 0.45 * fiber;
-        let delta = grain - 0.5;
-        let tone = 0.78 + 0.32 * rnd.x;
-        let warm_shift = vec3<f32>(1.0 + delta * 0.24, 1.0 + delta * 0.07, 1.0 - delta * 0.18);
-        return ProcSample(
-            base_col * tone * warm_shift * (1.0 - seam * 0.52),
-            clamp(base_rough + delta * 0.20 + (rnd.y - 0.5) * 0.10 + seam * 0.24, 0.25, 0.96),
-            (0.76 + 0.24 * grain) * (1.0 - seam * 0.90),
-        );
-    }
-    if (tex_id == 4u) {
-        // 4: Cast concrete with mottled multi-octave formwork noise, joints & aggregate speckle.
-        let macro_n = fbm3(uv * 2.1);
-        let speckle = value_noise(uv * 36.0) * 0.62 + value_noise(uv * 88.0) * 0.38;
-        let form_u = 1.0 - smoothstep(0.004, 0.011, min(fract(uv.x), 1.0 - fract(uv.x)));
-        let form_v = 1.0 - smoothstep(0.005, 0.014, min(fract(uv.y * 2.0), 1.0 - fract(uv.y * 2.0)));
-        let joint = clamp(max(form_u, form_v), 0.0, 1.0);
-        let shade = (0.80 + 0.34 * macro_n) * (0.90 + 0.20 * speckle) * (1.0 - joint * 0.16);
-        return ProcSample(
-            base_col * shade,
-            clamp(base_rough + (macro_n - 0.5) * 0.16 + (speckle - 0.5) * 0.12, 0.55, 0.98),
-            0.55 * macro_n + 0.35 * speckle + 0.10 - joint * 0.30,
-        );
-    }
-    if (tex_id == 5u) {
-        // 5: Fine subtle stucco/plaster trowel micro-grain.
-        let trowel = fbm3(uv * 3.0);
-        let micro = value_noise(uv * 44.0);
-        let shade = 0.93 + 0.08 * trowel + 0.05 * micro;
-        return ProcSample(
-            base_col * shade,
-            clamp(base_rough + (micro - 0.5) * 0.08, 0.72, 0.98),
-            0.45 * trowel + 0.55 * micro,
-        );
-    }
-    if (tex_id == 6u) {
-        // 6: Organic turf grass dapple and fine blade variation.
-        let turf_patch = fbm3(uv * 2.4);
-        let clump = fbm3(uv * 11.0 + vec2<f32>(5.2, 1.3));
-        let blade = value_noise(uv * 56.0);
-        let bot = vec3<f32>(0.76 + turf_patch * 0.46, 0.84 + clump * 0.38, 0.66 + turf_patch * 0.24);
-        let micro = 0.80 + 0.38 * blade;
-        return ProcSample(
-            base_col * bot * micro,
-            clamp(0.86 + (1.0 - clump) * 0.12, 0.80, 0.99),
-            0.35 * clump + 0.65 * blade,
-        );
-    }
-    // 7: Regular ceramic/terracotta tile grid with crisp grout lines.
-    let grid = vec2<f32>(2.0, 2.0);
-    let tp = uv * grid;
-    let tid = floor(tp);
-    let cell = fract(tp);
-    let rnd = hash22(tid);
-    let edge = min(min(cell.x, 1.0 - cell.x), min(cell.y, 1.0 - cell.y));
-    let grout = 1.0 - smoothstep(0.022, 0.036, edge);
-    let pillow = smoothstep(0.022, 0.09, edge);
-    let glz = value_noise(uv * 14.0 + rnd * 9.1);
-    let tile_col = base_col * (0.86 + 0.28 * rnd.x) * (0.93 + 0.14 * glz)
-        * vec3<f32>(1.0 + (rnd.y - 0.5) * 0.07, 1.0, 1.0 - (rnd.y - 0.5) * 0.07);
-    let grout_col = vec3<f32>(0.44, 0.43, 0.41) * (0.90 + 0.20 * value_noise(uv * 32.0));
-    return ProcSample(
-        mix(tile_col, grout_col, grout),
-        mix(clamp(base_rough - 0.14 + (rnd.x - 0.5) * 0.08, 0.18, 0.90), 0.94, grout),
-        (0.75 + 0.25 * pillow) * (1.0 - grout),
-    );
-}
-
-struct TriplanarSample {
-    albedo: vec3<f32>,
-    roughness: f32,
-    normal: vec3<f32>,
-};
-
-fn sample_triplanar(
-    world_pos: vec3<f32>,
-    n: vec3<f32>,
-    tex_id: u32,
-    tex_scale: f32,
-    base_col: vec3<f32>,
-    base_rough: f32,
-    cam_dist: f32,
-) -> TriplanarSample {
-    let scale = max(tex_scale, 0.05);
-    let an = max(abs(n), vec3<f32>(1e-5));
-    let p4 = (an * an) * (an * an); // pow(abs(n), 4.0)
-    let w = p4 / max(p4.x + p4.y + p4.z, 1e-5);
-    let eps = 0.008;
-    let bump_gain = select(
-        select(
-            select(
-                select(
-                    select(
-                        select(1.10, 0.95, tex_id == 6u),
-                        0.32,
-                        tex_id == 5u,
-                    ),
-                    0.75,
-                    tex_id == 4u,
-                ),
-                0.85,
-                tex_id == 3u,
-            ),
-            1.15,
-            tex_id == 2u,
-        ),
-        1.45,
-        tex_id == 1u,
-    );
-    let detail_fade = 1.0 - smoothstep(18.0, 58.0, cam_dist);
-
-    var acc_col = vec3<f32>(0.0);
-    var acc_rough = 0.0;
-    var acc_pert = vec3<f32>(0.0);
-
-    if (w.x > 0.01) {
-        let uv = vec2<f32>(world_pos.y, world_pos.z) / scale;
-        let s0 = eval_procedural_2d(uv, tex_id, base_col, base_rough);
-        let sx = eval_procedural_2d(uv + vec2<f32>(eps, 0.0), tex_id, base_col, base_rough).height - s0.height;
-        let sy = eval_procedural_2d(uv + vec2<f32>(0.0, eps), tex_id, base_col, base_rough).height - s0.height;
-        acc_col = acc_col + s0.albedo * w.x;
-        acc_rough = acc_rough + s0.roughness * w.x;
-        acc_pert = acc_pert + vec3<f32>(0.0, -sx, -sy) * w.x;
-    }
-    if (w.y > 0.01) {
-        let uv = vec2<f32>(world_pos.x, world_pos.z) / scale;
-        let s0 = eval_procedural_2d(uv, tex_id, base_col, base_rough);
-        let sx = eval_procedural_2d(uv + vec2<f32>(eps, 0.0), tex_id, base_col, base_rough).height - s0.height;
-        let sy = eval_procedural_2d(uv + vec2<f32>(0.0, eps), tex_id, base_col, base_rough).height - s0.height;
-        acc_col = acc_col + s0.albedo * w.y;
-        acc_rough = acc_rough + s0.roughness * w.y;
-        acc_pert = acc_pert + vec3<f32>(-sx, 0.0, -sy) * w.y;
-    }
-    if (w.z > 0.01) {
-        let uv = vec2<f32>(world_pos.x, world_pos.y) / scale;
-        let s0 = eval_procedural_2d(uv, tex_id, base_col, base_rough);
-        let sx = eval_procedural_2d(uv + vec2<f32>(eps, 0.0), tex_id, base_col, base_rough).height - s0.height;
-        let sy = eval_procedural_2d(uv + vec2<f32>(0.0, eps), tex_id, base_col, base_rough).height - s0.height;
-        acc_col = acc_col + s0.albedo * w.z;
-        acc_rough = acc_rough + s0.roughness * w.z;
-        acc_pert = acc_pert + vec3<f32>(-sx, -sy, 0.0) * w.z;
-    }
-
-    let n_pert = normalize(n + acc_pert * (bump_gain * detail_fade));
-    return TriplanarSample(clamp(acc_col, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(acc_rough, 0.05, 1.0), n_pert);
-}
-
-fn distribution_ggx(ndh: f32, roughness: f32) -> f32 {
-    let a = max(roughness * roughness, 0.002);
-    let a2 = a * a;
-    let denom = ndh * ndh * (a2 - 1.0) + 1.0;
-    return a2 / max(PI * denom * denom, 1e-6);
-}
-
-fn geometry_schlick_ggx(ndv: f32, roughness: f32) -> f32 {
-    let r = roughness + 1.0;
-    let k = (r * r) * 0.125;
-    return ndv / max(ndv * (1.0 - k) + k, 1e-5);
-}
-
-fn geometry_smith(ndv: f32, ndl: f32, roughness: f32) -> f32 {
-    return geometry_schlick_ggx(ndv, roughness) * geometry_schlick_ggx(ndl, roughness);
-}
-
-fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
-    let t = clamp(1.0 - cos_theta, 0.0, 1.0);
-    let t2 = t * t;
-    return f0 + (vec3<f32>(1.0) - f0) * (t2 * t2 * t);
-}
-
-fn sample_sky_linear(dir: vec3<f32>) -> vec3<f32> {
-    let horizon = vec3<f32>(0.72, 0.78, 0.86);
-    let zenith = vec3<f32>(0.24, 0.44, 0.76);
-    let ground = vec3<f32>(0.28, 0.27, 0.25);
-    if (dir.z >= 0.0) {
-        return mix(horizon, zenith, pow(clamp(dir.z, 0.0, 1.0), 0.65));
-    }
-    return mix(horizon * 0.75, ground, clamp(-dir.z * 2.5, 0.0, 1.0));
-}
-
-fn sky_color_srgb_dir(dir: vec3<f32>, has_site: f32) -> vec3<f32> {
-    let horizon = vec3<f32>(0.86, 0.90, 0.95);
-    let zenith = vec3<f32>(0.50, 0.68, 0.88);
-    let ground = vec3<f32>(0.68, 0.71, 0.75);
-    if (dir.z >= 0.0) {
-        return mix(horizon, zenith, pow(clamp(dir.z, 0.0, 1.0), 0.7));
-    }
-    if (has_site > 0.5) {
-        return horizon * 0.98;
-    }
-    return mix(horizon * 0.96, ground, clamp(-dir.z * 2.2, 0.0, 1.0));
-}
-
-fn sample_shadow_pcf(world_pos: vec3<f32>, n: vec3<f32>, ndl: f32) -> f32 {
-    if (u.sun_dir.w < 0.5) {
-        return 1.0;
-    }
-    let offset = max(0.025, 0.05 * (1.0 - ndl));
-    let lpos = u.shadow_view_proj * vec4<f32>(world_pos + n * offset, 1.0);
-    if (abs(lpos.w) < 1e-6) {
-        return 1.0;
-    }
-    let lndc = lpos.xyz / lpos.w;
-    let suv = vec2<f32>(lndc.x * 0.5 + 0.5, 0.5 - lndc.y * 0.5);
-    if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0 || lndc.z < 0.0 || lndc.z > 1.0) {
-        return 1.0;
-    }
-    let texel = u.mode.z;
-    var vis = 0.0;
-    for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
-        for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
-            let uv = suv + vec2<f32>(f32(dx), f32(dy)) * texel;
-            vis = vis + textureSampleCompareLevel(shadow_tex, shadow_sampler, uv, lndc.z - 0.0012);
-        }
-    }
-    return vis / 9.0;
-}
-
-fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
-    let x = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
-    let lo = x * 12.92;
-    let hi = 1.055 * pow(x, vec3<f32>(1.0 / 2.4)) - 0.055;
-    return select(hi, lo, x <= vec3<f32>(0.0031308));
-}
-
-fn aces_filmic(x_in: vec3<f32>) -> vec3<f32> {
-    let x = max(x_in, vec3<f32>(0.0));
-    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
-}
-
-fn get_material(mat_id: u32) -> GpuMaterial {
-    let count = arrayLength(&materials);
-    let idx = min(mat_id, count - 1u);
-    return materials[idx];
-}
-
-fn eval_pbr_rgb(world_pos: vec3<f32>, n_in: vec3<f32>, mat_id: u32, inst_flags: u32) -> vec3<f32> {
-    let mat = get_material(mat_id);
-    let style = u.mode.x;
-    let is_presentation = u.mode.y > 0.5;
-    let n_geom = normalize(n_in);
-    let cam_vec = u.cam_pos.xyz - world_pos;
-    let cam_dist = length(cam_vec);
-    let v = cam_vec / max(cam_dist, 1e-5);
-
-    var albedo = mat.base_color.rgb;
-    var roughness = clamp(mat.pbr.x, 0.05, 1.0);
-    var metallic = clamp(mat.pbr.y, 0.0, 1.0);
-    var n = n_geom;
-    // Procedural textures strictly disabled in Clay and Technical render styles.
-    let raw_tex_id = select(0u, u32(max(mat.tex.x + 0.5, 0.0)), style < 0.5);
-
-    if (style > 0.5 && style < 1.5) {
-        // Clay: uniform warm neutral matte architectural clay.
-        albedo = vec3<f32>(0.68, 0.65, 0.61);
-        roughness = 0.90;
-        metallic = 0.0;
-    } else if (style >= 1.5) {
-        // Technical: clean bright drafting fill (ink edges applied in composite pass).
-        albedo = vec3<f32>(0.88, 0.90, 0.93);
-        roughness = 0.95;
-        metallic = 0.0;
-    } else if (raw_tex_id >= 1u && raw_tex_id <= 7u) {
-        let s = sample_triplanar(world_pos, n_geom, raw_tex_id, mat.tex.y, albedo, roughness, cam_dist);
-        albedo = s.albedo;
-        roughness = s.roughness;
-        n = s.normal;
-    }
-
-    let ndv = max(dot(n, v), 0.001);
-    let sun_dir = normalize(u.sun_dir.xyz);
-    let fill_dir = normalize(vec3<f32>(-sun_dir.x, -sun_dir.y, max(0.35, sun_dir.z * 0.85)));
-    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
-
-    // Key sun light (Cook-Torrance BRDF + PCF shadows in presentation tier).
-    let ndl_sun = max(dot(n, sun_dir), 0.0);
-    let ndl_geom = max(dot(n_geom, sun_dir), 0.0);
-    let h_sun = normalize(sun_dir + v);
-    let d_sun = distribution_ggx(max(dot(n, h_sun), 0.0), roughness);
-    let g_sun = geometry_smith(ndv, ndl_sun, roughness);
-    let f_sun = fresnel_schlick(max(dot(h_sun, v), 0.0), f0);
-    let spec_sun = (d_sun * g_sun * f_sun) / max(4.0 * ndv * max(ndl_sun, 0.001), 1e-4);
-    let kd_sun = (vec3<f32>(1.0) - f_sun) * (1.0 - metallic);
-    let sun_radiance = vec3<f32>(1.28, 1.22, 1.12);
-    let shadow = select(1.0, sample_shadow_pcf(world_pos, n_geom, ndl_geom), ndl_geom > 0.0);
-    let lo_sun = (kd_sun * albedo + spec_sun * 0.35) * sun_radiance * ndl_sun * shadow;
-
-    // Soft cool sky-bounce fill opposite the sun so shadowed facades retain clear form and hue.
-    let ndl_fill = max(dot(n, fill_dir), 0.0);
-    let h_fill = normalize(fill_dir + v);
-    let d_fill = distribution_ggx(max(dot(n, h_fill), 0.0), roughness);
-    let g_fill = geometry_smith(ndv, ndl_fill, roughness);
-    let f_fill = fresnel_schlick(max(dot(h_fill, v), 0.0), f0);
-    let spec_fill = (d_fill * g_fill * f_fill) / max(4.0 * ndv * max(ndl_fill, 0.001), 1e-4);
-    let kd_fill = (vec3<f32>(1.0) - f_fill) * (1.0 - metallic);
-    let fill_radiance = vec3<f32>(0.30, 0.34, 0.42);
-    let lo_fill = (kd_fill * albedo + spec_fill * 0.22) * fill_radiance * ndl_fill;
-
-    // Subtle warm interior fill lights extracted from luminaire fixtures (presentation + realistic).
-    var lo_lights = vec3<f32>(0.0);
-    let lcount = u32(max(u.light_info.x, 0.0));
-    if (is_presentation && style < 0.5 && lcount > 0u) {
-        for (var li: u32 = 0u; li < lcount; li = li + 1u) {
-            let lp = u.point_lights[li];
-            let to_l = lp.xyz - world_pos;
-            let dist2 = dot(to_l, to_l);
-            let range = 8.0;
-            if (dist2 < range * range) {
-                let dist = sqrt(max(dist2, 1e-4));
-                let ldir = to_l / dist;
-                let ndl_l = max(dot(n, ldir), 0.0);
-                if (ndl_l > 0.0) {
-                    let dr = dist / range;
-                    let dr2 = dr * dr;
-                    let win = clamp(1.0 - dr2 * dr2, 0.0, 1.0);
-                    let atten = (win * win) / (0.65 + 0.35 * dist2);
-                    let h_l = normalize(ldir + v);
-                    let d_l = distribution_ggx(max(dot(n, h_l), 0.0), roughness);
-                    let g_l = geometry_smith(ndv, ndl_l, roughness);
-                    let f_l = fresnel_schlick(max(dot(h_l, v), 0.0), f0);
-                    let spec_l = (d_l * g_l * f_l) / max(4.0 * ndv * max(ndl_l, 0.001), 1e-4);
-                    let kd_l = (vec3<f32>(1.0) - f_l) * (1.0 - metallic);
-                    let lum_rad = vec3<f32>(1.0, 0.84, 0.64) * (1.15 * lp.w * atten);
-                    lo_lights = lo_lights + (kd_l * albedo + spec_l * 0.20) * lum_rad * ndl_l;
-                }
-            }
-        }
-    }
-
-    // Balanced sky-to-ground indirect hemisphere bounce + environment reflection for metals.
-    let hemi_t = clamp(0.5 * n.z + 0.5, 0.0, 1.0);
-    let hemi_light = mix(vec3<f32>(0.26, 0.24, 0.20), vec3<f32>(0.44, 0.49, 0.58), hemi_t);
-    let f_env = fresnel_schlick(ndv, f0);
-    let kd_env = (vec3<f32>(1.0) - f_env) * (1.0 - metallic);
-    let refl_dir = reflect(-v, n);
-    let env_col = sample_sky_linear(refl_dir);
-    let refl_weight = 1.0 - roughness * 0.65;
-    let ambient = kd_env * albedo * hemi_light + f_env * mix(env_col, albedo * 0.95, metallic * 0.55) * refl_weight * 0.65;
-
-    var color = ambient + lo_sun + lo_fill + lo_lights;
-    var srgb = linear_to_srgb(aces_filmic(color));
-    if (style >= 1.5) {
-        // Flatter high-key lighting for technical drafting style.
-        let flat_l = clamp(0.76 + 0.14 * ndl_sun + 0.08 * hemi_t, 0.72, 1.0);
-        srgb = linear_to_srgb(aces_filmic(vec3<f32>(0.88, 0.90, 0.93) * flat_l));
-    }
-
-    // Smooth radial terrain horizon fade blending distant Site edges into the sky horizon.
-    if ((inst_flags & 1u) != 0u && u.terrain_fade.w > u.terrain_fade.z && n_geom.z > 0.35 && u.box_min.w < 0.5 && style < 1.5) {
-        let r = length(world_pos.xy - u.terrain_fade.xy);
-        let fade = smoothstep(u.terrain_fade.z, u.terrain_fade.w, r);
-        if (fade > 0.0) {
-            let view_dir = -v;
-            let sky_srgb = sky_color_srgb_dir(view_dir, u.mode.w);
-            srgb = mix(srgb, sky_srgb, fade);
-        }
-    }
-    return srgb;
-}
-
-struct MrtOut {
-    @location(0) color: vec4<f32>,
-    @location(1) normal: vec4<f32>,
-    @location(2) id: vec4<u32>,
-};
-
-@fragment
-fn fs_geom_mrt(in: VsOut) -> MrtOut {
-    clip_section_box(in.world_pos);
-    let rgb = eval_pbr_rgb(in.world_pos, in.world_n, in.mat_id, in.inst_flags);
-    let id = in.id_val;
-    var out: MrtOut;
-    out.color = vec4<f32>(rgb, 1.0);
-    out.normal = vec4<f32>(normalize(in.view_n) * 0.5 + 0.5, 1.0);
-    out.id = vec4<u32>(id & 255u, (id >> 8u) & 255u, (id >> 16u) & 255u, 255u);
-    return out;
-}
-
-@fragment
-fn fs_color_only(in: VsOut) -> @location(0) vec4<f32> {
-    clip_section_box(in.world_pos);
-    let rgb = eval_pbr_rgb(in.world_pos, in.world_n, in.mat_id, in.inst_flags);
-    return vec4<f32>(rgb, 1.0);
-}
-
-struct GbufOut {
-    @location(0) normal: vec4<f32>,
-    @location(1) id: vec4<u32>,
-};
-
-@fragment
-fn fs_gbuffer(in: VsOut) -> GbufOut {
-    clip_section_box(in.world_pos);
-    let id = in.id_val;
-    var out: GbufOut;
-    out.normal = vec4<f32>(normalize(in.view_n) * 0.5 + 0.5, 1.0);
-    out.id = vec4<u32>(id & 255u, (id >> 8u) & 255u, (id >> 16u) & 255u, 255u);
-    return out;
-}
-
-@fragment
-fn fs_glass(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    clip_section_box(in.world_pos);
-    let mat = get_material(in.mat_id);
-    let n = select(-normalize(in.world_n), normalize(in.world_n), front);
-    let v = normalize(u.cam_pos.xyz - in.world_pos);
-    let ndv = max(dot(n, v), 0.001);
-    let sun_dir = normalize(u.sun_dir.xyz);
-    let h = normalize(sun_dir + v);
-    let roughness = clamp(mat.pbr.x, 0.04, 0.6);
-    let transmission = clamp(mat.pbr.z, 0.0, 1.0);
-    let f = 0.04 + 0.96 * pow(1.0 - ndv, 5.0);
-    let refl_sky = sample_sky_linear(reflect(-v, n));
-    let spec = distribution_ggx(max(dot(n, h), 0.0), roughness) * 0.25;
-    let tint = mat.base_color.rgb;
-    var col = mix(tint * 0.85, refl_sky, 0.35 + f * 0.55) + vec3<f32>(1.0, 0.98, 0.94) * spec;
-    var alpha = clamp((1.0 - transmission * 0.82) * mat.base_color.a + f * 0.18, 0.10, 0.92);
-    if (u.mode.x > 0.5 && u.mode.x < 1.5) {
-        col = vec3<f32>(0.72, 0.74, 0.76);
-        alpha = 0.30;
-    } else if (u.mode.x >= 1.5) {
-        col = vec3<f32>(0.68, 0.82, 0.92);
-        alpha = 0.24;
-    }
-    return vec4<f32>(linear_to_srgb(aces_filmic(col)), alpha);
-}
-
-struct CapVsOut {
-    @builtin(position) clip_pos: vec4<f32>,
-};
-
-@vertex
-fn vs_cap(@location(0) pos: vec3<f32>) -> CapVsOut {
-    var out: CapVsOut;
-    out.clip_pos = u.view_proj * vec4<f32>(pos, 1.0);
-    return out;
-}
-
-struct Cap1xOut {
-    @location(0) color: vec4<f32>,
-    @location(1) id: vec4<u32>,
-};
-
-@fragment
-fn fs_cap() -> @location(0) vec4<f32> {
-    // Alpha = 128/255 (~0.502) marks unlit section-box cap pixels for the composite pass.
-    return vec4<f32>(u.cap_color.rgb, 128.0 / 255.0);
-}
-
-@fragment
-fn fs_cap_1x() -> Cap1xOut {
-    var out: Cap1xOut;
-    out.color = vec4<f32>(u.cap_color.rgb, 128.0 / 255.0);
-    out.id = vec4<u32>(0u, 0u, 0u, 0u);
-    return out;
-}
-
-@fragment
-fn fs_cap_depth_id() -> @location(0) vec4<u32> {
-    return vec4<u32>(0u, 0u, 0u, 0u);
-}
-"#;
-
-const COMPOSITE_SHADER: &str = r#"
-struct CompositeUniforms {
-    proj: mat4x4<f32>,
-    inv_proj: mat4x4<f32>,
-    cam_fwd: vec4<f32>,
-    cam_right: vec4<f32>,
-    cam_up: vec4<f32>,
-    bg_color: vec4<f32>,
-    ssao_params: vec4<f32>, // x = radius, y = bias, z = strength, w = ssao_enabled
-    flags: vec4<f32>,       // x = is_ortho, y = style (0/1/2), z = quality (0/1), w = has_site_terrain
-};
-
-@group(0) @binding(0)
-var<uniform> u: CompositeUniforms;
-@group(0) @binding(1)
-var color_tex: texture_2d<f32>;
-@group(0) @binding(2)
-var normal_tex: texture_2d<f32>;
-@group(0) @binding(3)
-var depth_tex: texture_depth_2d;
-@group(0) @binding(4)
-var id_tex: texture_2d<u32>;
-
-@vertex
-fn vs_full(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
-    let x = f32((vi << 1u) & 2u) * 2.0 - 1.0;
-    let y = f32(vi & 2u) * 2.0 - 1.0;
-    return vec4<f32>(x, y, 0.0, 1.0);
-}
-
-fn view_pos_from_depth(uv: vec2<f32>, depth: f32) -> vec3<f32> {
-    let ndc_x = uv.x * 2.0 - 1.0;
-    let ndc_y = 1.0 - uv.y * 2.0;
-    if (u.flags.x > 0.5) {
-        let z_v = u.inv_proj[2][2] * depth + u.inv_proj[3][2];
-        return vec3<f32>(ndc_x * u.inv_proj[0][0], ndc_y * u.inv_proj[1][1], z_v);
-    }
-    let inv_w = 1.0 / (u.inv_proj[2][3] * depth + u.inv_proj[3][3]);
-    return vec3<f32>(
-        u.inv_proj[0][0] * ndc_x * inv_w,
-        u.inv_proj[1][1] * ndc_y * inv_w,
-        -inv_w,
-    );
-}
-
-fn sky_color_srgb(uv: vec2<f32>) -> vec3<f32> {
-    let ndc_x = uv.x * 2.0 - 1.0;
-    let ndc_y = 1.0 - uv.y * 2.0;
-    var dir = u.cam_fwd.xyz;
-    if (u.flags.x > 0.5) {
-        // Gentle vertical gradient even in ortho views.
-        dir = normalize(u.cam_fwd.xyz + u.cam_up.xyz * (ndc_y * 0.25));
-    } else {
-        let t = u.cam_fwd.w;
-        let aspect = u.cam_right.w;
-        dir = normalize(u.cam_fwd.xyz + u.cam_right.xyz * (ndc_x * aspect * t) + u.cam_up.xyz * (ndc_y * t));
-    }
-    if (u.flags.y >= 1.5) {
-        // Clean drafting background for technical style.
-        return mix(vec3<f32>(0.94, 0.95, 0.97), vec3<f32>(0.88, 0.91, 0.95), clamp(dir.z * 0.5 + 0.5, 0.0, 1.0));
-    }
-    let horizon = vec3<f32>(0.86, 0.90, 0.95);
-    let zenith = vec3<f32>(0.50, 0.68, 0.88);
-    let ground = vec3<f32>(0.68, 0.71, 0.75);
-    if (dir.z >= 0.0) {
-        return mix(horizon, zenith, pow(clamp(dir.z, 0.0, 1.0), 0.7));
-    }
-    if (u.flags.w > 0.5) {
-        return horizon * 0.98;
-    }
-    return mix(horizon * 0.96, ground, clamp(-dir.z * 2.2, 0.0, 1.0));
-}
-
-fn id_at(px: vec2<i32>, dims_i: vec2<i32>) -> u32 {
-    let p = clamp(px, vec2<i32>(0), dims_i - vec2<i32>(1));
-    let v = textureLoad(id_tex, p, 0);
-    return v.x | (v.y << 8u) | (v.z << 16u);
-}
-
-const SAMPLE_COUNT: u32 = 24u;
-const GOLDEN_ANGLE: f32 = 2.39996323;
-
-@fragment
-fn fs_composite(@builtin(position) frag_coord: vec4<f32>) -> @location(0) vec4<f32> {
-    let dims_u = textureDimensions(color_tex);
-    let dims_i = vec2<i32>(dims_u);
-    let dims_f = vec2<f32>(dims_u);
-    let px = clamp(vec2<i32>(frag_coord.xy), vec2<i32>(0), dims_i - vec2<i32>(1));
-    let uv = (vec2<f32>(px) + 0.5) / dims_f;
-    let base = textureLoad(color_tex, px, 0);
-    let depth = textureLoad(depth_tex, px, 0);
-    let id_c = id_at(px, dims_i);
-    let sky = sky_color_srgb(uv);
-
-    // Pure background: no opaque geometry or cap at this pixel.
-    if (depth >= 0.99999 && base.a < 0.01) {
-        return vec4<f32>(sky, 1.0);
-    }
-
-    // Section-box cap pixel (flat unlit, no SSAO, no edge darkening).
-    if (depth < 0.99999 && base.a >= 0.25 && base.a < 0.75 && id_c == 0u) {
-        return vec4<f32>(base.rgb, 1.0);
-    }
-
-    // Silhouette antialiasing blend where MSAA edge hits background.
-    if (depth >= 0.99999) {
-        return vec4<f32>(mix(sky, base.rgb, base.a), 1.0);
-    }
-    if (id_c == 0u) {
-        return vec4<f32>(base.rgb, 1.0);
-    }
-
-    var rgb = base.rgb;
-    let style = u.flags.y;
-    let is_presentation = u.flags.z > 0.5;
-    let n_sample = textureLoad(normal_tex, px, 0);
-    let n_v = normalize(n_sample.xyz * 2.0 - 1.0);
-    let pos_v = view_pos_from_depth(uv, depth);
-
-    // 1. SSAO (when enabled).
-    if (u.ssao_params.w > 0.5) {
-        let ref_vec = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(n_v.z) > 0.9);
-        let t0 = normalize(cross(ref_vec, n_v));
-        let b0 = cross(n_v, t0);
-
-        let rot_hash = fract(sin(dot(vec2<f32>(px), vec2<f32>(12.9898, 78.233))) * 43758.5453);
-        let angle = rot_hash * 6.2831853;
-        let ca = cos(angle);
-        let sa = sin(angle);
-        let tangent = t0 * ca + b0 * sa;
-        let bitangent = -t0 * sa + b0 * ca;
-
-        let radius = u.ssao_params.x;
-        let bias = u.ssao_params.y;
-        let strength = u.ssao_params.z;
-        let max_dist = radius * 1.25;
-        let p00 = u.proj[0][0];
-        let p11 = u.proj[1][1];
-        let pos_clip_x = p00 * pos_v.x;
-        let pos_clip_y = p11 * pos_v.y;
-
-        var occlusion = 0.0;
-        for (var i: u32 = 0u; i < SAMPLE_COUNT; i = i + 1u) {
-            let fi = f32(i);
-            let z_t = 0.08 + 0.92 * ((fi + 0.5) / f32(SAMPLE_COUNT));
-            let r_xy = sqrt(max(1.0 - z_t * z_t, 0.0));
-            let phi = fi * GOLDEN_ANGLE;
-            let dir_t = vec3<f32>(cos(phi) * r_xy, sin(phi) * r_xy, z_t);
-
-            let r_idx = f32((i * 7u + 3u) % SAMPLE_COUNT) / f32(SAMPLE_COUNT - 1u);
-            let dist_r = radius * (0.12 + 0.88 * (r_idx * r_idx));
-            let sample_dir = tangent * dir_t.x + bitangent * dir_t.y + n_v * dir_t.z;
-            let sample_pos = pos_v + sample_dir * dist_r;
-
-            var s_uv = vec2<f32>(-1.0);
-            if (u.flags.x > 0.5) {
-                s_uv = vec2<f32>(
-                    sample_pos.x * p00 * 0.5 + 0.5,
-                    0.5 - sample_pos.y * p11 * 0.5,
-                );
-            } else {
-                let s_w = -sample_pos.z;
-                if (s_w <= 1e-5) {
-                    continue;
-                }
-                let inv_sw = 1.0 / s_w;
-                s_uv = vec2<f32>(
-                    (pos_clip_x + p00 * sample_dir.x * dist_r) * inv_sw * 0.5 + 0.5,
-                    0.5 - (pos_clip_y + p11 * sample_dir.y * dist_r) * inv_sw * 0.5,
-                );
-            }
-            if (s_uv.x < 0.0 || s_uv.x >= 1.0 || s_uv.y < 0.0 || s_uv.y >= 1.0) {
-                continue;
-            }
-            let s_px = clamp(vec2<i32>(s_uv * dims_f), vec2<i32>(0), dims_i - vec2<i32>(1));
-            let s_depth = textureLoad(depth_tex, s_px, 0);
-            if (s_depth >= 0.99999) {
-                continue;
-            }
-            let occ_pos = view_pos_from_depth((vec2<f32>(s_px) + 0.5) / dims_f, s_depth);
-            if (occ_pos.z >= sample_pos.z + bias) {
-                let dvec = occ_pos - pos_v;
-                let dist2 = dot(dvec, dvec);
-                if (dist2 <= max_dist * max_dist) {
-                    let weight = 1.0 - smoothstep(0.0, max_dist, sqrt(dist2));
-                    occlusion = occlusion + (0.35 + 0.65 * weight);
-                }
-            }
-        }
-        let ao = clamp(1.0 - (occlusion / f32(SAMPLE_COUNT)) * strength, 0.25, 1.0);
-        rgb = rgb * ao;
-    }
-
-    // 2. Crease edge accent (presentation) or crisp dark ink lines (technical).
-    let do_edges = (style >= 1.5) || (is_presentation && u.ssao_params.w > 0.5);
-    if (do_edges) {
-        let lin_c = max(-pos_v.z, 0.1);
-        let offsets = array<vec2<i32>, 4>(
-            vec2<i32>(-1, 0),
-            vec2<i32>(1, 0),
-            vec2<i32>(0, -1),
-            vec2<i32>(0, 1),
-        );
-        var max_n = 0.0;
-        var max_d = 0.0;
-        var id_edge = false;
-        for (var k: i32 = 0; k < 4; k = k + 1) {
-            let np = clamp(px + offsets[k], vec2<i32>(0), dims_i - vec2<i32>(1));
-            let nd = textureLoad(depth_tex, np, 0);
-            let nid = id_at(np, dims_i);
-            if (nid != id_c) {
-                id_edge = true;
-            }
-            if (nd < 0.99999) {
-                let nuv = (vec2<f32>(np) + 0.5) / dims_f;
-                let nn = normalize(textureLoad(normal_tex, np, 0).xyz * 2.0 - 1.0);
-                let np_v = view_pos_from_depth(nuv, nd);
-                max_n = max(max_n, 1.0 - dot(n_v, nn));
-                max_d = max(max_d, abs(lin_c - max(-np_v.z, 0.1)) / lin_c);
-            } else {
-                max_d = 1.0;
-            }
-        }
-        if (style >= 1.5) {
-            let ink = id_edge || max_n > 0.16 || max_d > 0.025;
-            if (ink) {
-                rgb = vec3<f32>(0.09, 0.11, 0.15);
-            }
-        } else {
-            let crease = smoothstep(0.22, 0.45, max_n) * 0.16 + smoothstep(0.03, 0.08, max_d) * 0.14;
-            rgb = rgb * (1.0 - clamp(crease, 0.0, 0.22));
-        }
-    }
-
-    return vec4<f32>(rgb, 1.0);
-}
-"#;
 
 struct GpuMeshBuffer {
     vbuf: wgpu::Buffer,
@@ -1318,10 +368,10 @@ impl GpuRenderer {
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
                     },
                     count: None,
                 },
@@ -1381,7 +431,7 @@ impl GpuRenderer {
                     binding: 3,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
                     },
@@ -1401,12 +451,20 @@ impl GpuRenderer {
         });
 
         let geom_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("geom-shader"),
-            source: wgpu::ShaderSource::Wgsl(GEOM_SHADER.into()),
+            label: Some("bim-shaders-pbr"),
+            source: wgpu::ShaderSource::Wgsl(bim_shaders::PBR_WGSL.into()),
+        });
+        let shadow_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("bim-shaders-shadow"),
+            source: wgpu::ShaderSource::Wgsl(bim_shaders::SHADOW_WGSL.into()),
+        });
+        let cap_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("bim-shaders-cap"),
+            source: wgpu::ShaderSource::Wgsl(bim_shaders::CAP_WGSL.into()),
         });
         let comp_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("composite-shader"),
-            source: wgpu::ShaderSource::Wgsl(COMPOSITE_SHADER.into()),
+            label: Some("bim-shaders-composite"),
+            source: wgpu::ShaderSource::Wgsl(bim_shaders::COMPOSITE_WGSL.into()),
         });
 
         let geom_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1498,7 +556,7 @@ impl GpuRenderer {
             label: Some("shadow-pipeline"),
             layout: Some(&geom_layout),
             vertex: wgpu::VertexState {
-                module: &geom_module,
+                module: &shadow_module,
                 entry_point: Some("vs_shadow"),
                 buffers: &[Some(mesh_vbl.clone()), Some(inst_vbl.clone())],
                 compilation_options: Default::default(),
@@ -1522,7 +580,7 @@ impl GpuRenderer {
             }),
             multisample: msaa_1,
             fragment: Some(wgpu::FragmentState {
-                module: &geom_module,
+                module: &shadow_module,
                 entry_point: Some("fs_shadow"),
                 targets: &[],
                 compilation_options: Default::default(),
@@ -1666,7 +724,7 @@ impl GpuRenderer {
                 label: Some(label),
                 layout: Some(&geom_layout),
                 vertex: wgpu::VertexState {
-                    module: &geom_module,
+                    module: &cap_module,
                     entry_point: Some("vs_stencil"),
                     buffers: &[Some(mesh_vbl.clone()), Some(inst_vbl.clone())],
                     compilation_options: Default::default(),
@@ -1701,7 +759,7 @@ impl GpuRenderer {
                 }),
                 multisample,
                 fragment: Some(wgpu::FragmentState {
-                    module: &geom_module,
+                    module: &cap_module,
                     entry_point: Some("fs_stencil"),
                     targets: &[],
                     compilation_options: Default::default(),
@@ -1724,7 +782,7 @@ impl GpuRenderer {
                 label: Some(label),
                 layout: Some(&geom_layout),
                 vertex: wgpu::VertexState {
-                    module: &geom_module,
+                    module: &cap_module,
                     entry_point: Some("vs_cap"),
                     buffers: &[Some(cap_vbl.clone())],
                     compilation_options: Default::default(),
@@ -1749,7 +807,7 @@ impl GpuRenderer {
                 }),
                 multisample,
                 fragment: Some(wgpu::FragmentState {
-                    module: &geom_module,
+                    module: &cap_module,
                     entry_point: Some(entry_point),
                     targets: color_targets,
                     compilation_options: Default::default(),
@@ -1942,6 +1000,15 @@ impl GpuRenderer {
                 BufferKind::InstanceMesh | BufferKind::InstanceEntity => {
                     changed.extend(r.start..r.end.min(inst_count));
                 }
+                BufferKind::EntityFlags => {
+                    let ent_ids = scene.instance_entity();
+                    for inst in 0..inst_count {
+                        let ei = ent_ids[inst] as usize;
+                        if ei >= r.start && ei < r.end {
+                            changed.push(inst);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -1976,7 +1043,7 @@ impl GpuRenderer {
                 col2: [m[8], m[9], m[10], m[11]],
                 col3: [m[12], m[13], m[14], m[15]],
                 id_val: (inst as u32) + 1,
-                inst_flags: if scene.is_site_instance(inst) { 1 } else { 0 },
+                inst_flags: scene.instance_flags(inst),
                 _pad: [0; 2],
             };
             if gpu.layer_cap_entities.contains(&gpu.entity_ids[inst]) {
@@ -2474,10 +1541,27 @@ impl GpuRenderer {
         );
         let t = gpu.targets.as_ref().expect("targets initialized");
 
-        // Upload materials.
+        // Upload materials into the 3×N Rgba32Float texture (col 0 = base_color, col 1 = pbr, col 2 = tex).
         let gpu_mats: Vec<GpuMaterial> = mats.iter().copied().map(GpuMaterial::from).collect();
-        self.queue
-            .write_buffer(&t.mat_buf, 0, bytemuck::cast_slice(&gpu_mats));
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &t.mat_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::cast_slice(&gpu_mats),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(3 * 16),
+                rows_per_image: Some(gpu_mats.len() as u32),
+            },
+            wgpu::Extent3d {
+                width: 3,
+                height: gpu_mats.len() as u32,
+                depth_or_array_layers: 1,
+            },
+        );
 
         // Upload aligned frame + per-cap uniform slots.
         let mut raw_u = vec![0u8; uniform_slots.len() * (align as usize)];
@@ -2530,6 +1614,12 @@ impl GpuRenderer {
                 style_id,
                 quality_id,
                 has_site_f,
+            ],
+            sun_dir: [
+                sun_dir_f64[0] as f32,
+                sun_dir_f64[1] as f32,
+                sun_dir_f64[2] as f32,
+                0.0,
             ],
         };
         self.queue
@@ -3442,7 +2532,7 @@ struct FrameTargets {
     id_tex: wgpu::Texture,
     final_view: wgpu::TextureView,
     frame_buf: wgpu::Buffer,
-    mat_buf: wgpu::Buffer,
+    mat_tex: wgpu::Texture,
     geom_noshadow_bg: wgpu::BindGroup,
     geom_shadow_bg: Option<wgpu::BindGroup>,
     cap_vbs: [wgpu::Buffer; 3],
@@ -3594,7 +2684,7 @@ impl GpuScene {
                         col2: [m[8], m[9], m[10], m[11]],
                         col3: [m[12], m[13], m[14], m[15]],
                         id_val: inst_u32 + 1,
-                        inst_flags: if is_site { 1 } else { 0 },
+                        inst_flags: scene.instance_flags(inst),
                         _pad: [0; 2],
                     });
                     cb = cb.union(&inst_bounds[inst]);
@@ -3775,12 +2865,22 @@ impl GpuScene {
                 mapped_at_creation: false,
             });
             let mat_cap = mat_need.max(16).next_power_of_two();
-            let mat_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("cached-mat-sb"),
-                size: (mat_cap * std::mem::size_of::<GpuMaterial>()) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
+            let mat_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("cached-mat-tex"),
+                size: wgpu::Extent3d {
+                    width: 3,
+                    height: mat_cap as u32,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
             });
+            let mat_view = mat_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
             let mk_geom_bg = |label, sv: &wgpu::TextureView| {
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -3797,7 +2897,7 @@ impl GpuScene {
                         },
                         wgpu::BindGroupEntry {
                             binding: 1,
-                            resource: mat_buf.as_entire_binding(),
+                            resource: wgpu::BindingResource::TextureView(&mat_view),
                         },
                         wgpu::BindGroupEntry {
                             binding: 2,
@@ -3885,7 +2985,7 @@ impl GpuScene {
                 id_tex,
                 final_view,
                 frame_buf,
-                mat_buf,
+                mat_tex,
                 geom_noshadow_bg,
                 geom_shadow_bg,
                 cap_vbs: [
